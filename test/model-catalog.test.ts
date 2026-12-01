@@ -81,6 +81,12 @@ test("unversioned or older Gemini aliases keep conservative limits", () => {
   }
 });
 
+test("Neon orchestrator reports its advertised 1M context and 65k output", () => {
+  const [model] = projectCatalog([{ modelId: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)", selector: true }]);
+  assert.equal(model?.contextWindow, 1_048_576);
+  assert.equal(model?.maxTokens, 65_536);
+});
+
 test("advertised Claude and GPT-OSS models carry CloudCode-observed limits", () => {
   const models = projectCatalog([
     "claude-sonnet-5-5", "claude-opus-5-5", "claude-sonnet-4-6", "claude-opus-4-6", "gpt-oss-120b",

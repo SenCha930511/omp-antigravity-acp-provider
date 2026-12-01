@@ -51,5 +51,6 @@ test("alias and extended-effort ids resolve the same limits as the catalog", () 
   assert.deepEqual(modelLimits("models/claude-opus-4-6"), { contextWindow: 250_000, maxTokens: 64_000 });
   assert.deepEqual(modelLimits("claude-opus-4-6-max"), { contextWindow: 250_000, maxTokens: 64_000 });
   assert.deepEqual(modelLimits("gemini-4-carbon-max"), { contextWindow: 1_048_576, maxTokens: 262_144 });
+  assert.deepEqual(modelLimits("gemini-pro-orchestrator-neon"), { contextWindow: 1_048_576, maxTokens: 65_536 });
   assert.deepEqual(modelLimits("gemini-3.1-flash-image-high"), { contextWindow: 65_536, maxTokens: 65_536 });
 });
