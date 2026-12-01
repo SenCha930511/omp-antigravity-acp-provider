@@ -2,7 +2,9 @@ import type { InitializeResponse } from "@agentclientprotocol/sdk";
 
 import { cloakText } from "./prompt-cloak.ts";
 
-export type NativeToolMode = "prefer" | "disabled";
+export type NativeToolMode = "prefer" | "disabled" | "search";
+
+export const NATIVE_SEARCH_TOOLS = ["search_web"] as const;
 
 // A main session may delegate through the pi-bridge; an ephemeral side turn
 // only carries the catalog so the prompt cache stays warm.
@@ -36,6 +38,10 @@ const NO_PI_BRIDGE_GUIDANCE =
 const NATIVE_TOOLS_DISABLED =
   "Antigravity-native tools are disabled for this session. Report a missing capability instead of substituting one.";
 
+const NATIVE_SEARCH_GUIDANCE =
+  "Antigravity-native tools are limited to web search. Prefer the native search_web tool for web searches. " +
+  "Use OMP omp_* tools for reads, writes, commands, and subagent delegation.";
+
 // Mirrors OMP's real ephemeral side-turn instruction: the catalog is supplied
 // only to keep the prompt cache warm, and no tool call in that turn executes.
 const EPHEMERAL_TOOL_GUIDANCE =
@@ -58,8 +64,8 @@ function antigravityOverride(mode: NativeToolMode, sessionKind: SessionRoutingKi
 }
 
 export function parseNativeToolMode(value: unknown): NativeToolMode {
-  if (value === "prefer" || value === "disabled") return value;
-  throw new Error("nativeTools must be prefer or disabled");
+  if (value === "prefer" || value === "disabled" || value === "search") return value;
+  throw new Error("nativeTools must be prefer, disabled, or search");
 }
 
 const OFFICIAL_AGENT_NAMES = new Set(["antigravity-acp", "Antigravity ACP Server"]);
@@ -143,7 +149,9 @@ export function ompToolGuidance(
   const guidance = sessionKind === "ephemeral" ? EPHEMERAL_TOOL_GUIDANCE :
     bridgeActive ? PI_BRIDGE_GUIDANCE : NO_PI_BRIDGE_GUIDANCE;
   const contextGuidance = bridgeActive && sessionKind === "main" ? contextControlGuidance(projectedToolNames) : "";
-  return [guidance, contextGuidance, ...(mode === "disabled" ? [NATIVE_TOOLS_DISABLED] : [])].filter(Boolean).join("\n\n");
+  const modeGuidance = mode === "disabled" ? NATIVE_TOOLS_DISABLED
+    : mode === "search" && sessionKind === "main" ? NATIVE_SEARCH_GUIDANCE : "";
+  return [guidance, contextGuidance, modeGuidance].filter(Boolean).join("\n\n");
 }
 
 // agy refuses a prompt that embeds OMP's internal tool and device schemas:
@@ -369,6 +377,9 @@ export function sessionRoutingRequest<T extends SessionRpcRequest>(
     if (mode === "disabled") {
       throw new Error("Native tool filtering requires official Antigravity ACP 1.4.1+ (1.x) with system-append support; refusing to weaken disabled mode");
     }
+    if (mode === "search") {
+      throw new Error("Native search routing requires official Antigravity ACP 1.4.1+ with system-append support; refusing to expose every native tool");
+    }
     return request;
   }
   const previous = request._meta?.antigravity ?? {};
@@ -384,7 +395,8 @@ export function sessionRoutingRequest<T extends SessionRpcRequest>(
     ...previous,
     systemPrompt: { append: sessionSystemAppend(initialize, mode, instructions, bridgeConfigured, sessionKind, hasOmpTools, projectedToolNames) },
     eagerMcpServers: [...eager],
-    // Explicitly clear a persisted disabled filter when loading in prefer mode.
-    ...(mode === "disabled" ? { enabledTools: [] } : { enabledTools: undefined, disabledTools: [] }),
+    ...(mode === "disabled" ? { enabledTools: [] }
+      : mode === "search" ? { enabledTools: [...NATIVE_SEARCH_TOOLS], disabledTools: [] }
+      : { enabledTools: undefined, disabledTools: [] }),
   } } };
 }
