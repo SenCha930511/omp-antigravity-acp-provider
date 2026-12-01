@@ -36,6 +36,8 @@ test("debug defaults off, persists independently, and survives native-tool mode 
     assert.equal(loadToolPolicy(file).debugToolUpdates, true);
     saveDebugToolUpdates(file, false);
     assert.deepEqual(loadToolPolicy(file), { nativeTools: "prefer", debugToolUpdates: false });
+    saveNativeToolMode(file, "search");
+    assert.deepEqual(loadToolPolicy(file), { nativeTools: "search", debugToolUpdates: false });
     for (const text of ['{"nativeTools":null}', '{"debugToolUpdates":"false"}', 'null', '[]']) {
       fs.writeFileSync(file, text);
       assert.throws(() => loadToolPolicy(file), /Invalid OMP ACP tool policy/);

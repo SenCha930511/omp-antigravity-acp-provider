@@ -3,6 +3,7 @@
 ## 0.3.5 — 2026-12-02
 
 - Report `gemini-pro-orchestrator-neon` with its 1,048,576-token context window and 65,536-token output limit in `/model` instead of the conservative unknown-model floor. The orchestrator is advertised as a fixed selector without thinking levels, so it previously displayed 32,768 tokens.
+- Add `native-tools search` for mixed tool routing. Web searches prefer Antigravity's native `search_web`, while reads, writes, commands and delegation stay on OMP `omp_*` tools. OMP `web_search` remains available as a fallback. The mode requires ACP 1.4.1+ and fails closed on older runtimes.
 
 ## 0.3.4 — 2026-11-26
 

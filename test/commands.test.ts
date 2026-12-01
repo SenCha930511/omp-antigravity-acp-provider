@@ -551,6 +551,7 @@ test("argument completions filter by prefix, ignore case, and chain fixed values
   assert.deepEqual(items("usage a").map(item => item.label), ["auto"]);
   assert.equal(items("usage a")[0]!.value, "usage auto ");
   assert.deepEqual(items("native-tools p").map(item => item.label), ["prefer"]);
+  assert.deepEqual(items("native-tools s").map(item => item.label), ["search"]);
   assert.deepEqual(items("permissions auto-e").map(item => item.label), ["auto-edit"]);
   assert.deepEqual(items("permissions f").map(item => item.label), ["follow"]);
   assert.deepEqual(items("permissions y").map(item => item.label), ["yolo"]);

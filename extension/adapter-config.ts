@@ -8,7 +8,7 @@ export type OmpApprovalMode = "always-ask" | "always-ask-cached" | "write" | "yo
 export type AdapterRuntimeUpdateMode = "automatic" | "notify" | "manual";
 export type RuntimeSourcePreference = "auto" | "cli" | "managed";
 export type AdapterUsageMode = "auto" | "off";
-export type AdapterNativeToolMode = "prefer" | "disabled";
+export type AdapterNativeToolMode = "prefer" | "disabled" | "search";
 
 export interface AdapterConfig {
   permissions: AdapterPermissionMode;
@@ -64,8 +64,8 @@ function parseAdapterConfig(parsed: unknown, seed: AdapterConfigSeed): AdapterCo
   if (runtimeSource !== undefined && runtimeSource !== "auto" && runtimeSource !== "cli" && runtimeSource !== "managed") {
     throw new Error('runtimeSource must be "auto", "cli", or "managed"');
   }
-  if (record.nativeTools !== undefined && record.nativeTools !== "prefer" && record.nativeTools !== "disabled") {
-    throw new Error("nativeTools must be prefer or disabled");
+  if (record.nativeTools !== undefined && record.nativeTools !== "prefer" && record.nativeTools !== "disabled" && record.nativeTools !== "search") {
+    throw new Error("nativeTools must be prefer, disabled, or search");
   }
   if (record.debugToolUpdates !== undefined && typeof record.debugToolUpdates !== "boolean") {
     throw new Error("debugToolUpdates must be boolean");
