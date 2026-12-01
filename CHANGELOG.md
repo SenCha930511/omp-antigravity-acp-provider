@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.5 — 2026-12-02
+
+- Report `gemini-pro-orchestrator-neon` with its 1,048,576-token context window and 65,536-token output limit in `/model` instead of the conservative unknown-model floor. The orchestrator is advertised as a fixed selector without thinking levels, so it previously displayed 32,768 tokens.
+
 ## 0.3.4 — 2026-11-26
 
 - Keep the CLI `/usage` quota probe away from OMP's terminal. A profile without a login could make `agy -p /usage` open `/dev/tty` and consume the interactive session's keystrokes; the probe now runs detached with stdin ignored, and timeout, output-cap or abort stops signal its whole process group (SIGTERM, then SIGKILL for members that ignore it). The CLI login is synced into the isolated `antigravity-acp` profile before the probe, so CLI-only users get quota instead of an interactive sign-in, while an explicit logout still wins. Contributed by [@AurelioB](https://github.com/AurelioB) in [#38](https://github.com/SenCha930511/omp-antigravity-acp-provider/pull/38).
