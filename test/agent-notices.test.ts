@@ -250,11 +250,14 @@ test("TierConnection delivers retry activity before remaining text, including af
     await send("first", "⚠ RESOURCE_EXHAUSTED (code 429): Quota resource has been exhausted.\n");
     connection.rebindHandlers(handlers("rebound"));
     await send("next", "⚠ API error (attempt 1): 503\n");
+    await send("next", "⚠ The stream was interrupted. Please continue the task you were working on.");
+    await connection["handlers"].onUpdate!({ sessionId: "next", update: { sessionUpdate: "plan", entries: [] } });
     await send("next", "answer");
     assert.deepEqual(seen, [
       ["initial", "activity", "first"],
       ["initial", "activity", "first"],
       ["initial", "text", "\n"],
+      ["rebound", "activity", "next"],
       ["rebound", "activity", "next"],
       ["rebound", "text", "answer"],
     ]);

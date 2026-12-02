@@ -1488,9 +1488,7 @@ export class AntigravityRuntime {
 			));
 			if (quota) await this.ompThrowQuota(binding, quota);
 			if (capture && (capture.terminal !== undefined || capture.refusedDetail !== undefined || (completed && text.trim() !== "OK"))) {
-				const { code } = captureFailure(capture, failureContext);
-				// API details can quote arbitrary request text; expose only the classification.
-				throw new AcpFailure(code, `Antigravity ended history seed step ${meta.stepIndex}/${meta.stepCount} with its own error banner: ${acpFailureHint(code)}`);
+				throw captureFailure(capture, failureContext, meta);
 			}
 		};
 		binding.ompSeedGuard = guard;
@@ -2426,12 +2424,20 @@ function isAuthExpiryFailure(error: unknown): boolean {
 function captureFailure(
 	capture: { terminal?: string; apiDetail?: string; refusedDetail?: string },
 	context?: AcpFailureContext,
+	seed?: SeedStepMeta,
 ): AcpFailure {
 	const detail = capture.refusedDetail ?? capture.apiDetail ?? "";
 	if (detail) {
 		const classified = classifyAcpFailure(new Error(detail), context);
-		if (classified instanceof AcpFailure) return classified;
+		if (classified instanceof AcpFailure) {
+			if (!seed) return classified;
+			// API detail can quote the transcript. Emit only a recognized cause
+			// that the stream writer can still classify without the raw detail.
+			return new AcpFailure(classified.code, `Antigravity ended history seed step ${seed.stepIndex}/${seed.stepCount} with its own error banner: ${acpFailureHint(classified.code)}`);
+		}
 	}
+	// Unlike free-form API detail, the notice filter only sets terminal on
+	// exact known banners. Preserve their specific network/credits diagnosis.
 	return new AcpFailure("server", `Antigravity ended the turn with its own error banner (${capture.terminal ?? "error"}) and produced no output`);
 }
 

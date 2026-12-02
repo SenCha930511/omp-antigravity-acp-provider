@@ -261,6 +261,7 @@ for (const transportOutcome of ["resolved", "rejected"] as const) {
 		tick(180_000);
 		assert.equal(step.child.aborted, false);
 		parent.abort();
+		guard.dispose();
 		assert.equal(step.child.aborted, false);
 	});
 }

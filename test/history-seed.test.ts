@@ -217,7 +217,7 @@ function fixture(history = SEEDED) {
 			events.push(structuredClone(event));
 		}
 		const error = events.find((event) => event.type === "error");
-		if (error) throw new Error(error.error.errorMessage);
+		if (error) throw new Error(error.error.errorMessage, { cause: error.reason });
 		return events.find((event) => event.type === "done")?.message;
 	}
 	const side = (question: string, sessionId = "history-seed:side:conversation:btw:a:0") => turn([
@@ -363,6 +363,7 @@ for (const route of ["main", "shadow"] as const) {
 					else t.mock.timers.tick(60_000);
 				});
 				await assert.rejects(run(), error => {
+					assert.ok(error instanceof Error && error.cause === "error", "a seed failure is not a caller cancellation");
 					const message = String(error);
 					assert.doesNotMatch(message, /PRIVATE_|HISTORY_PART/);
 					if (fault === "quota") assert.match(message, /quota exceeded.*2026-11-12T01:02:00\.000Z/i);

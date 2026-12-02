@@ -499,7 +499,9 @@ export class TierConnection extends AntigravityAcpConnection {
   }
   private async emitHeldNotice(sessionId: string, force = false): Promise<void> {
     if (!force && this.noticeClosed?.has(sessionId)) return;
+    const retriesBefore = this.noticeFilter?.retryNotices;
     const held = this.noticeFilter?.flush(sessionId);
+    if (this.noticeFilter?.retryNotices !== retriesBefore) await this.ompHandlers.onActivity?.(sessionId);
     if (held === undefined) return;
     this.markFirstOutput(sessionId);
     const synthetic = {

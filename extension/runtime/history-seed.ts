@@ -251,13 +251,8 @@ export class HistorySeedGuard {
 	dispose(): void {
 		if (this.disposed) return;
 		this.disposed = true;
-		if (this.parent?.aborted) {
-			this.cancel(this.parent.reason);
-		} else if (this.failure) {
-			this.cancel(this.failure);
-		} else {
-			if (this.rejectInflight) this.rejectInflight(this.createError("disposed"));
-			this.child?.abort();
+		if (this.rejectInflight) {
+			this.cancel(this.parent?.aborted ? this.parent.reason : this.failure ?? this.createError("disposed"));
 		}
 	}
 
@@ -275,6 +270,7 @@ export class HistorySeedGuard {
 	private settle(): boolean {
 		if (!this.rejectInflight) return false;
 		this.rejectInflight = undefined;
+		this.child = undefined;
 		clearTimeout(this.idleTimer);
 		clearTimeout(this.maxTimer);
 		this.idleTimer = this.maxTimer = undefined;
@@ -290,8 +286,14 @@ export class HistorySeedGuard {
 	}
 
 	private cancel(reason: unknown): void {
+		const child = this.child;
 		this.rejectInflight?.(reason);
-		this.child?.abort(reason);
+		// Settlement releases the controller. Only the winning cancellation
+		// notifies the transport, and a synchronous abort-hook error cannot
+		// replace the recorded failure or escape into the ACP reader.
+		if (child && !child.signal.aborted) {
+			try { child.abort(reason); } catch { /* The guard has already rejected the step. */ }
+		}
 	}
 
 	private createError(code: HistorySeedFailureCode): HistorySeedError {
