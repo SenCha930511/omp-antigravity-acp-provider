@@ -481,12 +481,18 @@ export class OmpAuthCoordinator {
       // mappings. OMP retains its transcript for a fresh backend reconstruction.
       await this.deps.logoutAllRuntimes();
       clearAntigravityCredentials();
-      // The old credentials must be gone before a new sign-in can start; an
-      // unconfirmed removal refuses the login instead of silently reusing it.
+      // The old credentials must be gone before a new sign-in can start. A
+      // reachable store whose item survives removal refuses the login instead
+      // of silently reusing it.
       const { keychainRemoved, keyringRemoved } = await this.removeCredentialsDurably();
+      // `undefined` from the Linux Secret Service means the backend could not
+      // be inspected at all (no secret-tool, no D-Bus Secret Service, or a
+      // timeout), not that an item survived removal. The ACP server makes the
+      // same judgement and stores tokens in its file store on such hosts, so a
+      // missing keyring must not block the login. A reachable store that still
+      // holds the item reports `false` and remains fatal.
       if (keychainRemoved === false || keyringRemoved === false
-        || (keychain.applicable && keychainRemoved !== true)
-        || (secretService.applicable && keyringRemoved !== true)) {
+        || (keychain.applicable && keychainRemoved !== true)) {
         throw new Error("Unable to confirm removal of the Antigravity credentials");
       }
       return attempt;

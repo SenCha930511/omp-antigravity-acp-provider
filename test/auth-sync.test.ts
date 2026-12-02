@@ -496,7 +496,7 @@ test("a failing keyring removal cannot certify a fresh login", async () => {
   assert.equal(process.env.GEMINI_HOME, savedHome);
 });
 
-test("an unreachable Linux Secret Service refuses a fresh login", async () => {
+test("an unreachable Linux Secret Service does not block a fresh login", async () => {
   const originalKeychainApplicable = keychain.applicable;
   const originalKeychainPresent = keychain.present;
   const originalKeychainRemove = keychain.remove;
@@ -518,8 +518,12 @@ test("an unreachable Linux Secret Service refuses a fresh login", async () => {
       const fixture = authCoordinatorFixture();
       assert.equal(await secretService.present(), undefined,
         "the Linux fixture is applicable but its keyring cannot be reached");
-      await assert.rejects(fixture.coordinator.beginFreshGoogleLogin(),
-        /Unable to confirm removal of the Antigravity credentials/);
+      // No secret-tool, no Secret Service and no D-Bus bus: the ACP server
+      // stores tokens in its file store, so an unreachable keyring is simply
+      // absent rather than an unconfirmed credential that must block login.
+      const attempt = await fixture.coordinator.beginFreshGoogleLogin();
+      fixture.coordinator.cancelFreshGoogleLogin(attempt);
+      assert.equal(fixture.logoutCallCount(), 1, "ordinary file cleanup still runs");
     });
   } finally {
     keychain.applicable = originalKeychainApplicable;

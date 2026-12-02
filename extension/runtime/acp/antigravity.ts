@@ -108,9 +108,15 @@ export function inspectAntigravityAuth(
 	directory = resolveAntigravityAcpDirectory(),
 	env: NodeJS.ProcessEnv = process.env,
 ): AntigravityAuthHealth {
-	const tokenPath = path.join(directory, "acp_token.json");
+	// The ACP login writes `acp_token.json`; the server's headless file store
+	// (SSH / no Secret Service) reads and writes `antigravity-oauth-token`, the
+	// same shape the CLI sync copies in. Either file is a complete local login.
+	const tokenPaths = [
+		path.join(directory, "acp_token.json"),
+		path.join(directory, "antigravity-oauth-token"),
+	].filter(regularFile);
+	const tokenFile = tokenPaths.length > 0;
 	const settingsPath = path.join(directory, "settings.json");
-	const tokenFile = regularFile(tokenPath);
 	const settingsFile = regularFile(settingsPath);
 	let authType: string | undefined;
 	let settingsCorrupt = false;
@@ -130,17 +136,22 @@ export function inspectAntigravityAuth(
 	// the settings file's stale auth choice; a token stored by a real login
 	// (including one this adapter never observed) is inspected normally.
 	if (!tokenFile && isAntigravityLoggedOut(directory)) return { status: "missing", tokenFile, settingsFile };
-	if (tokenFile) {
+	for (const tokenPath of tokenPaths) {
 		try {
-			const token = JSON.parse(fs.readFileSync(tokenPath, "utf8")) as { refresh_token?: unknown };
-			if (typeof token.refresh_token === "string" && token.refresh_token.length > 0) {
+			// `acp_token.json` carries `refresh_token` at the top level; the
+			// `antigravity-oauth-token` wrapper keeps the OAuth grant under `token`.
+			const token = JSON.parse(fs.readFileSync(tokenPath, "utf8")) as {
+				refresh_token?: unknown;
+				token?: { refresh_token?: unknown };
+			};
+			const refresh = typeof token.refresh_token === "string" ? token.refresh_token
+				: token.token?.refresh_token;
+			if (typeof refresh === "string" && refresh.length > 0) {
 				return { status: "oauth-refreshable", authType: authType ?? "oauth-personal", tokenFile, settingsFile };
 			}
-			return { status: "corrupt", ...(authType ? { authType } : {}), tokenFile, settingsFile };
-		} catch {
-			return { status: "corrupt", ...(authType ? { authType } : {}), tokenFile, settingsFile };
-		}
+		} catch { /* try the other store before reporting corruption */ }
 	}
+	if (tokenFile) return { status: "corrupt", ...(authType ? { authType } : {}), tokenFile, settingsFile };
 	if (settingsCorrupt) return { status: "corrupt", ...(authType ? { authType } : {}), tokenFile, settingsFile };
 	if (authType) return { status: "configured-not-authenticated", authType, tokenFile, settingsFile };
 	return { status: "missing", tokenFile, settingsFile };

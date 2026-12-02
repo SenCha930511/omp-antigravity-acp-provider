@@ -43,7 +43,7 @@ The adapter is a Node.js OMP plugin. The table lists the configuration each plat
 | Platform | Configuration | Validation |
 | --- | --- | --- |
 | macOS on arm64 | `agy` on `PATH`, an explicit `AGY_ACP_BIN`, or the managed runtime in `~/.local/opt/agy-acp/`. Keychain lookups use `/usr/bin/security`. | Live: Gemini inference, MCP tools, steering, cancellation and continuation, local plugin linking. |
-| Linux | `agy` on `PATH`, an explicit `AGY_ACP_BIN`, or the managed runtime. Secret Service items are inspected and removed with `secret-tool` from libsecret. | Offline tests with synthetic fixtures. No live Linux run in this environment. |
+| Linux | `agy` on `PATH`, an explicit `AGY_ACP_BIN`, or the managed runtime. Secret Service items are inspected and removed with `secret-tool` when libsecret is installed; otherwise the token file is authoritative. | Offline tests with synthetic fixtures. No live Linux plugin run in this environment. |
 | Windows | `agy.exe` on `PATH`, an explicit `AGY_ACP_BIN` pointing at your ACP command, or the generated `.cmd` wrapper. | Configuration only. The supervisor wrapper and the full managed-runtime download have not been run on Windows. |
 
 ### Credentials and keyrings
@@ -51,7 +51,7 @@ The adapter is a Node.js OMP plugin. The table lists the configuration each plat
 Google browser consent works on every platform. The ACP server stores the result in its own credential store, and the adapter checks the same store for login readiness and logout.
 
 - **macOS.** The adapter checks the login keychain item `gemini` / `antigravity-acp` with `/usr/bin/security`. The attribute-only lookup does not prompt for the keychain password. Logout removes that item. Keychain-stored tokens expose no account email, so `account` shows the address only when a token file exists.
-- **Linux.** Secret Service holds the same item as `service=gemini`, `username=antigravity`. The adapter needs `secret-tool` from libsecret to detect or delete it; install it from your distribution's libsecret package. A confirmed missing item is distinct from an unavailable or locked backend. Without `secret-tool`, the backend's state cannot be confirmed. Login readiness falls back to the token file under `~/.gemini/antigravity-acp/` and to `GEMINI_API_KEY`. A login that exists only in Secret Service is not detected in that state, while token-file and API-key inference still work.
+- **Linux.** Secret Service optionally holds the same item as `service=gemini`, `username=antigravity`. When `secret-tool` from libsecret is available, the adapter uses it to detect and delete that item. `secret-tool` is not required: without it, or when the Secret Service cannot be reached, the adapter treats the keyring as absent instead of refusing to sign in. Login readiness then falls back to the token files under `~/.gemini/antigravity-acp/` and to `GEMINI_API_KEY`. Two shapes count as a login: the ACP server's headless `antigravity-oauth-token` (also the file the CLI sync copies in) and `acp_token.json`; the server stores its token in the former on headless hosts. A login that exists only in Secret Service is not detected in that state; token-file and API-key inference still work. Because an unreachable keyring cannot hold a credential the server can read, `/login` proceeds rather than failing with an unconfirmed-removal error. A reachable item that survives removal still refuses the login.
 - **Windows.** There is no keyring integration. The token file and `GEMINI_API_KEY` are supported credential sources.
 
 On Windows, CLI discovery searches for `agy` and `agy.exe`. Set `AGY_ACP_BIN` explicitly for an npm-generated `.cmd` shim. The `.cmd` supervisor wrapper has not been exercised on Windows.
@@ -92,7 +92,7 @@ The provider registers at startup. Restart every running OMP process so they agr
 
 ### 4. Sign in
 
-Run `/login`, choose **Google Antigravity (ACP)**, and complete Google's consent in the browser. On a headless machine the provider relays the callback URL. Alternatively, add the **Antigravity Gemini API key** method in `/login` and paste a Gemini API key, or export `GEMINI_API_KEY` before starting OMP. On Linux, keyring requirements are covered under [Supported platforms](#supported-platforms).
+Run `/login`, choose **Google Antigravity (ACP)**, and complete Google's consent in the browser. On a headless machine the provider relays the callback URL: the login child hides `SSH_CONNECTION`/`SSH_CLIENT`/`SSH_TTY` and supplies a capture browser plus a display value, because the ACP server refuses to start OAuth when it detects SSH or no graphical display. Alternatively, add the **Antigravity Gemini API key** method in `/login` and paste a Gemini API key, or export `GEMINI_API_KEY` before starting OMP. On Linux, keyring behavior is covered under [Supported platforms](#supported-platforms).
 
 ### 5. Load models and pick one
 

@@ -37,8 +37,16 @@ export class HeadlessOAuthRelay {
 		const executable = path.join(this.directory, "xdg-open");
 		fs.copyFileSync(browser, executable);
 		fs.chmodSync(executable, 0o700);
+		// The ACP server refuses to start OAuth when it sees an SSH session or no
+		// graphical display, before it ever consults BROWSER. The capture browser
+		// is the display here, so hide the SSH markers from the login child only
+		// and pin a display value; the server's loopback listener still receives
+		// the relayed callback.
+		const env: NodeJS.ProcessEnv = { ...baseEnv };
+		for (const key of ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]) delete env[key];
+		if (!env.DISPLAY && !env.WAYLAND_DISPLAY) env.DISPLAY = ":0";
 		this.env = {
-			...baseEnv,
+			...env,
 			BROWSER: browser,
 			[CAPTURE_ENV]: this.captureFile,
 			PATH: `${this.directory}${path.delimiter}${baseEnv.PATH ?? ""}`,
