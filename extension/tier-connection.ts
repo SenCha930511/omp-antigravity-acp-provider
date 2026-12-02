@@ -178,7 +178,10 @@ export class TierConnection extends AntigravityAcpConnection {
     this.setHandlers({ ...handlers, onPermission: async request => {
       await this.emitHeldNotice(request.sessionId);
       const decision = this.permissionIdentity?.check(request.sessionId, this.permissionTurn(request.sessionId), request);
-      if (decision) return decision;
+      if (decision) {
+        handlers.onHiddenToolAttempt?.(request.sessionId);
+        return decision;
+      }
       return handlers.onPermission ? handlers.onPermission(request) : { outcome: { outcome: "cancelled" } };
     }, onUpdate: async notification => {
       const update = notification.update as {
@@ -208,8 +211,10 @@ export class TierConnection extends AntigravityAcpConnection {
         if (showAcpUpdate(notification, this.debugToolUpdates)) await handlers.onUpdate?.(notification);
         return;
       }
+      const isToolUpdate = update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update";
       const capture = this.usageCaptures.get(notification.sessionId);
       if (capture) {
+        if (isToolUpdate) handlers.onHiddenToolAttempt?.(notification.sessionId);
         if (update.sessionUpdate === "agent_message_chunk" && update.content?.type === "text" && typeof update.content.text === "string") {
           capture.text += update.content.text;
         }
@@ -217,7 +222,9 @@ export class TierConnection extends AntigravityAcpConnection {
       }
       let forward = notification;
       if (update.sessionUpdate === "agent_message_chunk" && update.content?.type === "text" && typeof update.content.text === "string") {
+        const retriesBefore = this.noticeFilter.retryNotices;
         const text = this.noticeFilter.accept(notification.sessionId, update.content.text);
+        if (this.noticeFilter.retryNotices > retriesBefore) await handlers.onActivity?.(notification.sessionId);
         if (text === undefined) return;
         this.markFirstOutput(notification.sessionId);
         if (text !== update.content.text) {
@@ -236,6 +243,7 @@ export class TierConnection extends AntigravityAcpConnection {
         if (STEER_FROZEN_UPDATES.has(update.sessionUpdate ?? "")) return;
       }
       if (showAcpUpdate(forward, this.debugToolUpdates)) await handlers.onUpdate?.(forward);
+      else if (isToolUpdate) handlers.onHiddenToolAttempt?.(notification.sessionId);
     } });
   }
 
@@ -481,6 +489,7 @@ export class TierConnection extends AntigravityAcpConnection {
   }
 
   consumeNoticeCapture(sessionId: string): AgentNoticeCapture | undefined {
+    this.noticeFilter.captureHeldNotice(sessionId);
     const captured = this.noticeFilter.captured(sessionId);
     if (!captured.terminal && !captured.apiDetail && !captured.refusedDetail) return undefined;
     return this.noticeFilter.consumeCaptured(sessionId);

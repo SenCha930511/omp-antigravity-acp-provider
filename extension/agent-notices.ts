@@ -65,7 +65,8 @@ export interface AgentNoticeCapture {
   readonly refusedDetail: string | undefined;
 }
 
-type LineKind = "emit" | "hold" | "fence" | "terminal" | "notice" | "api" | "limit";
+type NoticeKind = "terminal" | "notice" | "api" | "limit";
+type LineKind = "emit" | "hold" | "fence" | NoticeKind;
 
 interface LineState {
   // Trailing line that may still grow into a notice.
@@ -95,6 +96,7 @@ export class AgentNoticeFilter {
   private readonly limitNotices = new Set<string>();
   private readonly captures = new Map<string, SessionCapture>();
   dropped = 0;
+  retryNotices = 0;
 
   accept(sessionId: string, text: string): string | undefined {
     const state = this.lineState(sessionId);
@@ -143,10 +145,7 @@ export class AgentNoticeFilter {
       // A notice line is dropped together with its terminating newline; the
       // newline before it stays so surrounding model text keeps its shape.
       consumed = true;
-      this.dropped++;
-      if (kind === "terminal") this.recordTerminal(sessionId, line);
-      else if (kind === "api") this.recordApiDetail(sessionId, line);
-      else if (kind === "limit") this.limitNotices.add(sessionId);
+      this.recordNotice(sessionId, line, kind);
       out += lead;
       if (end < 0) break;
       rest = body.slice(end + 1);
@@ -162,17 +161,38 @@ export class AgentNoticeFilter {
     if (state === undefined) return undefined;
     const held = state.pending;
     if (held === "") return undefined;
+    if (this.capturePendingNotice(sessionId, state)) return undefined;
     state.pending = "";
-    const line = held[0] === "\n" ? held.slice(1) : held;
-    const kind = this.classify(state, line, true);
-    if (kind === "terminal" || kind === "notice" || kind === "api" || kind === "limit") {
-      this.dropped++;
-      if (kind === "terminal") this.recordTerminal(sessionId, line);
-      else if (kind === "api") this.recordApiDetail(sessionId, line);
-      else if (kind === "limit") this.limitNotices.add(sessionId);
-      return undefined;
-    }
     return held;
+  }
+
+  // Failure evidence may be needed before prompt settlement. Leave any
+  // held model text for the next chunk or the ordinary terminal flush.
+  captureHeldNotice(sessionId: string): void {
+    const state = this.lines.get(sessionId);
+    if (state !== undefined) this.capturePendingNotice(sessionId, state);
+  }
+
+  private capturePendingNotice(sessionId: string, state: LineState): boolean {
+    const { pending } = state;
+    if (pending === "") return false;
+    const line = pending[0] === "\n" ? pending.slice(1) : pending;
+    const kind = this.classify(state, line, true);
+    if (kind === "emit" || kind === "fence" || kind === "hold") return false;
+    state.pending = "";
+    this.recordNotice(sessionId, line, kind);
+    return true;
+  }
+
+  private recordNotice(sessionId: string, line: string, kind: NoticeKind): void {
+    this.dropped++;
+    if (kind === "terminal") this.recordTerminal(sessionId, line);
+    else if (kind === "limit") this.limitNotices.add(sessionId);
+    else if (kind === "notice") this.retryNotices++;
+    else {
+      const refused = this.recordApiDetail(sessionId, line);
+      if (!refused && !EXHAUSTED_FULL.test(line)) this.retryNotices++;
+    }
   }
 
   consumeOutputLimitNotice(sessionId: string): boolean {
@@ -231,11 +251,13 @@ export class AgentNoticeFilter {
     if (capture.terminal === undefined) capture.terminal = line.trimEnd();
   }
 
-  private recordApiDetail(sessionId: string, line: string): void {
+  private recordApiDetail(sessionId: string, line: string): boolean {
     const capture = this.sessionCapture(sessionId);
     const detail = line.slice(0, DETAIL_LIMIT);
     capture.apiDetail = detail;
-    if (capture.refusedDetail === undefined && isRefused429(detail)) capture.refusedDetail = detail;
+    const refused = isRefused429(line);
+    if (capture.refusedDetail === undefined && refused) capture.refusedDetail = detail;
+    return refused;
   }
 
   private classify(state: LineState, line: string, complete: boolean): LineKind {

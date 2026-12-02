@@ -107,6 +107,12 @@ const RULES: FailureRule[] = [
   TRANSPORT_RULE,
 ];
 
+// Safe to display even when the underlying diagnostic contains a transcript.
+export function acpFailureHint(code: AcpFailureCode): string {
+  if (code === "prompt_rejected") return `429: ${PROMPT_REJECTED_RULE.append}`;
+  return RULES.find(rule => rule.code === code)?.append ?? code;
+}
+
 function appendHint(message: string, rule: FailureRule): string {
   return rule.ensure.test(message) ? message : `${message} (${rule.append})`;
 }
