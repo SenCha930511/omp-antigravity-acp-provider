@@ -34,6 +34,11 @@ export interface RoutingAttempt {
   readonly claims: Map<string, Claim>;
 }
 
+export interface ClearPendingFilter {
+  /** Keep pending joins for these routing IDs. */
+  readonly excludeIds?: ReadonlySet<string>;
+}
+
 interface Replacement {
   attempt: RoutingAttempt;
   source: Source;
@@ -43,6 +48,11 @@ interface Replacement {
 // Header identity and the SDK's ephemeral provider routing ID can differ after
 // /fresh. Provenance uses the exact source file together with lifecycle owner.
 const sameSource = (a: Source, b: Source) => a.file === b.file;
+
+function hasExcludedOwner(attempt: RoutingAttempt, excludeOwners?: ReadonlySet<OmpProviderSessionState>): boolean {
+  return (attempt.owner !== undefined && excludeOwners?.has(attempt.owner) === true)
+    || (attempt.replacedOwner !== undefined && excludeOwners?.has(attempt.replacedOwner) === true);
+}
 
 // OMP's session events expose a transcript ID, while streamSimple receives the
 // provider routing ID. They are usually equal, but /fresh can rotate one without
@@ -173,8 +183,12 @@ export class TranscriptRouting {
           this.currentSources.delete(change.owner);
           continue;
         }
-        if (change.previous) this.currentSources.set(change.owner, change.previous);
-        else this.currentSources.delete(change.owner);
+        if (change.previous) {
+          // A surviving claim may have carried this source across an unrelated
+          // host's transition while it was absent from currentSources.
+          change.previous.epoch = this.transitionEpoch;
+          this.currentSources.set(change.owner, change.previous);
+        } else this.currentSources.delete(change.owner);
       }
     }
     attempt.claims.clear();
@@ -198,21 +212,32 @@ export class TranscriptRouting {
     this.currentSources.delete(owner);
   }
 
-  // If no previous transcript/file is available, there is no principled way to
-  // decide which other owner survives an alias inference. Retire only those
-  // ambiguous candidates; provider IDs joined directly by OMP remain valid.
-  invalidateUnknownSource(): void {
-    this.transitionEpoch++;
-    for (const replacement of [...this.replacements.values()]) {
-      this.invalidateAttempt(replacement.attempt, replacement.source);
+  // An unproven transition retires ambiguous aliases, not exact joins or
+  // source lineages known to belong to other hosts.
+  invalidateUnknownSource(excludeOwners?: ReadonlySet<OmpProviderSessionState>): void {
+    const epoch = ++this.transitionEpoch;
+    for (const replacement of this.replacements.values()) {
+      if (hasExcludedOwner(replacement.attempt, excludeOwners)) {
+        replacement.epoch = epoch;
+        replacement.source.epoch = epoch;
+      } else this.invalidateAttempt(replacement.attempt, replacement.source);
     }
     for (const [transcriptId, route] of this.byTranscript) {
       const attempt = route.attempt;
-      if (attempt && transcriptId !== attempt.id && attempt.replacedOwner) this.invalidateAttempt(attempt);
+      if (attempt?.replacedOwner && transcriptId !== attempt.id && !hasExcludedOwner(attempt, excludeOwners)) {
+        this.invalidateAttempt(attempt);
+      }
     }
-    this.currentSources.clear();
+    if (!excludeOwners?.size) {
+      this.currentSources.clear();
+      return;
+    }
+    for (const [owner, source] of this.currentSources) {
+      // Keep the same source token for replacement claims and failure rollback.
+      if (excludeOwners.has(owner)) source.epoch = epoch;
+      else this.currentSources.delete(owner);
+    }
   }
-
 
   // Call from the real session_switch / session_branch listeners after resolving
   // the previous file's header ID. A transition must move this owner's expected
@@ -223,16 +248,17 @@ export class TranscriptRouting {
     file: string,
     previousTranscriptId?: string,
     previousFile?: string,
+    excludeOwners?: ReadonlySet<OmpProviderSessionState>,
   ): void {
     void reason;
     if (!transcriptId || !file || transcriptId.includes(":side:")) return;
     if (!previousTranscriptId || previousFile === undefined) {
-      this.invalidateUnknownSource();
+      this.invalidateUnknownSource(excludeOwners);
       return;
     }
     const previous = this.byTranscript.get(previousTranscriptId);
     if (!previous?.owner) {
-      this.invalidateUnknownSource();
+      this.invalidateUnknownSource(excludeOwners);
       return;
     }
     const current = this.currentSources.get(previous.owner);
@@ -250,6 +276,10 @@ export class TranscriptRouting {
     this.invalidateOwnerSource(previous.owner);
     this.currentSources.set(previous.owner, { transcriptId, file, epoch: this.transitionEpoch });
     this.byTranscript.set(transcriptId, { id: transcriptId, owner: previous.owner, file });
+  }
+
+  ownerOfTranscript(transcriptId: string): OmpProviderSessionState | undefined {
+    return this.byTranscript.get(transcriptId)?.owner;
   }
 
   take(transcriptId: string, file?: string): string {
@@ -328,10 +358,17 @@ export class TranscriptRouting {
     return routingId;
   }
 
-  clearPending(): void {
+  clearPending(filter?: ClearPendingFilter): void {
     // Direct pending joins are disposable session-start bookkeeping. Proven
     // replacement candidates and their rollback ownership must survive so a
     // later source event can still consume or fail the current generation.
-    this.pending.clear();
+    const excludeIds = filter?.excludeIds;
+    if (!excludeIds?.size) {
+      this.pending.clear();
+      return;
+    }
+    for (const id of this.pending.keys()) {
+      if (!excludeIds.has(id)) this.pending.delete(id);
+    }
   }
 }

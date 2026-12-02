@@ -1,0 +1,193 @@
+import type { OmpAuthCoordinator, OmpCommandContext } from "./auth-sync.ts";
+import { createAntigravityArgumentCompletions, createAntigravityCommandHandler, type AntigravityCompletionItem, type CommandControllerDeps, type RuntimeBundleView } from "./commands.ts";
+import type { OmpProviderSessionState, OmpSessionLifecycle } from "./omp-session-lifecycle.ts";
+import { sourceId } from "./omp-session-source.ts";
+import type { SessionRuntimePool } from "./runtime-pool.ts";
+import { ownerRoutingId } from "./runtime/routing.ts";
+import type { AcpSessionStore, SessionCleanup } from "./runtime.mjs";
+import type { TranscriptRouting } from "./transcript-routing.ts";
+
+export interface OmpHostApi {
+  on: (name: string, handler: (event: unknown, ctx: OmpCommandContext) => unknown) => void;
+  registerProvider: (name: string, config: unknown) => void;
+  unregisterProvider?: (name: string) => void;
+  registerTool: (tool: unknown) => void;
+  registerCommand: (name: string, command: {
+    description: string;
+    handler: (args: string, ctx: OmpCommandContext) => Promise<void>;
+    getArgumentCompletions?: (args: string) => AntigravityCompletionItem[] | null | Promise<AntigravityCompletionItem[] | null>;
+  }) => void;
+}
+
+export interface HostBinding {
+  readonly observedSessionIds: Set<string>;
+  currentOwnerId?: string;
+  selectedAntigravity: boolean;
+  tryRegisterProvider(): void;
+  syncProviderRegistration(): void;
+}
+
+// Only the capabilities needed by a host escape the engine's closure. In
+// particular, no host owns a provider stream, pool, or mutable policy copy.
+export interface AdapterEngine {
+  readonly activeHosts: Set<HostBinding>;
+  disposed: boolean;
+  evict(): void;
+  readonly lifecycle: OmpSessionLifecycle;
+  readonly runtimes: SessionRuntimePool<RuntimeBundleView>;
+  readonly cleanup: SessionCleanup;
+  readonly sessionStore: AcpSessionStore;
+  readonly routing: TranscriptRouting;
+  readonly auth: OmpAuthCoordinator;
+  readonly commandDeps: Omit<CommandControllerDeps, "auth">;
+  readonly permissionTool: object;
+  providerConfig(): object;
+  isAntigravitySelection(event: unknown): boolean;
+  notifyAcpCompactions(ctx: OmpCommandContext): Promise<void>;
+  refreshModelsOnStartup(): Promise<void>;
+  requestWarmup(): void;
+  invalidateWarmup(): void;
+  stopWarmup(): Promise<void>;
+  closePool(): Promise<void>;
+}
+
+function otherTranscriptIds(active: Set<HostBinding>, binding: HostBinding) {
+  const ids = new Set<string>();
+  for (const host of active) if (host !== binding) {
+    for (const id of host.observedSessionIds) ids.add(id);
+  }
+  return ids;
+}
+
+async function shutdownHost(engine: AdapterEngine, host: HostBinding, ctx: OmpCommandContext) {
+  const { activeHosts, lifecycle, runtimes, routing, cleanup } = engine;
+  activeHosts.delete(host);
+  host.currentOwnerId = undefined;
+  host.selectedAntigravity = false;
+  engine.auth.releaseHost(host);
+  const last = activeHosts.size === 0;
+  const id = ctx?.sessionManager?.getSessionId?.();
+  const failures: unknown[] = [];
+  if (last && !id) {
+    // No new host can join a pool that is already committed to a full drain.
+    engine.evict();
+    host.observedSessionIds.clear();
+    try { await engine.closePool(); } catch (error) { failures.push(error); }
+  } else {
+    const closing = new Set<string>();
+    const forget = (id: string, file?: string) => {
+      closing.add(id);
+      closing.add(routing.forget(id, file));
+    };
+    if (id) {
+      forget(id, ctx.sessionManager?.getSessionFile?.());
+      host.observedSessionIds.delete(id);
+    } else {
+      const surviving = otherTranscriptIds(activeHosts, host);
+      for (const observed of host.observedSessionIds) if (!surviving.has(observed)) forget(observed);
+      host.observedSessionIds.clear();
+    }
+    const pending: Promise<unknown>[] = Array.from(closing, key => lifecycle.closeSession(key, false, "session-shutdown"));
+    if (last) pending.push(engine.stopWarmup());
+    pending.push(lifecycle.waitClosing(), runtimes.closeIdle());
+    for (const result of await Promise.allSettled(pending)) if (result.status === "rejected") failures.push(result.reason);
+    if (!last) runtimes.trim();
+  }
+  try { await engine.sessionStore.flush(); } catch (error) { failures.push(error); }
+  try { await cleanup.flushStoreNotes(); } catch (error) { failures.push(error); }
+  // A host may have attached during any of the awaits above. Make the scoped
+  // eviction decision against live state, before yielding to cleanup.stop().
+  if (activeHosts.size === 0 && !runtimes.values().length) {
+    engine.evict();
+    try { await cleanup.stop(); } catch (error) { failures.push(error); }
+  }
+  if (failures.length) throw failures[0];
+}
+
+export function attachHostBinding(engine: AdapterEngine, pi: OmpHostApi) {
+  const { activeHosts, routing, auth, cleanup } = engine;
+  const register = () => pi.registerProvider("antigravity-acp-provider", engine.providerConfig());
+  const host: HostBinding = {
+    observedSessionIds: new Set(), selectedAntigravity: false,
+    tryRegisterProvider() { try { register(); } catch { /* A stale host must not block catalog updates. */ } },
+    syncProviderRegistration() {
+      // A re-registration alone does not clear OMP's previous apiKey fallback.
+      try { pi.unregisterProvider?.("antigravity-acp-provider"); } catch { /* older hosts */ }
+      host.tryRegisterProvider();
+    },
+  };
+  function observe(ctx: OmpCommandContext) {
+    const id = ctx?.sessionManager?.getSessionId?.();
+    if (!id || id.includes(":side:")) return;
+    host.observedSessionIds.add(id);
+    host.currentOwnerId = ownerRoutingId(id);
+    return id;
+  }
+  async function trackSource(ctx: OmpCommandContext) {
+    const transcript = observe(ctx), file = ctx?.sessionManager?.getSessionFile?.();
+    if (!transcript || !file) return;
+    const id = routing.take(transcript, file);
+    host.currentOwnerId = ownerRoutingId(id);
+    try { await cleanup.trackSource(id, file); } catch { /* Unproven sources remain protected. */ }
+  }
+  function otherOwners() {
+    const owners = new Set<OmpProviderSessionState>();
+    for (const id of otherTranscriptIds(activeHosts, host)) {
+      const owner = routing.ownerOfTranscript(id);
+      if (owner) owners.add(owner);
+    }
+    return owners;
+  }
+  async function handleTransition(event: unknown, ctx: OmpCommandContext) {
+    routing.clearPending({ excludeIds: otherTranscriptIds(activeHosts, host) });
+    const transcript = ctx.sessionManager?.getSessionId?.(), file = ctx.sessionManager?.getSessionFile?.();
+    const record = typeof event === "object" && event !== null ? event : undefined;
+    const reason: unknown = record && Reflect.get(record, "reason");
+    if ((reason === "new" || reason === "resume" || reason === "fork" || reason === "branch" || reason === "btw")
+      && !transcript?.includes(":side:")) {
+      if (!transcript || !file) routing.invalidateUnknownSource(otherOwners());
+      else {
+        const candidate: unknown = record && Reflect.get(record, "previousSessionFile");
+        const previousFile = typeof candidate === "string" ? candidate : undefined;
+        const previous = previousFile ? await sourceId(previousFile).catch(() => undefined) : undefined;
+        routing.noteSourceSwitch(reason, transcript, file, previous, previousFile, otherOwners());
+      }
+    }
+    await trackSource(ctx);
+    await engine.notifyAcpCompactions(ctx);
+  }
+  pi.on("session_shutdown", (_event, ctx) => shutdownHost(engine, host, ctx));
+  pi.on("session_start", async (_event, ctx) => {
+    if (engine.disposed) return;
+    activeHosts.add(host);
+    routing.clearPending({ excludeIds: otherTranscriptIds(activeHosts, host) });
+    auth.watchOmpCredentials(ctx, host);
+    await trackSource(ctx);
+    await engine.notifyAcpCompactions(ctx);
+    if (!activeHosts.has(host)) return;
+    cleanup.start();
+    await engine.refreshModelsOnStartup();
+    if (activeHosts.has(host)) engine.requestWarmup();
+  });
+  pi.on("agent_end", async (_event, ctx) => { await trackSource(ctx); await engine.notifyAcpCompactions(ctx); });
+  pi.on("session_switch", handleTransition);
+  pi.on("session_branch", handleTransition);
+  pi.on("credential_disabled", event => auth.handleCredentialDisabled(event));
+  pi.on("model_select", event => {
+    host.selectedAntigravity = engine.isAntigravitySelection(event);
+    if (host.selectedAntigravity) engine.requestWarmup();
+    else {
+      for (const other of activeHosts) if (other.selectedAntigravity) return;
+      engine.invalidateWarmup();
+    }
+  });
+  pi.registerTool(engine.permissionTool);
+  const command = createAntigravityCommandHandler({ ...engine.commandDeps, auth: auth.forHost(host) });
+  pi.registerCommand("antigravity-acp", {
+    description: "Inspect ACP status/account/usage/context/cleanup, manage Antigravity login/logout, configure budgets, refresh models or set tool policies",
+    handler(args, ctx) { observe(ctx); return command(args, ctx); },
+    getArgumentCompletions: createAntigravityArgumentCompletions({ catalog: engine.commandDeps.catalog }),
+  });
+  register();
+  activeHosts.add(host);
+}
