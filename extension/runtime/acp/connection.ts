@@ -39,6 +39,9 @@ export type SessionMeta = NonNullable<NewSessionRequest["_meta"]>;
 export interface AntigravityConnectionHandlers {
 	onUpdate?: (notification: SessionNotification) => void | Promise<void>;
 	onPermission?: (request: RequestPermissionRequest) => Promise<RequestPermissionResponse>;
+	onActivity?: (sessionId: string) => void | Promise<void>;
+	/** A tool or permission attempt hidden from the ordinary OMP handlers. */
+	onHiddenToolAttempt?: (sessionId: string) => void;
 }
 
 export interface AntigravityConnectionOptions extends AntigravityProcessOptions {

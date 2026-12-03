@@ -51,10 +51,11 @@ async function run(
   target: AntigravityRuntime = runtime,
   availableTools: Array<typeof tools.read | typeof permissionTool> = [tools.read],
   sessionId = "wire-tools",
+  systemPrompt?: string,
 ): Promise<{ message: any; events: any[] }> {
   const events: any[] = [];
   let message: any;
-  for await (const event of target.stream(model, { messages, tools: availableTools }, { sessionId }).stream) {
+  for await (const event of target.stream(model, { messages, systemPrompt, tools: availableTools }, { sessionId }).stream) {
     events.push(event);
     if (event.type === "done") message = event.message;
   }
@@ -169,6 +170,29 @@ try {
   assert.match(rejection, /missing required path/);
   assert.match(rejection, /Expected signature: omp_read\(path: string\)/);
   console.log("Wire tool-argument guard (alias rename, missing-key signature): PASS");
+
+  // Only the ACP peer is synthetic; notifications traverse the real notice
+  // filter, seed guard, transport cancellation and OMP event writer.
+  const previousIdle = process.env.OMP_ACP_SEED_IDLE_TIMEOUT_MS;
+  try {
+    process.env.OMP_ACP_SEED_IDLE_TIMEOUT_MS = "1000";
+    for (const [marker, expected] of [
+      ["WIRE_SEED_REFUSED", /prompt fingerprint refused/],
+      ["WIRE_SEED_NETWORK", /network issue connecting to the server/],
+      ["WIRE_SEED_TOOL", /requested a tool or permission/],
+    ] as const) {
+      const { events } = await run([user(marker + "a".repeat(120_000)), user("b".repeat(120_000)), user("FINAL")],
+        guardRuntime, [], marker, "Reply with exactly: OK");
+      const failure = events.find(event => event.type === "error");
+      assert.equal(failure?.reason, "error");
+      assert.match(failure.error.errorMessage, expected);
+      assert.doesNotMatch(failure.error.errorMessage, /quota exceeded|PRIVATE_ECHO/);
+    }
+    console.log("Hidden seed refuses historical tools and preserves held network and 429 failures through ACP: PASS");
+  } finally {
+    if (previousIdle === undefined) delete process.env.OMP_ACP_SEED_IDLE_TIMEOUT_MS;
+    else process.env.OMP_ACP_SEED_IDLE_TIMEOUT_MS = previousIdle;
+  }
 } finally {
   await guardRuntime.close();
 }

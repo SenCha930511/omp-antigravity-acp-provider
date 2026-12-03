@@ -1,6 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import type { SessionNotification } from "@agentclientprotocol/sdk";
+import type { AgentNoticeCapture } from "../extension/agent-notices.ts";
+import { Diagnostics, instrumentRuntime } from "../extension/diagnostics.ts";
 
 import { HistorySeedError, HistorySeedGuard } from "../extension/runtime/history-seed.ts";
 import { AntigravityRuntime } from "../extension/runtime.mjs";
@@ -129,18 +132,28 @@ const SEEDED = [
 const lastText = (request: any): string => request.prompt
 	.filter((block: any) => block.type === "text").map((block: any) => block.text).join("\n");
 
-async function fixture() {
+interface SeedPeer {
+	update(update: SessionNotification["update"]): void;
+	text(text: string): void;
+	retry(): void;
+	hiddenTool(): void;
+	capture(evidence: Partial<AgentNoticeCapture>): void;
+}
+
+function fixture(history = SEEDED) {
 	const model = { id: "gemini-3.8-flash", name: "Flash", api: "antigravity-acp-provider", provider: "antigravity-acp-provider",
 		contextWindow: 524288, maxTokens: 32000, reasoning: false, input: ["text"],
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
 	const modes = { currentModeId: "yolo", availableModes: [{ id: "yolo", name: "Yolo" }] };
 	const models = { currentModelId: model.id, availableModels: [{ modelId: model.id, name: "Flash" }] };
 	const connections: any[] = [];
-	const actions: string[] = [];
+	const actions: Array<string | ((peer: SeedPeer) => void)> = [];
 	const runtime = new AntigravityRuntime((options: any) => {
 		const exit = Promise.withResolvers<any>();
 		const process = { alive: true, exited: exit.promise };
 		let id = randomUUID();
+		let evidence: Partial<AgentNoticeCapture> | undefined;
+		const update = (update: SessionNotification["update"]) => options.handlers.onUpdate({ sessionId: id, update });
 		const connection: any = {
 			process, prompts: [], toolResults: [],
 			async initialize() {
@@ -148,10 +161,24 @@ async function fixture() {
 			},
 			async newSession() { id = randomUUID(); return { sessionId: id, modes, models }; },
 			getSessionState() { return { modes, models }; },
+			consumeNoticeCapture() {
+				const captured = evidence;
+				evidence = undefined;
+				return captured;
+			},
 			async prompt(request: any) {
 				connection.prompts.push(structuredClone(request));
 				const seed = lastText(request).endsWith("Reply only with: OK");
 				const action = seed ? actions.shift() : undefined;
+				if (typeof action === "function") {
+					action({
+						update, text: text => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } }),
+						retry: () => options.handlers.onActivity?.(id),
+						hiddenTool: () => options.handlers.onHiddenToolAttempt?.(id),
+						capture: value => { evidence = value; },
+					});
+					return { stopReason: "end_turn" };
+				}
 				if (action === "tool") {
 					options.handlers.onUpdate({ sessionId: id, update: {
 						sessionUpdate: "tool_call", toolCallId: "seed-tool", title: "Seed tool", status: "in_progress" } });
@@ -183,18 +210,18 @@ async function fixture() {
 		connections.push(connection);
 		return connection;
 	}, "yolo");
-	async function turn(messages = SEEDED, ids: { sessionId?: string; parentSessionId?: string } = {}) {
+	async function turn(messages = history, ids: { sessionId?: string; parentSessionId?: string } = {}) {
 		const events: any[] = [];
 		for await (const event of runtime.stream(model as any, { messages, tools: [] },
 			{ sessionId: ids.sessionId ?? "history-seed", parentSessionId: ids.parentSessionId }).stream) {
 			events.push(structuredClone(event));
 		}
 		const error = events.find((event) => event.type === "error");
-		if (error) throw new Error(error.error.errorMessage);
+		if (error) throw new Error(error.error.errorMessage, { cause: error.reason });
 		return events.find((event) => event.type === "done")?.message;
 	}
 	const side = (question: string, sessionId = "history-seed:side:conversation:btw:a:0") => turn([
-		...SEEDED,
+		...history,
 		{ role: "developer", content: "Ephemeral side-channel turn; tools are not available this turn.", timestamp: 9 },
 		user(`<btw>\nQuestion:\n${question}\n</btw>`),
 	], { sessionId, parentSessionId: "history-seed" });
@@ -313,5 +340,133 @@ for (const [action, pattern] of SEED_FAILURES) {
 		} finally {
 			await f.runtime.close();
 		}
+	});
+}
+
+// Three large history records force two hidden acknowledgements before the request.
+const TWO_STEPS = [user("PRIVATE_SEED_" + "界".repeat(40_000)), ...SEEDED];
+const QUOTA_CHUNKS = ["Usage Limit Reached\r\n", "\r\nYou have reached your current quota for this period.",
+	" Your limit will reset on Nov 12, 2026 01:02 UTC."];
+
+for (const route of ["main", "shadow"] as const) {
+	for (const fault of ["non-ok", "idle", "quota"] as const) {
+		test(`${route}: ${fault} on step two reports the cause and retries on a fresh session`, async t => {
+			t.mock.timers.enable({ apis: ["setTimeout"] });
+			const f = fixture(TWO_STEPS);
+			const run = () => route === "main" ? f.turn() : f.side("SIDE_REQUEST");
+			const diagnostics = new Diagnostics("", true);
+			instrumentRuntime(f.runtime, diagnostics);
+			try {
+				f.actions.push("ok", peer => {
+					if (fault === "quota") QUOTA_CHUNKS.forEach(chunk => peer.text(chunk));
+					else if (fault === "non-ok") peer.text("PRIVATE_RUNAWAY");
+					else t.mock.timers.tick(60_000);
+				});
+				await assert.rejects(run(), error => {
+					assert.ok(error instanceof Error && error.cause === "error", "a seed failure is not a caller cancellation");
+					const message = String(error);
+					assert.doesNotMatch(message, /PRIVATE_|HISTORY_PART/);
+					if (fault === "quota") assert.match(message, /quota exceeded.*2026-11-12T01:02:00\.000Z/i);
+					else {
+						assert.match(message, /step 2\/2/);
+						assert.match(message, fault === "non-ok" ? /did not acknowledge with OK.*phase: text/ : /idle acknowledgement deadline.*waiting-first-update/);
+					}
+					return true;
+				});
+				const failed = f.connections[0];
+				assert.equal(failed.prompts.length, 2);
+				assert.ok(failed.prompts.every(p => lastText(p).endsWith("Reply only with: OK")));
+				assert.equal(failed.process.alive, false);
+				assert.equal(diagnostics.status().stages["history.seed.step"].count, 2);
+				const answer = await run();
+				assert.match(JSON.stringify(answer.content), /FINAL_ANSWER/);
+				const recovered = f.connections[1].prompts;
+				assert.notEqual(recovered[0].sessionId, failed.prompts[0].sessionId);
+				assert.deepEqual(recovered.slice(0, 2).map(p => p.prompt), failed.prompts.map(p => p.prompt));
+			} finally { await f.runtime.close(); }
+		});
+	}
+}
+
+test("hidden progress keeps the idle window open and traces counts, not content", async t => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const f = fixture();
+	const previous = process.env.OMP_ACP_TRACE;
+	const stderr = t.mock.method(console, "error", () => {});
+	try {
+		process.env.OMP_ACP_TRACE = "1";
+		f.actions.push(peer => {
+			t.mock.timers.tick(40_000);
+			peer.retry();
+			t.mock.timers.tick(40_000);
+			peer.update({ sessionUpdate: "usage_update", used: 1000, size: 10000 });
+			t.mock.timers.tick(40_000);
+			peer.update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "PRIVATE_THOUGHT" } });
+			t.mock.timers.tick(40_000);
+			peer.text("OK");
+		});
+		const answer = await f.turn();
+		assert.deepEqual(answer.content.map((block: { text?: string }) => block.text), ["FINAL_ANSWER"]);
+		const lines = stderr.mock.calls.map(c => c.arguments.join(" ")).filter(s => s.startsWith("[ACP seed] "));
+		assert.equal(lines.length, 1);
+		const trace = JSON.parse(lines[0].slice("[ACP seed] ".length));
+		assert.equal(trace.outcome, "ok");
+		assert.equal(trace.routeKind, "main");
+		assert.equal(trace.phase, "text");
+		assert.equal(trace.thoughtChunks, 1);
+		assert.equal(trace.activityEvents, 2);
+		assert.ok(trace.stepBytes > 120_000, "includes embedded resource as well as ACK instruction bytes");
+		assert.ok(!lines[0].includes(f.connections[0].prompts[0].sessionId));
+		assert.doesNotMatch(lines[0], /PRIVATE_THOUGHT|HISTORY_PART|FINAL_QUESTION/);
+	} finally {
+		if (previous === undefined) delete process.env.OMP_ACP_TRACE;
+		else process.env.OMP_ACP_TRACE = previous;
+		await f.runtime.close();
+	}
+});
+
+test("invalid seed timeouts stop before the first hidden prompt", async () => {
+	const previous = process.env.OMP_ACP_SEED_IDLE_TIMEOUT_MS;
+	const f = fixture();
+	try {
+		process.env.OMP_ACP_SEED_IDLE_TIMEOUT_MS = "1";
+		await assert.rejects(f.turn(), /OMP_ACP_SEED_IDLE_TIMEOUT_MS/);
+		assert.equal(f.connections[0].prompts.length, 0);
+	} finally {
+		if (previous === undefined) delete process.env.OMP_ACP_SEED_IDLE_TIMEOUT_MS;
+		else process.env.OMP_ACP_SEED_IDLE_TIMEOUT_MS = previous;
+		await f.runtime.close();
+	}
+});
+
+for (const [source, expected] of [
+	["terminal", /own error banner/],
+	["refused", /quota exceeded/i],
+	["transient", /idle acknowledgement deadline/],
+	["quota-then-stall", /quota exceeded.*2026-11-12T01:02:00\.000Z/i],
+	["suppressed-tool", /requested a tool or permission/],
+] as const) {
+	test(`a failed prompt reports ${source} with its proper precedence`, async t => {
+		t.mock.timers.enable({ apis: ["setTimeout"] });
+		const f = fixture();
+		try {
+			f.actions.push(peer => {
+				if (source === "quota-then-stall") {
+					peer.capture({ apiDetail: "⚠ API error (attempt 1): 503" });
+					QUOTA_CHUNKS.forEach(chunk => peer.text(chunk));
+				}
+				if (source === "terminal") peer.capture({ terminal: "⚠ Agent execution terminated due to error." });
+				if (source === "transient") peer.capture({ apiDetail: "⚠ API error (attempt 1): 503" });
+				if (source === "refused") peer.capture({ refusedDetail: "⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted PRIVATE_ECHO" });
+				if (source === "suppressed-tool") peer.hiddenTool();
+				if (source === "refused") peer.text("PRIVATE_RUNAWAY");
+				else t.mock.timers.tick(60_000);
+			});
+			await assert.rejects(f.turn(), error => {
+				assert.match(String(error), expected);
+				assert.doesNotMatch(String(error), /PRIVATE_ECHO|PRIVATE_RUNAWAY/);
+				return true;
+			});
+		} finally { await f.runtime.close(); }
 	});
 }

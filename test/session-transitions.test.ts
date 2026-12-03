@@ -785,7 +785,7 @@ test("multi-step seed usage is included in the final assistant usage", async () 
   } finally { await f.close(); }
 });
 
-test("quota during a hidden seed stops replay immediately and leaves a retryable checkpoint", async () => {
+test("quota during a hidden seed retires the incomplete checkpoint before retry", async () => {
   const f = await fixture();
   try {
     f.actions.push("seed-quota-reply");
@@ -796,13 +796,13 @@ test("quota during a hidden seed stops replay immediately and leaves a retryable
     ];
     await assert.rejects(f.turn("early-seed-quota", messages), /2026-11-12T01:02:00\.000Z/);
     assert.equal(f.connections[0].prompts.length, 1, "no later seed or current request may be sent after quota exhaustion");
-    assert.equal(f.connections[0].process.alive, true);
-    const checkpoint = await f.store.get("early-seed-quota");
-    assert.equal(checkpoint?.ompInFlight, false);
-    assert.equal(checkpoint?.expectedAssistantFingerprint, undefined);
+    assert.equal(await f.store.get("early-seed-quota"), undefined);
 
     await f.turn("early-seed-quota", messages);
-    assert.ok(f.connections[0].prompts.length >= 3, "the explicit retry can replay independent seed steps before its final prompt");
+    assert.equal(f.connections[0].process.alive, false);
+    assert.equal(f.connections.length, 2);
+    assert.match(JSON.stringify(f.connections[1].prompts), /EARLY_QUOTA_1_/);
+    assert.match(current(f.connections[1].prompts.at(-1)), /EARLY_QUOTA_3_/);
   } finally { await f.close(); }
 });
 
