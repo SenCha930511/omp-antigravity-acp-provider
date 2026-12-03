@@ -44,7 +44,7 @@ The adapter is a Node.js OMP plugin. The table lists the configuration each plat
 | --- | --- | --- |
 | macOS on arm64 | `agy` on `PATH`, an explicit `AGY_ACP_BIN`, or the managed runtime in `~/.local/opt/agy-acp/`. Keychain lookups use `/usr/bin/security`. | Live: Gemini inference, MCP tools, steering, cancellation and continuation, local plugin linking. |
 | Linux | `agy` on `PATH`, an explicit `AGY_ACP_BIN`, or the managed runtime. Secret Service items are inspected and removed with `secret-tool` from libsecret. | Offline tests with synthetic fixtures. No live Linux run in this environment. |
-| Windows | `agy.exe` on `PATH`, an explicit `AGY_ACP_BIN` pointing at your ACP command, or the generated `.cmd` wrapper. | Configuration only. The supervisor wrapper and the full managed-runtime download have not been run on Windows. |
+| Windows | `agy.exe` on `PATH`, an explicit `AGY_ACP_BIN` pointing at your ACP command, or the generated `.cmd` wrapper. | Offline tests with synthetic `cmdkey` output. The supervisor wrapper and the full managed-runtime download have not been run on Windows. |
 
 ### Credentials and keyrings
 
@@ -52,7 +52,7 @@ Google browser consent works on every platform. The ACP server stores the result
 
 - **macOS.** The adapter checks the login keychain item `gemini` / `antigravity-acp` with `/usr/bin/security`. The attribute-only lookup does not prompt for the keychain password. Logout removes that item. Keychain-stored tokens expose no account email, so `account` shows the address only when a token file exists.
 - **Linux.** Secret Service holds the same item as `service=gemini`, `username=antigravity`. The adapter needs `secret-tool` from libsecret to detect or delete it; install it from your distribution's libsecret package. A confirmed missing item is distinct from an unavailable or locked backend. Without `secret-tool`, the backend's state cannot be confirmed. Login readiness falls back to the token file under `~/.gemini/antigravity-acp/` and to `GEMINI_API_KEY`. A login that exists only in Secret Service is not detected in that state, while token-file and API-key inference still work.
-- **Windows.** There is no keyring integration. The token file and `GEMINI_API_KEY` are supported credential sources.
+- **Windows.** The adapter checks the Credential Manager entries `LegacyGeneric:target=gemini:antigravity-acp` and `LegacyGeneric:target=gemini:antigravity` with `cmdkey`. This existence-only lookup does not read the secret. Logout does not remove these entries. The token file and `GEMINI_API_KEY` are also supported credential sources.
 
 On Windows, CLI discovery searches for `agy` and `agy.exe`. Set `AGY_ACP_BIN` explicitly for an npm-generated `.cmd` shim. The `.cmd` supervisor wrapper has not been exercised on Windows.
 

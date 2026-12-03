@@ -41,9 +41,15 @@ export const KEYCHAIN_SERVICE = "gemini";
 // whichever entry the active channel wrote.
 export const KEYCHAIN_ACCOUNTS = ["antigravity-acp", "antigravity"] as const;
 
-// macOS keychain operations behind one mutable object so offline command
-// tests can substitute them without touching the user's real keychain.
-export function createKeychain(run: (args: string[]) => Promise<void>, platform: NodeJS.Platform = process.platform) {
+export function runCmdKey(args: string[], bin = "cmdkey"): Promise<string> {
+  return execFileAsync(bin, args, { timeout: 3000 }).then(result => String(result.stdout));
+}
+
+export function createKeychain(
+  run: (args: string[]) => Promise<void>,
+  platform: NodeJS.Platform = process.platform,
+  runWindows: (args: string[]) => Promise<string> = runCmdKey,
+) {
   const check = async (args: string[], failure: string): Promise<boolean | undefined> => {
     if (platform !== "darwin") return undefined;
     try {
@@ -57,6 +63,18 @@ export function createKeychain(run: (args: string[]) => Promise<void>, platform:
   const argsFor = (command: "find-generic-password" | "delete-generic-password", account: string): string[] =>
     [command, "-s", KEYCHAIN_SERVICE, "-a", account];
   const present = async (): Promise<boolean | undefined> => {
+    if (platform === "win32") {
+      for (const account of KEYCHAIN_ACCOUNTS) {
+        const target = `target=${KEYCHAIN_SERVICE}:${account}`;
+        try {
+          const stdout = await runWindows([`/list:LegacyGeneric:${target}`]);
+          if (stdout.includes(target)) return true;
+        } catch {
+          continue;
+        }
+      }
+      return false;
+    }
     if (platform !== "darwin") return undefined;
     for (const account of KEYCHAIN_ACCOUNTS) {
       if (await check(argsFor("find-generic-password", account), "Unable to inspect the Antigravity keychain entry")) return true;
@@ -295,6 +313,7 @@ interface CredentialStore {
 // blind and never certified; a removal that claims success but leaves the item
 // in place is retried and then reported as unconfirmed.
 async function removeStoreDurably(store: CredentialStore): Promise<boolean | undefined> {
+  if (!store.applicable) return undefined;
   let foundPresent = false;
   for (let attempt = 0; attempt < 3; attempt++) {
     const present = await store.present();

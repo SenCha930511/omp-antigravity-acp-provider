@@ -21,9 +21,10 @@ import {
 import { createSecretService } from "../extension/secret-service.ts";
 
 const settle = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-// These tests exercise the macOS keychain path on every host. Keep the Linux
+// These tests exercise a removable macOS keychain on every host. Keep the Linux
 // Secret Service probe away from the real user keyring unless a test opts in.
 const noSecretService = async () => undefined;
+keychain.applicable = true;
 secretService.present = noSecretService;
 secretService.remove = noSecretService;
 secretService.applicable = false;
@@ -177,6 +178,44 @@ test("macOS keychain accepts the CLI account and removes both accounts", async (
     ["delete-generic-password", "-s", "gemini", "-a", "antigravity"],
   ]);
   assert.equal(present.size, 0);
+});
+
+test("authReady accepts a Windows CLI-only Credential Manager login", async () => {
+  const originalApplicable = keychain.applicable;
+  const originalPresent = keychain.present;
+  const originalRemove = keychain.remove;
+  const savedApiKey = process.env.GEMINI_API_KEY;
+  delete process.env.GEMINI_API_KEY;
+  const calls: string[][] = [];
+  const windows = createKeychain(async () => {
+    throw new Error("macOS security must not run on Windows");
+  }, "win32", async args => {
+    calls.push(args);
+    return args[0] === "/list:LegacyGeneric:target=gemini:antigravity"
+      ? "LegacyGeneric:target=gemini:antigravity\n"
+      : "";
+  });
+  keychain.applicable = windows.applicable;
+  keychain.present = windows.present;
+  keychain.remove = windows.remove;
+  try {
+    await withTempGeminiHome(async () => {
+      assert.equal(await authReady(), true);
+      const fixture = authCoordinatorFixture();
+      const attempt = await fixture.coordinator.beginFreshGoogleLogin();
+      fixture.coordinator.cancelFreshGoogleLogin(attempt);
+    });
+    assert.deepEqual(calls, [
+      ["/list:LegacyGeneric:target=gemini:antigravity-acp"],
+      ["/list:LegacyGeneric:target=gemini:antigravity"],
+    ]);
+  } finally {
+    keychain.applicable = originalApplicable;
+    keychain.present = originalPresent;
+    keychain.remove = originalRemove;
+    if (savedApiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = savedApiKey;
+  }
 });
 
 test("authReady accepts a CLI-only keychain login", async () => {
@@ -586,12 +625,14 @@ test("the logout summary names the system keyring without exposing a token", () 
 test("the followed logout clears the keyring with the keychain and marker", async () => {
   const originalPresent = keychain.present;
   const originalRemove = keychain.remove;
+  const originalSecretApplicable = secretService.applicable;
   const originalSecretRemove = secretService.remove;
   const originalDelayMs = logoutFollow.delayMs;
   const originalRetryMs = logoutFollow.removalRetryMs;
   let keychainEntry = true, keychainRemoves = 0, keyringEntry = true, keyringRemoves = 0;
   keychain.present = async () => keychainEntry;
   keychain.remove = async () => { keychainRemoves++; keychainEntry = false; return true; };
+  secretService.applicable = true;
   secretService.present = async () => keyringEntry;
   secretService.remove = async () => { keyringRemoves++; keyringEntry = false; return true; };
   logoutFollow.delayMs = 5;
@@ -615,6 +656,7 @@ test("the followed logout clears the keyring with the keychain and marker", asyn
   } finally {
     keychain.present = originalPresent;
     keychain.remove = originalRemove;
+    secretService.applicable = originalSecretApplicable;
     secretService.present = noSecretService;
     secretService.remove = originalSecretRemove;
     logoutFollow.delayMs = originalDelayMs;

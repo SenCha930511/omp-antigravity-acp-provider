@@ -18,6 +18,7 @@ process.env.GEMINI_HOME = geminiHome;
 // A local executable makes ensureAntigravityAcpReady resolve offline; the
 // loginGoogle prototype stub below keeps it from ever being spawned.
 process.env.AGY_ACP_BIN = process.execPath;
+const originalApplicable = keychain.applicable;
 const originalPresent = keychain.present;
 const originalRemove = keychain.remove;
 const originalSecretPresent = secretService.present;
@@ -34,8 +35,9 @@ const keychainCalls: string[] = [];
 const hooks = new Map<string, Function>();
 let command: any;
 try {
-  // This fixture exercises the macOS keychain path on every host; keep the
+  // This fixture exercises a removable macOS keychain on every host; keep the
   // Linux Secret Service probe away from the real user keyring.
+  keychain.applicable = true;
   secretService.present = async () => undefined;
   secretService.remove = async () => undefined;
   secretService.applicable = false;
@@ -279,6 +281,7 @@ try {
   assert.equal(followNotices().length, 2, "Clearing the keyring must not schedule a followed logout");
   console.log("Account view, login dialog mapping, logout isolation, busy guard and OMP-logout following: PASS");
 } finally {
+  keychain.applicable = originalApplicable;
   keychain.present = originalPresent;
   keychain.remove = originalRemove;
   secretService.present = originalSecretPresent;
