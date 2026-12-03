@@ -18,6 +18,39 @@ async function fixture(): Promise<string> {
   return fs.mkdtemp(path.join(os.tmpdir(), "omp-antigravity-auth-"));
 }
 
+test("the server's headless token file is a complete local login", async () => {
+  const directory = await fixture();
+  try {
+    // SSH / keyring-less hosts make the ACP server store the grant under
+    // `antigravity-oauth-token`, in the same wrapper the CLI writes.
+    await fs.writeFile(
+      path.join(directory, "antigravity-oauth-token"),
+      JSON.stringify({ auth_method: "consumer", token: { access_token: "a", refresh_token: "synthetic-refresh" } }),
+    );
+    const health = inspectAntigravityAuth(directory, {});
+    assert.equal(health.status, "oauth-refreshable");
+    assert.equal(health.authType, "oauth-personal");
+    assert.equal(health.tokenFile, true);
+    // The marker must not mask a token the server wrote after a login.
+    markAntigravityLoggedOut(directory);
+    assert.equal(inspectAntigravityAuth(directory, {}).status, "oauth-refreshable");
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("a token file without a refresh token is corrupt even in the server wrapper", async () => {
+  const directory = await fixture();
+  try {
+    await fs.writeFile(path.join(directory, "antigravity-oauth-token"), JSON.stringify({ token: {} }));
+    const health = inspectAntigravityAuth(directory, {});
+    assert.equal(health.status, "corrupt");
+    assert.equal(health.tokenFile, true);
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("a corrupt settings file no longer hides an environment API key", async () => {
   const directory = await fixture();
   try {

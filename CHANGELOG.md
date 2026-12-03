@@ -8,6 +8,9 @@
 
 ## 0.3.5 — 2026-12-02
 
+- Make `/login` work on SSH hosts. The ACP server refuses to start OAuth when it detects `SSH_CONNECTION`/`SSH_CLIENT`/`SSH_TTY` or no graphical display, so the headless relay now hides those markers from the login child and supplies a display value alongside its capture browser. The relayed localhost callback continues to complete the login.
+- Treat the ACP server's headless token file (`~/.gemini/antigravity-acp/antigravity-oauth-token`, the same wrapper the CLI sync copies in) as a complete local login. Login readiness previously inspected only `acp_token.json`, so a synced or server-written token left inference blocked as "not signed in".
+- Allow `/login` on Linux hosts without a Secret Service backend (no GNOME Keyring, no `secret-tool`, no D-Bus secret service, or a timeout). An unreachable keyring is now treated as absent instead of failing with "Unable to confirm removal of the Antigravity credentials"; the ACP server already stores its token in the file store on those hosts. A reachable keyring entry that survives removal still refuses the login.
 - Report `gemini-pro-orchestrator-neon` with its 1,048,576-token context window and 65,536-token output limit in `/model` instead of the conservative unknown-model floor. The orchestrator is advertised as a fixed selector without thinking levels, so it previously displayed 32,768 tokens.
 - Add `native-tools search` for mixed tool routing. Web searches prefer Antigravity's native `search_web`, while reads, writes, commands and delegation stay on OMP `omp_*` tools. OMP `web_search` remains available as a fallback. The mode requires ACP 1.4.1+ and fails closed on older runtimes.
 

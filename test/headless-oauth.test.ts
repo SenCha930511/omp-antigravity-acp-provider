@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseAuthorization } from "../extension/runtime/acp/headless-oauth.ts";
+import { parseAuthorization, HeadlessOAuthRelay } from "../extension/runtime/acp/headless-oauth.ts";
 
 test("accepts the standard Google OAuth endpoint", () => {
   const url = "https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=123.apps.googleusercontent.com&redirect_uri=http%3A%2F%2Flocalhost%3A51797%2Fauth%2Fcallback&response_type=code&state=TESTSTATE123";
@@ -82,4 +82,34 @@ test("trims surrounding whitespace around the authorization URL", () => {
   const url = "  https://accounts.google.com/o/oauth2/auth?client_id=123&redirect_uri=http%3A%2F%2Flocalhost%3A8080%2Fcallback&state=TRIMMED  ";
   const result = parseAuthorization(url);
   assert.equal(result.state, "TRIMMED");
+});
+
+test("the relay hides SSH markers and supplies a display for the login child", () => {
+  const relay = new HeadlessOAuthRelay({
+    PATH: "/usr/bin",
+    SSH_CONNECTION: "10.0.0.1 50000 10.0.0.2 22",
+    SSH_CLIENT: "10.0.0.1 50000 22",
+    SSH_TTY: "/dev/pts/1",
+    SSH_AUTH_SOCK: "/tmp/agent.sock",
+  });
+  try {
+    assert.equal(relay.env.SSH_CONNECTION, undefined);
+    assert.equal(relay.env.SSH_CLIENT, undefined);
+    assert.equal(relay.env.SSH_TTY, undefined);
+    assert.equal(relay.env.SSH_AUTH_SOCK, "/tmp/agent.sock", "only the detection markers are removed");
+    assert.equal(relay.env.DISPLAY, ":0");
+    assert.ok(relay.env.BROWSER);
+    assert.ok(relay.env.PATH?.startsWith(relay.env.BROWSER!.replace(/\/capture-browser$/, "")));
+  } finally {
+    relay.dispose();
+  }
+});
+
+test("the relay keeps an existing display setting", () => {
+  const relay = new HeadlessOAuthRelay({ PATH: "/usr/bin", DISPLAY: ":42" });
+  try {
+    assert.equal(relay.env.DISPLAY, ":42");
+  } finally {
+    relay.dispose();
+  }
 });
