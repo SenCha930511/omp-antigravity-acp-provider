@@ -267,7 +267,9 @@ The OMP input autocompletes this command. Type `/antigravity-acp ` to list the s
 
 By default a new user message waits for the active ACP turn to finish (`OMP_ACP_STEER_MODE=queue`) and then continues on the warm session, avoiding a full replay and OMP auto-compaction. Set `OMP_ACP_STEER_MODE=steer` to restore immediate interruption. At tool/permission boundaries the adapter falls back to steer and waits for the ACP terminal response; `OMP_ACP_STEER_GRACE_MS` (default 60000) and `OMP_ACP_STEER_GRACE_MAX_MS` (default 300000) bound that wait. Explicit user cancellation is never held: the adapter aborts the upstream prompt immediately, so the ACP server receives `session/cancel` at once. Queue steering still holds the active turn, and the graceful drain and checkpoint reuse semantics are unchanged.
 
-ACP runtimes stay warm for 15 minutes by default. Set `OMP_ACP_IDLE_TIMEOUT_MS=0` to keep them until OMP exits, or lower the value to reclaim memory sooner.
+Starting, parking or waking a subagent in the same OMP process does not restart the parent's ACP session or replay its history. Each host keeps its own conversation. `OMP_ACP_MAX_IDLE_RUNTIMES` sets the idle cap for one host (default `1`); each additional attached host adds one slot. Stale sessions are evicted before current ones. `0` disables the cap.
+
+Idle runtimes still expire after 15 minutes by default. Set `OMP_ACP_IDLE_TIMEOUT_MS=0` to disable time-based expiry, or lower it to reclaim memory sooner. An explicit logout closes all runtimes sharing the same adapter state directory.
 
 An ACP turn that ends at the model's output limit is continued on the same session up to three times. `OMP_ACP_MAX_CONTINUATIONS=0` disables the loop; if agy already reported its own output-cap continuation, the adapter does not add another.
 
