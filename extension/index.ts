@@ -29,7 +29,7 @@ import { OmpSessionLifecycle, type OmpProviderSessionState } from "./omp-session
 import { DEFAULT_USAGE_MODE, loadContextSettings, type ContextSettings } from "./context-settings.ts";
 import { PARTNER_FALLBACK_MODELS, projectCatalog, selectRuntimeModel, type PublicCatalogModel } from "./model-catalog.ts";
 import { TranscriptRouting, type RoutingAttempt } from "./transcript-routing.ts";
-import { sourceId } from "./omp-session-source.ts";
+import { attachHostBinding, type AdapterEngine, type HostBinding, type OmpHostApi } from "./host-binding.ts";
 import { loadToolPolicy } from "./tool-policy.ts";
 import type { NativeToolMode } from "./tool-routing.ts";
 import {
@@ -42,7 +42,7 @@ import {
   type OmpCommandContext,
 } from "./auth-sync.ts";
 import { CatalogStore, type ConfiguredCatalogModel } from "./catalog-store.ts";
-import { createAntigravityArgumentCompletions, createAntigravityCommandHandler, type AntigravityCompletionItem, type RuntimeBundleView, type ToolAuditSummary } from "./commands.ts";
+import type { CommandControllerDeps, RuntimeBundleView, ToolAuditSummary } from "./commands.ts";
 import { formatCompactionNotice } from "./acp-compaction.ts";
 import { classifyAcpFailure } from "./acp-errors.ts";
 import {
@@ -67,20 +67,6 @@ import {
 } from "./runtime.mjs";
 
 export { keychain, logoutFollow };
-
-interface OmpHostApi {
-  on: (name: string, handler: (event: unknown, ctx: OmpCommandContext) => unknown) => void;
-  registerProvider: (name: string, config: unknown) => void;
-  unregisterProvider?: (name: string) => void;
-  registerTool: (tool: unknown) => void;
-  registerCommand: (name: string, command: {
-    description: string;
-    handler: (args: string, ctx: OmpCommandContext) => Promise<void>;
-    // OMP's autocomplete calls this with the text after "/<name> " and renders
-    // the returned items; optional so older hosts simply skip completion.
-    getArgumentCompletions?: (args: string) => AntigravityCompletionItem[] | null | Promise<AntigravityCompletionItem[] | null>;
-  }) => void;
-}
 
 export function resolveAdapterStateDir(env: NodeJS.ProcessEnv = process.env, home = os.homedir()): string {
   // OMP sets this to the active named profile's agent directory during CLI
@@ -119,6 +105,8 @@ export interface OmpAdapterOptions {
   // An injected factory keeps fixtures offline, so warmup stays opt-in for it:
   // a test exercises the real standby lifecycle without a network spawn.
   warmup?: boolean;
+  // Direct registrations stay isolated unless sharing is explicitly requested.
+  shared?: boolean;
 }
 
 // Standby warmup is a latency optimization, never a requirement. `off`, or any
@@ -240,13 +228,31 @@ export function syncAntigravityOAuthToken(env: NodeJS.ProcessEnv = process.env):
 }
 
 export default async function (pi: OmpHostApi) {
-  return registerOmpAdapter(pi, resolveAdapterStateDir());
+  return registerOmpAdapter(pi, resolveAdapterStateDir(), defaultConnectionFactory, { shared: true });
 }
+
+// Module-local by design: a real extension reload creates a new generation.
+const sharedEngines = new Map<string, AdapterEngine>();
 
 // Explicit state injection keeps command integration tests away from user data.
 export async function registerOmpAdapter(pi: OmpHostApi, stateDir: string,
   createConnection: (options: ConstructorParameters<typeof TierConnection>[0]) => TierConnection = defaultConnectionFactory,
   options: OmpAdapterOptions = {}) {
+  const key = path.resolve(stateDir);
+  let engine = options.shared ? sharedEngines.get(key) : undefined;
+  if (!engine) {
+    engine = createAdapterEngine(key, createConnection, options);
+    if (options.shared) sharedEngines.set(key, engine);
+  }
+  try { attachHostBinding(engine, pi); }
+  catch (error) {
+    if (!engine.activeHosts.size) engine.evict();
+    throw error;
+  }
+}
+
+function createAdapterEngine(stateDir: string, createConnection: typeof defaultConnectionFactory, options: OmpAdapterOptions): AdapterEngine {
+  const activeHosts = new Set<HostBinding>();
   const configPath = path.join(stateDir, "config.json");
   const cachePath = path.join(stateDir, "models-cache.json");
   const toolPolicyPath = path.join(stateDir, "omp-tools.json");
@@ -620,7 +626,10 @@ export async function registerOmpAdapter(pi: OmpHostApi, stateDir: string,
   // never spawns a fresh process. Only a full owner close tears it down.
   const lifecycle: OmpSessionLifecycle = new OmpSessionLifecycle(id => runtimes.close(ownerRoutingId(id)), async id => {
     if (id) await cleanup.releaseSession(id);
-  }, ownerRoutingId);
+  }, ownerRoutingId, event => {
+    diagnostics.record(`lifecycle.close.${event.reason}`, 0);
+    if (process.env.OMP_ACP_TRACE === "1") console.error("[ACP lifecycle]", JSON.stringify({ ...event, activeHosts: activeHosts.size }));
+  });
   const runtimes: SessionRuntimePool<RuntimeBundleView> = new SessionRuntimePool<RuntimeBundleView>(() => {
     const ownedConnections = new Set<TierConnection>();
     const runtime = new AntigravityRuntime((options: ConstructorParameters<typeof TierConnection>[0]) => {
@@ -651,48 +660,26 @@ export async function registerOmpAdapter(pi: OmpHostApi, stateDir: string,
       provider: createAntigravityProvider(runtime).provider,
       isBusy: () => [...ownedConnections].some(connection => connection.activePrompts > 0),
     };
-  }, (bundle, id) => lifecycle.disposeRuntime(id, bundle, () => bundle.runtime.close()),
-  { timeoutMs: idleTimeoutMs, maxIdleEntries, canDispose: bundle => !bundle.isBusy() });
+  }, (bundle, id, reason) => lifecycle.disposeRuntime(id, bundle, () => bundle.runtime.close(), reason), {
+    timeoutMs: idleTimeoutMs,
+    maxIdleEntries: maxIdleEntries === 0 ? 0 : () => Math.max(1, activeHosts.size) + maxIdleEntries - 1,
+    isPinned: id => {
+      if (id !== undefined) for (const host of activeHosts) if (host.currentOwnerId === id) return true;
+      return false;
+    },
+    canDispose: bundle => !bundle.isBusy(),
+  });
 
   // Logout, policy changes and a full shutdown all land here: a standby must
   // never outlive the pool it would serve.
   async function closePool() { await stopWarmup(); await lifecycle.closeAll(); await runtimes.closeAll(); }
 
   const routing = new TranscriptRouting();
-  const sessionIdOf = (ctx: OmpCommandContext | undefined): string | undefined => ctx?.sessionManager?.getSessionId?.();
-  pi.on("session_shutdown", async (_event: unknown, ctx: OmpCommandContext) => {
-    const failures: unknown[] = [];
-    auth.releaseContext(ctx);
-    const sessionId = sessionIdOf(ctx);
-    if (sessionId) {
-      const routingId = routing.forget(sessionId, ctx?.sessionManager?.getSessionFile?.());
-      const closing = [lifecycle.closeSession(sessionId), stopWarmup()];
-      if (routingId !== sessionId) closing.push(lifecycle.closeSession(routingId));
-      const results = await Promise.allSettled([...closing, lifecycle.waitClosing(), runtimes.closeIdle()]);
-      for (const result of results) if (result.status === "rejected") failures.push(result.reason);
-    } else {
-      await closePool();
-    }
-    await sessionStore.flush().catch(error => { failures.push(error); });
-    await Promise.allSettled([
-      cleanup.flushStoreNotes(),
-      runtimes.values().length ? Promise.resolve() : cleanup.stop(),
-    ]).then(results => {
-      for (const result of results) if (result.status === "rejected") failures.push(result.reason);
-    });
-    if (failures.length) throw failures[0];
-  });
-
-  function syncProviderRegistration() {
-    // Re-registering without an apiKey does not clear OMP's stored key
-    // config; unregister first so a logout report finds no remaining
-    // "provider config (fallback)" source.
-    try { pi.unregisterProvider?.("antigravity-acp-provider"); } catch { /* older hosts */ }
-    tryRegisterProvider();
+  function registerAllHostProviders() {
+    for (const host of activeHosts) host.tryRegisterProvider();
   }
 
   const auth = new OmpAuthCoordinator({
-    pi,
     connections,
     stateDir,
     isPoolBusy: () => runtimes.values().some(bundle => bundle.isBusy()),
@@ -704,18 +691,11 @@ export async function registerOmpAdapter(pi: OmpHostApi, stateDir: string,
       clearAntigravityCredentials();
     },
     closeAllRuntimes: closePool,
-    onSyncProvider: syncProviderRegistration,
+    onSyncProvider: () => { for (const host of activeHosts) host.syncProviderRegistration(); },
   });
 
-  const trackOmpSource = async (_event: unknown, ctx: OmpCommandContext) => {
-    const transcriptId = ctx.sessionManager?.getSessionId?.(), file = ctx.sessionManager?.getSessionFile?.();
-    if (!transcriptId || !file || transcriptId.includes(":side:")) return;
-    const id = routing.take(transcriptId, file);
-    try { await cleanup.trackSource(id, file); } catch { /* Unproven or not-yet-persisted sources remain protected. */ }
-  };
-
   const notifyAcpCompactions = async (ctx: OmpCommandContext) => {
-    const transcriptId = sessionIdOf(ctx);
+    const transcriptId = ctx?.sessionManager?.getSessionId?.();
     if (!transcriptId) return;
     const saved = await sessionStore.get(ownerRoutingId(transcriptId) ?? transcriptId).catch(() => undefined);
     if (!saved) return;
@@ -726,41 +706,7 @@ export async function registerOmpAdapter(pi: OmpHostApi, stateDir: string,
       }
     }
   };
-  let refreshModelsOnStartup: (() => Promise<void>) | undefined;
-  pi.on("session_start", async (event: unknown, ctx: OmpCommandContext) => {
-    routing.clearPending();
-    auth.watchOmpCredentials(ctx); await trackOmpSource(event, ctx); await notifyAcpCompactions(ctx); cleanup.start();
-    await refreshModelsOnStartup?.();
-    // The refresh above has settled, so the standby cannot duplicate it.
-    requestWarmup();
-  });
-  pi.on("agent_end", async (event: unknown, ctx: OmpCommandContext) => {
-    await trackOmpSource(event, ctx);
-    await notifyAcpCompactions(ctx);
-  });
-  const handleSourceTransition = async (event: unknown, ctx: OmpCommandContext) => {
-    routing.clearPending();
-    const transcriptId = sessionIdOf(ctx), file = ctx.sessionManager?.getSessionFile?.();
-    const eventRecord = typeof event === "object" && event !== null ? event : undefined;
-    const reason: unknown = eventRecord ? Reflect.get(eventRecord, "reason") : undefined;
-    if ((reason === "new" || reason === "resume" || reason === "fork" || reason === "branch" || reason === "btw")
-      && !transcriptId?.includes(":side:")) {
-      if (!transcriptId || !file) {
-        routing.invalidateUnknownSource();
-      } else {
-        const candidate: unknown = eventRecord ? Reflect.get(eventRecord, "previousSessionFile") : undefined;
-        const previousFile = typeof candidate === "string" ? candidate : undefined;
-        const previousTranscriptId = previousFile ? await sourceId(previousFile).catch(() => undefined) : undefined;
-        routing.noteSourceSwitch(reason, transcriptId, file, previousTranscriptId, previousFile);
-      }
-    }
-    await trackOmpSource(event, ctx);
-    await notifyAcpCompactions(ctx);
-  };
-  pi.on("session_switch", handleSourceTransition);
-  pi.on("session_branch", handleSourceTransition);
-
-  pi.registerTool({
+  const permissionTool = {
     name: PERMISSION_TOOL_NAME,
     label: "Antigravity ACP Permission",
     description: "Answer a pending Antigravity permission request.",
@@ -774,7 +720,7 @@ export async function registerOmpAdapter(pi: OmpHostApi, stateDir: string,
         details: { kind: PERMISSION_RESULT_KIND, requestId: request.id, optionId: decision.optionId, cancelled: decision.cancelled },
       };
     },
-  });
+  };
 
   const catalogStore = new CatalogStore(
     cachePath,
@@ -811,10 +757,6 @@ export async function registerOmpAdapter(pi: OmpHostApi, stateDir: string,
     return typeof id === "string"
       && (catalogStore.upstreamModels.has(id) || catalogStore.currentModels.some(candidate => candidate.id === id));
   };
-  pi.on("model_select", (event: unknown) => {
-    if (isAntigravitySelection(event)) requestWarmup();
-    else invalidateWarmup();
-  });
 
   async function loadQuotaSnapshot(signal?: AbortSignal): Promise<AntigravityQuotaSnapshot | undefined> {
     // Derive quota from the plan that inference will spawn. Before the plan
@@ -852,232 +794,225 @@ export async function registerOmpAdapter(pi: OmpHostApi, stateDir: string,
     modelIds: () => catalogStore.currentModels.map(model => model.id),
   });
 
-  pi.registerCommand("antigravity-acp", {
-    description: "Inspect ACP status/account/usage/context/cleanup, manage Antigravity login/logout, configure budgets, refresh models or set tool policies",
-    handler: createAntigravityCommandHandler({
-      configPath,
-      contextPath,
-      toolPolicyPath,
-      ompAgentDir: path.dirname(stateDir),
-      cleanup,
-      connections,
-      auth,
-      catalog: catalogStore,
-      prepareRuntime,
-      getContextSettings: () => contextSettings,
-      // A standby carries the policy it was warmed under; any policy or
-      // permission change evicts it so the next turn negotiates fresh state.
-      setContextSettings: next => { contextSettings = next; invalidateWarmup(); },
-      getToolPolicy: () => toolPolicy,
-      setToolPolicy: next => { toolPolicy = next; invalidateWarmup(); },
-      setPermissionModeState: mode => {
-        permissionPreference = mode as AdapterPermissionMode;
-        permissionMode = resolveAdapterPermissionMode(permissionPreference, path.dirname(stateDir), process.cwd());
-        invalidateWarmup();
-      },
-      getRuntimeForSession: sessionId => runtimes.get(sessionId),
-      acquireRuntimeForSession: sessionId => runtimes.acquire(sessionId),
-      peekRuntimeForSession: sessionId => runtimes.peek(sessionId),
-      getSavedSessionCount: savedSessionCount,
-      getPermissionMode: () => permissionMode,
-      getPermissionPreference: () => permissionPreference,
-      getAllRuntimes: () => runtimes.values(),
-      closeAllRuntimes: closePool,
-      onModelsUpdated: models => {
-        initialModels = models;
-        registerProvider();
-      },
-    }),
-    getArgumentCompletions: createAntigravityArgumentCompletions({ catalog: catalogStore }),
-  });
+  const commandDeps: Omit<CommandControllerDeps, "auth"> = {
+    configPath,
+    contextPath,
+    toolPolicyPath,
+    ompAgentDir: path.dirname(stateDir),
+    cleanup,
+    connections,
+    catalog: catalogStore,
+    prepareRuntime,
+    getContextSettings: () => contextSettings,
+    // A standby carries the policy it was warmed under; any policy or
+    // permission change evicts it so the next turn negotiates fresh state.
+    setContextSettings: next => { contextSettings = next; invalidateWarmup(); },
+    getToolPolicy: () => toolPolicy,
+    setToolPolicy: next => { toolPolicy = next; invalidateWarmup(); },
+    setPermissionModeState: mode => {
+      permissionPreference = mode as AdapterPermissionMode;
+      permissionMode = resolveAdapterPermissionMode(permissionPreference, path.dirname(stateDir), process.cwd());
+      invalidateWarmup();
+    },
+    getRuntimeForSession: sessionId => runtimes.get(sessionId),
+    acquireRuntimeForSession: sessionId => runtimes.acquire(sessionId),
+    peekRuntimeForSession: sessionId => runtimes.peek(sessionId),
+    getSavedSessionCount: savedSessionCount,
+    getPermissionMode: () => permissionMode,
+    getPermissionPreference: () => permissionPreference,
+    getAllRuntimes: () => runtimes.values(),
+    closeAllRuntimes: closePool,
+    onModelsUpdated: models => {
+      initialModels = models;
+      registerAllHostProviders();
+    },
+  };
 
-  function tryRegisterProvider(): void {
-    try {
-      registerProvider();
-    } catch {
-      return;
-    }
-  }
-
-  function registerProvider(): void {
-    pi.registerProvider("antigravity-acp-provider", {
-        api: "antigravity-acp-provider",
-        baseUrl: "acp://antigravity",
-        // A config apiKey keeps OMP's own logout report claiming a remaining
-        // "provider config (fallback)" source, but dropping it entirely hides
-        // the catalog before the first /login. Register it only while an OMP
-        // marker is known to exist or before any logout was observed.
-        apiKey: auth.apiKeyFallback ? MARKER : undefined,
-        models: initialModels,
-        usage: quotaUsageProvider,
-        async fetchDynamicModels() {
-          // OMP may call this during startup, even for another provider.
-          // Network discovery is reserved for explicit refresh or first ACP use.
-          return catalogStore.getDynamicModels(contextSettings);
-        },
-        streamSimple(
-          model: { id: string },
-          context: { tools?: Tool[]; systemPrompt?: string | string[]; messages: Message[] },
-          options?: { apiKey?: string; sessionId?: string; parentSessionId?: string; promptCacheKey?: string; reasoning?: string; signal?: AbortSignal; providerSessionState?: Map<string, OmpProviderSessionState> },
-        ) {
-          const inputTools = toolDeclarations(context.tools ?? []);
-          let tools: Tool[];
-          const cached = cachedToolProjection;
-          const revision = toolProjectionMemo(inputTools, () => String(++toolRevision));
-          // Validate live definitions, including mutation of the same array.
-          if (cached && cached.revision === revision) {
-            tools = cached.tools;
-            lastToolAudit = cached.audit;
-          } else {
-            tools = stableTools(inputTools);
-            const bridged = tools.filter(tool => tool.name !== PERMISSION_TOOL_NAME);
-            const omitted: Array<{ name: string; reason: string }> = planToolProjection(tools);
-            const omittedNames = new Set(omitted.map(tool => tool.name));
-            const available = bridged.filter(tool => !omittedNames.has(tool.name));
-            lastToolAudit = {
-              offered: bridged.map(tool => tool.name),
-              available: available.map(tool => tool.name),
-              omitted,
-            };
-            cachedToolProjection = { revision, tools, audit: lastToolAudit };
+  // Each registration gets a fresh config snapshot but the same stream and
+  // oauth identities, even if a host wraps/mutates the config it receives.
+  const provider = {
+    api: "antigravity-acp-provider",
+    baseUrl: "acp://antigravity",
+    usage: quotaUsageProvider,
+    async fetchDynamicModels() {
+      // OMP may call this during startup, even for another provider.
+      // Network discovery is reserved for explicit refresh or first ACP use.
+      return catalogStore.getDynamicModels(contextSettings);
+    },
+    streamSimple(
+      model: { id: string },
+      context: { tools?: Tool[]; systemPrompt?: string | string[]; messages: Message[] },
+      options?: { apiKey?: string; sessionId?: string; parentSessionId?: string; promptCacheKey?: string; reasoning?: string; signal?: AbortSignal; providerSessionState?: Map<string, OmpProviderSessionState> },
+    ) {
+      const inputTools = toolDeclarations(context.tools ?? []);
+      let tools: Tool[];
+      const cached = cachedToolProjection;
+      const revision = toolProjectionMemo(inputTools, () => String(++toolRevision));
+      // Validate live definitions, including mutation of the same array.
+      if (cached && cached.revision === revision) {
+        tools = cached.tools;
+        lastToolAudit = cached.audit;
+      } else {
+        tools = stableTools(inputTools);
+        const bridged = tools.filter(tool => tool.name !== PERMISSION_TOOL_NAME);
+        const omitted: Array<{ name: string; reason: string }> = planToolProjection(tools);
+        const omittedNames = new Set(omitted.map(tool => tool.name));
+        const available = bridged.filter(tool => !omittedNames.has(tool.name));
+        lastToolAudit = {
+          offered: bridged.map(tool => tool.name),
+          available: available.map(tool => tool.name),
+          omitted,
+        };
+        cachedToolProjection = { revision, tools, audit: lastToolAudit };
+      }
+      const routedContext: Context = {
+        ...context,
+        tools,
+        messages: normalizeOmpSystemDeltas(context.messages),
+        // Preserve OMP's complete instruction. Projection guidance and the
+        // task-to-omp_task mapping travel through the ACP system-append
+        // channel once per session; no duplicate paragraph belongs here.
+        systemPrompt: Array.isArray(context.systemPrompt) ? context.systemPrompt.join("\n\n") : context.systemPrompt,
+      };
+      if (process.env.OMP_ACP_TRACE === "1") {
+        console.error("[ACP tools]", JSON.stringify(lastToolAudit));
+      }
+      // OMP needs a stream synchronously. Defer runtime setup behind it so
+      // loading/selecting/listing models performs no ACP process activity.
+      const deferred = new PiEventWriter(model);
+      const routingId = options?.sessionId;
+      const ownerId = sessionOwnerId(routingId, options?.parentSessionId);
+      let replacedOwner: OmpProviderSessionState | undefined;
+      const ticket = lifecycle.capture(routingId, options?.providerSessionState,
+        previous => { replacedOwner = previous; });
+      const routingAttempt: RoutingAttempt | undefined = routing.noteStream(routingId, ticket.scope, replacedOwner);
+      let routingFailed = false;
+      void (async () => {
+        try {
+          if (options?.signal?.aborted) throw new Error("ACP request cancelled before startup");
+          await lifecycle.ready(ticket);
+          await requireAcpAuth(options?.apiKey);
+          await diagnostics.measure("runtime.prepare", prepareRuntime);
+          if (options?.signal?.aborted) throw new Error("ACP request cancelled during startup");
+          // Discovery uses the same request credential inference will send;
+          // the server validates it through its advertised api-key method.
+          if (!catalogStore.upstreamModels.has(model.id) && !catalogStore.hasUpstreamCatalog) {
+            // Publish first-turn discovery to every attached host instead
+            // of only filling the lookup map; otherwise the model selector
+            // keeps the offline effort list until the next restart.
+            initialModels = await catalogStore.refresh(contextSettings, options?.apiKey);
+            registerAllHostProviders();
           }
-          const routedContext: Context = {
-            ...context,
-            tools,
-            messages: normalizeOmpSystemDeltas(context.messages),
-            // Preserve OMP's complete instruction. Projection guidance and the
-            // task-to-omp_task mapping travel through the ACP system-append
-            // channel once per session; no duplicate paragraph belongs here.
-            systemPrompt: Array.isArray(context.systemPrompt) ? context.systemPrompt.join("\n\n") : context.systemPrompt,
-          };
-          if (process.env.OMP_ACP_TRACE === "1") {
-            console.error("[ACP tools]", JSON.stringify(lastToolAudit));
+          if (options?.signal?.aborted) throw new Error("ACP request cancelled during startup");
+          const original = catalogStore.upstreamModels.get(model.id);
+          if (!original) throw new Error(`Antigravity model was not discovered: ${model.id}. Run /antigravity-acp refresh.`);
+          await lifecycle.ready(ticket);
+          const lease = runtimes.acquire(ownerId);
+          const { runtime, provider } = lease.value;
+          try {
+            lifecycle.attach(ticket, lease.value);
+            await runtime.setPermissionMode(currentPermissionProfile().wireMode);
+            const stream = provider.streamSimple(selectRuntimeModel(original, options?.reasoning), routedContext, { ...options, sessionId: routingId });
+            for await (const event of stream) {
+              const message = "message" in event ? event.message : "partial" in event ? event.partial : undefined;
+              if (message?.usage) applyApiCostEstimate(model.id, message.usage, message.timestamp ?? Date.now());
+              deferred.stream.push(event);
+            }
+            if (process.env.OMP_ACP_TRACE === "1") {
+              try {
+                const snapshot = await runtime.snapshot();
+                console.error("[ACP bridge]", JSON.stringify(snapshot.processes.map((item: { mcpHttp: boolean; omittedTools: unknown[] }) => ({ mcpHttp: item.mcpHttp, omittedTools: item.omittedTools }))));
+              } catch { /* Trace output must never fail a completed turn. */ }
+            }
+            deferred.stream.end();
+            routing.noteSuccess(routingAttempt);
+          } finally { lease.release(); }
+        } catch (error) {
+          routingFailed = true;
+          deferred.fail(classifyAcpFailure(error), options?.signal?.aborted === true);
+        } finally {
+          if (routingFailed) routing.noteFailure(routingAttempt);
+          lifecycle.finish(ticket);
+        }
+      })();
+      return deferred.stream;
+    },
+    oauth: {
+      name: "Google Antigravity (ACP)",
+      async login(callbacks: {
+        signal?: AbortSignal;
+        onAuth: (info: { url: string; instructions?: string }) => void;
+        onProgress?: (message?: string) => void;
+        onPrompt: (prompt: { message: string; placeholder?: string }) => Promise<string>;
+      }) {
+        await prepareRuntime();
+        // Always offer a fresh Google sign-in; without this a new server
+        // process silently reuses the saved login and keeps the old account.
+        const loginAttempt = await auth.beginFreshGoogleLogin();
+        try {
+          const lease = runtimes.acquire();
+          try {
+            const result = await lease.value.provider.auth.oauth.login({
+              signal: callbacks.signal,
+              notify(event: { message?: string; links?: Array<{ url: string }> }) {
+                if (event.links?.length) {
+                  for (const link of event.links) callbacks.onAuth({ url: link.url, instructions: event.message });
+                } else callbacks.onProgress?.(event.message);
+              },
+              prompt: (request: { message: string; placeholder?: string }) => callbacks.onPrompt({ message: request.message, placeholder: request.placeholder }),
+            });
+            auth.noteLoginSucceeded(loginAttempt);
+            // Record the signed-in account on the marker credential so OMP's
+            // account list can label it; the email is identity data, not a secret.
+            const email = await antigravityAccountEmail();
+            return email ? { ...result, email } : result;
+          } finally {
+            lease.release();
           }
-          // OMP needs a stream synchronously. Defer runtime setup behind it so
-          // loading/selecting/listing models performs no ACP process activity.
-          const deferred = new PiEventWriter(model);
-          const routingId = options?.sessionId;
-          const ownerId = sessionOwnerId(routingId, options?.parentSessionId);
-          let replacedOwner: OmpProviderSessionState | undefined;
-          const ticket = lifecycle.capture(routingId, options?.providerSessionState,
-            previous => { replacedOwner = previous; });
-          const routingAttempt: RoutingAttempt | undefined = routing.noteStream(routingId, ticket.scope, replacedOwner);
-          let routingFailed = false;
-          void (async () => {
-            try {
-              if (options?.signal?.aborted) throw new Error("ACP request cancelled before startup");
-              await lifecycle.ready(ticket);
-              await requireAcpAuth(options?.apiKey);
-              await diagnostics.measure("runtime.prepare", prepareRuntime);
-              if (options?.signal?.aborted) throw new Error("ACP request cancelled during startup");
-              // Discovery uses the same request credential inference will send;
-              // the server validates it through its advertised api-key method.
-              if (!catalogStore.upstreamModels.has(model.id) && !catalogStore.hasUpstreamCatalog) {
-                // Publish the first real discovery result to this host instead
-                // of only filling the lookup map; otherwise the model selector
-                // keeps the offline effort list until the next restart.
-                initialModels = await catalogStore.refresh(contextSettings, options?.apiKey);
-                tryRegisterProvider();
-              }
-              if (options?.signal?.aborted) throw new Error("ACP request cancelled during startup");
-              const original = catalogStore.upstreamModels.get(model.id);
-              if (!original) throw new Error(`Antigravity model was not discovered: ${model.id}. Run /antigravity-acp refresh.`);
-              await lifecycle.ready(ticket);
-              const lease = runtimes.acquire(ownerId);
-              const { runtime, provider } = lease.value;
-              try {
-                lifecycle.attach(ticket, lease.value);
-                await runtime.setPermissionMode(currentPermissionProfile().wireMode);
-                const stream = provider.streamSimple(selectRuntimeModel(original, options?.reasoning), routedContext, { ...options, sessionId: routingId });
-                for await (const event of stream) {
-                  const message = "message" in event ? event.message : "partial" in event ? event.partial : undefined;
-                  if (message?.usage) applyApiCostEstimate(model.id, message.usage, message.timestamp ?? Date.now());
-                  deferred.stream.push(event);
-                }
-                if (process.env.OMP_ACP_TRACE === "1") {
-                  try {
-                    const snapshot = await runtime.snapshot();
-                    console.error("[ACP bridge]", JSON.stringify(snapshot.processes.map((item: { mcpHttp: boolean; omittedTools: unknown[] }) => ({ mcpHttp: item.mcpHttp, omittedTools: item.omittedTools }))));
-                  } catch { /* Trace output must never fail a completed turn. */ }
-                }
-                deferred.stream.end();
-                routing.noteSuccess(routingAttempt);
-              } finally { lease.release(); }
-            } catch (error) {
-              routingFailed = true;
-              deferred.fail(classifyAcpFailure(error), options?.signal?.aborted === true);
-            } finally {
-              if (routingFailed) routing.noteFailure(routingAttempt);
-              lifecycle.finish(ticket);
-            }
-          })();
-          return deferred.stream;
-        },
-        oauth: {
-          name: "Google Antigravity (ACP)",
-          async login(callbacks: {
-            signal?: AbortSignal;
-            onAuth: (info: { url: string; instructions?: string }) => void;
-            onProgress?: (message?: string) => void;
-            onPrompt: (prompt: { message: string; placeholder?: string }) => Promise<string>;
-          }) {
-            await prepareRuntime();
-            // Always offer a fresh Google sign-in; without this a new server
-            // process silently reuses the saved login and keeps the old account.
-            const loginAttempt = await auth.beginFreshGoogleLogin();
-            try {
-              const lease = runtimes.acquire();
-              try {
-                const result = await lease.value.provider.auth.oauth.login({
-                  signal: callbacks.signal,
-                  notify(event: { message?: string; links?: Array<{ url: string }> }) {
-                    if (event.links?.length) {
-                      for (const link of event.links) callbacks.onAuth({ url: link.url, instructions: event.message });
-                    } else callbacks.onProgress?.(event.message);
-                  },
-                  prompt: (request: { message: string; placeholder?: string }) => callbacks.onPrompt({ message: request.message, placeholder: request.placeholder }),
-                });
-                auth.noteLoginSucceeded(loginAttempt);
-                // Record the signed-in account on the marker credential so OMP's
-                // account list can label it; the email is identity data, not a secret.
-                const email = await antigravityAccountEmail();
-                return email ? { ...result, email } : result;
-              } finally {
-                lease.release();
-              }
-            } catch (error) {
-              auth.cancelFreshGoogleLogin(loginAttempt);
-              throw error;
-            }
-          },
-          refreshToken: async (credentials: unknown) => {
-            // A refresh can be the first thing that needs a connection, and
-            // every spawn uses the resolved launch plan.
-            await prepareRuntime();
-            const lease = runtimes.acquire();
-            try {
-              return await lease.value.provider.auth.oauth.refresh(credentials);
-            } finally {
-              lease.release();
-            }
-          },
-          getApiKey: () => MARKER,
-        },
-    });
-  }
-  registerProvider();
+        } catch (error) {
+          auth.cancelFreshGoogleLogin(loginAttempt);
+          throw error;
+        }
+      },
+      refreshToken: async (credentials: unknown) => {
+        // A refresh can be the first thing that needs a connection, and
+        // every spawn uses the resolved launch plan.
+        await prepareRuntime();
+        const lease = runtimes.acquire();
+        try {
+          return await lease.value.provider.auth.oauth.refresh(credentials);
+        } finally {
+          lease.release();
+        }
+      },
+      getApiKey: () => MARKER,
+    },
+  };
 
   let startupRefresh: Promise<void> | undefined;
-  refreshModelsOnStartup = () => {
+  function refreshModelsOnStartup() {
     if (startupRefresh) return startupRefresh;
     // Best effort: a missing login or ACP startup failure must not break the
     // session. The explicit refresh command remains available.
     startupRefresh = catalogStore.refresh(contextSettings)
       .then(models => {
         initialModels = models;
-        registerProvider();
+        registerAllHostProviders();
       })
       .catch(() => { /* Keep the cached catalog. */ });
     return startupRefresh;
+  }
+
+  const engine: AdapterEngine = {
+    activeHosts, disposed: false, lifecycle, runtimes, routing, cleanup, sessionStore, auth,
+    commandDeps, permissionTool, notifyAcpCompactions, isAntigravitySelection, refreshModelsOnStartup,
+    requestWarmup, invalidateWarmup, stopWarmup, closePool,
+    providerConfig: () => ({ ...provider, models: initialModels, apiKey: auth.apiKeyFallback ? MARKER : undefined }),
+    evict() {
+      if (!options.shared) return;
+      engine.disposed = true;
+      if (sharedEngines.get(stateDir) === engine) sharedEngines.delete(stateDir);
+    },
   };
+  return engine;
 }

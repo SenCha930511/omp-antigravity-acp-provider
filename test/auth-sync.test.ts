@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { setImmediate as settleAsync } from "node:timers/promises";
 import {
   MARKER,
   OmpAuthCoordinator,
@@ -64,7 +65,13 @@ function authCoordinatorFixture(overrides: {
             if (!overrides.deferGeneration) for (const listener of generationListeners) listener();
           },
           ...(overrides.watchableCredentials === false ? {} : {
-            onGeneration: (listener: () => void) => { generationListeners.push(listener); return () => {}; },
+            onGeneration: (listener: () => void) => {
+              generationListeners.push(listener);
+              return () => {
+                const index = generationListeners.indexOf(listener);
+                if (index !== -1) generationListeners.splice(index, 1);
+              };
+            },
           }),
         },
       },
@@ -748,6 +755,109 @@ test("credential watcher sends followed-logout notices to the latest OMP context
     keychain.remove = originalRemove;
     logoutFollow.delayMs = originalDelayMs;
   }
+});
+
+test("after repeated child contexts are released, the parent's credential changes still follow logout", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.method(keychain, "present", async () => false);
+  const parent = authCoordinatorFixture();
+  const child = authCoordinatorFixture();
+  const parentKey = {}, childKey = {};
+  const coordinator = parent.coordinator;
+  parent.storeMarker();
+  child.storeMarker();
+  coordinator.watchOmpCredentials(child.ctx, childKey);
+  coordinator.watchOmpCredentials(parent.ctx, parentKey);
+  coordinator.watchOmpCredentials({ ...child.ctx }, childKey);
+  coordinator.forHost(childKey).watchOmpCredentials({ ...child.ctx });
+  coordinator.releaseHost(childKey);
+
+  parent.removeMarker();
+  t.mock.timers.tick(logoutFollow.delayMs);
+  await settleAsync();
+  assert.equal(parent.logoutCallCount(), 1);
+  assert.equal(parent.followedNotices().length, 1);
+  assert.equal(child.followedNotices().length, 0);
+});
+
+test("a pending followed logout does not read or notify a released final context", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.method(keychain, "present", async () => false);
+  const fixture = authCoordinatorFixture();
+  fixture.coordinator.watchOmpCredentials(fixture.ctx);
+  fixture.storeMarker();
+  fixture.removeMarker();
+  fixture.coordinator.releaseContext();
+
+  t.mock.timers.tick(logoutFollow.delayMs);
+  await settleAsync();
+  assert.equal(fixture.logoutCallCount(), 0);
+  assert.equal(fixture.followedNotices().length, 0);
+});
+
+test("a followed logout that finishes after child release notifies the live parent", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.method(keychain, "present", async () => false);
+  const closing = Promise.withResolvers<void>();
+  const parent = authCoordinatorFixture({ closeAllRuntimes: () => closing.promise });
+  const parentKey = {}, childKey = {};
+  const childNotices: string[] = [];
+  parent.coordinator.watchOmpCredentials(parent.ctx, parentKey);
+  parent.coordinator.forHost(childKey).watchOmpCredentials({
+    ...parent.ctx, ui: { notify: text => { childNotices.push(text); } },
+  });
+  parent.storeMarker();
+  parent.removeMarker();
+  t.mock.timers.tick(logoutFollow.delayMs);
+  assert.equal(parent.logoutCallCount(), 1);
+  parent.coordinator.releaseHost(childKey);
+  closing.resolve();
+  await settleAsync();
+  assert.equal(parent.followedNotices().length, 1);
+  assert.deepEqual(childNotices, []);
+});
+
+test("host command views share logout and fresh login state", async t => {
+  t.mock.method(keychain, "present", async () => false);
+  await withTempGeminiHome(async () => {
+    const fixture = authCoordinatorFixture();
+    const parent = fixture.coordinator.forHost({});
+    const child = fixture.coordinator.forHost({});
+    parent.watchOmpCredentials(fixture.ctx);
+    child.watchOmpCredentials({ ...fixture.ctx });
+    fixture.storeMarker();
+
+    assert.equal((await child.performCommandLogout(fixture.ctx)).ompMarker, "removed");
+    assert.equal(fixture.coordinator.apiKeyFallback, false);
+    const cancelled = await parent.beginFreshGoogleLogin();
+    child.cancelFreshGoogleLogin(cancelled);
+    assert.equal(fixture.coordinator.apiKeyFallback, false, "cancellation must not undo the shared logout");
+    const successful = await child.beginFreshGoogleLogin();
+    parent.noteLoginSucceeded(successful);
+    assert.equal(fixture.coordinator.apiKeyFallback, true, "sign-in restores the shared provider fallback");
+  });
+});
+
+test("a credential disable forwarded by another host prevents destructive logout", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.method(keychain, "present", async () => false);
+  const fixture = authCoordinatorFixture();
+  const coordinator = fixture.coordinator;
+  coordinator.watchOmpCredentials(fixture.ctx, {});
+  coordinator.watchOmpCredentials({ ...fixture.ctx }, {});
+  fixture.storeMarker();
+  coordinator.handleCredentialDisabled({ provider: "antigravity-acp-provider" });
+  fixture.removeMarker();
+  t.mock.timers.tick(logoutFollow.delayMs);
+  assert.equal(fixture.logoutCallCount(), 0, "soft-disable must preserve the saved login");
+
+  fixture.storeMarker();
+  coordinator.handleCredentialDisabled({ provider: "another-provider" });
+  fixture.removeMarker();
+  t.mock.timers.tick(logoutFollow.delayMs);
+  await settleAsync();
+  assert.equal(fixture.logoutCallCount(), 1, "another provider's disable must not suppress real logout");
+  assert.equal(fixture.followedNotices().length, 1);
 });
 
 test("a stale marker removed during a fresh login schedules no followed logout", async () => {
