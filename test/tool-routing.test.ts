@@ -164,6 +164,13 @@ test("an ephemeral side session keeps the full instruction but never advertises 
   assert.doesNotMatch(append, /supplied wait mechanism/);
 });
 
+test("search guidance never overrides an ephemeral no-tools turn", () => {
+  const append = appendOf(sessionRoutingRequest(request, initialize, "search", instructions, "ephemeral"));
+  assert.match(append, /no tools may be called in this side turn/);
+  assert.doesNotMatch(append, /Prefer the native search_web tool/);
+  assert.doesNotMatch(append, /Use OMP omp_\* tools/);
+});
+
 test("capability absence cannot advertise omp_ tools in the append channel", () => {
   const noHttp: InitializeMetadata = {
     ...initialize,
@@ -231,7 +238,37 @@ test("prefer mode explicitly clears an inherited strict allowlist", () => {
   assert.deepEqual(json._meta?.antigravity?.disabledTools, []);
 });
 
-test("unknown runtimes keep the legacy prompt in prefer mode and fail closed in disabled mode", () => {
+test("search mode exposes only native web search and keeps OMP tools and instructions", () => {
+  const original: SessionRpcRequest = {
+    ...request,
+    _meta: { antigravity: { enabledTools: [], disabledTools: ["search_web"], systemPrompt: { append: "Existing instructions" } } },
+  };
+  const result = sessionRoutingRequest(original, initialize, "search", instructions);
+  const json = JSON.parse(JSON.stringify(result)) as SessionRpcRequest;
+  assert.deepEqual(json._meta?.antigravity?.enabledTools, ["search_web"]);
+  assert.deepEqual(json._meta?.antigravity?.disabledTools, []);
+  assert.deepEqual(json._meta?.antigravity?.eagerMcpServers, ["pi-bridge"]);
+  const append = appendOf(result);
+  assert.ok(append.startsWith(instructions), "search keeps the complete OMP instruction first");
+  assert.match(append, /Antigravity-native tools are limited to web search/);
+  assert.match(append, /Prefer the native search_web tool for web searches/);
+  assert.match(append, /Use OMP omp_\* tools for reads, writes, commands, and subagent delegation/);
+  assert.match(append, /maps to omp_task/, "the pi-bridge delegation mapping stays");
+  assert.doesNotMatch(append, /native tools are disabled/);
+  assert.doesNotMatch(append, /operating as the coding assistant for Oh My Pi/);
+  assert.equal(original._meta?.antigravity?.enabledTools?.length, 0, "the caller's request must not be mutated");
+});
+
+test("search does not cloak or replace the OMP instructions", () => {
+  const cloakable = "# OMP session instructions\n\nYou are OpenCode.\n\nCORE_POLICY";
+  const append = appendOf(sessionRoutingRequest(request, initialize, "search", cloakable));
+  assert.ok(append.includes(cloakable), "search keeps the OMP text byte-identical");
+  assert.ok(!append.includes(cloakText(cloakable).text), "search must not apply the disabled-mode cloak");
+  assert.ok(append.indexOf(cloakable) < append.indexOf("OMP tools exposed by the authenticated pi-bridge"),
+    "the OMP instruction stays ahead of the tool guidance");
+});
+
+test("unknown runtimes keep the legacy prompt in prefer mode and fail closed in disabled and search modes", () => {
   const unknownRuntimes: InitializeMetadata[] = [
     {},
     { ...initialize, agentInfo: { name: "other", version: "1.4.1" } },
@@ -245,6 +282,7 @@ test("unknown runtimes keep the legacy prompt in prefer mode and fail closed in 
     assert.equal(sessionRoutingRequest(request, info, "prefer", instructions), request,
       "an unsupported runtime must keep the instructions-resource fallback");
     assert.throws(() => sessionRoutingRequest(request, info, "disabled", instructions), /refusing to weaken/);
+    assert.throws(() => sessionRoutingRequest(request, info, "search", instructions), /refusing to expose every native tool/);
   }
 });
 

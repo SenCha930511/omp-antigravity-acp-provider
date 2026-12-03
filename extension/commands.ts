@@ -156,8 +156,12 @@ const SUBCOMMANDS: SubcommandSpec[] = [
   {
     name: "native-tools",
     description: "Native ACP tool exposure",
-    usage: "disabled|prefer",
-    values: [["disabled", "Disable ACP-native tools for strict OMP-tool sessions (default)"], ["prefer", "Let OMP tools shadow ACP natives"]],
+    usage: "disabled|prefer|search",
+    values: [
+      ["disabled", "Disable ACP-native tools for strict OMP-tool sessions (default)"],
+      ["prefer", "Let OMP tools shadow ACP natives"],
+      ["search", "Keep only ACP-native web search; other tools stay on OMP"],
+    ],
   },
   {
     name: "permissions",
@@ -400,7 +404,7 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
     }
 
     if (command === "native-tools") {
-      if (parts.length !== 2) throw new Error("Usage: /antigravity-acp native-tools disabled|prefer");
+      if (parts.length !== 2) throw new Error("Usage: /antigravity-acp native-tools disabled|prefer|search");
       const mode: NativeToolMode = parseNativeToolMode(value);
       const next = { ...deps.getToolPolicy(), nativeTools: mode };
       saveToolPolicy(deps.toolPolicyPath, next);

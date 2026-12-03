@@ -37,18 +37,18 @@ try {
   for (const invalid of ["typo", "timeout 0", "timeout NaN", "off 7", "timeout 7 extra"]) {
     await assert.rejects(command.handler(`cleanup ${invalid}`, context));
   }
-  for (const mode of ["disabled", "prefer"]) {
+  for (const mode of ["disabled", "prefer", "search"]) {
     await command.handler(`native-tools ${mode}`, context);
     const policy = JSON.parse(await fs.readFile(path.join(temporary, "omp-tools.json"), "utf8"));
     assert.equal(policy.nativeTools, mode);
   }
-  await assert.rejects(command.handler("native-tools typo", context), /must be prefer or disabled/);
-  assert.equal(JSON.parse(await fs.readFile(path.join(temporary, "omp-tools.json"), "utf8")).nativeTools, "prefer");
+  await assert.rejects(command.handler("native-tools typo", context), /must be prefer, disabled, or search/);
+  assert.equal(JSON.parse(await fs.readFile(path.join(temporary, "omp-tools.json"), "utf8")).nativeTools, "search");
   await command.handler("native-tools disabled", context);
   const toolConfig = JSON.parse(await fs.readFile(path.join(temporary, "config.json"), "utf8"));
   assert.equal(toolConfig.nativeTools, "disabled");
   assert.equal(loadToolPolicy(path.join(temporary, "omp-tools.json")).debugToolUpdates, false);
-  assert.equal(notices.length, 3);
+  assert.equal(notices.length, 4);
   await command.handler("context set default contextWindow 524288", context);
   await command.handler("context set default maxTokens 32000", context);
   await command.handler("context set default maxTransferBytes 33554432", context);

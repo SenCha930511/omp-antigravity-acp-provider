@@ -89,8 +89,10 @@ test("command settings default and update without dropping unset fields", () => 
     assert.equal(updated.debugToolUpdates, true);
     assert.equal(updated.usageMode, "off");
     assert.equal(updated.diagnostics, true);
+    fs.writeFileSync(file, JSON.stringify({ nativeTools: "search" }));
+    assert.equal(loadAdapterConfig(file).nativeTools, "search");
     fs.writeFileSync(file, JSON.stringify({ nativeTools: "invalid" }));
-    assert.throws(() => loadAdapterConfig(file), /nativeTools must be prefer or disabled/);
+    assert.throws(() => loadAdapterConfig(file), /nativeTools must be prefer, disabled, or search/);
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }
