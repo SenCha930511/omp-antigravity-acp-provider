@@ -1,6 +1,6 @@
 import { describeCredentialStorage } from "./runtime.mjs";
 import { saveAdapterPermissionMode, updateAdapterConfig, type AdapterPermissionMode } from "./adapter-config.ts";
-import { antigravityAccountEmail, authReady, formatLogoutSummary, inspectAcpAuth, keychain, ompCredentialSummary, type OmpAuthCoordinator, type OmpCommandContext } from "./auth-sync.ts";
+import { antigravityAccountEmail, authReady, formatLogoutSummary, inspectAcpAuth, keychain, ompCredentialSummary, type CommandAuthCoordinator, type OmpCommandContext } from "./auth-sync.ts";
 import { parseNativeToolMode, type NativeToolMode } from "./tool-routing.ts";
 import { saveToolPolicy, type ToolPolicy } from "./tool-policy.ts";
 import { DEFAULT_USAGE_MODE, updateContextSettings, resolveContextOptions, saveContextSettings, type ContextSettings } from "./context-settings.ts";
@@ -74,7 +74,7 @@ export interface CommandControllerDeps {
   ompAgentDir?: string;
   cleanup: SessionCleanup;
   connections: Set<TierConnection>;
-  auth: OmpAuthCoordinator;
+  auth: CommandAuthCoordinator;
   catalog: CatalogStore;
   prepareRuntime: () => Promise<void>;
   getContextSettings: () => ContextSettings;

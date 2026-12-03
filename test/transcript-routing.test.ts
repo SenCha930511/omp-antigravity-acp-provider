@@ -481,6 +481,75 @@ test("forget and clearPending remove stale attribution", () => {
   assert.equal(routing.take("transcript-c"), "transcript-c");
 });
 
+test("clearing pending joins keeps only the other host's exact route", () => {
+  const routing = new TranscriptRouting(), parent = scopeOwner(), child = scopeOwner();
+  routing.noteStream("transcript-parent", parent);
+  routing.noteStream("transcript-child", child);
+  routing.clearPending({ excludeIds: new Set(["transcript-parent"]) });
+  routing.take("transcript-parent", "parent.jsonl");
+  routing.take("transcript-child", "child.jsonl");
+
+  routing.noteStream("route-parent-fresh", scopeOwner(), parent);
+  routing.noteStream("route-child-fresh", scopeOwner(), child);
+  assert.equal(routing.take("transcript-parent", "parent.jsonl"), "route-parent-fresh");
+  assert.equal(routing.take("transcript-child", "child.jsonl"), "transcript-child");
+
+  routing.clearPending();
+  routing.take("route-child-fresh", "child.jsonl");
+  assert.equal(routing.ownerOfTranscript("route-child-fresh"), undefined,
+    "without exclusions, even an exact pending join is cleared");
+});
+
+for (const [description, previousTranscriptId] of [
+  ["the previous header is missing", undefined],
+  ["the previous header has no known owner", "unknown-transcript"],
+] as const) {
+  test(`an unknown transition preserves the other host's replacement when ${description}`, () => {
+    const routing = new TranscriptRouting();
+    const parent = scopeOwner(), parentNext = scopeOwner(), child = scopeOwner();
+    routing.noteStream("transcript-parent", parent);
+    routing.take("transcript-parent", "parent.jsonl");
+    routing.noteStream("transcript-child", child);
+    routing.take("transcript-child", "child.jsonl");
+    routing.noteStream("route-parent-fresh", parentNext, parent);
+    routing.noteStream("route-child-fresh", scopeOwner(), child);
+
+    routing.noteSourceSwitch("branch", "transcript-branch", "branch.jsonl", previousTranscriptId, "child.jsonl",
+      new Set([parent]));
+    assert.equal(routing.take("transcript-child", "child.jsonl"), "transcript-child");
+    assert.equal(routing.take("transcript-parent", "parent.jsonl"), "route-parent-fresh");
+    assert.equal(routing.ownerOfTranscript("transcript-parent"), parentNext);
+
+    routing.noteStream("route-parent-next", scopeOwner(), parentNext);
+    assert.equal(routing.take("transcript-parent", "parent.jsonl"), "route-parent-next",
+      "the preserved candidate's source must stay eligible for another replacement");
+  });
+}
+
+test("failure still rolls back the other host's consumed replacement after unknown-source invalidation", () => {
+  const routing = new TranscriptRouting(), parent = scopeOwner(), provisional = scopeOwner();
+  const file = "parent.jsonl";
+  routing.noteStream("transcript-parent", parent);
+  routing.take("transcript-parent", file);
+  const attempt = routing.noteStream("route-failed", provisional, parent);
+  assert.equal(routing.take("transcript-parent", file), "route-failed");
+  // The same owner can also be observed by its exact provider ID.
+  routing.noteStream("route-failed", provisional);
+  routing.take("route-failed");
+
+  routing.invalidateUnknownSource(new Set([provisional]));
+  assert.equal(routing.take("transcript-parent", file), "route-failed");
+  routing.noteFailure(attempt);
+  assert.equal(routing.take("transcript-parent", file), "transcript-parent");
+
+  routing.noteStream("route-unproven", scopeOwner(), provisional);
+  assert.equal(routing.take("route-failed", file), "route-failed",
+    "the failed scope cannot still offer replacement provenance");
+  routing.noteStream("route-retry", scopeOwner(), parent);
+  assert.equal(routing.take("transcript-parent", file), "route-retry",
+    "the restored owner can retry with the previous transcript");
+});
+
 test("forget retires the current owner lineage and later replacements cannot resurrect it", () => {
   const routing = new TranscriptRouting();
   const oldOwner = scopeOwner(), nextOwner = scopeOwner(), laterOwner = scopeOwner();

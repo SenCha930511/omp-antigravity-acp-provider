@@ -1,27 +1,32 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { OmpSessionLifecycle, type OmpProviderSessionState } from "../extension/omp-session-lifecycle.ts";
+import { OmpSessionLifecycle, type LifecycleCloseEvent, type OmpProviderSessionState } from "../extension/omp-session-lifecycle.ts";
+import type { RuntimePoolCloseReason } from "../extension/runtime-pool.ts";
 import { toolDeclarations, normalizeOmpSystemDeltas } from "../extension/omp-context.ts";
 import { AntigravityRuntime, Type } from "../extension/runtime.mjs";
 import { ownerRoutingId } from "../extension/runtime/routing.ts";
 
-function fixture(ownerOf?: (id: string | undefined) => string | undefined) {
+function fixture(ownerOf?: (id: string | undefined) => string | undefined, onClose?: (event: LifecycleCloseEvent) => void) {
   const bundles = new Map<string | undefined, object>(), closed: Array<string | undefined> = [];
   const gates = new Map<string | undefined, Promise<void>>();
   const released: Array<string | undefined> = [], releaseGates = new Map<string | undefined, Promise<void>>();
+  const closeEvents: LifecycleCloseEvent[] = [];
   const lifecycle = new OmpSessionLifecycle(async id => {
     const bundle = bundles.get(id);
     if (!bundle) return;
     bundles.delete(id); closed.push(id);
     await lifecycle.disposeRuntime(id, bundle, () => gates.get(id) ?? Promise.resolve());
-  }, async id => { released.push(id); await releaseGates.get(id); }, ownerOf);
+  }, async id => { released.push(id); await releaseGates.get(id); }, ownerOf, event => {
+    closeEvents.push(event);
+    onClose?.(event);
+  });
   const scope = () => new Map<string, OmpProviderSessionState>();
   function bind(id: string, host: Map<string, OmpProviderSessionState>) {
     const ticket = lifecycle.capture(id, host), bundle = {};
     bundles.set(id, bundle); lifecycle.attach(ticket, bundle); lifecycle.finish(ticket);
     return ticket;
   }
-  return { lifecycle, bundles, closed, released, gates, releaseGates, scope, bind };
+  return { lifecycle, bundles, closed, released, gates, releaseGates, scope, bind, closeEvents };
 }
 
 test("OMP closing a planning scope cannot close the main scope or its provider identity", async () => {
@@ -53,6 +58,7 @@ test("OMP /fresh closes old deferred work; a same-id replacement waits for teard
   gate.resolve(); await Promise.all([rejected, waiting]);
   f.lifecycle.finish(old); f.lifecycle.finish(next);
   assert.deepEqual(f.closed, ["same-routing-id"]);
+  assert.deepEqual(f.closeEvents, [{ reason: "scope-close", hasRoutingId: true, released: false, sharedOwner: false }]);
 });
 
 test("idle eviction during preparation preserves the next request and waits for its predecessor", async () => {
@@ -70,6 +76,7 @@ test("idle eviction during preparation preserves the next request and waits for 
   scope.get("antigravity-acp-provider")!.close();
   assert.deepEqual(f.closed, ["idle"], "The scope still owns the replacement after eviction");
   await f.lifecycle.closeAll();
+  assert.deepEqual(f.closeEvents.map(event => event.reason), ["idle-evict", "scope-close"]);
 });
 
 test("releaseSession retires only the side request and failed preparation retains no lifecycle ownership", async () => {
@@ -91,6 +98,7 @@ test("releasing a side routing id keeps the parent-owned shadow runtime and its 
   for (let i = 0; i < 8 && !f.released.length; i++) await Promise.resolve();
   assert.deepEqual(f.released, ["main:side:1"], "only the released id's mapping is retired");
   assert.ok(f.bundles.has("main"), "the parent bundle still owns the warm shadow");
+  assert.deepEqual(f.closeEvents, [{ reason: "session-release", hasRoutingId: true, released: true, sharedOwner: true }]);
 
   // A later one-shot id resolves to the same parent owner and dispatches warm.
   const next = f.lifecycle.capture("main:side:2", scope);
@@ -142,6 +150,8 @@ test("reloading the adapter closes the prior generation and waits before dispatc
   old.bind("same-id", scope); old.gates.set("same-id", gate.promise);
   const replacement = next.lifecycle.capture("same-id", scope);
   assert.deepEqual(old.closed, ["same-id"]);
+  assert.deepEqual(next.closeEvents, [{ reason: "owner-replaced", hasRoutingId: true, released: false, sharedOwner: false }]);
+  assert.deepEqual(old.closeEvents.map(event => event.reason), ["scope-close"]);
   let ready = false;
   const waiting = next.lifecycle.ready(replacement).then(() => { ready = true; });
   await Promise.resolve(); await Promise.resolve(); assert.equal(ready, false);
@@ -227,4 +237,45 @@ test("a release failure does not mask the original close failure", async () => {
   const closing = f.lifecycle.closeSession("sid", true);
   await assert.rejects(closing, error => error === original);
   assert.deepEqual(f.released, ["sid"]);
+});
+
+test("scoped shutdown and a settled global drain each report only the initiating close", async () => {
+  const f = fixture();
+  f.bind("scoped", f.scope()); f.bind("drained", f.scope());
+  await f.lifecycle.closeSession("scoped");
+  const exit = Promise.withResolvers<void>();
+  f.gates.set("drained", exit.promise);
+  const closing = f.lifecycle.closeAll();
+  exit.reject(new Error("runtime teardown failed while draining the pool"));
+  await closing;
+  assert.deepEqual(f.closed, ["scoped", "drained"]);
+  assert.deepEqual(f.closeEvents.map(event => event.reason), ["session-shutdown", "pool-close"]);
+});
+
+test("unticketed runtime disposal reports the close that initiated it without exposing its routing id", async () => {
+  const cases: Array<[RuntimePoolCloseReason, LifecycleCloseEvent["reason"]]> = [
+    ["idle-timeout", "idle-evict"],
+    ["idle-cap", "idle-evict"],
+    ["idle-sweep", "session-shutdown"],
+    ["explicit", "session-shutdown"],
+    ["pool-close", "pool-close"],
+  ];
+  for (const [poolReason, reason] of cases) {
+    const f = fixture();
+    await f.lifecycle.disposeRuntime("private-routing-id", {}, async () => {}, poolReason);
+    assert.deepEqual(f.closeEvents, [{ reason, hasRoutingId: true, released: false, sharedOwner: false }]);
+  }
+});
+
+test("a failing close observer cannot block disposal or replace the scoped teardown rejection", async () => {
+  const f = fixture(undefined, () => { throw new Error("observer failed"); });
+  f.bind("sid", f.scope());
+  const original = new Error("original runtime close failure");
+  const exit = Promise.withResolvers<void>();
+  f.gates.set("sid", exit.promise);
+  const closing = f.lifecycle.closeSession("sid");
+  exit.reject(original);
+  await assert.rejects(closing, error => error === original);
+  assert.deepEqual(f.closed, ["sid"]);
+  assert.deepEqual(f.closeEvents.map(event => event.reason), ["session-shutdown"]);
 });

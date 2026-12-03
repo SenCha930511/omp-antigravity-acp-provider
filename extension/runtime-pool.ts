@@ -1,3 +1,19 @@
+export type RuntimePoolCloseReason =
+  | "idle-timeout"
+  | "idle-cap"
+  | "idle-sweep"
+  | "explicit"
+  | "pool-close";
+
+export interface SessionRuntimePoolIdleOptions<T> {
+  timeoutMs: number;
+  /** Static cap or dynamic getter; 0 disables cap trimming. */
+  maxIdleEntries?: number | (() => number);
+  canDispose?: (entry: T) => boolean;
+  /** Pinned entries are evicted only after unpinned idle entries. */
+  isPinned?: (sessionId: string | undefined, entry: T) => boolean;
+}
+
 // OMP can dispose a temporary planning session while its provider stays registered.
 // A disposed upstream runtime is terminal, so never return it to a later request.
 export class SessionRuntimePool<T> {
@@ -8,8 +24,8 @@ export class SessionRuntimePool<T> {
 
   constructor(
     private readonly create: () => T,
-    private readonly dispose: (entry: T, sessionId?: string) => Promise<void>,
-    private readonly idle: { timeoutMs: number; maxIdleEntries?: number; canDispose?: (entry: T) => boolean } = { timeoutMs: 0 },
+    private readonly dispose: (entry: T, sessionId?: string, reason?: RuntimePoolCloseReason) => Promise<void>,
+    private readonly idle: SessionRuntimePoolIdleOptions<T> = { timeoutMs: 0 },
   ) {}
 
   private touch(sessionId?: string): T {
@@ -25,7 +41,7 @@ export class SessionRuntimePool<T> {
   get(sessionId?: string): T {
     const entry = this.touch(sessionId);
     this.schedule(sessionId, entry);
-    this.trim(entry);
+    this.trimIdle(entry);
     return entry;
   }
 
@@ -51,17 +67,28 @@ export class SessionRuntimePool<T> {
       this.trim();
     } };
   }
-  private trim(protectedEntry?: T) {
-    const cap = this.idle.maxIdleEntries ?? 0;
-    if (!cap) return;
-    const isIdle = (entry: T) => !this.leases.has(entry) && this.idle.canDispose?.(entry) !== false;
+  trim(): void {
+    this.trimIdle();
+  }
+
+  private isIdle(entry: T): boolean {
+    return !this.leases.has(entry) && this.idle.canDispose?.(entry) !== false;
+  }
+
+  private trimIdle(protectedEntry?: T): void {
+    const maxIdleEntries = this.idle.maxIdleEntries;
+    const cap = typeof maxIdleEntries === "function" ? maxIdleEntries() : maxIdleEntries ?? 0;
+    if (!(cap > 0)) return;
     let remaining = 0;
-    for (const entry of this.entries.values()) if (isIdle(entry)) remaining++;
-    for (const [key, entry] of this.entries) {
-      if (remaining <= cap) break;
-      if (entry === protectedEntry || !isIdle(entry)) continue;
-      void this.close(key).catch(() => {});
-      remaining--;
+    for (const entry of this.entries.values()) if (this.isIdle(entry)) remaining++;
+    // Both passes traverse the same LRU order; the first skips pinned owners.
+    for (let pass = 0; pass < 2 && remaining > cap; pass++) {
+      for (const [key, entry] of this.entries) {
+        if (entry === protectedEntry || !this.isIdle(entry)) continue;
+        if (pass === 0 && this.idle.isPinned?.(key, entry)) continue;
+        void this.close(key, "idle-cap").catch(() => {});
+        if (--remaining <= cap) return;
+      }
     }
   }
 
@@ -78,7 +105,7 @@ export class SessionRuntimePool<T> {
       if (this.entries.get(key) !== entry || this.leases.has(entry)) return;
       // A yielded OMP tool call can still have an ACP prompt outstanding.
       if (this.idle.canDispose?.(entry) === false) { this.schedule(key, entry); return; }
-      void this.close(key).catch(() => {});
+      void this.close(key, "idle-timeout").catch(() => {});
     }, this.idle.timeoutMs);
     timer.unref();
     this.timers.set(entry, timer);
@@ -90,23 +117,23 @@ export class SessionRuntimePool<T> {
 
   async closeIdle(sessionId?: string): Promise<boolean> {
     const entry = this.entries.get(sessionId);
-    if (!entry || this.leases.has(entry) || this.idle.canDispose?.(entry) === false) return false;
-    await this.close(sessionId);
+    if (!entry || !this.isIdle(entry)) return false;
+    await this.close(sessionId, "idle-sweep");
     return true;
   }
 
-  async close(sessionId?: string): Promise<void> {
+  async close(sessionId?: string, reason: RuntimePoolCloseReason = "explicit"): Promise<void> {
     const entry = this.entries.get(sessionId);
     // Detach before awaiting teardown so a new turn cannot reuse a closed runtime.
     this.entries.delete(sessionId);
     if (entry) {
       this.clearTimer(entry); this.leases.delete(entry);
-      await this.disposeEntry(entry, sessionId);
+      await this.disposeEntry(entry, sessionId, reason);
     }
   }
 
-  private async disposeEntry(entry: T, sessionId?: string): Promise<void> {
-    const pending = this.dispose(entry, sessionId);
+  private async disposeEntry(entry: T, sessionId: string | undefined, reason: RuntimePoolCloseReason): Promise<void> {
+    const pending = this.dispose(entry, sessionId, reason);
     this.disposing.add(pending);
     try { await pending; } finally { this.disposing.delete(pending); }
   }
@@ -115,7 +142,7 @@ export class SessionRuntimePool<T> {
     const entries = [...this.entries];
     this.entries.clear();
     for (const [, entry] of entries) { this.clearTimer(entry); this.leases.delete(entry); }
-    await Promise.allSettled(entries.map(([key, entry]) => this.disposeEntry(entry, key)));
+    await Promise.allSettled(entries.map(([key, entry]) => this.disposeEntry(entry, key, "pool-close")));
     await Promise.allSettled(this.disposing);
   }
 }
