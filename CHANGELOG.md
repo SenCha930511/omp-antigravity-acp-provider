@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.6 — 2026-12-03
+
+- Keep a parent session's warm ACP runtime alive when a subagent starts, parks or wakes in the same OMP process. Extension instances now share one adapter engine per state directory while every host keeps its own conversation, routing and teardown; a subagent's `session_shutdown` no longer closes the parent's session, and the idle-runtime cap gains one slot per attached host. An explicit logout still drains every runtime for that state directory.
+- Make hidden history seeding progress-aware and fail closed. Each step now has a 60-second inactivity deadline (`OMP_ACP_SEED_IDLE_TIMEOUT_MS`) and a 180-second hard cap (`OMP_ACP_SEED_MAX_TIMEOUT_MS`); thought chunks, acknowledgement text, usage updates and filtered retry notices renew only the inactivity window. Non-`OK` prose aborts immediately instead of burning the deadline, quota notices keep their reset time, and a failed seed always retires the partial session, including after quota exhaustion. `OMP_ACP_TRACE=1` adds content-free `[ACP seed]` timing and progress lines.
+- Refresh development dependencies and lockfile transitive packages, including `@earendil-works/pi-ai` 1.7.0, `typebox` 1.4.7, and the Windows command-injection fix in `cross-spawn` 7.1.2.
+
 ## 0.3.5 — 2026-12-02
 
 - Report `gemini-pro-orchestrator-neon` with its 1,048,576-token context window and 65,536-token output limit in `/model` instead of the conservative unknown-model floor. The orchestrator is advertised as a fixed selector without thinking levels, so it previously displayed 32,768 tokens.
