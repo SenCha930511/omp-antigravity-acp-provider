@@ -1,11 +1,11 @@
-import { AcpFailure, classifyAcpFailure, type AcpFailureContext } from "../acp-errors.ts";
+import { AcpFailure, acpFailureHint, classifyAcpFailure, type AcpFailureContext } from "../acp-errors.ts";
 import { ToolRelay, resolveRelayConfig, relayControlTool, projectedMcpName, TOOL_RELAY_CONTROL_NAME } from "./tools/relay.ts";
 import { RelayDelivery, hasUndeliveredRelay, relayNoticeCallId, type DeliveryBatch, type DeliveryDecision, type DeliveryEntry } from "./tools/delivery.ts";
 import { claimContinuation } from "../continuation-claim.ts";
 import { drainCancelledTurn, isSteerAbort, steerMode } from "../turn-cancellation.ts";
 import { createHistoryFingerprintMemo, createStructuredFingerprintMemo } from "./binding.ts";
 import { captureImageHistoryCheckpoint, matchesImageHistoryCheckpoint, type ImageHistoryCheckpoint } from "./image-history.ts";
-import { HistorySeedError, HistorySeedGuard } from "./history-seed.ts";
+import { HistorySeedError, HistorySeedGuard, resolveSeedTimeouts, type HistorySeedFailureCode, type HistorySeedRouteKind, type HistorySeedTimeouts } from "./history-seed.ts";
 import { cleanOmpSystemInstructions, ompToolGuidance, type NativeToolMode, type SessionRoutingKind } from "../tool-routing.ts";
 import { cloakText, turnsAway } from "../prompt-cloak.ts";
 import type {
@@ -180,6 +180,26 @@ interface OmpRoutedConnection {
 	setOmpSessionKind?: (kind: SessionRoutingKind) => void;
 	setOmpProjectedToolNames?: (names: readonly string[]) => void;
 	setOmpContextWindow?: (sessionId: string, contextWindow: number) => void;
+}
+
+type SeedUsage = PromptUsageResult | undefined;
+
+interface SeedStepMeta {
+	readonly routeKind: HistorySeedRouteKind;
+	readonly stepIndex: number;
+	readonly stepCount: number;
+	readonly stepBytes: number;
+}
+
+function seedStepBytes(step: readonly ContentBlock[]): number {
+	let bytes = 0;
+	for (const block of step) {
+		if (block.type === "text") bytes += Buffer.byteLength(block.text, "utf8");
+		else if (block.type === "resource" && "text" in block.resource && typeof block.resource.text === "string") {
+			bytes += Buffer.byteLength(block.resource.text, "utf8");
+		}
+	}
+	return bytes;
 }
 
 function contextControlMembership(names: readonly string[]): string {
@@ -1139,61 +1159,9 @@ export class AntigravityRuntime {
             if (options.signal?.aborted) throw abortError();
             ompDispatched = true;
 
-            let ompSeedUsage: PromptUsageResult | undefined;
-            if (parts.seedSteps?.length) {
-              const savedWriter = binding.writer;
-              binding.writer = undefined;
-              binding.ompSeeding = true;
-              try {
-                for (const seedPrompt of parts.seedSteps) {
-                  if (options.signal?.aborted || binding.abortRequested) throw abortError();
-                  // One guard per hidden step: bounded ACK capture, a fixed
-                  // deadline, and an immediate stop on tools/permissions.
-                  const guard = new HistorySeedGuard(options.signal);
-                  binding.ompSeedGuard = guard;
-                  try {
-                    const seedResponse = await guard.run((seedSignal) => binding.connection.prompt(
-                      { sessionId: binding.session.sessionId, prompt: seedPrompt },
-                      seedSignal,
-                    ));
-                    if (binding.ompInvalidated) throw new AntigravityAcpError('protocol', 'ACP session ownership was lost');
-                    if (binding.abortRequested || seedResponse.stopReason === 'cancelled' || options.signal?.aborted) throw abortError();
-                    // Quota notices keep their existing handling and are checked
-                    // before the acknowledgement, which they never carry. agy
-                    // banners the filter already dropped still count as quota
-                    // evidence. A capture that only records a transient
-                    // `⚠ API error` retry is not a failure when the step still
-                    // acknowledged OK; a terminal banner, a 429 refusal or a
-                    // non-OK answer fails with its classified cause.
-                    const seedCapture = binding.connection.consumeNoticeCapture?.(binding.session.sessionId);
-                    const seedEvidence = seedCapture
-                      ? [seedCapture.terminal, seedCapture.apiDetail, seedCapture.refusedDetail].filter(Boolean).join("\n")
-                      : "";
-                    const seedQuota = quotaExhaustion(seedEvidence ? `${guard.text}\n${seedEvidence}` : guard.text);
-                    if (seedQuota) await this.ompThrowQuota(binding, seedQuota);
-                    if (seedCapture && (seedCapture.terminal !== undefined || seedCapture.refusedDetail !== undefined || guard.text.trim() !== "OK")) {
-                      throw captureFailure(seedCapture, writer.failureContext);
-                    }
-                    if (seedResponse.stopReason !== 'end_turn') throw new AntigravityAcpError('protocol', `ACP seed step stopped early with ${seedResponse.stopReason}`);
-                    guard.assertAcknowledged();
-                    const seedUsage = usageFromPrompt(seedResponse);
-                    ompSeedUsage = ompSeedUsage ? mergeUsage(ompSeedUsage, seedUsage) : seedUsage;
-                  } catch (error) {
-                    // A parent cancellation stays a cancellation, never a
-                    // protocol failure, so the caller can retry cleanly.
-                    if (options.signal?.aborted || binding.abortRequested) throw abortError();
-                    if (error instanceof HistorySeedError) throw new AntigravityAcpError('protocol', error.message, { cause: error });
-                    throw error;
-                  } finally {
-                    guard.dispose();
-                    binding.ompSeedGuard = undefined;
-                  }
-                }
-                binding.ompSeeding = false;
-              } finally {
-                binding.writer = savedWriter;
-              }
-            }
+			const ompSeedUsage = parts.seedSteps?.length
+				? await this.runSeedSteps(binding, parts.seedSteps, "main", writer.failureContext, options.signal)
+				: undefined;
             const response = await binding.connection.prompt(
 				{ sessionId: binding.session.sessionId, prompt: parts.prompt },
 				options.signal,
@@ -1287,7 +1255,7 @@ export class AntigravityRuntime {
 				await this.invalidateBinding(binding);
 				this.authReplayedWriters.add(writer);
 				throw new AcpAuthReplay();
-			} else if (ompDispatched && !binding.ompInvalidated && error instanceof AntigravityAcpError && error.code === "quota") {
+			} else if (ompDispatched && !binding.ompInvalidated && !binding.ompSeeding && error instanceof AntigravityAcpError && error.code === "quota") {
 				binding.ompInFlight = false;
 				try { await this.persistBinding(binding); } catch (checkpointError) { this.retainDelivery(binding); await this.invalidateBinding(binding); throw checkpointError; }
 			} else if (ompDispatched && !binding.ompInvalidated) { this.retainDelivery(binding); await this.invalidateBinding(binding); }
@@ -1306,6 +1274,7 @@ export class AntigravityRuntime {
 			release();
 			if (this.queues.get(key) === queue) this.queues.delete(key);
 			binding.ompSeeding = false;
+			binding.ompSeedGuard = undefined;
 			if (!persistent || !binding.connection.process.alive) { if (!binding.connection.process.alive) this.retainDelivery(binding); await this.dropBinding(key, binding); }
 		}
 	}
@@ -1398,7 +1367,7 @@ export class AntigravityRuntime {
 		try {
 			if (options.signal?.aborted) throw abortError();
 			const seedUsage = parts.seedSteps?.length
-				? await this.promptShadowSeedSteps(binding, parts.seedSteps, options.signal)
+				? await this.runSeedSteps(binding, parts.seedSteps, "shadow", writer.failureContext, options.signal)
 				: undefined;
 			const response = await binding.connection.prompt(
 				{ sessionId: binding.session.sessionId, prompt: parts.prompt },
@@ -1472,58 +1441,86 @@ export class AntigravityRuntime {
 			binding.abortRequested = false;
 			binding.writer = undefined;
 			binding.ompSeeding = false;
+			binding.ompSeedGuard = undefined;
 			cancelPiTools(binding, "Side turns do not execute tools");
 		}
 	}
 
-	private async promptShadowSeedSteps(
-		binding: Binding,
-		steps: ContentBlock[][],
-		signal?: AbortSignal,
-	): Promise<PromptUsageResult | undefined> {
+	private async runSeedSteps(
+		binding: Binding, steps: ContentBlock[][], routeKind: HistorySeedRouteKind,
+		failureContext: AcpFailureContext | undefined, signal?: AbortSignal,
+	): Promise<SeedUsage> {
+		const timeouts = resolveSeedTimeouts();
 		const savedWriter = binding.writer;
 		binding.writer = undefined;
 		binding.ompSeeding = true;
-		let usage: PromptUsageResult | undefined;
 		try {
-			for (const step of steps) {
+			let usage: SeedUsage;
+			for (const [index, step] of steps.entries()) {
 				if (signal?.aborted || binding.abortRequested) throw abortError();
-				const guard = new HistorySeedGuard(signal);
-				binding.ompSeedGuard = guard;
-				try {
-					const response = await guard.run((seedSignal) => binding.connection.prompt(
-						{ sessionId: binding.session.sessionId, prompt: step },
-						seedSignal,
-					));
-					if (binding.ompInvalidated) throw new AntigravityAcpError("protocol", "ACP session ownership was lost");
-					if (binding.abortRequested || response.stopReason === "cancelled" || signal?.aborted) throw abortError();
-					const shadowCapture = binding.connection.consumeNoticeCapture?.(binding.session.sessionId);
-					const shadowEvidence = shadowCapture
-						? [shadowCapture.terminal, shadowCapture.apiDetail, shadowCapture.refusedDetail].filter(Boolean).join("\n")
-						: "";
-					const quota = quotaExhaustion(shadowEvidence ? `${guard.text}\n${shadowEvidence}` : guard.text);
-					if (quota) await this.ompThrowQuota(binding, quota);
-					if (shadowCapture && (shadowCapture.terminal !== undefined || shadowCapture.refusedDetail !== undefined || guard.text.trim() !== "OK")) {
-						throw captureFailure(shadowCapture, savedWriter?.failureContext);
-					}
-					if (response.stopReason !== "end_turn") throw new AntigravityAcpError("protocol", `ACP seed step stopped early with ${response.stopReason}`);
-					guard.assertAcknowledged();
-					const stepUsage = usageFromPrompt(response);
-					usage = usage ? mergeUsage(usage, stepUsage) : stepUsage;
-				} catch (error) {
-					if (signal?.aborted || binding.abortRequested) throw abortError();
-					if (error instanceof HistorySeedError) throw new AntigravityAcpError("protocol", error.message, { cause: error });
-					throw error;
-				} finally {
-					guard.dispose();
-					binding.ompSeedGuard = undefined;
-				}
+				const meta = { routeKind, stepIndex: index + 1, stepCount: steps.length, stepBytes: seedStepBytes(step) };
+				const next = await this.promptSeedStep(binding, step, meta, timeouts, failureContext, signal);
+				if (next) usage = usage ? mergeUsage(usage, next) : next;
 			}
+			// On failure the outer turn handler must retire the partial session,
+			// even when a normal (fully seeded) quota failure would keep it.
+			binding.ompSeeding = false;
 			return usage;
 		} finally {
-			binding.ompSeeding = false;
-			binding.ompSeedGuard = undefined;
 			binding.writer = savedWriter;
+		}
+	}
+
+	private async promptSeedStep(
+		binding: Binding, prompt: ContentBlock[], meta: SeedStepMeta, timeouts: HistorySeedTimeouts,
+		failureContext: AcpFailureContext | undefined, signal?: AbortSignal,
+	): Promise<SeedUsage> {
+		const guard = new HistorySeedGuard(signal, { ...timeouts, ...meta });
+		const { sessionId } = binding.session;
+		let outcome: "ok" | "failed" | "aborted" = "failed";
+		let failureCode: HistorySeedFailureCode | undefined;
+		const checkEvidence = async (completed: boolean) => {
+			const capture = binding.connection.consumeNoticeCapture?.(sessionId);
+			const text = guard.text;
+			// A filtered retry must not hide a genuine quota notice's reset time.
+			const quota = quotaExhaustion(text) ?? (capture && quotaExhaustion(
+				[text, capture.terminal, capture.apiDetail, capture.refusedDetail].filter(Boolean).join("\n"),
+			));
+			if (quota) await this.ompThrowQuota(binding, quota);
+			if (capture && (capture.terminal !== undefined || capture.refusedDetail !== undefined || (completed && text.trim() !== "OK"))) {
+				throw captureFailure(capture, failureContext, meta);
+			}
+		};
+		binding.ompSeedGuard = guard;
+		try {
+			let response: PromptResponse;
+			try {
+				response = await guard.run(seedSignal => binding.connection.prompt({ sessionId, prompt }, seedSignal));
+			} catch (error) {
+				if (signal?.aborted || binding.abortRequested) throw abortError();
+				await checkEvidence(false);
+				throw error;
+			}
+			if (binding.ompInvalidated) throw new AntigravityAcpError("protocol", "ACP session ownership was lost");
+			if (signal?.aborted || binding.abortRequested || response.stopReason === "cancelled") throw abortError();
+			await checkEvidence(true);
+			if (response.stopReason !== "end_turn") throw new AntigravityAcpError("protocol", `ACP seed step stopped early with ${response.stopReason}`);
+			guard.assertAcknowledged();
+			outcome = "ok";
+			return usageFromPrompt(response);
+		} catch (error) {
+			if (error instanceof HistorySeedError) {
+				failureCode = error.code;
+				throw new AntigravityAcpError("protocol", error.message, { cause: error });
+			}
+			if (isAbort(error)) outcome = "aborted";
+			throw error;
+		} finally {
+			guard.dispose();
+			binding.ompSeedGuard = undefined;
+			if (process.env.OMP_ACP_TRACE === "1") {
+				console.error("[ACP seed]", JSON.stringify({ outcome, ...guard.snapshot(), failureCode }));
+			}
 		}
 	}
 
@@ -1629,6 +1626,8 @@ export class AntigravityRuntime {
 			cwd,
 			handlers: {
 				onUpdate: (notification) => this.consumeUpdate(binding, notification),
+				onActivity: id => { if (binding && binding.session.sessionId === id) binding.ompSeedGuard?.noteActivity(); },
+				onHiddenToolAttempt: id => { if (binding && binding.session.sessionId === id) binding.ompSeedGuard?.rejectTool(); },
 				onPermission: (request) => this.requestPermission(binding, request),
             },
           });
@@ -1938,6 +1937,8 @@ export class AntigravityRuntime {
 			// or text that will fail the exact OK check — ends it immediately.
 			const update = notification.update;
 			if (update.sessionUpdate === "agent_message_chunk" && update.content.type === "text") seedGuard.appendText(update.content.text);
+			else if (update.sessionUpdate === "agent_thought_chunk" && update.content.type === "text") seedGuard.noteThought(update.content.text);
+			else if (update.sessionUpdate === "usage_update") seedGuard.noteActivity();
 			else if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") seedGuard.rejectTool();
 		}
 		if ((notification.update.sessionUpdate === "config_option_update" || notification.update.sessionUpdate === "current_mode_update") &&
@@ -2423,12 +2424,20 @@ function isAuthExpiryFailure(error: unknown): boolean {
 function captureFailure(
 	capture: { terminal?: string; apiDetail?: string; refusedDetail?: string },
 	context?: AcpFailureContext,
+	seed?: SeedStepMeta,
 ): AcpFailure {
 	const detail = capture.refusedDetail ?? capture.apiDetail ?? "";
 	if (detail) {
 		const classified = classifyAcpFailure(new Error(detail), context);
-		if (classified instanceof AcpFailure) return classified;
+		if (classified instanceof AcpFailure) {
+			if (!seed) return classified;
+			// API detail can quote the transcript. Emit only a recognized cause
+			// that the stream writer can still classify without the raw detail.
+			return new AcpFailure(classified.code, `Antigravity ended history seed step ${seed.stepIndex}/${seed.stepCount} with its own error banner: ${acpFailureHint(classified.code)}`);
+		}
 	}
+	// Unlike free-form API detail, the notice filter only sets terminal on
+	// exact known banners. Preserve their specific network/credits diagnosis.
 	return new AcpFailure("server", `Antigravity ended the turn with its own error banner (${capture.terminal ?? "error"}) and produced no output`);
 }
 
