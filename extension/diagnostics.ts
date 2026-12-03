@@ -44,7 +44,7 @@ export function instrumentRuntime(runtime: object, diagnostics: Diagnostics) {
     const original = Reflect.get(runtime, method) as (...args: unknown[]) => unknown;
     Reflect.set(runtime, method, (...args: unknown[]) => diagnostics.sync(stage, () => original.apply(runtime, args)));
   }
-  for (const [method, stage] of [["getBinding", "session.binding"], ["createBinding", "session.initialize-or-restore"], ["persistBinding", "checkpoint.write"]]) {
+  for (const [method, stage] of [["getBinding", "session.binding"], ["createBinding", "session.initialize-or-restore"], ["persistBinding", "checkpoint.write"], ["promptSeedStep", "history.seed.step"]]) {
     const original = Reflect.get(runtime, method) as (...args: unknown[]) => Promise<unknown>;
     Reflect.set(runtime, method, (...args: unknown[]) => diagnostics.measure(stage, () => original.apply(runtime, args)));
   }
