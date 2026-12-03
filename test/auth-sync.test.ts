@@ -21,9 +21,10 @@ import {
 import { createSecretService } from "../extension/secret-service.ts";
 
 const settle = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-// These tests exercise the macOS keychain path on every host. Keep the Linux
+// These tests exercise a removable macOS keychain on every host. Keep the Linux
 // Secret Service probe away from the real user keyring unless a test opts in.
 const noSecretService = async () => undefined;
+keychain.applicable = true;
 secretService.present = noSecretService;
 secretService.remove = noSecretService;
 secretService.applicable = false;
