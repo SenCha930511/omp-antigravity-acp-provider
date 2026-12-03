@@ -179,6 +179,44 @@ test("macOS keychain accepts the CLI account and removes both accounts", async (
   assert.equal(present.size, 0);
 });
 
+test("authReady accepts a Windows CLI-only Credential Manager login", async () => {
+  const originalApplicable = keychain.applicable;
+  const originalPresent = keychain.present;
+  const originalRemove = keychain.remove;
+  const savedApiKey = process.env.GEMINI_API_KEY;
+  delete process.env.GEMINI_API_KEY;
+  const calls: string[][] = [];
+  const windows = createKeychain(async () => {
+    throw new Error("macOS security must not run on Windows");
+  }, "win32", async args => {
+    calls.push(args);
+    return args[0] === "/list:LegacyGeneric:target=gemini:antigravity"
+      ? "LegacyGeneric:target=gemini:antigravity\n"
+      : "";
+  });
+  keychain.applicable = windows.applicable;
+  keychain.present = windows.present;
+  keychain.remove = windows.remove;
+  try {
+    await withTempGeminiHome(async () => {
+      assert.equal(await authReady(), true);
+      const fixture = authCoordinatorFixture();
+      const attempt = await fixture.coordinator.beginFreshGoogleLogin();
+      fixture.coordinator.cancelFreshGoogleLogin(attempt);
+    });
+    assert.deepEqual(calls, [
+      ["/list:LegacyGeneric:target=gemini:antigravity-acp"],
+      ["/list:LegacyGeneric:target=gemini:antigravity"],
+    ]);
+  } finally {
+    keychain.applicable = originalApplicable;
+    keychain.present = originalPresent;
+    keychain.remove = originalRemove;
+    if (savedApiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = savedApiKey;
+  }
+});
+
 test("authReady accepts a CLI-only keychain login", async () => {
   const originalPresent = keychain.present;
   const savedApiKey = process.env.GEMINI_API_KEY;
@@ -586,12 +624,14 @@ test("the logout summary names the system keyring without exposing a token", () 
 test("the followed logout clears the keyring with the keychain and marker", async () => {
   const originalPresent = keychain.present;
   const originalRemove = keychain.remove;
+  const originalSecretApplicable = secretService.applicable;
   const originalSecretRemove = secretService.remove;
   const originalDelayMs = logoutFollow.delayMs;
   const originalRetryMs = logoutFollow.removalRetryMs;
   let keychainEntry = true, keychainRemoves = 0, keyringEntry = true, keyringRemoves = 0;
   keychain.present = async () => keychainEntry;
   keychain.remove = async () => { keychainRemoves++; keychainEntry = false; return true; };
+  secretService.applicable = true;
   secretService.present = async () => keyringEntry;
   secretService.remove = async () => { keyringRemoves++; keyringEntry = false; return true; };
   logoutFollow.delayMs = 5;
@@ -615,6 +655,7 @@ test("the followed logout clears the keyring with the keychain and marker", asyn
   } finally {
     keychain.present = originalPresent;
     keychain.remove = originalRemove;
+    secretService.applicable = originalSecretApplicable;
     secretService.present = noSecretService;
     secretService.remove = originalSecretRemove;
     logoutFollow.delayMs = originalDelayMs;
