@@ -1,3 +1,30 @@
+import type { RuntimePoolCloseReason } from "./runtime-pool.ts";
+
+export type LifecycleCloseReason =
+  | "owner-replaced"
+  | "scope-close"
+  | "session-shutdown"
+  | "session-release"
+  | "idle-evict"
+  | "pool-close";
+
+export interface LifecycleCloseEvent {
+  readonly reason: LifecycleCloseReason;
+  readonly hasRoutingId: boolean;
+  readonly released: boolean;
+  readonly sharedOwner: boolean;
+}
+
+export type LifecycleCloseObserver = (event: LifecycleCloseEvent) => void;
+
+const POOL_CLOSE_REASONS: Record<RuntimePoolCloseReason, LifecycleCloseReason> = {
+  "idle-timeout": "idle-evict",
+  "idle-cap": "idle-evict",
+  "idle-sweep": "session-shutdown",
+  explicit: "session-shutdown",
+  "pool-close": "pool-close",
+};
+
 export interface OmpProviderSessionState { close(): void; releaseSession?(sessionId: string): void }
 type RoutingId = string | undefined;
 interface Ticket { id: RoutingId; closed: boolean; users: number; scope: Scope; bundle?: object }
@@ -15,13 +42,23 @@ export class OmpSessionLifecycle {
   private readonly tickets = new Map<RoutingId, Set<Ticket>>();
   private readonly bundles = new WeakMap<object, Set<Ticket>>();
   private readonly closing = new Map<RoutingId, Promise<void>>();
+  private readonly closingOwners = new Map<RoutingId, number>();
   private readonly fallback = this.newScope();
 
   constructor(private readonly closeRuntime: (id: RoutingId) => Promise<void>,
     private readonly releaseRuntime: (id: RoutingId) => Promise<void> = async () => {},
     // A side routing id shares its parent's runtime. Only a full owner close
     // may tear that runtime down; a one-shot release must leave it warm.
-    private readonly ownerOf: OwnerOf = id => id) {}
+    private readonly ownerOf: OwnerOf = id => id,
+    private readonly onClose?: LifecycleCloseObserver) {}
+
+  private observeClose(id: RoutingId, reason: LifecycleCloseReason, released = false, sharedOwner?: boolean): void {
+    try {
+      this.onClose?.({ reason, hasRoutingId: Boolean(id), released, sharedOwner: sharedOwner ?? (this.ownerOf(id) !== id) });
+    } catch {
+      // Diagnostics cannot interfere with teardown.
+    }
+  }
 
   private newScope(predecessor?: Promise<void>): Scope {
     // Observe failures immediately; ready() still surfaces them before dispatch.
@@ -32,12 +69,12 @@ export class OmpSessionLifecycle {
         scope.closed = true;
         const ids = new Set([...scope.sessions.keys(), ...scope.retainedIds]);
         scope.retainedIds.clear();
-        return scope.closing = Promise.allSettled([...ids].map(id => this.closeSession(id))).then(() => {});
+        return scope.closing = Promise.allSettled([...ids].map(id => this.closeSession(id, false, "scope-close"))).then(() => {});
       },
       releaseSession: id => {
         if (scope.sessions.has(id) || scope.retainedIds.has(id)) {
           scope.retainedIds.delete(id);
-          void this.closeSession(id, true).catch(() => {});
+          void this.closeSession(id, true, "session-release").catch(() => {});
         }
       },
     };
@@ -49,14 +86,16 @@ export class OmpSessionLifecycle {
     let scope = this.fallback, replaced: Scope | undefined;
     if (host) {
       const previous = this.scopes.get(host);
-      if (previous && !previous.closed && host.get("antigravity-acp-provider") === previous) scope = previous;
+      const existing = host.get("antigravity-acp-provider");
+      if (previous && !previous.closed && existing === previous) scope = previous;
       else {
         replaced = previous;
-        let predecessor: Promise<void> | undefined;
-        try {
-          const existing = host.get("antigravity-acp-provider");
-          if (existing) predecessor = Promise.resolve(existing.close());
-        } catch (error) { predecessor = Promise.reject(error); }
+        let predecessor = existing === previous ? previous?.closing : undefined;
+        if (existing && existing !== previous) {
+          this.observeClose(id, "owner-replaced");
+          try { predecessor = Promise.resolve(existing.close()); }
+          catch (error) { predecessor = Promise.reject(error); }
+        }
         scope = this.newScope(predecessor);
         this.scopes.set(host, scope); host.set("antigravity-acp-provider", scope);
       }
@@ -70,6 +109,7 @@ export class OmpSessionLifecycle {
       entries.add(ticket);
     }
     ticket.users++;
+    // Transcript routing also needs local scope replacements such as /fresh.
     if (replaced) onOwnerReplaced?.(replaced);
     return ticket;
   }
@@ -105,7 +145,8 @@ export class OmpSessionLifecycle {
     ticket.bundle = undefined;
   }
 
-  disposeRuntime(id: RoutingId, bundle: object, dispose: () => Promise<void>): Promise<void> {
+  disposeRuntime(id: RoutingId, bundle: object, dispose: () => Promise<void>, poolReason?: RuntimePoolCloseReason): Promise<void> {
+    if (!this.closingOwners.has(id)) this.observeClose(id, poolReason === undefined ? "idle-evict" : POOL_CLOSE_REASONS[poolReason]);
     // Idle eviction may race a still-preparing next request. Preserve its
     // guard so it can restore after teardown; host closeSession() explicitly
     // closes guards first and therefore still cancels stale deferred work.
@@ -123,14 +164,26 @@ export class OmpSessionLifecycle {
     return pending;
   }
 
-  closeSession(id: RoutingId, released = false): Promise<void> {
+  private async closeOwner(owner: RoutingId): Promise<void> {
+    this.closingOwners.set(owner, (this.closingOwners.get(owner) ?? 0) + 1);
+    try {
+      await this.closeRuntime(owner);
+    } finally {
+      const count = this.closingOwners.get(owner)! - 1;
+      if (count) this.closingOwners.set(owner, count);
+      else this.closingOwners.delete(owner);
+    }
+  }
+
+  closeSession(id: RoutingId, released = false, reason: LifecycleCloseReason = released ? "session-release" : "session-shutdown"): Promise<void> {
     for (const ticket of [...this.tickets.get(id) ?? []]) { ticket.closed = true; ticket.scope.retainedIds.delete(id); this.forget(ticket); }
     // A released one-shot side id shares its parent's runtime: releasing it
     // retires the id and its cleanup mapping but must leave the parent (and the
     // warm shadow inside it) alive. A full close always tears the owner down.
     const owner = this.ownerOf(id);
+    this.observeClose(id, reason, released, owner !== id);
     const previous = this.closing.get(id);
-    const closed = released && owner !== id ? Promise.resolve() : this.closeRuntime(owner);
+    const closed = released && owner !== id ? Promise.resolve() : this.closeOwner(owner);
     const teardown = this.closing.get(id);
     const pending = Promise.allSettled([previous, closed, teardown]).then(async results => {
       // Teardown failures must not skip unbinding: a leaked release keeps the
@@ -152,8 +205,8 @@ export class OmpSessionLifecycle {
     while (this.closing.size) await Promise.allSettled(this.closing.values());
   }
 
-  async closeAll() {
-    await Promise.allSettled([...this.tickets.keys()].map(id => this.closeSession(id)));
+  async closeAll(reason: LifecycleCloseReason = "pool-close"): Promise<void> {
+    await Promise.allSettled([...this.tickets.keys()].map(id => this.closeSession(id, false, reason)));
     await this.waitClosing();
   }
 }

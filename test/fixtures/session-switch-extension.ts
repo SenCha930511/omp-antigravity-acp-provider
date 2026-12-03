@@ -187,5 +187,5 @@ export default async function(pi: any) {
     };
     const value = Reflect.get(target, name);
     return typeof value === "function" ? value.bind(target) : value;
-  } }), state, createConnection);
+  } }), state, createConnection, { shared: true });
 }

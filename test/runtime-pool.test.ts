@@ -1,13 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { SessionRuntimePool } from "../extension/runtime-pool.ts";
+import { SessionRuntimePool, type RuntimePoolCloseReason } from "../extension/runtime-pool.ts";
 
 test("idle eviction waits for leases and outstanding ACP work, then closes exactly once", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   let busy = true;
-  const disposed: number[] = [];
+  const disposed: Array<[number, RuntimePoolCloseReason | undefined]> = [];
   let serial = 0;
-  const pool = new SessionRuntimePool(() => ({ id: ++serial }), async e => { disposed.push(e.id); },
+  const pool = new SessionRuntimePool(() => ({ id: ++serial }),
+    async (e, _key, reason) => { disposed.push([e.id, reason]); },
     { timeoutMs: 1000, canDispose: () => !busy });
   const lease = pool.acquire("main");
   t.mock.timers.tick(5000);
@@ -18,17 +19,17 @@ test("idle eviction waits for leases and outstanding ACP work, then closes exact
   busy = false;
   t.mock.timers.tick(1000);
   await Promise.resolve();
-  assert.deepEqual(disposed, [lease.value.id]);
+  assert.deepEqual(disposed, [[lease.value.id, "idle-timeout"]]);
   assert.notEqual(pool.get("main"), lease.value);
   await pool.closeAll();
 });
 
 function fixture() {
   let created = 0;
-  const disposed: number[] = [];
+  const disposed: Array<[number, RuntimePoolCloseReason | undefined]> = [];
   const pool = new SessionRuntimePool(
     () => ({ id: ++created }),
-    async entry => { disposed.push(entry.id); },
+    async (entry, _key, reason) => { disposed.push([entry.id, reason]); },
   );
   return { pool, disposed, count: () => created };
 }
@@ -45,7 +46,7 @@ test("planning shutdown leaves the main runtime usable", async () => {
   const plan = pool.get("plan");
   await pool.close("plan");
   assert.equal(pool.get("main"), main);
-  assert.deepEqual(disposed, [plan.id]);
+  assert.deepEqual(disposed, [[plan.id, "explicit"]]);
   assert.notEqual(pool.get("plan"), plan);
 });
 
@@ -56,7 +57,7 @@ test("refining a disposed session creates a fresh runtime", async () => {
   const next = pool.get("session");
   assert.notEqual(next, first);
   await pool.closeAll();
-  assert.deepEqual(disposed, [first.id, next.id]);
+  assert.deepEqual(disposed, [[first.id, "explicit"], [next.id, "pool-close"]]);
 });
 
 test("detach happens before asynchronous teardown completes", async () => {
@@ -80,7 +81,7 @@ test("repeated close never creates or disposes extra resources", async () => {
   await pool.close("session");
   await pool.closeAll();
   assert.equal(count(), 1);
-  assert.deepEqual(disposed, [1]);
+  assert.deepEqual(disposed, [[1, "explicit"]]);
 });
 
 test("global shutdown clears all ownership even when disposal rejects", async () => {
@@ -93,10 +94,11 @@ test("global shutdown clears all ownership even when disposal rejects", async ()
 
 test("closeIdle closes idle runtime but preserves leased or busy entry", async () => {
   let busy = true;
-  const disposed: number[] = [];
+  const disposed: Array<[number, RuntimePoolCloseReason | undefined]> = [];
   let serial = 0;
-  const pool = new SessionRuntimePool(() => ({ id: ++serial }), async e => { disposed.push(e.id); },
-    { canDispose: () => !busy });
+  const pool = new SessionRuntimePool(() => ({ id: ++serial }),
+    async (e, _key, reason) => { disposed.push([e.id, reason]); },
+    { timeoutMs: 0, canDispose: () => !busy });
 
   // 1. leased entry
   const leased = pool.acquire();
@@ -111,7 +113,7 @@ test("closeIdle closes idle runtime but preserves leased or busy entry", async (
   // 3. idle entry
   busy = false;
   assert.equal(await pool.closeIdle(), true);
-  assert.deepEqual(disposed, [leased.value.id]);
+  assert.deepEqual(disposed, [[leased.value.id, "idle-sweep"]]);
 
   // 4. missing entry
   assert.equal(await pool.closeIdle("non-existent"), false);
@@ -128,6 +130,30 @@ test("acquiring active work does not spend an idle slot or evict a reusable runt
   assert.deepEqual(closed, []);
   active.release();
   assert.deepEqual(closed, [idle.id]);
+  await pool.closeAll();
+});
+
+test("trimming a changed idle cap evicts detached entries first and then the oldest pinned entry", async () => {
+  let cap = 0;
+  const disposed: Array<[string | undefined, RuntimePoolCloseReason | undefined]> = [];
+  const pool = new SessionRuntimePool(() => ({}), async (_entry, id, reason) => { disposed.push([id, reason]); },
+    { timeoutMs: 0, maxIdleEntries: () => cap, isPinned: id => id === "parent" || id === "child" });
+  const parent = pool.get("parent");
+  pool.get("old-detached");
+  const child = pool.get("child");
+  pool.get("new-detached");
+  assert.deepEqual(disposed, [], "a zero cap disables capacity eviction");
+
+  cap = 3;
+  pool.trim();
+  assert.deepEqual(disposed, [["old-detached", "idle-cap"]]);
+  assert.equal(pool.peek("parent"), parent);
+  assert.equal(pool.peek("child"), child);
+
+  cap = 1;
+  pool.trim();
+  assert.deepEqual(disposed, [["old-detached", "idle-cap"], ["new-detached", "idle-cap"], ["parent", "idle-cap"]]);
+  assert.deepEqual(pool.values(), [child]);
   await pool.closeAll();
 });
 
