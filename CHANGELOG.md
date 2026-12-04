@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.7 — 2026-12-04
+
+- Recognize Windows `agy` CLI logins stored in Credential Manager. The adapter checks the `LegacyGeneric:target=gemini:antigravity-acp` and `LegacyGeneric:target=gemini:antigravity` entries with `cmdkey` without reading their secrets. A presence-only entry no longer blocks a fresh login, and logout continues to leave Credential Manager untouched. Reported in [#48](https://github.com/SenCha930511/omp-antigravity-acp-provider/issues/48).
+
 ## 0.3.6 — 2026-12-03
 
 - Keep a parent session's warm ACP runtime alive when a subagent starts, parks or wakes in the same OMP process. Extension instances now share one adapter engine per state directory while every host keeps its own conversation, routing and teardown; a subagent's `session_shutdown` no longer closes the parent's session, and the idle-runtime cap gains one slot per attached host. An explicit logout still drains every runtime for that state directory.
