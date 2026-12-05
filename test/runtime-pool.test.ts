@@ -133,7 +133,7 @@ test("acquiring active work does not spend an idle slot or evict a reusable runt
   await pool.closeAll();
 });
 
-test("trimming a changed idle cap evicts detached entries first and then the oldest pinned entry", async () => {
+test("trimming a changed idle cap evicts the oldest detached entries and never a pinned owner", async () => {
   let cap = 0;
   const disposed: Array<[string | undefined, RuntimePoolCloseReason | undefined]> = [];
   const pool = new SessionRuntimePool(() => ({}), async (_entry, id, reason) => { disposed.push([id, reason]); },
@@ -141,19 +141,46 @@ test("trimming a changed idle cap evicts detached entries first and then the old
   const parent = pool.get("parent");
   pool.get("old-detached");
   const child = pool.get("child");
-  pool.get("new-detached");
+  const fresh = pool.get("new-detached");
   assert.deepEqual(disposed, [], "a zero cap disables capacity eviction");
-
-  cap = 3;
-  pool.trim();
-  assert.deepEqual(disposed, [["old-detached", "idle-cap"]]);
-  assert.equal(pool.peek("parent"), parent);
-  assert.equal(pool.peek("child"), child);
 
   cap = 1;
   pool.trim();
-  assert.deepEqual(disposed, [["old-detached", "idle-cap"], ["new-detached", "idle-cap"], ["parent", "idle-cap"]]);
-  assert.deepEqual(pool.values(), [child]);
+  assert.deepEqual(disposed, [["old-detached", "idle-cap"]]);
+  assert.deepEqual(pool.values(), [parent, child, fresh]);
+  await pool.closeAll();
+});
+
+test("an idle pinned owner does not evict another session's runtime on its release", async () => {
+  // OMP's advisor runs as a second session on the owner's host. With the
+  // owner idle, each advisor release used to close the advisor's runtime,
+  // cold-starting agy (and every MCP server) for every review.
+  const disposed: Array<string | undefined> = [];
+  const pool = new SessionRuntimePool(() => ({}), async (_entry, id) => { disposed.push(id); },
+    { timeoutMs: 0, maxIdleEntries: 1, isPinned: id => id === "main" });
+  pool.acquire("main").release();
+  const advisor = pool.acquire("advisor");
+  advisor.release();
+  assert.deepEqual(disposed, []);
+  assert.equal(pool.acquire("advisor").value, advisor.value, "the next review reuses the warm runtime");
+  await pool.closeAll();
+});
+
+test("pinned owners still expire on idle timeout while get protects its returned unpinned entry", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const disposed: Array<[string | undefined, RuntimePoolCloseReason | undefined]> = [];
+  const pool = new SessionRuntimePool(() => ({}), async (_entry, id, reason) => { disposed.push([id, reason]); },
+    { timeoutMs: 1000, maxIdleEntries: 1, isPinned: id => id === "main" });
+  const main = pool.get("main");
+  pool.get("older");
+  const fresh = pool.get("fresh");
+  assert.deepEqual(disposed, [["older", "idle-cap"]]);
+  assert.equal(pool.peek("main"), main);
+  assert.equal(pool.peek("fresh"), fresh);
+
+  t.mock.timers.tick(1000);
+  await Promise.resolve();
+  assert.deepEqual(disposed, [["older", "idle-cap"], ["main", "idle-timeout"], ["fresh", "idle-timeout"]]);
   await pool.closeAll();
 });
 
