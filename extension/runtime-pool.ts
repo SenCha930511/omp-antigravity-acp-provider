@@ -10,7 +10,10 @@ export interface SessionRuntimePoolIdleOptions<T> {
   /** Static cap or dynamic getter; 0 disables cap trimming. */
   maxIdleEntries?: number | (() => number);
   canDispose?: (entry: T) => boolean;
-  /** Pinned entries are evicted only after unpinned idle entries. */
+  /**
+   * Pinned entries (each host's current session) neither count toward nor are
+   * evicted by the idle cap; idle timeout and explicit close still apply.
+   */
   isPinned?: (sessionId: string | undefined, entry: T) => boolean;
 }
 
@@ -79,16 +82,16 @@ export class SessionRuntimePool<T> {
     const maxIdleEntries = this.idle.maxIdleEntries;
     const cap = typeof maxIdleEntries === "function" ? maxIdleEntries() : maxIdleEntries ?? 0;
     if (!(cap > 0)) return;
+    // A pinned owner must not spend the slot of another live session on the
+    // same host (the OMP advisor, a parked subagent): counting it made every
+    // release of that session evict the runtime it had just used.
     let remaining = 0;
-    for (const entry of this.entries.values()) if (this.isIdle(entry)) remaining++;
-    // Both passes traverse the same LRU order; the first skips pinned owners.
-    for (let pass = 0; pass < 2 && remaining > cap; pass++) {
-      for (const [key, entry] of this.entries) {
-        if (entry === protectedEntry || !this.isIdle(entry)) continue;
-        if (pass === 0 && this.idle.isPinned?.(key, entry)) continue;
-        void this.close(key, "idle-cap").catch(() => {});
-        if (--remaining <= cap) return;
-      }
+    for (const [key, entry] of this.entries) if (this.isIdle(entry) && !this.idle.isPinned?.(key, entry)) remaining++;
+    if (remaining <= cap) return;
+    for (const [key, entry] of this.entries) {
+      if (entry === protectedEntry || !this.isIdle(entry) || this.idle.isPinned?.(key, entry)) continue;
+      void this.close(key, "idle-cap").catch(() => {});
+      if (--remaining <= cap) return;
     }
   }
 
