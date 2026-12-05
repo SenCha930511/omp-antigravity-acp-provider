@@ -166,6 +166,24 @@ test("an idle pinned owner does not evict another session's runtime on its relea
   await pool.closeAll();
 });
 
+test("pinned owners still expire on idle timeout while get protects its returned unpinned entry", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const disposed: Array<[string | undefined, RuntimePoolCloseReason | undefined]> = [];
+  const pool = new SessionRuntimePool(() => ({}), async (_entry, id, reason) => { disposed.push([id, reason]); },
+    { timeoutMs: 1000, maxIdleEntries: 1, isPinned: id => id === "main" });
+  const main = pool.get("main");
+  pool.get("older");
+  const fresh = pool.get("fresh");
+  assert.deepEqual(disposed, [["older", "idle-cap"]]);
+  assert.equal(pool.peek("main"), main);
+  assert.equal(pool.peek("fresh"), fresh);
+
+  t.mock.timers.tick(1000);
+  await Promise.resolve();
+  assert.deepEqual(disposed, [["older", "idle-cap"], ["main", "idle-timeout"], ["fresh", "idle-timeout"]]);
+  await pool.closeAll();
+});
+
 test("concurrent global shutdowns both wait for teardown", async () => {
   const gate = Promise.withResolvers<void>();
   const pool = new SessionRuntimePool(() => ({}), () => gate.promise);

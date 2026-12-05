@@ -105,13 +105,31 @@ test("no-ID child shutdown trims surplus idle runtimes but retains the surviving
   const parent = await f.attach("parent"), child = await f.attach("child");
   const parentAcp = await turn(f, parent, "pinned parent");
   await parent.event("agent_end");
-  const staleAcp = await turn(f, parent, "idle runtime from a previous route", "previous-route");
-  assert.equal(staleAcp.closed, false);
+  const olderStaleAcp = await turn(f, parent, "oldest idle runtime from a previous route", "previous-route-1");
+  const newerStaleAcp = await turn(f, parent, "newer idle runtime from a previous route", "previous-route-2");
+  assert.equal(olderStaleAcp.closed, false);
+  assert.equal(newerStaleAcp.closed, false);
 
   await noId(child);
   assert.deepEqual(reasons(), ["idle-evict"]);
-  await staleAcp.exit.promise;
+  await olderStaleAcp.exit.promise;
+  assert.equal(newerStaleAcp.closed, false);
   assert.equal(await turn(f, parent, "pinned parent after pool trim"), parentAcp);
+});
+
+test("a pinned host session keeps a second non-owner session warm on the same host across turns", async t => {
+  const f = await sharedHostFixture(t);
+  const reasons = closeReasons(t);
+  const parent = await f.attach("parent");
+  const parentAcp = await turn(f, parent, "pinned parent");
+  await parent.event("agent_end");
+
+  const advisorAcp = await turn(f, parent, "first advisor review", "advisor");
+  assert.equal(advisorAcp.closed, false);
+  assert.deepEqual(reasons(), []);
+  assert.equal(await turn(f, parent, "second advisor review", "advisor"), advisorAcp);
+  assert.equal(await turn(f, parent, "parent after advisor reviews"), parentAcp);
+  assert.deepEqual(reasons(), []);
 });
 
 test("a last host's no-ID shutdown evicts its engine before a concurrent attach", { timeout: 5000 }, async t => {
