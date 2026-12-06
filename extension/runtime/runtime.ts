@@ -316,18 +316,21 @@ export class AntigravityRuntime {
             // A rebase must never stand in for an instruction or policy change.
             if (binding.instructionsFingerprint === undefined ||
               binding.instructionsFingerprint !== instructionFingerprint(context)) return;
-            // OMP only clamps when its provider image budget is exceeded, and
-            // an unknown provider such as this adapter gets the conservative
-            // floor. A shorter image history under that floor is a user edit,
-            // not an eviction, and must rebuild.
-            if (this.ompContextImageCount(context.messages) > OMP_PROVIDER_IMAGE_BUDGET) return;
+            // OMP's default provider image budget floor is 5, so unmarked
+            // legacy drops are only accepted up to that floor. Higher budgets
+            // (user-configured or byte-limit clamping) still rebase when every
+            // evicted message carries OMP's explicit provider-image-limit marker.
+            const imageCount = this.ompContextImageCount(context.messages);
+            if (!Number.isSafeInteger(imageCount)) return;
             const active = Boolean(binding.turnCompletion) || Boolean(binding.permission) || binding.pendingTools.size > 0;
             const count = active ? binding.pendingContextCount : binding.messageCount;
             if (count === 0 || context.messages.length < count) return;
             const prefix = context.messages.slice(0, count);
             const current = this.ompMessagesFingerprint(prefix);
             if (current === (active ? binding.pendingContextFingerprint : binding.historyFingerprint)) return;
-            if (!matchesImageHistoryCheckpoint(checkpoint, prefix, message => this.ompMessageFingerprint(message))) return;
+            if (!matchesImageHistoryCheckpoint(checkpoint, prefix, message => this.ompMessageFingerprint(message), {
+              requireMarker: imageCount > OMP_PROVIDER_IMAGE_BUDGET,
+            })) return;
             // Only the adapter checkpoint moves; the sent context is unchanged.
             const conversation = this.ompMessagesFingerprint(prefix.filter(message => message.role !== 'system'));
             if (active) {
@@ -1037,6 +1040,10 @@ export class AntigravityRuntime {
 			this.assertEpoch(epoch);
 			// A queued caller may hold an obsolete binding after shutdown/mode changes.
 			binding = await this.getBinding(key, mainRoute, model, acpModelId, options.apiKey, writer, tools, instructions, options.signal);
+			// A turn queued behind an active turn could only compare against
+			// pendingContextCount before `await previous`; rebase against the
+			// now-committed history before checking for divergence.
+			this.ompRebaseImageHistory(binding, context);
 			if (ompQueuedBehindTurn && binding.modelId === acpModelId && !binding.ompCancelledCheckpoint && binding.expectedAssistantFingerprint &&
 				context.messages.length === binding.messageCount &&
 				this.ompMessagesFingerprint(context.messages) === binding.historyFingerprint) {
