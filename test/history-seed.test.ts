@@ -58,7 +58,7 @@ test("a tool attempt aborts the in-flight step and fails it", async () => {
 	assert.throws(() => guard.assertAcknowledged(), /requested a tool or permission/);
 });
 
-test("a step that never acknowledges hits the bounded production default deadline", async (t) => {
+test("a step that never answers waits for the hard step deadline, not the idle budget", async (t) => {
 	t.mock.timers.enable({ apis: ["setTimeout"] });
 	const guard = new HistorySeedGuard();
 	let aborted = false;
@@ -66,11 +66,11 @@ test("a step that never acknowledges hits the bounded production default deadlin
 		signal.addEventListener("abort", () => { aborted = true; }, { once: true });
 		return abortable(signal);
 	});
-	t.mock.timers.tick(59_999);
-	assert.equal(aborted, false);
+	t.mock.timers.tick(179_999);
+	assert.equal(aborted, false, "server-side compaction sends no update, so the idle budget must not apply yet");
 	t.mock.timers.tick(1);
 	await assert.rejects(pending, (error: unknown) =>
-		error instanceof HistorySeedError && /acknowledgement deadline/.test(error.message));
+		error instanceof HistorySeedError && /step acknowledgement deadline.*waiting-first-update/.test(error.message));
 	assert.equal(aborted, true);
 });
 
@@ -349,7 +349,7 @@ const QUOTA_CHUNKS = ["Usage Limit Reached\r\n", "\r\nYou have reached your curr
 	" Your limit will reset on Nov 12, 2026 01:02 UTC."];
 
 for (const route of ["main", "shadow"] as const) {
-	for (const fault of ["non-ok", "idle", "quota"] as const) {
+	for (const fault of ["non-ok", "silent", "quota"] as const) {
 		test(`${route}: ${fault} on step two reports the cause and retries on a fresh session`, async t => {
 			t.mock.timers.enable({ apis: ["setTimeout"] });
 			const f = fixture(TWO_STEPS);
@@ -360,7 +360,7 @@ for (const route of ["main", "shadow"] as const) {
 				f.actions.push("ok", peer => {
 					if (fault === "quota") QUOTA_CHUNKS.forEach(chunk => peer.text(chunk));
 					else if (fault === "non-ok") peer.text("PRIVATE_RUNAWAY");
-					else t.mock.timers.tick(60_000);
+					else t.mock.timers.tick(180_000);
 				});
 				await assert.rejects(run(), error => {
 					assert.ok(error instanceof Error && error.cause === "error", "a seed failure is not a caller cancellation");
@@ -369,7 +369,7 @@ for (const route of ["main", "shadow"] as const) {
 					if (fault === "quota") assert.match(message, /quota exceeded.*2026-11-12T01:02:00\.000Z/i);
 					else {
 						assert.match(message, /step 2\/2/);
-						assert.match(message, fault === "non-ok" ? /did not acknowledge with OK.*phase: text/ : /idle acknowledgement deadline.*waiting-first-update/);
+						assert.match(message, fault === "non-ok" ? /did not acknowledge with OK.*phase: text/ : /step acknowledgement deadline.*waiting-first-update/);
 					}
 					return true;
 				});
@@ -386,6 +386,27 @@ for (const route of ["main", "shadow"] as const) {
 			} finally { await f.runtime.close(); }
 		});
 	}
+}
+
+// The official runtime compacts a ~500k-token context server-side before it
+// answers, silently, for 60-80 seconds. A seed step on that turn must survive
+// the silence and keep the session.
+for (const route of ["main", "shadow"] as const) {
+	test(`${route}: a seed step silent through server-side compaction still acknowledges on the same session`, async t => {
+		t.mock.timers.enable({ apis: ["setTimeout"] });
+		const f = fixture(TWO_STEPS);
+		const run = () => route === "main" ? f.turn() : f.side("SIDE_REQUEST");
+		try {
+			f.actions.push("ok", peer => {
+				t.mock.timers.tick(90_000);
+				peer.text("OK");
+			});
+			const answer = await run();
+			assert.match(JSON.stringify(answer.content), /FINAL_ANSWER/);
+			assert.equal(f.connections.length, 1, "the compacting seed must not retire its session");
+			assert.equal(f.connections[0].process.alive, true);
+		} finally { await f.runtime.close(); }
+	});
 }
 
 test("hidden progress keeps the idle window open and traces counts, not content", async t => {
@@ -442,7 +463,7 @@ test("invalid seed timeouts stop before the first hidden prompt", async () => {
 for (const [source, expected] of [
 	["terminal", /own error banner/],
 	["refused", /quota exceeded/i],
-	["transient", /idle acknowledgement deadline/],
+	["transient", /step acknowledgement deadline/],
 	["quota-then-stall", /quota exceeded.*2026-11-12T01:02:00\.000Z/i],
 	["suppressed-tool", /requested a tool or permission/],
 ] as const) {
@@ -460,7 +481,7 @@ for (const [source, expected] of [
 				if (source === "refused") peer.capture({ refusedDetail: "⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted PRIVATE_ECHO" });
 				if (source === "suppressed-tool") peer.hiddenTool();
 				if (source === "refused") peer.text("PRIVATE_RUNAWAY");
-				else t.mock.timers.tick(60_000);
+				else t.mock.timers.tick(180_000);
 			});
 			await assert.rejects(f.turn(), error => {
 				assert.match(String(error), expected);

@@ -174,8 +174,10 @@ try {
   // Only the ACP peer is synthetic; notifications traverse the real notice
   // filter, seed guard, transport cancellation and OMP event writer.
   const previousIdle = process.env.OMP_ACP_SEED_IDLE_TIMEOUT_MS;
+  const previousMax = process.env.OMP_ACP_SEED_MAX_TIMEOUT_MS;
   try {
     process.env.OMP_ACP_SEED_IDLE_TIMEOUT_MS = "1000";
+    process.env.OMP_ACP_SEED_MAX_TIMEOUT_MS = "1000";
     for (const [marker, expected] of [
       ["WIRE_SEED_REFUSED", /prompt fingerprint refused/],
       ["WIRE_SEED_NETWORK", /network issue connecting to the server/],
@@ -192,6 +194,8 @@ try {
   } finally {
     if (previousIdle === undefined) delete process.env.OMP_ACP_SEED_IDLE_TIMEOUT_MS;
     else process.env.OMP_ACP_SEED_IDLE_TIMEOUT_MS = previousIdle;
+    if (previousMax === undefined) delete process.env.OMP_ACP_SEED_MAX_TIMEOUT_MS;
+    else process.env.OMP_ACP_SEED_MAX_TIMEOUT_MS = previousMax;
   }
 } finally {
   await guardRuntime.close();
