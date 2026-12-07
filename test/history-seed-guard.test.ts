@@ -150,6 +150,33 @@ test("small whitespace, empty and non-text updates do not keep a silent step ali
 	assert.equal(snapshot.textChunks, 0);
 });
 
+test("a silent start (server-side compaction) is bounded only by the hard cap, then acknowledges", async (t) => {
+	const tick = clock(t);
+	const guard = new HistorySeedGuard(undefined, { stepIndex: 7, stepCount: 7 });
+	const step = start(guard);
+	tick(90_000);
+	assert.equal(step.child.aborted, false);
+	guard.appendText("OK");
+	step.resolve("end_turn");
+	assert.deepEqual(await step.result, { value: "end_turn" });
+	guard.assertAcknowledged();
+	assert.equal(guard.snapshot().elapsedMs, 90_000);
+});
+
+test("after the first update, a stall still fails one idle budget later", async (t) => {
+	const tick = clock(t);
+	const guard = new HistorySeedGuard();
+	const step = start(guard);
+	tick(100_000);
+	guard.appendText("O");
+	tick(59_999);
+	assert.equal(step.child.aborted, false);
+	tick(1);
+	const { snapshot } = await failure(step, "idle_timeout");
+	assert.equal(snapshot.phase, "text");
+	assert.equal(snapshot.elapsedMs, 160_000);
+});
+
 for (const [description, delta, phase] of [
 	["private reply prose", "Sure, let me share this private-output-marker", "text"],
 	["a near-OK reply", "OKAY", "text"],

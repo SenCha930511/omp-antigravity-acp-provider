@@ -6,7 +6,10 @@
 // so a later prompt fits the ACP single-step text budget. Pi cannot answer a
 // tool call or a permission prompt during that step, and a looping model must
 // not keep the session busy: the first tool/permission attempt, a non-ACK
-// reply, an idle stall, or the hard per-step deadline aborts the step.
+// reply, an idle stall after the first update, or the hard per-step deadline
+// aborts the step. Before any update only the hard deadline applies: the
+// official runtime compacts a large context server-side before replying, for
+// over a minute and without sending any session update.
 // Session-update and MCP callbacks signal failure without throwing, and the
 // parent abort reason is propagated unchanged.
 // The guard rejects a bridged tool before it is dispatched; a native action the
@@ -158,6 +161,9 @@ export class HistorySeedGuard {
 		if (room > 0) this.buffer += delta.length <= room ? delta : delta.slice(0, room);
 		// Keep bounded evidence for quota classification, even after failure.
 		if (this.failure) return;
+		// Any update, even whitespace, proves the runtime is answering, so the
+		// idle window starts here; only progress renews it.
+		if (this.rejectInflight && this.idleTimer === undefined) this.armIdleTimer();
 
 		const lead = this.buffer.replace(/\r\n?/gu, "\n").trimStart();
 		if (lead.length === 0) {
@@ -195,7 +201,7 @@ export class HistorySeedGuard {
 		this.startedAt = this.lastProgressAt = this.now();
 		const child = this.child = new AbortController();
 		this.rejectInflight = rejectRequest;
-		this.armIdleTimer();
+		// The idle window starts with the first update (appendText/noteProgress).
 		this.maxTimer = setTimeout(() => this.fail("step_deadline"), this.maxStepTimeoutMs);
 		this.maxTimer.unref?.();
 
