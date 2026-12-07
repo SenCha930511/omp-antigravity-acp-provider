@@ -473,6 +473,41 @@ test("session_start warms only after the startup discovery connection closes", a
   }
 });
 
+test("session_start returns while startup discovery is still waiting on ACP", async t => {
+  const gate = Promise.withResolvers<void>();
+  const handle = await startAdapter(t, {
+    seedCache: false,
+    configure: connection => { connection.sessionGate = gate.promise; },
+  });
+  try {
+    const start = handle.hooks.get("session_start");
+    if (!start) throw new Error("the adapter did not register session_start");
+    let settled = false;
+    const pending = Promise.resolve(start({}, {})).then(() => { settled = true; });
+    for (let iteration = 0; iteration < 64 && !settled; iteration++) {
+      await Promise.resolve();
+      t.mock.timers.tick(1);
+    }
+    // OMP fails a handler that runs past its 30-second budget, which used to
+    // drop every hook this extension registers for the rest of the session.
+    assert.equal(settled, true, "session_start must not await the startup discovery");
+    // The refresh still runs in the background and opens its discovery
+    // connection; preparation touches the filesystem, so wait on real time.
+    for (let iteration = 0; iteration < 128 && handle.created.length === 0; iteration++) {
+      const delay = Promise.withResolvers<void>();
+      realSetTimeout(delay.resolve, 5);
+      await delay.promise;
+    }
+    assert.equal(handle.created.length, 1, "the background refresh still starts its discovery connection");
+    assert.equal(handle.created[0]!.newSessionCalls, 1);
+    gate.resolve();
+    await pending;
+  } finally {
+    gate.resolve();
+    await handle.restore();
+  }
+});
+
 test("an initialize failure is ignored and the next turn spawns cold", async t => {
   const handle = await startAdapter(t, { configure: (connection, index) => { if (index === 0) connection.failInitialize = true; } });
   try {
