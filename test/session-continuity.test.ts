@@ -5,9 +5,12 @@ import { setImmediate as tick } from "node:timers/promises";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import type { AssistantMessage, AssistantMessageEvent } from "@earendil-works/pi-ai";
+import { Diagnostics, instrumentRuntime } from "../extension/diagnostics.ts";
+import type { AntigravityModel } from "../extension/runtime/models.ts";
 import { AcpSessionStore, AntigravityRuntime, PERMISSION_RESULT_KIND, PERMISSION_TOOL_NAME } from "../extension/runtime.mjs";
 
-const model = { id: "gemini-3.8-flash", name: "Flash", api: "antigravity-acp-provider", provider: "antigravity-acp-provider",
+const model: AntigravityModel = { id: "gemini-3.8-flash", name: "Flash", api: "antigravity-acp-provider", provider: "antigravity-acp-provider",
   contextWindow: 524288, maxTokens: 32000, reasoning: false, input: ["text"],
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
 const modes = { currentModeId: "yolo", availableModes: [{ id: "yolo", name: "Yolo" }] };
@@ -15,24 +18,69 @@ const models = { currentModelId: model.id, availableModels: [{ modelId: model.id
 const user = (content: string) => ({ role: "user", content, timestamp: 1 });
 type ContinuationKind = "tools" | "permission";
 type Action = "plain" | ContinuationKind | "fail" | "empty" | ContinuationKind[];
+interface CheckpointGate {
+  entered: PromiseWithResolvers<void>;
+  release: PromiseWithResolvers<void>;
+}
+const checkpointGate = (): CheckpointGate => ({
+  entered: Promise.withResolvers<void>(), release: Promise.withResolvers<void>(),
+});
 
-function fixture(leaseStore?: any) {
+const readTool = { name: "read", description: "Read", parameters: { type: "object", properties: {} } };
+const writeTool = { name: "write", description: "Write", parameters: { type: "object", properties: {} } };
+const policy = (...toolsAdded: (typeof readTool)[]) => ({ role: "system", content: "CORE_POLICY", toolsAdded, timestamp: 1 });
+const removeRead = { role: "system", content: "", toolsRemoved: [{ name: "read" }], timestamp: 2 };
+const image = (data: string) => ({ type: "image", mimeType: "image/png", data });
+const pictures = () => ({ ...user(""), content: [image("b2xk"), image("a2VwdA==")] });
+interface FixtureRead {
+  role: "toolResult";
+  toolName: string;
+  toolCallId: string;
+  isError: boolean;
+  timestamp: number;
+  content: { type: "text"; text: string }[];
+  prunedAt?: number;
+}
+const oldRead = (): FixtureRead => ({
+  role: "toolResult", toolName: "read", toolCallId: "old-read", isError: false, timestamp: 2,
+  content: [{ type: "text", text: "OLD_READ_OUTPUT" }],
+});
+function prune(result: FixtureRead) {
+  result.content = [{ type: "text", text: "[Pruned]" }];
+  result.prunedAt = 1;
+}
+
+function fixture(leaseStore?: Pick<AcpSessionStore, "acquireSessionLease">, { mcpHttp = false } = {}) {
   const saved = new Map<string, any>(), connections: any[] = [], runtimes: any[] = [], actions: Action[] = [];
   const keepAlive = setTimeout(() => {}, 10_000);
-  let failSave: "none" | "before" | "terminal" = "none", failRemove = false;
-  let checkpointGate: { entered: ReturnType<typeof Promise.withResolvers<void>>; release: ReturnType<typeof Promise.withResolvers<void>> } | undefined;
-  let retirementGate: { entered: ReturnType<typeof Promise.withResolvers<void>>; release: ReturnType<typeof Promise.withResolvers<void>> } | undefined;
+  const seenInFlight = new Set<string>();
+  let failSave: "none" | "before" | "terminal" | "in-flight" | "after-in-flight" = "none", failRemove = false;
+  let failResume = false, failNewSession = false;
+  let dispatchGate: CheckpointGate | undefined, completionGate: CheckpointGate | undefined;
+  let retirementGate: CheckpointGate | undefined, promptGate: CheckpointGate | undefined;
   const store = {
     ...(leaseStore ? { acquireSessionLease: leaseStore.acquireSessionLease.bind(leaseStore) } : {}),
     async get(id: string) { return structuredClone(saved.get(id)); },
-    async save(record: any) {
-      if (failSave === "before" || (failSave === "terminal" && !record.ompInFlight && record.messageCount > 1)) {
+    async save(record: Parameters<AcpSessionStore["save"]>[0]) {
+      if (failSave === "before" || (failSave === "in-flight" && record.ompInFlight) ||
+          (failSave === "terminal" && !record.ompInFlight && record.messageCount > 1)) {
+        if (failSave === "in-flight") failSave = "none";
         throw new Error("synthetic checkpoint failure");
       }
+      if (record.ompInFlight) seenInFlight.add(record.piSessionId);
+      if (completionGate && !record.ompInFlight && seenInFlight.has(record.piSessionId) &&
+          record.messageCount > 0 && record.expectedAssistantFingerprint) {
+        const gate = completionGate; gate.entered.resolve(); await gate.release.promise;
+        if (completionGate === gate) completionGate = undefined;
+      }
       saved.set(record.piSessionId, structuredClone(record));
-      if (record.ompInFlight && checkpointGate) {
-        const gate = checkpointGate; gate.entered.resolve(); await gate.release.promise;
-        if (checkpointGate === gate) checkpointGate = undefined;
+      if (record.ompInFlight && dispatchGate) {
+        const gate = dispatchGate; gate.entered.resolve(); await gate.release.promise;
+        if (dispatchGate === gate) dispatchGate = undefined;
+      }
+      if (failSave === "after-in-flight" && record.ompInFlight) {
+        failSave = "none";
+        throw new Error("synthetic failure after checkpoint replacement");
       }
     },
     async remove(id: string) { if (failRemove) throw new Error("synthetic read-only store"); saved.delete(id); },
@@ -49,10 +97,18 @@ function fixture(leaseStore?: any) {
       const c: any = { process: { alive: true, exited: exit.promise }, prompts: [], resumed: [], seenCheckpoints: [], ignoreClose: false,
         forceExit() { c.process.alive = false; closed.reject(new Error("synthetic transport closed")); exit.resolve({ code: 0 }); },
         async initialize() { return { protocolVersion: 1, agentCapabilities: {
-          promptCapabilities: { embeddedContext: true }, sessionCapabilities: { resume: {} } } }; },
-        async newSession() { c.id = randomUUID(); return { sessionId: c.id, modes, models }; },
-        async resumeSession(id: string) { c.id = id; c.resumed.push(id); return { modes, models }; },
+          promptCapabilities: { embeddedContext: true, image: true }, sessionCapabilities: { resume: {} },
+          ...(mcpHttp ? { mcpCapabilities: { http: true } } : {}) } }; },
+        async newSession() {
+          if (failNewSession) { failNewSession = false; throw new Error("synthetic new-session failure"); }
+          c.id = randomUUID(); return { sessionId: c.id, modes, models };
+        },
+        async resumeSession(id: string) {
+          if (failResume) { failResume = false; throw new Error("synthetic resume failure"); }
+          c.id = id; c.resumed.push(id); return { modes, models };
+        },
         getSessionState() { return { modes, models }; }, holdPromptWatchdog() { return () => {}; },
+        async setModel(_sessionId: string, nextModel: string) { c.modelId = nextModel; },
         async retireForReplacement() {
           if (retirementGate) {
             const gate = retirementGate; gate.entered.resolve(); await gate.release.promise;
@@ -62,6 +118,12 @@ function fixture(leaseStore?: any) {
         async prompt(request: any) {
           c.prompts.push(structuredClone(request));
           c.seenCheckpoints.push(structuredClone(saved.get("chat")));
+          if (promptGate) {
+            const gate = promptGate;
+            gate.entered.resolve();
+            await Promise.race([gate.release.promise, closed.promise]);
+            if (promptGate === gate) promptGate = undefined;
+          }
           const action = actions.shift() ?? "plain";
           const binding = [...runtime.resolvedBindings].find((b: any) => b.session.sessionId === c.id) as any;
           const steps = Array.isArray(action) ? action : [action];
@@ -92,26 +154,51 @@ function fixture(leaseStore?: any) {
     }, "yolo", store);
     runtimes.push(runtime); return runtime;
   }
-  async function run(runtime: any, messages: any[], settle = true, tools: any[] = [], id = "chat", systemPrompt?: string) {
-    const events: any[] = [];
-    for await (const event of runtime.stream(model, { messages, systemPrompt, tools }, { sessionId: id }).stream) {
+  async function run(runtime: AntigravityRuntime, messages: unknown[], settle = true, tools: unknown[] = [],
+    id = "chat", systemPrompt?: string, selectedModel = model) {
+    const events: AssistantMessageEvent[] = [];
+    // Fixtures include legacy transcript shapes that the runtime normalizes.
+    const context = { messages, systemPrompt, tools } as Parameters<AntigravityRuntime["stream"]>[1];
+    for await (const event of runtime.stream(selectedModel, context, { sessionId: id }).stream) {
       events.push(structuredClone(event));
     }
     if (settle) await tick();
     return events;
   }
   const reply = (events: any[]) => events.find(e => e.type === "done")?.message;
+  async function assertWarmFollowUp(runtime: AntigravityRuntime, messages: unknown[], answer: AssistantMessage) {
+    const next = await run(runtime, [...messages, answer, user("WARM_NEXT")]);
+    assert.equal(reply(next)?.stopReason, "stop");
+    assert.equal(connections.length, 1);
+    assert.equal(connections[0].prompts.length, 2);
+    const request = JSON.stringify(connections[0].prompts[1].prompt);
+    assert.match(request, /WARM_NEXT/);
+    assert.doesNotMatch(request, /OLD_QUESTION|OLD_READ_OUTPUT|\[Pruned\]/);
+  }
   const results = (kind: "tools" | "permission", message: any) => kind === "tools"
     ? message.content.filter((block: any) => block.type === "toolCall").map((block: any) => ({ role: "toolResult", toolName: "read", toolCallId: block.id,
         content: [{ type: "text", text: "RESULT" }], timestamp: 2 }))
     : [{ role: "toolResult", toolName: PERMISSION_TOOL_NAME, toolCallId: message.content[0].id, content: [],
         details: { kind: PERMISSION_RESULT_KIND, requestId: message.content[0].id, optionId: "allow", cancelled: false }, timestamp: 2 }];
-  return { saved, connections, actions, create, run, reply, results,
-    blockDispatch() { checkpointGate = { entered: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() }; return checkpointGate; },
-    blockRetirement() { retirementGate = { entered: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() }; return retirementGate; },
+  return { saved, connections, actions, create, run, reply, results, assertWarmFollowUp,
+    blockDispatch() { return dispatchGate = checkpointGate(); },
+    blockCompletion() { return completionGate = checkpointGate(); },
+    blockRetirement() { return retirementGate = checkpointGate(); },
+    blockPrompt() { return promptGate = checkpointGate(); },
+    failNextResume() { failResume = true; },
+    failNextNewSession() { failNewSession = true; },
     setFailure(save: typeof failSave, remove = false) { failSave = save; failRemove = remove; },
-    async close() { checkpointGate?.release.resolve(); retirementGate?.release.resolve(); failSave = "none"; failRemove = false; clearTimeout(keepAlive); for (const r of runtimes) await r.close(); },
+    async close() {
+      for (const gate of [dispatchGate, completionGate, retirementGate, promptGate]) gate?.release.resolve();
+      failSave = "none"; failRemove = false; clearTimeout(keepAlive);
+      for (const r of runtimes) await r.close();
+    },
   };
+}
+
+function assertDuplicate(events: AssistantMessageEvent[], message = /already processed/i) {
+  assert.equal(events.filter(e => e.type === "done").length, 0, "the duplicate must not complete a second turn");
+  assert.match(events.find(e => e.type === "error")?.error.errorMessage ?? "", message);
 }
 
 test("a parked permission resumes on the same prompt after OMP prunes an older tool result", async () => {
@@ -132,6 +219,30 @@ test("a parked permission resumes on the same prompt after OMP prunes an older t
     assert.equal(f.connections[0].prompts.length, 1);
   } finally { await f.close(); }
 });
+
+for (const rewrite of ["system delta", "pruned copy"]) {
+  test(`a parked permission rejects a duplicate carrying a ${rewrite} and still accepts the real result`, async () => {
+    const f = fixture();
+    try {
+      const r = f.create(), result = oldRead();
+      const history = [policy(readTool, writeTool), user("OLD_QUESTION"), result, user("NEEDS_PERMISSION")];
+      f.actions.push("permission");
+      const partial = f.reply(await f.run(r, history));
+      assert.equal(partial?.stopReason, "toolUse");
+
+      const copy = structuredClone(result);
+      prune(copy);
+      const duplicate = rewrite === "system delta" ? [...history, removeRead] : history.map(message => message === result ? copy : message);
+      const rejected = await f.run(r, duplicate);
+      const final = f.reply(await f.run(r, [...history, partial, ...f.results("permission", partial)]));
+
+      assertDuplicate(rejected, /already in progress/i);
+      assert.equal(final?.stopReason, "stop");
+      assert.equal(f.connections.length, 1);
+      assert.equal(f.connections[0].prompts.length, 1);
+    } finally { await f.close(); }
+  });
+}
 
 test("separate runtimes cannot restore the same session until its owner closes", async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-lease-runtime-"));
@@ -313,6 +424,333 @@ test("a duplicate arriving during a blocked checkpoint cannot fail the owner or 
     assert.ok(one.some(e => e.type === "done"));
     assert.match(two.find(e => e.type === "error")?.error.errorMessage, /already.*(?:processed|progress)/i);
     assert.equal(f.connections.reduce((sum, c) => sum + c.prompts.length, 0), 1);
+  } finally { await f.close(); }
+});
+
+test("queued duplicate rejects pruning that happens while waiting and the next turn stays warm", async () => {
+  const f = fixture();
+  try {
+    const r = f.create(), gate = f.blockCompletion(), result = oldRead();
+    const messages = [user("OLD_QUESTION"), result, user("QUEUED_DUP_REQUEST")];
+    const owner = f.run(r, messages);
+    await gate.entered.promise;
+    const duplicate = f.run(r, messages);
+    await tick();
+    prune(result);
+    gate.release.resolve();
+
+    const answer = f.reply(await owner);
+    assert.equal(answer?.stopReason, "stop");
+    assertDuplicate(await duplicate);
+    assert.equal(f.connections.length, 1);
+    assert.equal(f.connections[0].prompts.length, 1);
+    await f.assertWarmFollowUp(r, messages, answer);
+  } finally { await f.close(); }
+});
+
+test("queued same-instruction tool removal rejects without changing the owner's tool projection", async () => {
+  const f = fixture();
+  try {
+    const r = f.create(), gate = f.blockCompletion(), first = user("SYSTEM_DELTA_DUP");
+    const messages = [policy(readTool, writeTool), first];
+    const owner = f.run(r, messages);
+    await gate.entered.promise;
+    const [binding] = r.resolvedBindings;
+    const { toolFingerprint } = binding;
+    const omittedTools = structuredClone(binding.omittedTools);
+    assert.deepEqual(omittedTools.map((tool: { name: string }) => tool.name), ["read", "write"]);
+    const duplicate = f.run(r, [...messages, removeRead]);
+    await tick();
+    gate.release.resolve();
+
+    assert.equal(f.reply(await owner)?.stopReason, "stop");
+    assertDuplicate(await duplicate);
+    const [live] = r.resolvedBindings;
+    assert.equal(live.toolFingerprint, toolFingerprint);
+    assert.deepEqual(live.omittedTools, omittedTools);
+    assert.equal(f.connections.length, 1);
+    assert.equal(f.connections[0].prompts.length, 1);
+  } finally { await f.close(); }
+});
+
+test("a cloned pruned duplicate does not replace the accepted unpruned prefix", async () => {
+  const f = fixture();
+  try {
+    const r = f.create(), gate = f.blockCompletion(), result = oldRead();
+    const messages = [user("OLD_QUESTION"), result, user("CLONED_DUP_REQUEST")];
+    const owner = f.run(r, messages);
+    await gate.entered.promise;
+    const pruned = structuredClone(result);
+    prune(pruned);
+    const duplicate = f.run(r, [structuredClone(messages[0]), pruned, structuredClone(messages[2])]);
+    await tick();
+    gate.release.resolve();
+
+    const answer = f.reply(await owner);
+    assert.equal(answer?.stopReason, "stop");
+    assertDuplicate(await duplicate);
+    assert.equal(f.connections.length, 1);
+    assert.equal(f.connections[0].prompts.length, 1);
+    await f.assertWarmFollowUp(r, messages, answer);
+  } finally { await f.close(); }
+});
+
+test("queued duplicate rejects oldest-image eviction without sending another prompt", async () => {
+  const f = fixture();
+  try {
+    const r = f.create(), gate = f.blockCompletion(), images = pictures();
+    const messages = [images, user("IMAGE_DUP_REQUEST")];
+    const owner = f.run(r, messages);
+    await gate.entered.promise;
+    const duplicate = f.run(r, messages);
+    await tick();
+    images.content.shift();
+    gate.release.resolve();
+
+    assert.equal(f.reply(await owner)?.stopReason, "stop");
+    assertDuplicate(await duplicate);
+    assert.equal(f.connections.length, 1);
+    assert.equal(f.connections[0].prompts.length, 1);
+  } finally { await f.close(); }
+});
+
+test("queued duplicate rejects combined system delta, image eviction and tool-result pruning", async () => {
+  const f = fixture();
+  try {
+    const r = f.create(), gate = f.blockCompletion(), images = pictures(), result = oldRead();
+    const messages = [policy(readTool, writeTool), images, result, user("COMPOUND_DUP_REQUEST")];
+    const owner = f.run(r, messages);
+    await gate.entered.promise;
+    const duplicate = f.run(r, [...messages, removeRead]);
+    await tick();
+    images.content.shift();
+    prune(result);
+    gate.release.resolve();
+
+    assert.equal(f.reply(await owner)?.stopReason, "stop");
+    assertDuplicate(await duplicate);
+    assert.equal(f.connections.length, 1);
+    assert.equal(f.connections[0].prompts.length, 1);
+  } finally { await f.close(); }
+});
+
+test("queued duplicates keep the completed prune proof after ACP exits", async t => {
+  for (const restore of [false, true]) {
+    await t.test(restore ? "after a restore fails before dispatch" : "without spawning a replacement", async () => {
+      const f = fixture();
+      try {
+        const r = f.create(), gate = f.blockCompletion(), result = oldRead();
+        const messages = [user("OLD_QUESTION"), result, user("EXIT_DUP_REQUEST")];
+        const owner = f.run(r, messages);
+        await gate.entered.promise;
+        const [connection] = f.connections;
+        let followUp;
+        if (restore) {
+          const [binding] = r.resolvedBindings;
+          const answer = structuredClone(binding.writer.message);
+          f.setFailure("in-flight");
+          followUp = f.run(r, [...structuredClone(messages), answer, user("INTERVENING_NEXT")]);
+        }
+        const duplicate = f.run(r, messages);
+        await tick();
+        prune(result);
+        connection.forceExit();
+        gate.release.resolve();
+
+        assert.equal(f.reply(await owner)?.stopReason, "stop");
+        if (followUp) {
+          const failed = await followUp;
+          assert.match(failed.find(e => e.type === "error")?.error.errorMessage ?? "", /synthetic checkpoint failure/);
+          assert.deepEqual(f.connections[1].resumed, [connection.id]);
+          assert.equal(f.connections[1].prompts.length, 0);
+        }
+        assertDuplicate(await duplicate);
+        assert.equal(f.connections.length, restore ? 2 : 1);
+        assert.equal(connection.prompts.length, 1);
+      } finally { await f.close(); }
+    });
+  }
+});
+
+test("a failed warm follow-up does not replace the completed prefix used to reject a queued duplicate", async () => {
+  const f = fixture();
+  try {
+    const r = f.create(), gate = f.blockCompletion(), result = oldRead();
+    const history = [user("OLD_QUESTION"), result, user("WARM_DUP_REQUEST")];
+    // A silent owner leaves no assistant content to supply to the follow-up.
+    f.actions.push("empty");
+    const owner = f.run(r, history);
+    await gate.entered.promise;
+    const copy = structuredClone(result);
+    prune(copy);
+    f.setFailure("in-flight");
+    const followUp = f.run(r, [history[0], copy, history[2], user("FAILED_WARM_NEXT")]);
+    const duplicate = f.run(r, history);
+    await tick();
+    gate.release.resolve();
+
+    assert.equal(f.reply(await owner)?.stopReason, "stop");
+    assert.match((await followUp).find(e => e.type === "error")?.error.errorMessage ?? "", /synthetic checkpoint failure/);
+    assertDuplicate(await duplicate);
+    assert.equal(f.connections.length, 1);
+    assert.equal(f.connections[0].prompts.length, 1);
+  } finally { await f.close(); }
+});
+
+test("a failed write that replaced the saved checkpoint cannot leave an old queue admission proof", async () => {
+  const f = fixture();
+  try {
+    const r = f.create(), completion = f.blockCompletion();
+    const messages = [user("COMPLETED_BEFORE_FAILED_WRITE")];
+    f.actions.push("empty");
+    const owner = f.run(r, messages);
+    await completion.entered.promise;
+    const old = f.connections[0];
+    const dispatch = f.blockDispatch();
+    f.setFailure("after-in-flight");
+    const followUp = f.run(r, [...messages, user("FAILED_AFTER_REPLACE")]);
+    const waiter = f.run(r, messages);
+    await tick();
+    old.forceExit();
+    completion.release.resolve();
+    await dispatch.entered.promise;
+    assert.equal(f.saved.get("chat").ompInFlight, true, "the store already replaced the clean record");
+    const restored = f.connections[1];
+    assert.deepEqual(restored.resumed, [old.id]);
+    restored.forceExit();
+    dispatch.release.resolve();
+
+    assert.equal(f.reply(await owner)?.stopReason, "stop");
+    assert.match((await followUp).find(e => e.type === "error")?.error.errorMessage ?? "", /failure after checkpoint replacement/);
+    assert.equal(restored.prompts.length, 0);
+    assert.equal(f.reply(await waiter)?.stopReason, "stop");
+    assert.equal(f.connections.length, 3);
+    assert.deepEqual(f.connections[2].resumed, []);
+    assert.equal(f.connections[2].prompts.length, 1);
+  } finally { await f.close(); }
+});
+
+test("a queued request can dispatch after a failed restore retires the completed checkpoint", async () => {
+  const f = fixture();
+  try {
+    const r = f.create(), gate = f.blockCompletion();
+    const messages = [user("OLD_QUESTION"), oldRead(), user("RETIRED_REQUEST")];
+    const owner = f.run(r, messages);
+    await gate.entered.promise;
+    const [connection] = f.connections;
+    f.failNextResume();
+    f.failNextNewSession();
+    const intervening = f.run(r, [...messages, user("FAILED_REPLACEMENT")]);
+    const waiter = f.run(r, messages);
+    await tick();
+    connection.forceExit();
+    gate.release.resolve();
+
+    assert.equal(f.reply(await owner)?.stopReason, "stop");
+    assert.match((await intervening).find(e => e.type === "error")?.error.errorMessage ?? "", /synthetic new-session failure/);
+    assert.equal(f.reply(await waiter)?.stopReason, "stop");
+    assert.equal(f.connections.length, 3);
+    assert.equal(f.connections[1].prompts.length, 0);
+    assert.equal(f.connections[2].prompts.length, 1);
+    assert.deepEqual(f.connections[2].resumed, []);
+    assert.notEqual(f.saved.get("chat").acpSessionId, connection.id);
+  } finally { await f.close(); }
+});
+
+test("a live duplicate adding the first MCP tool rejects immediately without interrupting the owner", async () => {
+  const f = fixture(undefined, { mcpHttp: true });
+  try {
+    const r = f.create(), gate = f.blockPrompt(), first = user("LIVE_TOOL_DUP");
+    const owner = f.run(r, [policy(), first]);
+    await gate.entered.promise;
+    const duplicate = f.run(r, [policy(readTool), first], false);
+    const rejected = await Promise.race([duplicate, tick().then(() => undefined)]);
+    assert.ok(rejected, "rejection must not wait for the active prompt to finish");
+    assertDuplicate(rejected, /already in progress/i);
+    assert.equal(f.connections[0].process.alive, true);
+    assert.equal(f.connections.length, 1);
+
+    gate.release.resolve();
+    assert.equal(f.reply(await owner)?.stopReason, "stop");
+    assert.equal(f.connections.length, 1);
+    assert.equal(f.connections[0].prompts.length, 1);
+  } finally { await f.close(); }
+});
+
+test("a queued same-length request with an evicted prefix can switch models on the warm session", async () => {
+  const f = fixture();
+  try {
+    const r = f.create(), gate = f.blockCompletion(), images = pictures();
+    const messages = [images, user("MODEL_SWITCH_REQUEST")];
+    const owner = f.run(r, messages);
+    await gate.entered.promise;
+    const nextModel = { ...model, id: "fixture-other" };
+    const switched = f.run(r, messages, true, [], "chat", undefined, nextModel);
+    await tick();
+    images.content.shift();
+    gate.release.resolve();
+
+    assert.equal(f.reply(await owner)?.stopReason, "stop");
+    assert.equal(f.reply(await switched)?.stopReason, "stop");
+    assert.equal(f.connections.length, 1);
+    assert.equal(f.connections[0].modelId, nextModel.id);
+    assert.equal(f.connections[0].prompts.length, 2);
+    assert.match(JSON.stringify(f.connections[0].prompts[1].prompt), /MODEL_SWITCH_REQUEST/);
+  } finally { await f.close(); }
+});
+
+for (const [failure, failureMessage] of [
+  ["in-flight", /synthetic checkpoint failure/],
+  ["after-in-flight", /failure after checkpoint replacement/],
+] as const) {
+  for (const useCompletedModel of [true, false]) {
+    test(`queued ${useCompletedModel ? "duplicate" : "retry"} uses the completed model after ${failure} save failure`, async () => {
+      const f = fixture();
+      try {
+        const r = f.create(), gate = f.blockCompletion();
+        const messages = [user("MODEL_SWITCH_REQUEST")], nextModel = { ...model, id: "fixture-other" };
+        const owner = f.run(r, messages);
+        await gate.entered.promise;
+        f.setFailure(failure);
+        const switched = f.run(r, messages, true, [], "chat", undefined, nextModel);
+        const waiter = f.run(r, messages, true, [], "chat", undefined, useCompletedModel ? model : nextModel);
+        await tick();
+        gate.release.resolve();
+
+        assert.equal(f.reply(await owner)?.stopReason, "stop");
+        assert.match((await switched).find(e => e.type === "error")?.error.errorMessage ?? "", failureMessage);
+        const events = await waiter;
+        assert.equal(f.connections.length, 1);
+        if (useCompletedModel) {
+          assertDuplicate(events);
+          assert.equal(f.connections[0].prompts.length, 1);
+        } else {
+          assert.equal(f.reply(events)?.stopReason, "stop");
+          assert.equal(f.connections[0].prompts.length, 2);
+        }
+        assert.equal(f.connections[0].modelId, nextModel.id);
+      } finally { await f.close(); }
+    });
+  }
+}
+
+test("health drift while queued takes precedence over a changed history when rebuilding", async () => {
+  const f = fixture();
+  try {
+    const r = f.create(), gate = f.blockCompletion();
+    const diagnostics = new Diagnostics("unused", true);
+    instrumentRuntime(r, diagnostics);
+    const owner = f.run(r, [user("ORIGINAL")], true, [], "chat", "OLD_POLICY");
+    await gate.entered.promise;
+    const followUp = f.run(r, [user("EDITED")], true, [], "chat", "NEW_POLICY");
+    await tick();
+    f.connections[0].getSessionState = () => ({ modes: { ...modes, currentModeId: "default" }, models });
+    gate.release.resolve();
+
+    assert.equal(f.reply(await owner)?.stopReason, "stop");
+    assert.equal(f.reply(await followUp)?.stopReason, "stop");
+    assert.equal(f.connections.length, 2);
+    assert.deepEqual(diagnostics.status().rebuilds.byReason, { "main:mode-changed": 1 });
   } finally { await f.close(); }
 });
 
