@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.8 — 2026-12-08
+
+- Keep startup model discovery off the `session_start` handler. A cold discovery can download the managed runtime or wait on an ACP process, and OMP bounds every extension handler at 30 seconds; awaiting it there timed out session start and left the session without its plugin hooks. The refresh now runs in the background and updates the catalog in place; `/antigravity-acp refresh` still forces one. Fixed in [#56](https://github.com/SenCha930511/omp-antigravity-acp-provider/pull/56).
+- Stop an empty Windows `cmdkey /list` result from reading as a stored login. The command echoes the queried target in its header even when nothing is stored, so the presence probe matched the header and reported a login that was not there; it now requires the target to repeat inside the stored item's own credential block. This restores Windows CLI-only logins that the 0.3.7 presence check reported as signed out. Fixed in [#56](https://github.com/SenCha930511/omp-antigravity-acp-provider/pull/56).
+
 ## 0.3.7 — 2026-12-04
 
 - Recognize Windows `agy` CLI logins stored in Credential Manager. The adapter checks the `LegacyGeneric:target=gemini:antigravity-acp` and `LegacyGeneric:target=gemini:antigravity` entries with `cmdkey` without reading their secrets. A presence-only entry no longer blocks a fresh login, and logout continues to leave Credential Manager untouched. Reported in [#48](https://github.com/SenCha930511/omp-antigravity-acp-provider/issues/48).
