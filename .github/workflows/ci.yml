@@ -55,6 +55,39 @@ jobs:
           USERPROFILE: ${{ runner.temp }}/omp-home
         run: npm run check
 
+  node-versions:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version:
+          - "24.22.3"
+          - "26.13.1"
+    name: node ${{ matrix.node-version }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up toolchain
+        uses: ./.github/actions/setup-toolchain
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Prepare isolated home
+        run: mkdir -p "$RUNNER_TEMP/omp-home"
+
+      - name: Run offline verification
+        env:
+          HOME: ${{ runner.temp }}/omp-home
+          USERPROFILE: ${{ runner.temp }}/omp-home
+        run: npm run check:portable
+
   portability:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
