@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.9 — 2026-12-08
+
+- Keep warm ACP sessions across OMP's oldest-first `toolResult` pruning. When a completed prefix only loses pruned tool results, the adapter sends the next request without replaying the conversation; the prune marker, tool call ID, name and error status must match, and a changed or pruned-while-closed history rebuilds. The main and `/btw` sessions both use the checkpoint. Fixed in [#55](https://github.com/SenCha930511/omp-antigravity-acp-provider/pull/55).
+- Reject duplicate ACP turns across rebased prefixes. A queued or active request that only differs by pruning, oldest-image eviction, same-instruction system deltas or tool updates now returns `invalid_input` instead of dispatching a second generation. `OMP_ACP_TRACE=1` records the route, reason and first mismatching message for rebuilds without conversation text, tool arguments, paths or session IDs. Fixed in [#55](https://github.com/SenCha930511/omp-antigravity-acp-provider/pull/55).
+
 ## 0.3.8 — 2026-12-08
 
 - Keep startup model discovery off the `session_start` handler. A cold discovery can download the managed runtime or wait on an ACP process, and OMP bounds every extension handler at 30 seconds; awaiting it there timed out session start and left the session without its plugin hooks. The refresh now runs in the background and updates the catalog in place; `/antigravity-acp refresh` still forces one. Fixed in [#56](https://github.com/SenCha930511/omp-antigravity-acp-provider/pull/56).
