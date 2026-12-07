@@ -572,3 +572,70 @@ test("mid-turn bridged read returning an image stays warm across OMP 19.4+ count
 		await runtime.close();
 	}
 });
+
+// OMP 19.4+ runs composer prediction and titles as side turns over the same
+// clamped history, so the side (shadow) session must survive an eviction too.
+test("side turns stay on one warm shadow session across OMP 19.4+ counted image evictions", async () => {
+	const model = {
+		id: "gemini-4-neon", name: "Gemini 4 Neon", api: "antigravity-acp-provider", provider: "antigravity-acp-provider",
+		contextWindow: 1_048_576, maxTokens: 65_536, reasoning: false, input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	};
+	const modes = { currentModeId: "yolo", availableModes: [{ id: "yolo", name: "Yolo" }] };
+	const models = { currentModelId: model.id, availableModels: [{ modelId: model.id, name: "Gemini 4 Neon" }] };
+	const connections: any[] = [];
+	const runtime = new AntigravityRuntime((options: any) => {
+		const exit = Promise.withResolvers<any>();
+		const process = { alive: true, exited: exit.promise };
+		let id = randomUUID();
+		const prompts: any[] = [];
+		const connection = {
+			process, prompts,
+			async initialize() { return { protocolVersion: 1, agentCapabilities: { promptCapabilities: { embeddedContext: true, image: true } } }; },
+			async newSession() { id = randomUUID(); return { sessionId: id, modes, models }; },
+			getSessionState() { return { modes, models }; },
+			async prompt(request: any) {
+				prompts.push(structuredClone(request));
+				options.handlers.onUpdate({ sessionId: id, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "PREDICTION" } } });
+				return { stopReason: "end_turn" };
+			},
+			async close() { if (!process.alive) return; process.alive = false; exit.resolve({ code: 0 }); },
+		};
+		connections.push(connection);
+		return connection;
+	}, "yolo");
+	const readMsg = (n: number) => ({
+		role: "toolResult", toolCallId: `read-${n}`, toolName: "read",
+		content: [text(`Read image file ${n}`), image(`IMG_${n}`)], isError: false,
+	});
+	async function side(history: any[], nonce: string) {
+		const messages = [...history,
+			{ role: "developer", content: "Ephemeral side-channel turn; tools are not available this turn." },
+			user(`<btw>\nQuestion:\nPredict next (${nonce})\n</btw>`)];
+		const events: any[] = [];
+		for await (const event of runtime.stream(model as any, { messages, tools: [] },
+			{ sessionId: `side-evict:side:conversation:btw:${nonce}:0`, parentSessionId: "side-evict" } as any).stream) events.push(event);
+		const error = events.find((event) => event.type === "error");
+		if (error) throw new Error(error.error.errorMessage);
+	}
+
+	try {
+		const base: any[] = [user("Inspect these"), readMsg(1), readMsg(2), readMsg(3), readMsg(4), readMsg(5)];
+		await side(base, "a");
+		// The 6th image arrives; OMP evicts the oldest with `[1 image omitted: provider image limit]`.
+		const grown = [...clampCounted(base, 1), readMsg(6)];
+		await side(grown, "b");
+		assert.equal(connections.length, 1, "a counted eviction must keep the warm shadow session");
+		assert.equal(connections[0].prompts.length, 2);
+		const delta = JSON.stringify(connections[0].prompts[1]);
+		assert.match(delta, /Read image file 6/);
+		assert.doesNotMatch(delta, /Read image file 1|Read image file 2/, "the delta must not replay absorbed history");
+
+		// A real edit to absorbed history still rebuilds the shadow.
+		const edited = [user("Inspect these, edited"), ...grown.slice(1)];
+		await side(edited, "c");
+		assert.equal(connections.length, 2, "a text edit must still rebuild the shadow");
+	} finally {
+		await runtime.close();
+	}
+});

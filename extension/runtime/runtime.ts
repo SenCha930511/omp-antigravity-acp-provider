@@ -1309,6 +1309,22 @@ export class AntigravityRuntime {
 
 		let binding = await this.getBinding(key, route, model, acpModelId, options.apiKey, writer, tools, instructions, options.signal);
 		const current = { modelId: acpModelId, mode: this.permissionMode, instructions: instructionsFingerprint };
+		// OMP evicts the oldest images from the shared history before side turns
+		// too (composer prediction, titles). Like the main route, a proven
+		// eviction only moves the checkpoint; the ACP session already holds the
+		// pre-eviction history.
+		const shadow = binding.shadow;
+		if (shadow?.kind === "clean" && layout.mainLength >= shadow.absorbed) {
+			const saved = shadow.fingerprints.slice(0, shadow.absorbed);
+			const evicted = layout.fingerprints.slice(0, shadow.absorbed);
+			const imageCount = this.ompContextImageCount(context.messages);
+			if (!sameFingerprints(saved, evicted) && Number.isSafeInteger(imageCount) &&
+				matchesImageHistoryCheckpoint(binding.ompImageCheckpoint,
+					context.messages.slice(0, shadow.absorbed) as unknown as readonly SideMessage[], shadowMessageFingerprint,
+					{ requireMarker: imageCount > OMP_PROVIDER_IMAGE_BUDGET })) {
+				binding.shadow = { ...shadow, fingerprints: [...evicted, ...shadow.fingerprints.slice(shadow.absorbed)] };
+			}
+		}
 		const plan = binding.cwd === process.cwd()
 			? planShadowDispatch(binding.shadow, layout, current)
 			: { kind: "rebuild", reason: "rewind" } as ShadowPlan;
@@ -1407,6 +1423,8 @@ export class AntigravityRuntime {
 				absorbed: layout.mainLength,
 				...current,
 			};
+			binding.ompImageCheckpoint = captureImageHistoryCheckpoint(
+				context.messages.slice(0, layout.mainLength) as unknown as readonly SideMessage[], shadowMessageFingerprint);
 			binding.ompInFlight = false;
 			switch (response.stopReason) {
 				case "refusal":
