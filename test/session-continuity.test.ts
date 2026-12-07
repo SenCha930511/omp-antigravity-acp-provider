@@ -114,6 +114,25 @@ function fixture(leaseStore?: any) {
   };
 }
 
+test("a parked permission resumes on the same prompt after OMP prunes an older tool result", async () => {
+  const f = fixture();
+  try {
+    const runtime = f.create();
+    const result = { role: "toolResult", toolName: "read", toolCallId: "old-read", prunedAt: undefined as number | undefined,
+      timestamp: 2, content: [{ type: "text", text: "OLD_READ_OUTPUT" }] };
+    const history = [user("OLD_QUESTION"), result, user("REQUEST_NEEDING_PERMISSION")];
+    f.actions.push("permission");
+    const partial = f.reply(await f.run(runtime, history));
+    assert.equal(partial.stopReason, "toolUse");
+    result.content = [{ type: "text", text: "PRUNED_OUTPUT" }];
+    result.prunedAt = 1;
+    const final = f.reply(await f.run(runtime, [...history, partial, ...f.results("permission", partial)]));
+    assert.equal(final.stopReason, "stop");
+    assert.equal(f.connections.length, 1);
+    assert.equal(f.connections[0].prompts.length, 1);
+  } finally { await f.close(); }
+});
+
 test("separate runtimes cannot restore the same session until its owner closes", async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-lease-runtime-"));
   const f = fixture(new AcpSessionStore(path.join(root, "sessions.json")));

@@ -17,7 +17,7 @@
 // accepted. A changed text block, tool identity or reordered content therefore
 // still forces a clean rebuild.
 
-import { types } from "node:util";
+import { isPlainHistoryArray, isPlainHistoryMessage } from "./pruned-history.ts";
 
 // Exact marker emitted by OMP when an eviction empties a message.
 const OMISSION_TEXT = "[image omitted: provider image limit]";
@@ -28,7 +28,6 @@ const OMISSION = Object.freeze({ type: "text", text: OMISSION_TEXT });
 const CLAMPABLE_ROLES = new Set(["user", "developer", "toolResult"]);
 
 // Bounded bookkeeping. Anything larger fails closed and rebuilds instead.
-const MAX_RECORDS = 4096;
 const MAX_BLOCKS = 8192;
 const MAX_IMAGES = 256;
 
@@ -65,7 +64,10 @@ interface ImageLayout {
 	readonly text: readonly unknown[];
 }
 
-const EXOTIC = Symbol("exotic content");
+export interface ImageHistoryMatchOptions<T extends HistoryMessage> {
+	/** Exempt a changed slot only if the caller has independently proved its rewrite. */
+	readonly allowRebased?: (index: number, message: T) => boolean;
+}
 
 export interface HistoryMessage {
 	readonly role: string;
@@ -82,26 +84,21 @@ export function captureImageHistoryCheckpoint<T extends HistoryMessage>(
 	fingerprint: (message: T) => string,
 ): ImageHistoryCheckpoint | undefined {
 	try {
-		if (!Array.isArray(messages) || types.isProxy(messages) || messages.length > MAX_RECORDS) return undefined;
+		if (!isPlainHistoryArray(messages)) return undefined;
 		let images = 0;
-		for (let index = 0; index < messages.length; index++) {
-			const message = read(messages, index);
-			if (!CLAMPABLE_ROLES.has(message.role)) continue;
-			const layout = inspectContent(message.content);
-			if (layout === EXOTIC) return undefined;
-			if (layout) {
-				images += layout.positions.length;
-				if (images > MAX_IMAGES) return undefined;
+		for (const message of messages) {
+			if (!isImageHistoryMessage(message)) return undefined;
+			if (!CLAMPABLE_ROLES.has(message.role) || !Array.isArray(message.content)) continue;
+			for (const block of message.content) {
+				if (isImageBlock(block) && ++images > MAX_IMAGES) return undefined;
 			}
 		}
 		if (images === 0) return undefined;
 		const records: ImageHistoryRecord[] = [];
-		for (let index = 0; index < messages.length; index++) {
-			const message = read(messages, index);
+		for (const message of messages) {
 			const digest = fingerprint(message);
-			const layout = inspectContent(message.content);
-			if (layout === EXOTIC) return undefined;
-			if (!layout || layout.positions.length === 0 || !CLAMPABLE_ROLES.has(message.role)) {
+			const layout = CLAMPABLE_ROLES.has(message.role) ? inspectContent(message.content) : undefined;
+			if (!layout || layout.positions.length === 0) {
 				records.push({ digest });
 				continue;
 			}
@@ -123,36 +120,45 @@ export function captureImageHistoryCheckpoint<T extends HistoryMessage>(
 
 /**
  * True only when `messages` is exactly the checkpoint's history transformed by
- * OMP's one-way image eviction: zero or more of the OLDEST image blocks were
- * dropped from clampable messages, every surviving image block and every
- * non-image block is unchanged and in place, and the result is not identical.
+ * OMP's one-way image eviction outside independently proved rewrites. At least
+ * one of the oldest images was dropped; every other block outside the exempt
+ * slots must be unchanged and in place.
  */
 export function matchesImageHistoryCheckpoint<T extends HistoryMessage>(
 	checkpoint: ImageHistoryCheckpoint | undefined,
 	messages: readonly T[],
 	fingerprint: (message: T) => string,
+	options?: ImageHistoryMatchOptions<T>,
 ): boolean {
 	try {
-		if (!checkpoint || !Array.isArray(checkpoint.records) || types.isProxy(checkpoint.records)) return false;
-		if (!Array.isArray(messages) || types.isProxy(messages) || messages.length === 0) return false;
+		if (!checkpoint || !isPlainHistoryArray(checkpoint.records)) return false;
+		if (!isPlainHistoryArray(messages) || messages.length === 0) return false;
 		if (messages.length !== checkpoint.records.length) return false;
 		let evicted = false;
 		let retainedImage = false;
 		for (let index = 0; index < messages.length; index++) {
-			const record = read(checkpoint.records, index);
-			const message = read(messages, index);
+			const record = checkpoint.records[index]!;
+			const message = messages[index]!;
+			if (!isImageHistoryMessage(message)) return false;
 			const digest = fingerprint(message);
 			if (digest === record.digest) {
 				if (record.images && record.images.positions.length > 0) retainedImage = true;
 				continue;
 			}
-			// Once any image survives, OMP's oldest-first clamp cannot evict a
-			// newer one. A changed later message proves a different transform.
+			if (options?.allowRebased?.(index, message)) {
+				// A pruned result may keep images (for example, when /shake
+				// shortens only its text). Those images still bound the clamp.
+				if (CLAMPABLE_ROLES.has(message.role) && Array.isArray(message.content)
+					&& message.content.some(isImageBlock)) retainedImage = true;
+				continue;
+			}
+			// Once any image survives, OMP's oldest-first clamp cannot evict
+			// a newer one outside an independently proved rewrite.
 			if (retainedImage) return false;
 			const slots = record.images;
 			if (!slots) return false;
 			const layout = inspectContent(message.content);
-			if (layout === EXOTIC || !layout) return false;
+			if (!layout) return false;
 			const kept = layout.positions.length;
 			if (kept >= slots.positions.length) return false;
 			if (kept === 0 && slots.emptied === slots.stripped) {
@@ -179,22 +185,20 @@ export function matchesImageHistoryCheckpoint<T extends HistoryMessage>(
 	}
 }
 
-function inspectContent(content: unknown): ImageLayout | typeof EXOTIC | undefined {
-	// A string (or absent) content can never carry an image block.
+function isImageHistoryMessage(message: HistoryMessage): boolean {
+	// The projected message uses object spread, which cannot preserve hidden fields.
+	return isPlainHistoryMessage(message, true) && (!Array.isArray(message.content) || message.content.length <= MAX_BLOCKS);
+}
+
+// Callers validate the message and its content before hashing or inspecting it.
+function inspectContent(content: unknown): ImageLayout | undefined {
 	if (!Array.isArray(content)) return undefined;
-	if (types.isProxy(content) || Object.getPrototypeOf(content) !== Array.prototype) return EXOTIC;
-	if (content.length > MAX_BLOCKS) return EXOTIC;
-	const keys = Object.getOwnPropertyNames(content);
-	if (keys.length !== content.length + 1 || keys[content.length] !== "length") return EXOTIC;
 	const positions: number[] = [];
 	const blocks: unknown[] = [];
 	const ordinals: number[] = [];
 	const text: unknown[] = [];
 	for (let index = 0; index < content.length; index++) {
-		if (keys[index] !== String(index)) return EXOTIC;
-		const descriptor = Object.getOwnPropertyDescriptor(content, index);
-		if (!descriptor || !Object.hasOwn(descriptor, "value") || !descriptor.enumerable) return EXOTIC;
-		const block = descriptor.value;
+		const block: unknown = content[index];
 		if (isImageBlock(block)) {
 			positions.push(index);
 			blocks.push(block);
@@ -209,25 +213,13 @@ function inspectContent(content: unknown): ImageLayout | typeof EXOTIC | undefin
 }
 
 function isImageBlock(value: unknown): boolean {
-	if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
-	if (types.isProxy(value)) throw new Error("exotic block");
-	const prototype = Object.getPrototypeOf(value);
-	if (prototype !== Object.prototype && prototype !== null) throw new Error("exotic block");
-	const descriptor = Object.getOwnPropertyDescriptor(value, "type");
-	if (!descriptor) return false;
-	if (!Object.hasOwn(descriptor, "value")) throw new Error("exotic block");
-	return descriptor.value === "image";
+	return value !== null && typeof value === "object" && !Array.isArray(value)
+		&& Object.getOwnPropertyDescriptor(value, "type")?.value === "image";
 }
 
 // The fingerprint callbacks only read role/content/tool identity, so a shallow
 // copy that swaps the content array is the accepted message in its clamped
-// shape. Exotic messages throw here and the caller fails closed.
+// shape. The source and its content have already been validated.
 function project<T extends HistoryMessage>(message: T, content: readonly unknown[]): T {
 	return { ...message, content } as T;
-}
-
-function read<T>(values: readonly T[], index: number): T {
-	const descriptor = Object.getOwnPropertyDescriptor(values, index);
-	if (!descriptor || !Object.hasOwn(descriptor, "value")) throw new Error("exotic array");
-	return descriptor.value as T;
 }

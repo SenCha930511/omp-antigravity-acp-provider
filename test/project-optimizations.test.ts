@@ -4,12 +4,13 @@ import fs from "node:fs/promises";
 import fsSync from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { Diagnostics } from "../extension/diagnostics.ts";
+import { Diagnostics, instrumentRuntime } from "../extension/diagnostics.ts";
 import { CatalogStore, type ConfiguredCatalogModel } from "../extension/catalog-store.ts";
 import { SessionRuntimePool } from "../extension/runtime-pool.ts";
 import { registerOmpAdapter } from "../extension/index.ts";
 import type { OmpCommandContext } from "../extension/auth-sync.ts";
 import { PARTNER_FALLBACK_MODELS, parseThoughtRoute, selectRuntimeModel } from "../extension/model-catalog.ts";
+import type { RebuildDiagnosticEvent } from "../extension/runtime/runtime.ts";
 import { Type } from "../extension/runtime.mjs";
 
 test("actual OMP wrapper refreshes tool audit for same-array additions/removals and schema/name edits", async () => {
@@ -459,16 +460,38 @@ test("global shutdown waits for a detached runtime teardown", async () => {
   assert.equal(stopped, true);
 });
 
-test("diagnostics defaults off, bounds samples, persists only enablement and clears on disable", async () => {
+test("diagnostics defaults off, persists only enablement and clears timing and rebuilds", async () => {
   const state = await fs.mkdtemp(path.join(os.tmpdir(), "omp-diagnostics-"));
   try {
     const file = path.join(state, "diagnostics.json"), d = new Diagnostics(file);
-    d.record("ignored", 1); assert.equal(d.status().samples, 0);
-    d.configure(true); for (let i = 0; i < 200; i++) d.record("history.compare", i);
+    const rebuild = { routeKind: "main", reason: "cwd-changed", previousCount: 4, incomingCount: 5 } as const;
+    assert.deepEqual(d.status().rebuilds, { count: 0, capacity: 32, byReason: {}, recent: [] });
+    d.record("ignored", 1);
+    d.recordRebuild(rebuild);
+    assert.equal(d.status().samples, 0);
+    assert.equal(d.status().rebuilds.count, 0);
+
+    d.configure(true);
+    for (let i = 0; i < 200; i++) d.record("history.compare", i);
+    d.recordRebuild(rebuild);
     assert.equal(d.status().samples, 128);
+    assert.equal(d.status().rebuilds.count, 1);
     assert.deepEqual(JSON.parse(await fs.readFile(file, "utf8")), { enabled: true });
-    assert.equal(new Diagnostics(file).status().enabled, true);
-    d.configure(false); assert.equal(d.status().samples, 0);
+    const restarted = new Diagnostics(file).status();
+    assert.equal(restarted.enabled, true);
+    assert.equal(restarted.rebuilds.count, 0);
+
+    d.reset();
+    assert.equal(d.status().samples, 0);
+    assert.deepEqual(d.status().rebuilds, { count: 0, capacity: 32, byReason: {}, recent: [] });
+    d.record("history.compare", 1);
+    d.recordRebuild(rebuild);
+    assert.equal(d.status().rebuilds.count, 1);
+
+    d.configure(false);
+    assert.equal(d.status().samples, 0);
+    assert.deepEqual(d.status().rebuilds, { count: 0, capacity: 32, byReason: {}, recent: [] });
+    assert.deepEqual(JSON.parse(await fs.readFile(file, "utf8")), { enabled: false });
   } finally { await fs.rm(state, { recursive: true, force: true }); }
 });
 
@@ -483,6 +506,159 @@ test("diagnostics groups every stage and preserves its existing upper-median rep
       beta: { count: 2, medianMs: 11, maxMs: 11 },
     });
   } finally { await fs.rm(state, { recursive: true, force: true }); }
+});
+
+test("diagnostics retains the latest 32 rebuilds in order and counts reasons only for retained events", () => {
+  const d = new Diagnostics("", true);
+  d.recordRebuild({ routeKind: "main", reason: "cwd-changed", previousCount: 1, incomingCount: 2 });
+  d.recordRebuild({ routeKind: "main", reason: "cwd-changed", previousCount: 2, incomingCount: 3 });
+  for (let i = 3; i <= 34; i++) {
+    const route = i % 2 ? { routeKind: "shadow", reason: "rewind" } as const : { routeKind: "main", reason: "model-changed" } as const;
+    d.recordRebuild({ ...route, previousCount: i, incomingCount: i + 1 });
+  }
+  const { capacity, count, byReason, recent } = d.status().rebuilds;
+  assert.equal(capacity, 32);
+  assert.equal(count, 32);
+  assert.deepEqual(byReason, { "main:model-changed": 16, "shadow:rewind": 16 });
+  assert.deepEqual(recent.map(event => event.previousCount), Array.from({ length: 32 }, (_, i) => i + 3));
+});
+
+test("diagnostics excludes private fields and only retains bounded own tool names", () => {
+  const d = new Diagnostics("", true);
+  const event = {
+    routeKind: "main",
+    reason: "prefix-mismatch",
+    previousCount: 4,
+    incomingCount: 5,
+    restored: false,
+    checkpointAvailable: true,
+    cwd: "private-cwd",
+    sessionId: "private-session",
+    firstMismatch: {
+      index: 2,
+      expectedRole: "toolResult",
+      actualRole: "toolResult",
+      hasPrunedAt: true,
+      reason: "digest-mismatch",
+      toolName: "a".repeat(128) + "truncated-tail",
+      content: "private-output",
+      toolCallId: "private-call",
+      toolInput: { arg: "private-input" },
+    },
+  } as const;
+  d.recordRebuild(event);
+  assert.deepEqual(d.status().rebuilds.recent, [{
+    routeKind: "main",
+    reason: "prefix-mismatch",
+    previousCount: 4,
+    incomingCount: 5,
+    restored: false,
+    checkpointAvailable: true,
+    firstMismatch: {
+      index: 2,
+      expectedRole: "toolResult",
+      actualRole: "toolResult",
+      hasPrunedAt: true,
+      reason: "digest-mismatch",
+      toolName: "a".repeat(128),
+    },
+  }]);
+
+  const { toolName: _toolName, ...mismatch } = event.firstMismatch;
+  const inheritedName: unknown = Object.assign(Object.create({ toolName: "private-inherited" }), mismatch);
+  for (const firstMismatch of [inheritedName, { ...mismatch, toolName: "" }, { ...mismatch, toolName: { content: "private-nested" } }]) {
+    d.recordRebuild({ ...event, firstMismatch } as RebuildDiagnosticEvent);
+  }
+  const recent = d.status().rebuilds.recent;
+  assert.equal(recent.length, 4);
+  for (const rebuild of recent.slice(1)) {
+    assert.ok(rebuild.firstMismatch);
+    assert.equal(Object.hasOwn(rebuild.firstMismatch, "toolName"), false);
+  }
+});
+
+test("diagnostics rejects private data disguised as rebuild metadata", () => {
+  const d = new Diagnostics("", true);
+  const event = {
+    routeKind: "main",
+    reason: "prefix-mismatch",
+    previousCount: 4,
+    incomingCount: 5,
+    checkpointAvailable: true,
+  } as const;
+  d.recordRebuild({ ...event, reason: "private-reason" } as unknown as RebuildDiagnosticEvent);
+  d.recordRebuild({ ...event, incomingCount: { content: "private-output" } } as unknown as RebuildDiagnosticEvent);
+  d.recordRebuild({
+    ...event,
+    restored: { cwd: "private-cwd" },
+    firstMismatch: {
+      index: 2,
+      expectedRole: { content: "private-message" },
+      actualRole: "private-role",
+      hasPrunedAt: true,
+      reason: "digest-mismatch",
+    },
+  } as unknown as RebuildDiagnosticEvent);
+  assert.deepEqual(d.status().rebuilds.recent, [{
+    ...event,
+    firstMismatch: {
+      index: 2,
+      expectedRole: undefined,
+      actualRole: undefined,
+      hasPrunedAt: true,
+      reason: "digest-mismatch",
+    },
+  }]);
+});
+
+test("diagnostics rebuild snapshots are isolated from mutation of inputs and prior results", () => {
+  const d = new Diagnostics("", true);
+  const event = {
+    routeKind: "main" as const,
+    reason: "prefix-mismatch" as const,
+    previousCount: 4,
+    incomingCount: 5,
+    checkpointAvailable: true,
+    firstMismatch: {
+      index: 2,
+      expectedRole: "toolResult",
+      actualRole: "toolResult",
+      hasPrunedAt: false,
+      reason: "missing-pruned-at" as const,
+      toolName: "grep",
+    },
+  };
+  d.recordRebuild(event);
+  event.previousCount = 6;
+  event.firstMismatch.toolName = "changed-input";
+
+  const snapshot = d.status().rebuilds;
+  assert.equal(snapshot.recent[0].previousCount, 4);
+  assert.equal(snapshot.recent[0].firstMismatch?.toolName, "grep");
+  Reflect.set(snapshot.recent[0], "previousCount", 8);
+  Reflect.set(snapshot.recent[0].firstMismatch!, "toolName", "changed-snapshot");
+  Reflect.deleteProperty(snapshot.recent, "0");
+  Reflect.set(snapshot.byReason, "main:prefix-mismatch", 8);
+
+  const fresh = d.status().rebuilds;
+  assert.deepEqual(fresh.byReason, { "main:prefix-mismatch": 1 });
+  assert.equal(fresh.recent[0].previousCount, 4);
+  assert.equal(fresh.recent[0].firstMismatch?.toolName, "grep");
+});
+
+test("diagnostics instrumentation records a rebuild synchronously and preserves the original hook", () => {
+  const event = { routeKind: "shadow", reason: "rewind", previousCount: 8, incomingCount: 3 } as const;
+  for (const enabled of [true, false]) {
+    const d = new Diagnostics("", enabled);
+    const runtime = {
+      reported: [] as string[],
+      recordRebuild(event: RebuildDiagnosticEvent) { this.reported.push(event.reason); },
+    };
+    instrumentRuntime(runtime, d);
+    runtime.recordRebuild(event);
+    assert.deepEqual(runtime.reported, ["rewind"]);
+    assert.deepEqual(d.status().rebuilds.recent, enabled ? [event] : []);
+  }
 });
 
 test("idle timeout rejects values that Node would turn into a one-millisecond timer", async () => {
