@@ -50,6 +50,13 @@ export interface ImageHistoryMatchOptions {
 	 * more images remain than the default provider budget floor.
 	 */
 	readonly requireMarker?: boolean;
+	/**
+	 * When true, the checkpoint's own history unchanged also matches. A turn
+	 * queued behind another can carry the older, pre-eviction view of the
+	 * history the ACP session absorbed after a newer request already rebased
+	 * the committed fingerprint.
+	 */
+	readonly acceptUnchanged?: boolean;
 }
 
 interface ImageHistoryRecord {
@@ -150,7 +157,8 @@ export function captureImageHistoryCheckpoint<T extends HistoryMessage>(
  * True only when `messages` is exactly the checkpoint's history transformed by
  * OMP's one-way image eviction: zero or more of the OLDEST image blocks were
  * dropped from clampable messages, every surviving image block and every
- * non-image block is unchanged and in place, and the result is not identical.
+ * non-image block is unchanged and in place, and the result is not identical
+ * (unless `acceptUnchanged`).
  */
 export function matchesImageHistoryCheckpoint<T extends HistoryMessage>(
 	checkpoint: ImageHistoryCheckpoint | undefined,
@@ -197,13 +205,15 @@ export function matchesImageHistoryCheckpoint<T extends HistoryMessage>(
 				// An image-only message previously partially evicted ended with
 				// `[M image(s) omitted: ...]`; dropping its last images collapses
 				// the whole message to `[image omitted: ...]`. Also allow the
-				// case where that trailing text was literal user text.
+				// case where that trailing text was literal user text, which then
+				// gets its own exact counted note. A note with any other count is
+				// stale and fails closed.
 				if (digest === slots.marked) {
 					hasMarker = true;
 				} else if (layout.trailingOmission === dropped &&
 					fingerprint(project(message, layout.text.slice(0, -1))) === slots.stripped) {
 					hasMarker = true;
-				} else if (fingerprint(project(message, layout.text)) !== slots.stripped) {
+				} else {
 					return false;
 				}
 			} else {
@@ -219,7 +229,10 @@ export function matchesImageHistoryCheckpoint<T extends HistoryMessage>(
 					layout.trailingOmission === slots.priorOmitted + dropped && baseText &&
 					fingerprint(project(message, baseText)) === slots.baseStripped) {
 					hasMarker = true;
-				} else if (fingerprint(project(message, layout.text)) !== slots.stripped) {
+				} else if (layout.trailingOmission !== undefined || slots.priorOmitted !== undefined ||
+					fingerprint(project(message, layout.text)) !== slots.stripped) {
+					// Only the marker-free OMP 18.x unmarked drop may keep its text
+					// unchanged; a counted note whose count is unexpected is stale.
 					return false;
 				}
 				const offset = slots.positions.length - kept;
@@ -232,7 +245,7 @@ export function matchesImageHistoryCheckpoint<T extends HistoryMessage>(
 			if (kept > 0) retainedImage = true;
 			evicted = true;
 		}
-		return evicted;
+		return evicted || options?.acceptUnchanged === true;
 	} catch {
 		return false;
 	}

@@ -639,3 +639,141 @@ test("side turns stay on one warm shadow session across OMP 19.4+ counted image 
 		await runtime.close();
 	}
 });
+
+test("a counted note with an unexpected count is stale and fails closed", () => {
+	// Mixed message evicted across turns: OMP clamps the original each time, so
+	// the note always counts every image dropped from it so far.
+	const mixedRaw = [user([text("Batch"), image("A"), image("B"), image("C")])];
+	const mixedCp = captureImageHistoryCheckpoint(clampCounted(mixedRaw, 1), fingerprint);
+	assert.ok(mixedCp);
+	const official = clampCounted(mixedRaw, 2);
+	assert.equal(matchesImageHistoryCheckpoint(mixedCp, official, fingerprint), true);
+	const staleMixed = [user([text("Batch"), image("C"), text("[1 image omitted: provider image limit]")])];
+	assert.equal(matchesImageHistoryCheckpoint(mixedCp, staleMixed, fingerprint), false);
+	// A note whose count matches neither the new nor the cumulative drop.
+	const overMixed = [user([text("Batch"), image("C"), text("[3 images omitted: provider image limit]")])];
+	assert.equal(matchesImageHistoryCheckpoint(mixedCp, overMixed, fingerprint), false);
+	// A counted note dropped from a message that carried one is not an 18.x drop.
+	const unmarkedAfterNote = [user([text("Batch"), image("C")])];
+	assert.equal(matchesImageHistoryCheckpoint(mixedCp, unmarkedAfterNote, fingerprint), false);
+
+	// Image-only message: once only the note would remain, OMP substitutes the
+	// empty-message marker; a leftover counted note is stale.
+	const imageOnlyRaw = [user([image("A"), image("B"), image("C")])];
+	const imageOnlyCp = captureImageHistoryCheckpoint(clampCounted(imageOnlyRaw, 1), fingerprint);
+	assert.ok(imageOnlyCp);
+	assert.equal(matchesImageHistoryCheckpoint(imageOnlyCp, clampCounted(imageOnlyRaw, 3), fingerprint), true);
+	assert.equal(matchesImageHistoryCheckpoint(imageOnlyCp,
+		[user([text("[1 image omitted: provider image limit]")])], fingerprint), false);
+	assert.equal(matchesImageHistoryCheckpoint(imageOnlyCp,
+		[user([text("[2 images omitted: provider image limit]")])], fingerprint), false);
+
+	// The marker-free OMP 18.x unmarked drop keeps its fallback.
+	const legacyCp = captureImageHistoryCheckpoint(mixedRaw, fingerprint);
+	assert.equal(matchesImageHistoryCheckpoint(legacyCp, clamp(mixedRaw, 2), fingerprint), true);
+});
+
+test("acceptUnchanged matches the checkpoint's own history but no other transform", () => {
+	const messages = [user([text("Q1"), image("A")]), { role: "assistant", content: [text("A1")] }];
+	const checkpoint = captureImageHistoryCheckpoint(messages, fingerprint);
+	assert.equal(matchesImageHistoryCheckpoint(checkpoint, messages, fingerprint), false);
+	assert.equal(matchesImageHistoryCheckpoint(checkpoint, messages, fingerprint, { acceptUnchanged: true }), true);
+	assert.equal(matchesImageHistoryCheckpoint(checkpoint, clampCounted(messages, 1), fingerprint, { acceptUnchanged: true }), true);
+	assert.equal(matchesImageHistoryCheckpoint(checkpoint,
+		[user([text("Q1 edited"), image("A")]), messages[1]], fingerprint, { acceptUnchanged: true }), false);
+});
+
+// The no-eviction run is the control: the queued scenario itself stays warm,
+// so any rebuild with an eviction comes from the rebase.
+for (const drops of [0, 1]) test(`an older queued turn stays warm behind a newer queued turn (${drops} evicted)`, async () => {
+	const model = {
+		id: "gemini-4-neon", name: "Gemini 4 Neon", api: "antigravity-acp-provider", provider: "antigravity-acp-provider",
+		contextWindow: 1_048_576, maxTokens: 65_536, reasoning: false, input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	};
+	const modes = { currentModeId: "yolo", availableModes: [{ id: "yolo", name: "Yolo" }] };
+	const models = { currentModelId: model.id, availableModels: [{ modelId: model.id, name: "Gemini 4 Neon" }] };
+	const previousMode = process.env.OMP_ACP_STEER_MODE;
+	process.env.OMP_ACP_STEER_MODE = "queue";
+	const connections: any[] = [];
+	const held = Promise.withResolvers<void>();
+	let promptHeld = false;
+	const runtime = new AntigravityRuntime((options: any) => {
+		const exit = Promise.withResolvers<any>();
+		const process = { alive: true, exited: exit.promise };
+		let id = randomUUID();
+		const prompts: any[] = [];
+		let muted = false;
+		const connection = {
+			process, prompts,
+			async initialize() {
+				return { protocolVersion: 1, agentCapabilities: { promptCapabilities: { embeddedContext: true, image: true } } };
+			},
+			async newSession() { id = randomUUID(); return { sessionId: id, modes, models }; },
+			getSessionState() { return { modes, models }; },
+			async cancel() {},
+			// Mirrors TierConnection: a queued steer mutes the active turn's chunks.
+			muteSteerChunks() { muted = true; },
+			async prompt(request: any) {
+				prompts.push(structuredClone(request));
+				const payload = JSON.stringify(request);
+				if (payload.includes("HOLD_ME")) { promptHeld = true; await held.promise; }
+				// The older queued request answers silently, so the newer queued
+				// request that lacks its answer is still a valid continuation.
+				if (!muted && !payload.includes("SILENT_ME")) {
+					options.handlers.onUpdate({ sessionId: id, update: {
+						sessionUpdate: "agent_message_chunk", content: { type: "text", text: `ANSWER_${prompts.length}` } } });
+				}
+				muted = false;
+				return { stopReason: "end_turn" };
+			},
+			async close() { if (!process.alive) return; process.alive = false; exit.resolve({ code: 0 }); },
+		};
+		connections.push(connection);
+		return connection;
+	}, "yolo");
+	const queues: Map<string, Promise<void>> = (runtime as any).queues;
+	const settle = async (ready: () => boolean) => { while (!ready()) await new Promise(setImmediate); };
+	async function turn(messages: any[]) {
+		const events: any[] = [];
+		for await (const event of runtime.stream(model as any, { messages, tools: [] }, { sessionId: "queued-evict" }).stream) {
+			events.push(structuredClone(event));
+		}
+		const error = events.find((event) => event.type === "error");
+		if (error) throw new Error(error.error.errorMessage);
+		return events.find((event) => event.type === "done")?.message;
+	}
+
+	try {
+		const base: any[] = [user("START"), ...[1, 2, 3, 4].map((n) => user([text(`Q${n}`), image(`IMG_${n}`)]))];
+		const first = await turn(base);
+		const asst = { role: "assistant", provider: model.provider, model: model.id, content: first.content.map((b: any) => ({ ...b })) };
+		// The active turn carries the fifth image, at OMP's default budget.
+		const active = [...base, asst, user([text("HOLD_ME"), image("IMG_5")])];
+		const activeDone = turn(active);
+		await settle(() => promptHeld);
+		const activeQueue = queues.get([...queues.keys()][0]!);
+		// An older queued request still sees the pre-eviction history ...
+		const older = [...active, user("SILENT_ME")];
+		const olderDone = turn(older);
+		await settle(() => [...queues.values()][0] !== activeQueue);
+		const olderQueue = [...queues.values()][0];
+		// ... while a newer one carries a sixth image; with `drops`, OMP evicts IMG_1.
+		const newer = clampCounted([...older, user([text("Q6"), image("IMG_6")])], drops);
+		const newerDone = turn(newer);
+		await settle(() => [...queues.values()][0] !== olderQueue);
+		held.resolve();
+		await Promise.all([activeDone, olderDone, newerDone]);
+
+		assert.equal(connections.length, 1, "neither queued turn may cold-rebuild the ACP session");
+		const prompts = connections[0].prompts.map((request: any) => JSON.stringify(request));
+		assert.equal(prompts.length, 4);
+		assert.match(prompts[2], /SILENT_ME/);
+		assert.match(prompts[3], /Q6/);
+		for (const prompt of prompts.slice(2)) assert.doesNotMatch(prompt, /START|IMG_1/, "no history replay");
+	} finally {
+		if (previousMode === undefined) delete process.env.OMP_ACP_STEER_MODE;
+		else process.env.OMP_ACP_STEER_MODE = previousMode;
+		await runtime.close();
+	}
+});

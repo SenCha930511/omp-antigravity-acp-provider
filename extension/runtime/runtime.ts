@@ -309,7 +309,10 @@ export class AntigravityRuntime {
           // exceeded. That one-way rewrite changes the history fingerprint but
           // not what the warm ACP session already holds, so only a proven
           // eviction may rebase it. The checkpoint is in-memory, per binding,
-          // and stores digests/positions only.
+          // and stores digests/positions only. It stays on the last dispatched
+          // history: a rebase only moves the fingerprints, so requests queued in
+          // any order (an older pre-eviction view after a newer evicted one, or
+          // the reverse) are each compared against what the session absorbed.
           private ompRebaseImageHistory(binding: Binding, context: Context): void {
             const checkpoint = binding.ompImageCheckpoint;
             if (!checkpoint || binding.needsReconstruction || binding.ompInvalidated) return;
@@ -330,8 +333,10 @@ export class AntigravityRuntime {
             if (current === (active ? binding.pendingContextFingerprint : binding.historyFingerprint)) return;
             if (!matchesImageHistoryCheckpoint(checkpoint, prefix, message => this.ompMessageFingerprint(message), {
               requireMarker: imageCount > OMP_PROVIDER_IMAGE_BUDGET,
+              acceptUnchanged: true,
             })) return;
-            // Only the adapter checkpoint moves; the sent context is unchanged.
+            // Only the adapter's committed fingerprints move; the sent context
+            // and the checkpoint of it are unchanged.
             const conversation = this.ompMessagesFingerprint(prefix.filter(message => message.role !== 'system'));
             if (active) {
               binding.pendingContextFingerprint = current;
@@ -340,7 +345,6 @@ export class AntigravityRuntime {
               binding.historyFingerprint = current;
               binding.ompConversationFingerprint = conversation;
             }
-            binding.ompImageCheckpoint = captureImageHistoryCheckpoint(prefix, message => this.ompMessageFingerprint(message));
           }
           // Best-effort count of the images OMP's clamp can see. Any exotic
           // shape reports "over budget" so the caller rebuilds conservatively.
@@ -1321,7 +1325,7 @@ export class AntigravityRuntime {
 			if (!sameFingerprints(saved, evicted) && Number.isSafeInteger(imageCount) &&
 				matchesImageHistoryCheckpoint(binding.ompImageCheckpoint,
 					context.messages.slice(0, shadow.absorbed) as unknown as readonly SideMessage[], shadowMessageFingerprint,
-					{ requireMarker: imageCount > OMP_PROVIDER_IMAGE_BUDGET })) {
+					{ requireMarker: imageCount > OMP_PROVIDER_IMAGE_BUDGET, acceptUnchanged: true })) {
 				binding.shadow = { ...shadow, fingerprints: [...evicted, ...shadow.fingerprints.slice(shadow.absorbed)] };
 			}
 		}
