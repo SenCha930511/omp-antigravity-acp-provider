@@ -292,19 +292,11 @@ try {
 
   const quotaBeforeLogout = { at: Date.now(), groups: [] };
   const flushGate = Promise.withResolvers<void>();
-  const logoutRuntime = Object.assign(Object.create(AntigravityRuntime.prototype), {
-    disposed: false,
+  const logoutStore = new AcpSessionStore(path.join(stateDir, "logout-sessions.json"));
+  logoutStore.flush = () => flushGate.promise;
+  const logoutRuntime = Object.assign(new AntigravityRuntime(factory, "yolo", logoutStore), {
     quotaCache: quotaBeforeLogout,
     quotaCacheOwner: "managed",
-    quotaInFlights: new Set(),
-    bindingEpoch: 0,
-    bindings: new Map(),
-    resolvedBindings: new Set(),
-    activeConnections: new Set(),
-    retainedDelivery: new Map(),
-    ompSystemMemo: { clear() {} },
-    ompToolsMemo: { clear() {} },
-    sessionStore: { flush: () => flushGate.promise, clear: async () => {} },
   });
   assert.deepEqual(await logoutRuntime.quota(undefined), quotaBeforeLogout, "a live snapshot may be read before logout");
   const pendingLogout = logoutRuntime.logout();

@@ -6,6 +6,11 @@ import {
 	captureImageHistoryCheckpoint,
 	matchesImageHistoryCheckpoint,
 } from "../extension/runtime/image-history.ts";
+import {
+	capturePrunedHistoryCheckpoint,
+	isHistorySystemMessage,
+	isPrunedToolResultMatch,
+} from "../extension/runtime/pruned-history.ts";
 import { AntigravityRuntime } from "../extension/runtime.mjs";
 
 // The exact marker emitted by OMP (packages/coding-agent/src/session/
@@ -152,6 +157,96 @@ test("mixed text survives a full eviction unchanged", () => {
 	assert.equal(matchesImageHistoryCheckpoint(checkpoint, [user([text("KEEP"), MARKER])], fingerprint), false);
 });
 
+test("an oldest-image eviction can precede a later tool prune and system delta", () => {
+	const tool = { role: "toolResult", toolCallId: "call-1", toolName: "read", content: [image("tool image")] };
+	const system = { role: "system", content: "old delta" };
+	const messages = [user([image("old"), image("kept")]), tool, system];
+	const pruneCheckpoint = capturePrunedHistoryCheckpoint(messages, fingerprint);
+	assert.ok(pruneCheckpoint);
+	const checkpoint = captureImageHistoryCheckpoint(messages, fingerprint);
+	assert.ok(checkpoint);
+
+	const pruned = { ...tool, content: [text("pruned output")], prunedAt: 0 };
+	const editedSystem = { ...system, content: "new delta" };
+	const allowRebased = (index: number, message: unknown) => {
+		const record = pruneCheckpoint.records[index]!;
+		return isPrunedToolResultMatch(record, message) || (record.role === "system" && isHistorySystemMessage(message));
+	};
+	const current = [user([image("kept")]), pruned, editedSystem];
+	assert.equal(matchesImageHistoryCheckpoint(checkpoint, current, fingerprint, { allowRebased }), true);
+	assert.equal(matchesImageHistoryCheckpoint(checkpoint, current, fingerprint), false);
+	assert.equal(matchesImageHistoryCheckpoint(checkpoint, [messages[0], pruned, editedSystem], fingerprint, {
+		allowRebased,
+	}), false, "pruning and system deltas alone are not a proven image eviction");
+});
+
+test("an image retained by a pruned tool result prevents eviction of a newer image", () => {
+	const tool = { role: "toolResult", toolCallId: "call-1", toolName: "read", content: [text("long output"), image("kept")] };
+	const messages = [user([image("oldest")]), tool, user([image("newer")])];
+	const pruneCheckpoint = capturePrunedHistoryCheckpoint(messages, fingerprint);
+	assert.ok(pruneCheckpoint);
+	const checkpoint = captureImageHistoryCheckpoint(messages, fingerprint);
+	assert.ok(checkpoint);
+
+	const pruned = { ...tool, content: [text("short output"), image("kept")], prunedAt: 5 };
+	const options = {
+		allowRebased: (index: number, message: unknown) => isPrunedToolResultMatch(pruneCheckpoint.records[index]!, message),
+	};
+	assert.equal(matchesImageHistoryCheckpoint(checkpoint, [user([MARKER]), pruned, messages[2]], fingerprint,
+		options), true);
+	assert.equal(matchesImageHistoryCheckpoint(checkpoint, [user([MARKER]), pruned, user([MARKER])], fingerprint,
+		options), false);
+});
+
+test("image verification rejects an exotic position before hashing or applying a rebase exemption", () => {
+	const tool = { role: "toolResult", toolCallId: "call-1", toolName: "read", content: [text("before")] };
+	const messages = [user([image("oldest")]), tool];
+	const checkpoint = captureImageHistoryCheckpoint(messages, fingerprint);
+	assert.ok(checkpoint);
+
+	let accesses = 0;
+	const tracked = () => { accesses++; return "before"; };
+	const proxiedBlock = new Proxy(text("before"), {
+		get(target, key, receiver) { accesses++; return Reflect.get(target, key, receiver); },
+	});
+	const accessorBlock = { type: "text", get text() { return tracked(); } };
+	const proxiedMessage = new Proxy(tool, {
+		get(target, key, receiver) { accesses++; return Reflect.get(target, key, receiver); },
+	});
+	const accessorMessage = { ...tool, get content() { tracked(); return [text("before")]; } };
+	let exemptions = 0;
+	for (const invalid of [
+		proxiedMessage,
+		accessorMessage,
+		...[[proxiedBlock], [accessorBlock], [, text("before")], new Proxy([text("before")], {}), Object.create(Array.prototype)]
+			.map(content => ({ ...tool, content, prunedAt: 1 })),
+	]) {
+		assert.equal(matchesImageHistoryCheckpoint(checkpoint, [user([MARKER]), invalid], fingerprint, {
+			allowRebased: index => {
+				if (index !== 1) return false;
+				exemptions++;
+				return true;
+			},
+		}), false);
+		assert.equal(captureImageHistoryCheckpoint([messages[0], invalid], fingerprint), undefined);
+	}
+	assert.equal(exemptions, 0);
+	assert.equal(accesses, 0);
+	const foreignArray = Object.setPrototypeOf([user([MARKER]), tool], Object.create(Array.prototype));
+	assert.equal(matchesImageHistoryCheckpoint(checkpoint, foreignArray, fingerprint), false);
+});
+
+test("partial image eviction cannot hide a changed non-enumerable tool identity", () => {
+	const tool = { role: "toolResult", toolName: "read", content: [image("older"), image("kept")] };
+	const checkpoint = captureImageHistoryCheckpoint([{ ...tool, toolCallId: "first" }], fingerprint);
+	assert.ok(checkpoint);
+	const withHiddenIdentity = (content: readonly unknown[], toolCallId: string) =>
+		Object.defineProperty({ ...tool, content }, "toolCallId", { value: toolCallId });
+	assert.equal(captureImageHistoryCheckpoint([withHiddenIdentity(tool.content, "first")], fingerprint), undefined);
+	const modified = withHiddenIdentity([image("kept")], "different");
+	assert.equal(matchesImageHistoryCheckpoint(checkpoint, [modified], fingerprint), false);
+});
+
 test("exotic content shapes fail closed", () => {
 	const plain = [user([text("Q"), image("A")])];
 	const checkpoint = captureImageHistoryCheckpoint(plain, fingerprint);
@@ -165,8 +260,7 @@ test("exotic content shapes fail closed", () => {
 	const accessor = [text("Q")];
 	Object.defineProperty(accessor, "1", { get: () => image("A"), enumerable: true, configurable: true });
 	assert.equal(captureImageHistoryCheckpoint([{ role: "user", content: accessor }], fingerprint), undefined);
-	const extraKey = [text("Q"), image("A")] as any[];
-	extraKey.note = "host";
+	const extraKey = Object.assign([text("Q"), image("A")], { note: "host" });
 	assert.equal(captureImageHistoryCheckpoint([{ role: "user", content: extraKey }], fingerprint), undefined);
 	const foreignPrototype = Object.create(Array.prototype);
 	assert.equal(matchesImageHistoryCheckpoint(checkpoint, [{ role: "user", content: foreignPrototype }], fingerprint), false);
