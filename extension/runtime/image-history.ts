@@ -20,6 +20,7 @@
 // accepted. A changed text block, tool identity or reordered content therefore
 // still forces a clean rebuild.
 
+import { types } from "node:util";
 import { isPlainHistoryArray, isPlainHistoryMessage } from "./pruned-history.ts";
 
 // Exact marker emitted by OMP when an eviction empties a message.
