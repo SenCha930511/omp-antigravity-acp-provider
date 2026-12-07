@@ -13,6 +13,7 @@ import { AcpSessionStore, AntigravityRuntime, Type } from "../extension/runtime.
 import { sessionRoutingRequest } from "../extension/tool-routing.ts";
 import { SessionRuntimePool } from "../extension/runtime-pool.ts";
 import { ownerRoutingId, resolveSessionRoute, sessionOwnerId, sideParentRoutingId } from "../extension/runtime/routing.ts";
+import { Diagnostics, instrumentRuntime } from "../extension/diagnostics.ts";
 
 // Node 22 cancels a test that waits only on unref timers.
 const eventLoop = new MessageChannel();
@@ -50,6 +51,7 @@ const payload = (prompt: any): string => JSON.stringify(prompt.prompt);
 async function fixture(options: { store?: boolean; routing?: boolean } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-btw-shadow-"));
   const store = options.store === false ? undefined : new AcpSessionStore(path.join(root, "sessions.json"));
+  const diagnostics = new Diagnostics(path.join(root, "diagnostics.json"), true);
   const connections: any[] = [];
   const sessions = new Map<string, any>();
   const actions: string[] = [];
@@ -146,6 +148,7 @@ async function fixture(options: { store?: boolean; routing?: boolean } = {}) {
     connections.push(connection);
     return connection;
   }, "yolo", store);
+  instrumentRuntime(runtime, diagnostics);
 
 
   async function turn(messages: any[], streamOptions: { sessionId?: string; parentSessionId?: string; signal?: AbortSignal; model?: any; systemPrompt?: string; tools?: any[] } = {}) {
@@ -161,11 +164,21 @@ async function fixture(options: { store?: boolean; routing?: boolean } = {}) {
     turn(sideContext(main, question), { sessionId: "MAIN:side:conversation:btw:a:0", parentSessionId: "MAIN", ...streamOptions });
   const reply = (events: any[]) => events.find(event => event.type === "done")?.message;
   const failure = (events: any[]) => events.find(event => event.type === "error")?.error.errorMessage;
-  return { root, store, connections, actions, runtime, turn, side, reply, failure,
+  return { root, store, connections, actions, runtime, turn, side, reply, failure, diagnostics,
     async close() { await runtime.close(); await fs.rm(root, { recursive: true, force: true }); } };
 }
 
 const shadowProcesses = async (runtime: any) => (await runtime.snapshot()).processes.filter((item: any) => item.role === "shadow");
+
+test("shadow: a missing user question is rejected before starting ACP", async () => {
+  const f = await fixture();
+  try {
+    const events = await f.turn([assistant("NO_USER_QUESTION")],
+      { sessionId: "MAIN:side:conversation:btw:a:0", parentSessionId: "MAIN" });
+    assert.match(f.failure(events), /no user message/i);
+    assert.equal(f.connections.length, 0);
+  } finally { await f.close(); }
+});
 
 test("shadow: two BTW ids in one owner reuse one ACP session and send only the new question", async () => {
   const f = await fixture();
@@ -233,6 +246,35 @@ test("shadow: a same-length replacement is a new request, an identical replaceme
     assert.match(wire(retried), /BTW_REPLACED/);
     assert.doesNotMatch(wire(retried), /# Current OMP user request/);
     assert.equal(f.connections[0].newSessions, 1, "retry framing never rebuilds a certain shadow");
+  } finally { await f.close(); }
+});
+
+test("shadow: accepted main pruning preserves retry and delta but an ordinary edit rewinds", async () => {
+  const f = await fixture();
+  try {
+    const tool = { role: "toolResult", toolCallId: "past-read", toolName: "read",
+      content: [{ type: "text", text: "MAIN_OLD_OUTPUT" }], prunedAt: undefined as number | undefined };
+    const main = [user("MAIN_QUESTION"), tool, assistant("MAIN_ANSWER")];
+    await f.side(main, "BTW_REPEAT");
+    tool.content = [{ type: "text", text: "PRUNED_OUTPUT" }];
+    tool.prunedAt = 0;
+    await f.side(main, "BTW_REPEAT");
+    await f.side([...main, user("MAIN_GROWTH")], "BTW_NEXT");
+    assert.equal(f.connections.length, 1);
+    const connection = f.connections[0];
+    assert.equal(connection.newSessions, 1);
+    assert.equal(connection.prompts.length, 3);
+    assert.match(wire(connection.prompts[1]), /OMP retry request/);
+    assert.match(wire(connection.prompts[2]), /MAIN_GROWTH/);
+    assert.match(wire(connection.prompts[2]), /BTW_NEXT/);
+    assert.doesNotMatch(payload(connection.prompts[2]), /PRUNED_OUTPUT|MAIN_QUESTION|seed step/);
+    assert.equal(f.diagnostics.status().rebuilds.count, 0);
+
+    await f.side([user("MAIN_EDIT"), ...main.slice(1), user("MAIN_GROWTH")], "BTW_REWIND");
+    assert.equal(f.connections.length, 2);
+    assert.deepEqual(f.diagnostics.status().rebuilds.recent, [
+      { routeKind: "shadow", reason: "rewind", previousCount: 5, incomingCount: 5 },
+    ]);
   } finally { await f.close(); }
 });
 
