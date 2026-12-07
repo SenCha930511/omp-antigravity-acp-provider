@@ -166,7 +166,12 @@ export function attachHostBinding(engine: AdapterEngine, pi: OmpHostApi) {
     await engine.notifyAcpCompactions(ctx);
     if (!activeHosts.has(host)) return;
     cleanup.start();
-    await engine.refreshModelsOnStartup();
+    // A cold discovery can download the managed runtime or wait on an ACP
+    // process, and OMP bounds every extension handler at 30 seconds. Awaiting
+    // it here failed session start with "Extension handler timed out" and left
+    // the session without its plugin hooks. The catalog updates in place when
+    // the refresh settles; /antigravity-acp refresh still forces one.
+    void engine.refreshModelsOnStartup();
     if (activeHosts.has(host)) engine.requestWarmup();
   });
   pi.on("agent_end", async (_event, ctx) => { await trackSource(ctx); await engine.notifyAcpCompactions(ctx); });

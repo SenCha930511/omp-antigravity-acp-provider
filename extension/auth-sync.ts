@@ -68,7 +68,11 @@ export function createKeychain(
         const target = `target=${KEYCHAIN_SERVICE}:${account}`;
         try {
           const stdout = await runWindows([`/list:LegacyGeneric:${target}`]);
-          if (stdout.includes(target)) return true;
+          // `cmdkey /list` echoes the queried target in its header even when
+          // nothing is stored, so a substring test reported a login that was
+          // not there and made every later ACP step believe it was signed in.
+          // A stored item repeats the target inside its own credential block.
+          if (stdout.split(target).length > 2) return true;
         } catch {
           continue;
         }

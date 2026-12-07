@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { setImmediate as settleAsync } from "node:timers/promises";
 import {
+  KEYCHAIN_ACCOUNTS,
   MARKER,
   OmpAuthCoordinator,
   authReady,
@@ -191,9 +192,12 @@ test("authReady accepts a Windows CLI-only Credential Manager login", async () =
     throw new Error("macOS security must not run on Windows");
   }, "win32", async args => {
     calls.push(args);
+    // `cmdkey /list` repeats the target once in its header and once inside the
+    // stored item's own block.
     return args[0] === "/list:LegacyGeneric:target=gemini:antigravity"
-      ? "LegacyGeneric:target=gemini:antigravity\n"
-      : "";
+      ? "\r\nCurrently stored credentials for LegacyGeneric:target=gemini:antigravity:\r\n\r\n" +
+        "    Target: LegacyGeneric:target=gemini:antigravity\r\n    Type: Generic \r\n    User: antigravity\r\n\r\n"
+      : "\r\nCurrently stored credentials for LegacyGeneric:target=gemini:antigravity-acp:\r\n\r\n* NONE *\r\n";
   });
   keychain.applicable = windows.applicable;
   keychain.present = windows.present;
@@ -216,6 +220,26 @@ test("authReady accepts a Windows CLI-only Credential Manager login", async () =
     if (savedApiKey === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = savedApiKey;
   }
+});
+
+test("a Windows Credential Manager query that stores nothing is not a login", async () => {
+  const empty = async (args: string[]) =>
+    `\r\nCurrently stored credentials for LegacyGeneric:${args[0]!.slice("/list:LegacyGeneric:".length)}:\r\n\r\n* NONE *\r\n`;
+  for (const account of KEYCHAIN_ACCOUNTS) {
+    const kc = createKeychain(async () => undefined, "win32", empty);
+    assert.equal(await kc.present(), false,
+      `${account}: cmdkey echoes the queried target in its header even when no item is stored`);
+  }
+  // A stored item repeats the target inside its own block, so the same probe
+  // must still report the login it does hold.
+  const stored = async (args: string[]) => {
+    const target = args[0]!.slice("/list:LegacyGeneric:".length);
+    return target !== "target=gemini:antigravity"
+      ? empty(args)
+      : `\r\nCurrently stored credentials for LegacyGeneric:${target}:\r\n\r\n` +
+        `    Target: LegacyGeneric:${target}\r\n    Type: Generic \r\n    User: antigravity\r\n\r\n`;
+  };
+  assert.equal(await createKeychain(async () => undefined, "win32", stored).present(), true);
 });
 
 test("authReady accepts a CLI-only keychain login", async () => {
