@@ -25,14 +25,14 @@ interface MetricsTestHooks {
   historyRecordItems(record: { role: string; content: TransferBlock[] }, images: TransferBlock[], imageAttachments: number[]): TestRecordItem[];
   historyRangeTextBytes(metrics: TestHistoryMetrics, start: number, end: number): number;
   assembleStep(instructions: TransferBlock | undefined, items: TestRecordItem[], tail: TransferBlock[]): TransferBlock[];
-  takeTextChunk(text: string, maxBytes: number): string;
+  takeTextChunkSpan(text: string, maxBytes: number, startOffset?: number): { end: number; bytes: number };
 }
 
 const metricHooks = (() => {
   const sourceFile = path.resolve("extension/runtime/prompt.ts");
   const compiled = buildSync({
     stdin: {
-      contents: fs.readFileSync(sourceFile, "utf8") + "\nexport { prepareHistoryMetrics, historyRangeTextBytes, assembleStep, historyRecordItems, takeTextChunk };",
+      contents: fs.readFileSync(sourceFile, "utf8") + "\nexport { prepareHistoryMetrics, historyRangeTextBytes, assembleStep, historyRecordItems, takeTextChunkSpan };",
       resolveDir: path.dirname(sourceFile), sourcefile: sourceFile, loader: "ts",
     },
     bundle: true, write: false, outfile: path.join(path.dirname(sourceFile), "context-transfer-test.cjs"),
@@ -743,6 +743,10 @@ test("history metrics match the real renderer for every range and attachment dig
 });
 
 test("text chunk byte counting matches the verbatim reference across UTF-8 boundaries", () => {
+  const takeChunk = (text: string, maxBytes: number): string => {
+    const span = metricHooks.takeTextChunkSpan(text, maxBytes);
+    return span.end === text.length ? text : text.slice(0, span.end);
+  };
   const reference = (text: string, maxBytes: number): string => {
     if (maxBytes <= 0) return "";
     if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
@@ -770,13 +774,13 @@ test("text chunk byte counting matches the verbatim reference across UTF-8 bound
   const budgets = [...Array.from({ length: 25 }, (_, index) => index), 31, 32, 33, 63, 64, 65, 127, 128, 129, 256];
   for (const text of samples) for (const maxBytes of budgets) {
     const expected = reference(text, maxBytes);
-    const actual = metricHooks.takeTextChunk(text, maxBytes);
+    const actual = takeChunk(text, maxBytes);
     assert.equal(actual, expected, `${JSON.stringify(text)} at ${maxBytes} bytes`);
     if (!text || maxBytes <= 0) continue;
     const chunks: string[] = [];
     let rest = text;
     while (rest) {
-      const chunk = metricHooks.takeTextChunk(rest, maxBytes);
+      const chunk = takeChunk(rest, maxBytes);
       assert.ok(chunk.length > 0, "non-empty input must always make progress");
       assert.ok(rest.startsWith(chunk));
       chunks.push(chunk);

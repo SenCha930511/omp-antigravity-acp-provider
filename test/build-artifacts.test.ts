@@ -47,6 +47,15 @@ test("built runtime passes the full-context estimate to the final usage projecti
   assert.equal(server.contextTokensSource, "server");
 });
 
+test("final-response usage call sites pass the OMP fallback context estimate", () => {
+  const text = fs.readFileSync(path.resolve("extension/runtime/runtime.ts"), "utf8");
+  const calls = text.match(/const usage = usageFromPrompt\(response[^)]*\);/g) ?? [];
+  assert.equal(calls.length, 2, "both final-response paths must project usage");
+  for (const call of calls) {
+    assert.equal(call, "const usage = usageFromPrompt(response, binding.ompFallbackContextTokens);");
+  }
+});
+
 test("built supervisor launches adapter-generated Windows wrappers", { skip: !built }, () => {
   const text = fs.readFileSync(path.resolve("extension/assets/src/acp/supervisor.mjs"), "utf8");
   assert.ok(text.includes('const windowsBatch = process.platform === "win32" && /\\.(?:cmd|bat)$/iu.test(agentCommand);'));

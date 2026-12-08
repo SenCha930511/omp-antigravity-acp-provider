@@ -18,6 +18,14 @@ export interface AntigravityModel extends Omit<Model<typeof API_ID>, "baseUrl" |
 
 const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } as const;
 
+/** Conservative floor for IDs absent from KNOWN_MODEL_LIMITS. Unknown models
+ * must not claim a large window: OMP compacts against contextWindow, so an
+ * over-reported unknown model delays compaction until the server rejects it. */
+export const UNKNOWN_MODEL_LIMITS: Readonly<{ contextWindow: number; maxTokens: number }> = Object.freeze({
+	contextWindow: 32_768,
+	maxTokens: 8_192,
+});
+
 /** Per-model context/output limits for the catalog Antigravity advertises
  * (data adapted from a community Antigravity bridge plugin, MIT). OMP compacts against
  * contextWindow, so over-reporting a small-context model delays compaction
@@ -32,7 +40,11 @@ export const KNOWN_MODEL_LIMITS: Readonly<Record<string, { contextWindow: number
 	"gemini-flash-worker-agy": { contextWindow: 1_048_576, maxTokens: 262_144 },
 	"gemini-3.8-flash": { contextWindow: 1_048_576, maxTokens: 65_536 },
 	"gemini-3.8-flash-tiered": { contextWindow: 1_048_576, maxTokens: 65_536 },
+	"gemini-3.7-flash": { contextWindow: 1_048_576, maxTokens: 65_536 },
+	"gemini-3.6-flash": { contextWindow: 1_048_576, maxTokens: 65_536 },
 	"gemini-3-flash": { contextWindow: 1_048_576, maxTokens: 65_536 },
+	"gemini-3.1-pro": { contextWindow: 1_048_576, maxTokens: 65_536 },
+	"gemini-pro-agent": { contextWindow: 1_048_576, maxTokens: 65_536 },
 	"gemini-3.1-flash-image": { contextWindow: 131_072, maxTokens: 32_768 },
 	"gemini-3.5-flash-lite": { contextWindow: 1_048_576, maxTokens: 65_535 },
 	"gemini-3.1-flash-lite": { contextWindow: 1_048_576, maxTokens: 65_535 },
@@ -55,7 +67,7 @@ export const KNOWN_MODEL_LIMITS: Readonly<Record<string, { contextWindow: number
  * alias) keeps both consumers answering identically for one ID. */
 export function modelLimits(id: string): { contextWindow: number; maxTokens: number } {
 	const base = (splitLegacyEffort(id)?.base ?? id).replace(/^models\//iu, "");
-	return KNOWN_MODEL_LIMITS[id.toLowerCase()] ?? KNOWN_MODEL_LIMITS[base.toLowerCase()] ?? { contextWindow: 1_000_000, maxTokens: 65_536 };
+	return KNOWN_MODEL_LIMITS[id.toLowerCase()] ?? KNOWN_MODEL_LIMITS[base.toLowerCase()] ?? UNKNOWN_MODEL_LIMITS;
 }
 type Effort = "low" | "medium" | "high";
 type Variants = Partial<Record<Effort, string>>;

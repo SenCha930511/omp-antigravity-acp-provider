@@ -66,7 +66,8 @@ test("unknown limits and prices use conservative metadata without copying Gemini
   assert.equal(known.contextWindow, 1_048_576, "a table-listed Gemini model uses its observed limit, not the generic floor");
   assert.equal(known.maxTokens, 65_536);
   assert.equal(gemini25.contextWindow, 1_048_576);
-  assert.equal(geminiProAgent.contextWindow, 1_000_000);
+  assert.equal(geminiProAgent.contextWindow, 1_048_576);
+  assert.equal(geminiProAgent.maxTokens, 65_536);
   assert.equal(unknown.contextWindow, 32_768);
   assert.equal(unknown.maxTokens, 8192);
   assert.equal(unknown.cost.input, 0);

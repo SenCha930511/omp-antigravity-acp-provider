@@ -104,9 +104,9 @@ export function applyApiCostEstimate(
   const rates = officialApiCost(modelId, at);
   if (!rates || !usage) return;
   const tokens = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
-  // Gemini bills thinking tokens at the output rate even though ACP reports
-  // them separately from outputTokens.
-  const outputTokens = tokens(usage.output) + tokens(usage.reasoning);
+  // pi-ai's Usage contract defines reasoning as a subset of output, so the
+  // reported output count already includes it. Adding it again bills it twice.
+  const outputTokens = tokens(usage.output);
   const cost = {
     input: rates.input * tokens(usage.input) / 1_000_000,
     output: rates.output * outputTokens / 1_000_000,

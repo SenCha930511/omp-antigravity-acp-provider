@@ -205,6 +205,7 @@ interface AdapterHandle {
   hooks: Map<string, (event: unknown, ctx: unknown) => unknown>;
   commands: Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>;
   provider: { models: Array<{ id: string }>; streamSimple: (model: unknown, context: unknown, options: unknown) => AsyncIterable<unknown>; usage?: { fetchUsage: (params: { signal?: AbortSignal }) => Promise<{ limits: unknown[] } | null> } };
+  providerRegistrations: () => number;
   shutdown: () => Promise<unknown>;
   restore: () => Promise<void>;
 }
@@ -267,6 +268,7 @@ async function startAdapter(context: TestContext, config: {
   const hooks = new Map<string, (event: unknown, ctx: unknown) => unknown>();
   const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
   let provider: AdapterHandle["provider"] | undefined;
+  let providerRegistrations = 0;
   try {
     await registerOmpAdapter({
       on: (name, handler) => { hooks.set(name, handler as (event: unknown, ctx: unknown) => unknown); },
@@ -274,7 +276,10 @@ async function startAdapter(context: TestContext, config: {
       registerCommand: (name, command) => {
         commands.set(name, command as unknown as { handler: (args: string, ctx: unknown) => Promise<void> });
       },
-      registerProvider: (_name, value) => { provider = value as AdapterHandle["provider"]; },
+      registerProvider: (_name, value) => {
+        provider = value as AdapterHandle["provider"];
+        providerRegistrations++;
+      },
     }, state, (options: ConstructorParameters<typeof TierConnection>[0]) => {
       const connection = new FakeConnection(options as unknown as FakeOptions);
       const index = created.length;
@@ -300,6 +305,7 @@ async function startAdapter(context: TestContext, config: {
     hooks,
     commands,
     provider: provider!,
+    providerRegistrations: () => providerRegistrations,
     shutdown,
     async restore() {
       if (restored) return;
@@ -504,6 +510,60 @@ test("session_start returns while startup discovery is still waiting on ACP", as
     await pending;
   } finally {
     gate.resolve();
+    await handle.restore();
+  }
+});
+
+test("account invalidation prevents an in-flight startup refresh from publishing", async t => {
+  const gate = Promise.withResolvers<void>();
+  const handle = await startAdapter(t, {
+    seedCache: false,
+    env: { OMP_ACP_WARMUP: "off" },
+    configure: connection => { connection.sessionGate = gate.promise; },
+  });
+  const previousKeychainApplicable = keychain.applicable;
+  const previousSecretApplicable = secretService.applicable;
+  keychain.applicable = false;
+  secretService.applicable = false;
+  try {
+    const start = handle.hooks.get("session_start");
+    if (!start) throw new Error("the adapter did not register session_start");
+    await start({}, {});
+    await waitFor(t, () => handle.created[0]?.newSessionCalls === 1, "the old account's startup discovery");
+
+    const command = handle.commands.get("antigravity-acp");
+    if (!command) throw new Error("the adapter did not register its command");
+    const beforeLogin = handle.providerRegistrations();
+    const login = command.handler("login", {
+      ui: { notify() {}, input: async () => undefined },
+    });
+    const loginSettled = login.then(() => undefined, () => undefined);
+    // Login invalidation crosses real filesystem work, so give it real time
+    // instead of the fake-clock microtask turns used by the warmup helpers.
+    let invalidated = false;
+    for (let iteration = 0; iteration < 256 && !invalidated; iteration++) {
+      invalidated = handle.providerRegistrations() > beforeLogin;
+      if (invalidated) break;
+      const delay = Promise.withResolvers<void>();
+      realSetTimeout(delay.resolve, 5);
+      await delay.promise;
+    }
+    assert.ok(invalidated, "login must invalidate the previous account's catalog");
+    const publishedRegistrations = handle.providerRegistrations();
+    const publishedModels = handle.provider.models.map(model => model.id);
+    assert.ok(publishedModels.length > 0, "invalidation must publish the offline fallback catalog");
+
+    gate.resolve();
+    await driveToSettlement(t, loginSettled, "login after account invalidation");
+    await settle(t);
+    assert.equal(handle.providerRegistrations(), publishedRegistrations,
+      "the stale startup refresh must not re-register providers");
+    assert.deepEqual(handle.provider.models.map(model => model.id), publishedModels,
+      "the stale startup refresh must not replace the invalidated catalog");
+  } finally {
+    gate.resolve();
+    keychain.applicable = previousKeychainApplicable;
+    secretService.applicable = previousSecretApplicable;
     await handle.restore();
   }
 });

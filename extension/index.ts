@@ -693,11 +693,11 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     stateDir,
     isPoolBusy: () => runtimes.values().some(bundle => bundle.isBusy()),
     logoutAllRuntimes: async () => {
-      await Promise.all(runtimes.values().map(bundle => bundle.runtime.logout()));
+      // A runtime must not clear shared state while another runtime is still
+      // alive. The auth coordinator clears credentials after closeAllRuntimes.
+      await Promise.all(runtimes.values().map(bundle => bundle.runtime.logout({ clearSharedState: false })));
       // Finish the Antigravity-side cleanup even when the pool is empty,
-      // instead of instantiating a runtime just to log it out. The
-      // coordinator clears file credentials only after confirming that no
-      // owned ACP process can still rewrite them.
+      // instead of instantiating a runtime just to log it out.
       await sessionStore.clear();
     },
     clearSessions: () => sessionStore.clear(),
@@ -756,6 +756,11 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     }
   }
   invalidateCatalog = () => {
+    // The next session_start must discover the new account instead of reusing
+    // the previous account's memoized startup refresh. Invalidate the
+    // generation first so an older refresh cannot publish after this point.
+    startupGeneration++;
+    startupRefresh = undefined;
     catalogStore.invalidate();
     try {
       initialModels = catalogStore.loadInitialOrCached(contextSettings);
@@ -1012,19 +1017,22 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
   };
 
   let startupRefresh: Promise<void> | undefined;
+  let startupGeneration = 0;
   function refreshModelsOnStartup() {
     if (startupRefresh) return startupRefresh;
+    const generation = startupGeneration;
     // Best effort: a missing login or ACP startup failure must not break the
     // session. Clear the memoized attempt on failure so the next session start
     // can retry instead of staying stale for the whole process.
     let tracked: Promise<void>;
     const pending = catalogStore.refresh(contextSettings)
       .then(models => {
+        if (generation !== startupGeneration) return;
         initialModels = models;
         registerAllHostProviders();
       });
     tracked = pending.catch(() => {
-      if (startupRefresh === tracked) startupRefresh = undefined;
+      if (generation === startupGeneration && startupRefresh === tracked) startupRefresh = undefined;
     });
     startupRefresh = tracked;
     return tracked;

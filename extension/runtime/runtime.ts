@@ -856,7 +856,7 @@ export class AntigravityRuntime {
 		}
 	}
 
-	async logout(): Promise<void> {
+	async logout(options: { clearSharedState?: boolean } = {}): Promise<void> {
 		this.disposed = true;
 		this.quotaCache = undefined;
 		this.quotaCacheOwner = undefined;
@@ -869,6 +869,7 @@ export class AntigravityRuntime {
 				"Antigravity ACP is still running; credentials were not removed. Close it and retry logout.",
 			);
 		}
+		if (options.clearSharedState === false) return;
 		await this.sessionStore?.clear();
 		clearAntigravityCredentials();
 	}

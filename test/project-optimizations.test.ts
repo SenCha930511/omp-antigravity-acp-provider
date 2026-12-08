@@ -248,6 +248,42 @@ test("catalog invalidation removes the account cache and ignores stale discovery
   } finally { await fs.rm(state, { recursive: true, force: true }); }
 });
 
+test("catalog invalidation quarantines a readable cache when removal fails", async t => {
+  const state = await fs.mkdtemp(path.join(os.tmpdir(), "omp-catalog-quarantine-"));
+  try {
+    const file = path.join(state, "models.json");
+    await fs.writeFile(file, JSON.stringify({ schemaVersion: 2, models: [{ modelId: "old-account", name: "Old" }] }));
+    const store = new CatalogStore(file, {} as any, async () => {}, () => [...PARTNER_FALLBACK_MODELS]);
+    const settings = { defaults: {}, models: {} };
+    const fallbackIds = PARTNER_FALLBACK_MODELS.map(model => model.id);
+    assert.deepEqual(store.loadInitialOrCached(settings).map(model => model.id), ["old-account"]);
+
+    const originalRm = fsSync.rmSync;
+    const originalRename = fsSync.renameSync;
+    const rm = t.mock.method(fsSync, "rmSync", (target, options) => {
+      if (target === file) throw Object.assign(new Error("synthetic busy cache"), { code: "EBUSY" });
+      return originalRm(target, options);
+    });
+    const rename = t.mock.method(fsSync, "renameSync", (from, to) => {
+      if (to === file) throw Object.assign(new Error("synthetic read-only cache"), { code: "EACCES" });
+      return originalRename(from, to);
+    });
+    store.invalidate();
+    assert.equal(fsSync.existsSync(file), true, "the stale cache must remain readable");
+    assert.deepEqual(store.readCachedCatalog(), [], "quarantine must hide the stale cache");
+    assert.deepEqual(store.loadInitialOrCached(settings).map(model => model.id), fallbackIds);
+    assert.equal(store.hasUpstreamCatalog, false);
+    assert.deepEqual(store.getDynamicModels(settings).map(model => model.id), fallbackIds);
+    rm.mock.restore();
+    rename.mock.restore();
+
+    store.discoverModels = async () => [{ modelId: "new-account", name: "New" }];
+    await store.refresh(settings);
+    assert.deepEqual(store.loadInitialOrCached(settings).map(model => model.id), ["new-account"],
+      "a successful discovery write must lift the quarantine");
+  } finally { await fs.rm(state, { recursive: true, force: true }); }
+});
+
 test("catalog cache notices in-place settings changes and reuses missing-file fallbacks", async () => {
   const state = await fs.mkdtemp(path.join(os.tmpdir(), "omp-catalog-fallback-"));
   try {

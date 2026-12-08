@@ -196,6 +196,30 @@ test("a /usage timeout cancels the side turn and closes a transport that never s
   }
 });
 
+test("a /usage timeout closes the transport even when cancel never settles", async context => {
+  const connection = createConnection();
+  let cancels = 0;
+  let closes = 0;
+  connection.connection = {
+    prompt: () => new Promise(() => {}),
+    cancel: () => { cancels++; return new Promise(() => {}); },
+  };
+  connection.close = async () => { closes++; };
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const pending = connection.readUsage("session");
+    context.mock.timers.tick(5_000);
+    await tick();
+    assert.equal(cancels, 1, "the side turn is cancelled");
+    context.mock.timers.tick(500);
+    await tick();
+    assert.equal(await pending, undefined);
+    assert.equal(closes, 1, "a wedged cancel must not leave the transport occupied");
+  } finally {
+    context.mock.timers.reset();
+  }
+});
+
 test("a turn without /usage reports the local session db delta inline", async () => {
   const store = await temporaryStore();
   const sessionId = "00000000-0000-4000-8000-000000000001";

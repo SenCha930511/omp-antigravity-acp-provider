@@ -257,6 +257,20 @@ test("a Windows Credential Manager query that stores nothing is not a login", as
   assert.equal(await createKeychain(async () => undefined, "win32", stored).present(), true);
 });
 
+test("a Windows Credential Manager query error is unknown, not an absence", async () => {
+  const empty = async (args: string[]) =>
+    `\r\nCurrently stored credentials for LegacyGeneric:${args[0]!.slice("/list:LegacyGeneric:".length)}:\r\n\r\n* NONE *\r\n`;
+  for (const failingQuery of [0, 1]) {
+    let query = 0;
+    const kc = createKeychain(async () => undefined, "win32", async args => {
+      if (query++ === failingQuery) throw new Error("cmdkey is unavailable");
+      return empty(args);
+    });
+    assert.equal(await kc.present(), undefined,
+      `query ${failingQuery + 1} failed; absence cannot be proven`);
+  }
+});
+
 test("Windows Credential Manager entries are removed durably", async () => {
   const stored = new Set(["antigravity-acp", "antigravity"]);
   const calls: string[][] = [];
@@ -352,7 +366,7 @@ test("a hung security subprocess rejects through the timeout path", async () => 
   await assert.rejects(kc.present(), /Unable to inspect the Antigravity keychain entry/);
 });
 
-test("durable removal fails closed and fresh login refuses", async () => {
+test("durable removal fails closed before marker removal and fresh login refuses", async () => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "omp-auth-sync-"));
   const savedHome = process.env.GEMINI_HOME;
   process.env.GEMINI_HOME = home;
@@ -364,10 +378,14 @@ test("durable removal fails closed and fresh login refuses", async () => {
   logoutFollow.removalRetryMs = 0;
   try {
     const fixture = authCoordinatorFixture();
-    const result = await fixture.coordinator.performCommandLogout(fixture.ctx);
-    assert.equal(result.keychainRemoved, false,
-      "three unverified rounds must report failure, not success");
-    assert.equal(result.keyringRemoved, undefined, "no Linux keyring applies to this host");
+    fixture.storeMarker();
+    await assert.rejects(fixture.coordinator.performCommandLogout(fixture.ctx),
+      /Unable to confirm removal of the Antigravity/);
+    assert.equal(fixture.coordinator.ompMarkerStored(fixture.ctx), true,
+      "a failed platform-store removal must not remove the OMP marker");
+    assert.equal(fixture.coordinator.apiKeyFallback, true,
+      "a failed platform-store removal must not sync the provider as logged out");
+    assert.equal(fixture.catalogInvalidationCount(), 0);
     await assert.rejects(fixture.coordinator.beginFreshGoogleLogin(),
       /Unable to confirm removal of the Antigravity/);
   } finally {
@@ -616,6 +634,7 @@ test("fresh login clears a present keyring entry only after runtime shutdown", a
 test("a keyring entry that survives removal refuses a fresh login", async () => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "omp-auth-keyring-"));
   const savedHome = process.env.GEMINI_HOME;
+  const originalKeychainApplicable = keychain.applicable;
   const originalKeychainPresent = keychain.present;
   const originalSecretApplicable = secretService.applicable;
   const originalSecretRemove = secretService.remove;
@@ -623,6 +642,7 @@ test("a keyring entry that survives removal refuses a fresh login", async () => 
   let removes = 0;
   process.env.GEMINI_HOME = home;
   logoutFollow.removalRetryMs = 0;
+  keychain.applicable = false;
   keychain.present = async () => undefined;
   secretService.applicable = true;
   // The removal claims success but a dying server flushes the item back.
@@ -630,8 +650,8 @@ test("a keyring entry that survives removal refuses a fresh login", async () => 
   secretService.remove = async () => { removes++; return true; };
   try {
     const fixture = authCoordinatorFixture();
-    const result = await fixture.coordinator.performCommandLogout(fixture.ctx);
-    assert.equal(result.keyringRemoved, false, "a still-present entry must never certify removal");
+    await assert.rejects(fixture.coordinator.performCommandLogout(fixture.ctx),
+      /Unable to confirm removal of the Antigravity/);
     assert.ok(removes >= 2, "removal is verified across repeated attempts");
     const beforeLogin = removes;
     await assert.rejects(fixture.coordinator.beginFreshGoogleLogin(), (error: Error) => {
@@ -641,6 +661,7 @@ test("a keyring entry that survives removal refuses a fresh login", async () => 
     });
     assert.ok(removes > beforeLogin, "the refused login re-checks instead of trusting the old result");
   } finally {
+    keychain.applicable = originalKeychainApplicable;
     keychain.present = originalKeychainPresent;
     secretService.applicable = originalSecretApplicable;
     secretService.present = noSecretService;
@@ -655,27 +676,29 @@ test("a keyring entry that survives removal refuses a fresh login", async () => 
 test("a failing keyring removal cannot certify a fresh login", async () => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "omp-auth-keyring-"));
   const savedHome = process.env.GEMINI_HOME;
+  const originalKeychainApplicable = keychain.applicable;
   const originalKeychainPresent = keychain.present;
   const originalSecretApplicable = secretService.applicable;
   const originalSecretRemove = secretService.remove;
   const originalRetryMs = logoutFollow.removalRetryMs;
   process.env.GEMINI_HOME = home;
   logoutFollow.removalRetryMs = 0;
+  keychain.applicable = false;
   keychain.present = async () => undefined;
   secretService.applicable = true;
   secretService.present = async () => true;
   secretService.remove = async () => undefined;
   try {
     const fixture = authCoordinatorFixture();
-    const result = await fixture.coordinator.performCommandLogout(fixture.ctx);
-    assert.equal(result.keyringRemoved, false,
-      "a known-present keyring that becomes unavailable must not certify removal");
+    await assert.rejects(fixture.coordinator.performCommandLogout(fixture.ctx),
+      /Unable to confirm removal of the Antigravity/);
     await assert.rejects(fixture.coordinator.beginFreshGoogleLogin(), (error: Error) => {
       assert.match(error.message, /Unable to (?:remove|confirm)/);
       assert.doesNotMatch(error.message, /synthetic|refresh_token|token=/);
       return true;
     });
   } finally {
+    keychain.applicable = originalKeychainApplicable;
     keychain.present = originalKeychainPresent;
     secretService.applicable = originalSecretApplicable;
     secretService.present = noSecretService;
@@ -840,6 +863,87 @@ test("a marker restored mid-flight keeps the re-logged-in keychain entry", async
   }
 });
 
+test("a marker and new keychain entry restored during removal verification survive", async () => {
+  const originalPresent = keychain.present;
+  const originalRemove = keychain.remove;
+  const originalSecretApplicable = secretService.applicable;
+  const originalDelayMs = logoutFollow.delayMs;
+  const originalRetryMs = logoutFollow.removalRetryMs;
+  let entry = true;
+  let removeCalls = 0;
+  let fixture: AuthFixture;
+  keychain.present = async () => entry;
+  keychain.remove = async () => {
+    removeCalls++;
+    entry = false;
+    // Runs after the delete but before the verification delay expires.
+    setTimeout(() => { entry = true; fixture.storeMarker(); }, 0);
+    return true;
+  };
+  secretService.applicable = false;
+  logoutFollow.delayMs = 5;
+  logoutFollow.removalRetryMs = 50;
+  try {
+    fixture = authCoordinatorFixture();
+    fixture.coordinator.watchOmpCredentials(fixture.ctx);
+    fixture.storeMarker();
+    fixture.removeMarker();
+    await settle(100);
+    assert.equal(removeCalls, 1, "the re-logged-in entry must not be removed");
+    assert.equal(entry, true);
+    assert.equal(fixture.followedNotices().length, 0);
+  } finally {
+    keychain.present = originalPresent;
+    keychain.remove = originalRemove;
+    secretService.applicable = originalSecretApplicable;
+    logoutFollow.delayMs = originalDelayMs;
+    logoutFollow.removalRetryMs = originalRetryMs;
+  }
+});
+
+test("a marker and new keychain entry restored during a pending present probe survive", async () => {
+  const originalPresent = keychain.present;
+  const originalRemove = keychain.remove;
+  const originalSecretApplicable = secretService.applicable;
+  const originalDelayMs = logoutFollow.delayMs;
+  const originalRetryMs = logoutFollow.removalRetryMs;
+  const probe = Promise.withResolvers<boolean>();
+  let entry = false;
+  let presentCalls = 0;
+  let removeCalls = 0;
+  let clearCalls = 0;
+  keychain.present = () => {
+    presentCalls++;
+    return presentCalls === 1 ? probe.promise : Promise.resolve(entry);
+  };
+  keychain.remove = async () => { removeCalls++; entry = false; return true; };
+  secretService.applicable = false;
+  logoutFollow.delayMs = 5;
+  logoutFollow.removalRetryMs = 0;
+  try {
+    const fixture = authCoordinatorFixture({ clearCredentials: () => { clearCalls++; } });
+    fixture.coordinator.watchOmpCredentials(fixture.ctx);
+    fixture.storeMarker();
+    fixture.removeMarker();
+    for (let iteration = 0; iteration < 100 && presentCalls === 0; iteration++) await settle(1);
+    assert.equal(presentCalls, 1, "the followed logout is probing the keychain");
+    entry = true;
+    fixture.storeMarker();
+    probe.resolve(true);
+    await settle(40);
+    assert.equal(removeCalls, 0, "the probe result must not authorize deleting the new entry");
+    assert.equal(entry, true);
+    assert.equal(clearCalls, 0);
+    assert.equal(fixture.followedNotices().length, 0);
+  } finally {
+    keychain.present = originalPresent;
+    keychain.remove = originalRemove;
+    secretService.applicable = originalSecretApplicable;
+    logoutFollow.delayMs = originalDelayMs;
+    logoutFollow.removalRetryMs = originalRetryMs;
+  }
+});
+
 test("a marker restored during session clear keeps the re-logged-in token file", async () => {
   const originalPresent = keychain.present;
   const originalRemove = keychain.remove;
@@ -904,6 +1008,37 @@ test("a failed followed logout surfaces one error notice without unhandled rejec
   } finally {
     process.off("unhandledRejection", onUnhandled);
     logoutFollow.delayMs = originalDelayMs;
+  }
+});
+
+test("a followed logout that cannot confirm platform removal reports failure without clearing credentials", async () => {
+  const originalPresent = keychain.present;
+  const originalRemove = keychain.remove;
+  const originalSecretApplicable = secretService.applicable;
+  const originalDelayMs = logoutFollow.delayMs;
+  const originalRetryMs = logoutFollow.removalRetryMs;
+  let clearCalls = 0;
+  keychain.present = async () => true;
+  keychain.remove = async () => true;
+  secretService.applicable = false;
+  logoutFollow.delayMs = 5;
+  logoutFollow.removalRetryMs = 0;
+  try {
+    const fixture = authCoordinatorFixture({ clearCredentials: () => { clearCalls++; } });
+    fixture.coordinator.watchOmpCredentials(fixture.ctx);
+    fixture.storeMarker();
+    fixture.removeMarker();
+    await settle(60);
+    assert.equal(clearCalls, 0, "unconfirmed platform removal must not clear file credentials");
+    assert.equal(fixture.catalogInvalidationCount(), 0);
+    assert.equal(fixture.followedNotices().length, 0);
+    assert.equal(fixture.notices.filter(text => text.includes("could not be finished")).length, 1);
+  } finally {
+    keychain.present = originalPresent;
+    keychain.remove = originalRemove;
+    secretService.applicable = originalSecretApplicable;
+    logoutFollow.delayMs = originalDelayMs;
+    logoutFollow.removalRetryMs = originalRetryMs;
   }
 });
 
@@ -1067,6 +1202,94 @@ test("host command views share logout and fresh login state", async t => {
     parent.noteLoginSucceeded(successful);
     assert.equal(fixture.coordinator.apiKeyFallback, true, "sign-in restores the shared provider fallback");
   });
+});
+
+test("a fresh login waits for an in-flight followed logout", async t => {
+  t.mock.method(keychain, "present", async () => false);
+  const originalDelayMs = logoutFollow.delayMs;
+  const originalRetryMs = logoutFollow.removalRetryMs;
+  const closing = Promise.withResolvers<void>();
+  let closeCalls = 0;
+  let login: Promise<FreshGoogleLoginAttempt> | undefined;
+  logoutFollow.delayMs = 5;
+  logoutFollow.removalRetryMs = 0;
+  try {
+    await withTempGeminiHome(async () => {
+      const fixture = authCoordinatorFixture({
+        closeAllRuntimes: async () => {
+          closeCalls++;
+          if (closeCalls === 1) await closing.promise;
+        },
+      });
+      fixture.coordinator.watchOmpCredentials(fixture.ctx);
+      fixture.storeMarker();
+      fixture.removeMarker();
+      for (let iteration = 0; iteration < 100 && closeCalls === 0; iteration++) await settle(1);
+      assert.equal(closeCalls, 1, "the followed logout is tearing down runtimes");
+      let settled = false;
+      login = fixture.coordinator.beginFreshGoogleLogin().then(attempt => {
+        settled = true;
+        return attempt;
+      });
+      await settle(10);
+      assert.equal(settled, false, "the fresh login must wait for the followed logout");
+      assert.equal(closeCalls, 1, "the fresh login must not start its own teardown");
+      closing.resolve();
+      const attempt = await login;
+      assert.equal(closeCalls, 2, "the fresh login proceeds after the followed logout");
+      fixture.coordinator.cancelFreshGoogleLogin(attempt);
+    });
+  } finally {
+    closing.resolve();
+    await login?.catch(() => undefined);
+    logoutFollow.delayMs = originalDelayMs;
+    logoutFollow.removalRetryMs = originalRetryMs;
+  }
+});
+
+test("an explicit logout waits for an in-flight followed logout", async t => {
+  t.mock.method(keychain, "present", async () => false);
+  const originalDelayMs = logoutFollow.delayMs;
+  const originalRetryMs = logoutFollow.removalRetryMs;
+  const closing = Promise.withResolvers<void>();
+  let closeCalls = 0;
+  let command: Promise<{
+    keychainRemoved: boolean | undefined;
+    keyringRemoved: boolean | undefined;
+    ompMarker: "removed" | "absent" | "unavailable";
+  }> | undefined;
+  logoutFollow.delayMs = 5;
+  logoutFollow.removalRetryMs = 0;
+  try {
+    const fixture = authCoordinatorFixture({
+      closeAllRuntimes: async () => {
+        closeCalls++;
+        if (closeCalls === 1) await closing.promise;
+      },
+    });
+    fixture.coordinator.watchOmpCredentials(fixture.ctx);
+    fixture.storeMarker();
+    fixture.removeMarker();
+    for (let iteration = 0; iteration < 100 && closeCalls === 0; iteration++) await settle(1);
+    assert.equal(closeCalls, 1, "the followed logout is tearing down runtimes");
+    let settled = false;
+    command = fixture.coordinator.performCommandLogout(fixture.ctx).then(result => {
+      settled = true;
+      return result;
+    });
+    await settle(10);
+    assert.equal(settled, false, "the explicit logout must wait for the followed logout");
+    assert.equal(closeCalls, 1, "the explicit logout must not start its own teardown");
+    closing.resolve();
+    const result = await command;
+    assert.equal(closeCalls, 2, "the explicit logout proceeds after the followed logout");
+    assert.equal(result.ompMarker, "absent");
+  } finally {
+    closing.resolve();
+    await command?.catch(() => undefined);
+    logoutFollow.delayMs = originalDelayMs;
+    logoutFollow.removalRetryMs = originalRetryMs;
+  }
 });
 
 test("a credential disable forwarded by another host prevents destructive logout", async t => {
@@ -1585,6 +1808,7 @@ test("a refused fresh login keeps an unrelated suppression instead of clearing i
         "a blanket reset would erase the pre-existing suppression");
       assert.equal(fixture.logoutCallCount(), 1);
       // That suppression is single-use; the next explicit logout is followed.
+      keychain.present = async () => false;
       fixture.storeMarker();
       fixture.removeMarker();
       await settle(30);

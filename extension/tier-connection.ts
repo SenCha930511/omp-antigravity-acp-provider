@@ -576,16 +576,17 @@ export class TierConnection extends AntigravityAcpConnection {
           // to settle so the next turn does not hit the still-registered
           // watchdog. If cancellation does not drain it, close the transport;
           // the runtime then rebuilds instead of reusing an occupied session.
-          void this.cancel(sessionId).catch(() => undefined).finally(() => {
-            const grace = setTimeout(() => {
-              void this.close().catch(() => undefined).finally(() => resolve(undefined));
-            }, 500);
-            grace.unref?.();
-            void pending.catch(() => undefined).then(() => {
-              clearTimeout(grace);
-              resolve(undefined);
-            });
+          // The grace must not depend on cancel() settling: a wedged cancel
+          // would otherwise leave the read and its session occupied forever.
+          const grace = setTimeout(() => {
+            void this.close().catch(() => undefined).finally(() => resolve(undefined));
+          }, 500);
+          grace.unref?.();
+          void pending.catch(() => undefined).then(() => {
+            clearTimeout(grace);
+            resolve(undefined);
           });
+          void this.cancel(sessionId).catch(() => undefined);
         }, 5_000);
         timer.unref?.();
       });

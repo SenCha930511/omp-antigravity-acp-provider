@@ -207,6 +207,8 @@ jobs:
 
       - name: Verify marketplace installation
         env:
+          TAG: ${{ github.ref_name }}
+          REQUIRE_PUBLISHED: "1"
           HOME: ${{ runner.temp }}/omp-home
           USERPROFILE: ${{ runner.temp }}/omp-home
         run: npm run test:marketplace -- --remote

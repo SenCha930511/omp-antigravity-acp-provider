@@ -483,13 +483,6 @@ function requestFinalHeader(inProgress: boolean, kind: PromptKind = "main"): str
     (kind === "ephemeral" ? EPHEMERAL_NO_TOOLS_TEXT + "\n\n" : "");
 }
 
-function takeTextChunk(text: string, maxBytes: number): string {
-  const span = takeTextChunkSpan(text, maxBytes);
-  return span.end === text.length ? text : text.slice(0, span.end);
-}
-// Source-level metric tests append their own export for this helper.
-void takeTextChunk;
-
 function takeTextChunkSpan(text: string, maxBytes: number, startOffset = 0): { end: number; bytes: number } {
   if (maxBytes <= 0 || startOffset >= text.length) return { end: startOffset, bytes: 0 };
   const remainingChars = text.length - startOffset;

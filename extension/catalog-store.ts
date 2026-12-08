@@ -25,6 +25,10 @@ export class CatalogStore {
   // Bumped on account changes so an in-flight discovery from the previous
   // account cannot repopulate the catalog or overwrite the fresh cache.
   private generation = 0;
+  // Set when account invalidation could not remove the cache file. A readable
+  // stale cache must not resurrect the previous account's models; only a
+  // successful discovery write proves the file belongs to the new account.
+  private cacheQuarantined = false;
 
   constructor(
     private readonly cachePath: string,
@@ -45,6 +49,7 @@ export class CatalogStore {
    * remain selectable or suppress first-use discovery. */
   invalidate(): void {
     this.generation++;
+    this.cacheQuarantined = true;
     this.upstreamKnown = false;
     this.upstreamModels.clear();
     this.currentModels = [];
@@ -52,7 +57,14 @@ export class CatalogStore {
     this.dynamicCache = undefined;
     this.discoveries.clear();
     this.refreshes.clear();
-    try { fs.rmSync(this.cachePath, { force: true }); } catch { /* cache cleanup is best effort */ }
+    try {
+      fs.rmSync(this.cachePath, { force: true });
+    } catch {
+      // The stale file may remain readable, so also try to replace it with an
+      // empty catalog for the next process. This instance stays quarantined
+      // until a successful discovery write regardless of which step worked.
+      try { writeJsonAtomic(this.cachePath, { schemaVersion: 2, models: [] }); } catch { /* cache cleanup is best effort */ }
+    }
   }
 
   projectWithSettings(models: PublicCatalogModel[], settings: ContextSettings, upstreamKnown = true): ConfiguredCatalogModel[] {
@@ -99,6 +111,7 @@ export class CatalogStore {
   }
 
   readCachedCatalog(): AdvertisedModel[] {
+    if (this.cacheQuarantined) return [];
     try {
       const cache = JSON.parse(fs.readFileSync(this.cachePath, "utf8")) as { schemaVersion?: unknown; models?: unknown };
       if (cache.schemaVersion !== 1 && cache.schemaVersion !== 2) return [];
@@ -205,6 +218,8 @@ export class CatalogStore {
       discoveredAt: new Date().toISOString(),
       models,
     });
+    // The cache now belongs to the current account, so a later read may use it.
+    this.cacheQuarantined = false;
     // Discovery succeeded, so this catalog is now upstream-verified even when
     // the cache write above is the only persistence step.
     this.install(registered, sources, settings, true);

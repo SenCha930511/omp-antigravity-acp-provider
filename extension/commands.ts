@@ -39,7 +39,7 @@ export interface RuntimeBundleView {
   runtime: {
     snapshot: () => Promise<RuntimeSnapshotView>;
     setPermissionMode: (mode: PermissionMode) => Promise<void>;
-    logout: () => Promise<void>;
+    logout: (options?: { clearSharedState?: boolean }) => Promise<void>;
     close: () => Promise<void>;
     getPermission: (requestId: string) => { id: string; title: string; options: Array<{ id?: string; label: string }> } | undefined;
   };
