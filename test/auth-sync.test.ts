@@ -814,8 +814,9 @@ test("the followed logout clears the keyring with the keychain and marker", asyn
     await settle(40);
     const followed = fixture.followedNotices();
     assert.equal(followed.length, 1, "exactly one followed logout");
+    const keychainName = process.platform === "win32" ? "Windows Credential Manager" : "macOS keychain";
     assert.match(followed[0]!,
-      /the macOS keychain entry and the system keyring entry cleared/);
+      new RegExp(`the ${keychainName} entry and the system keyring entry cleared`));
     assert.equal(keychainRemoves, 1);
     assert.equal(keyringRemoves, 1);
     assert.equal(keychainEntry, false);
