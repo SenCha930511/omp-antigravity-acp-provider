@@ -4,10 +4,23 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
+import { AntigravityAcpConnection } from "../extension/runtime/acp/connection.ts";
 import { quotaFromPrompt } from "../extension/runtime/status.ts";
 import { fetchCliQuota } from "../extension/usage-accounting.ts";
 import { resolveCommandProbe } from "../extension/runtime/launch.ts";
 import type { PromptResponse } from "@agentclientprotocol/sdk";
+
+test("the base ACP connection can wait for an advertised /usage command", async () => {
+  const connection = Object.create(AntigravityAcpConnection.prototype) as AntigravityAcpConnection;
+  Object.assign(connection, { usageCommands: new Set<string>(), usageCommandWaiters: new Map() });
+  const waiting = connection.waitForUsageCommand("session", 1_000);
+  const update = connection as unknown as {
+    updateUsageCommands(sessionId: string, commands: readonly { name: string }[]): void;
+  };
+  update.updateUsageCommands("session", [{ name: "usage" }]);
+  assert.equal(await waiting, true);
+  assert.equal(await connection.waitForUsageCommand("session", 0), true);
+});
 
 test("CLI quota runs the selected CLI's print-mode /usage without an ACP connection", { skip: process.platform === "win32" }, async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "omp-cli-quota-"));

@@ -13,6 +13,14 @@ const SENSITIVE_QUERY_KEYS = [
   "client_secret",
   "id_token",
   "api_key",
+  "apiKey",
+  "api-key",
+  "accessToken",
+  "refreshToken",
+  "clientSecret",
+  "idToken",
+  "codeChallenge",
+  "codeVerifier",
   "password",
   "state",
   "token",
@@ -22,10 +30,21 @@ const SENSITIVE_QUERY_KEYS = [
 const OAUTH_PAIR_KEYS = [
   "code_challenge",
   "code_verifier",
+  "codeChallenge",
+  "codeVerifier",
   "access_token",
+  "accessToken",
   "refresh_token",
+  "refreshToken",
   "client_secret",
+  "clientSecret",
   "id_token",
+  "idToken",
+  "api_key",
+  "apiKey",
+  "api-key",
+  "authorization",
+  "cookie",
 ];
 
 const URL_USERINFO = /([a-z][a-z0-9+.-]*:\/\/)[^/?#\s@]+:[^/?#\s@]+@/gi;
@@ -34,18 +53,29 @@ const QUOTED_OAUTH_PAIR = new RegExp(
   `((?:["'])(?:${OAUTH_PAIR_KEYS.join("|")})(?:["'])\\s*:\\s*)("(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|[^\\s,}\\]]+)`,
   "gi",
 );
+// Header-shaped keys have dedicated handling above; the generic bare-pair
+// rule must not turn `Authorization: Bearer ***` into `Authorization: *** ***`.
+const BARE_PAIR_KEYS = OAUTH_PAIR_KEYS.filter(key => key !== "authorization" && key !== "cookie");
 const BARE_OAUTH_PAIR = new RegExp(
-  `\\b(${OAUTH_PAIR_KEYS.join("|")})(\\s*[:=]\\s*)("[^"]*"|'[^']*'|[^\\s,;&)"'}\\]]+)`,
+  `\\b(${BARE_PAIR_KEYS.join("|")})(\\s*[:=]\\s*)("[^"]*"|'[^']*'|[^\\s,;&)"'}\\]]+)`,
   "gi",
 );
 const BEARER_TOKEN = /\b(Bearer\s+)\S+/gi;
+const AUTHORIZATION_HEADER = /\b(authorization\s*:\s*)(Bearer|Basic)(\s+)\S+/gi;
+const BASIC_TOKEN = /\b(Basic\s+)\S+/gi;
+const COOKIE_HEADER = /\b(cookie\s*:\s*)[^\r\n]+/gi;
+const GOOGLE_TOKEN = /\b(?:ya29\.[A-Za-z0-9._-]+|1\/\/[A-Za-z0-9._-]+)/g;
 
 export function redactSensitiveText(text: string | undefined | null): string {
   if (!text) return "";
   return text
     .replace(URL_USERINFO, `$1${MASK}@`)
+    .replace(AUTHORIZATION_HEADER, `$1$2$3${MASK}`)
+    .replace(COOKIE_HEADER, `$1${MASK}`)
     .replace(QUOTED_OAUTH_PAIR, `$1"${MASK}"`)
     .replace(SENSITIVE_QUERY_PARAM, `$1${MASK}`)
     .replace(BARE_OAUTH_PAIR, `$1$2${MASK}`)
-    .replace(BEARER_TOKEN, `$1${MASK}`);
+    .replace(BEARER_TOKEN, `$1${MASK}`)
+    .replace(BASIC_TOKEN, `$1${MASK}`)
+    .replace(GOOGLE_TOKEN, MASK);
 }

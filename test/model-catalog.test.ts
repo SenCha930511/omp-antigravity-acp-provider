@@ -73,12 +73,13 @@ test("unknown limits and prices use conservative metadata without copying Gemini
 });
 
 test("unversioned or older Gemini aliases keep conservative limits", () => {
-  const models = projectCatalog(["gemini-pro", "gemini-flash", "gemini-exp", "gemini-2.0-flash", "gemini-1.5-pro"]
+  const models = projectCatalog(["gemini-pro", "gemini-flash", "gemini-exp", "gemini-2.0-flash", "gemini-1.5-pro", "gemini-3-future", "gemini-4-future"]
     .map(modelId => ({ modelId, name: modelId, selector: true })));
   for (const model of models) {
     assert.equal(model.contextWindow, 32_768, `${model.id} must not claim a 1M window without a known version`);
     assert.equal(model.maxTokens, 8192);
   }
+  assert.equal(knownModelMetadata("gemini-3-future"), undefined);
 });
 
 test("Neon orchestrator reports its advertised 1M context and 65k output", () => {

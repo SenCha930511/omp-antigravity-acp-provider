@@ -24,6 +24,8 @@ export class SessionRuntimePool<T> {
   private readonly leases = new Map<T, number>();
   private readonly timers = new Map<T, NodeJS.Timeout>();
   private readonly disposing = new Set<Promise<void>>();
+  private closing = false;
+  private closeBarrier?: Promise<void>;
 
   constructor(
     private readonly create: () => T,
@@ -32,12 +34,15 @@ export class SessionRuntimePool<T> {
   ) {}
 
   private touch(sessionId?: string): T {
-    let entry = this.entries.get(sessionId);
-    if (!entry) {
-      entry = this.create();
-      this.entries.set(sessionId, entry);
+    if (this.closing) throw new Error("Antigravity runtime pool is closing");
+    if (this.entries.has(sessionId)) {
+      const existing = this.entries.get(sessionId) as T;
+      this.entries.delete(sessionId);
+      this.entries.set(sessionId, existing);
+      return existing;
     }
-    this.entries.delete(sessionId); this.entries.set(sessionId, entry);
+    const entry = this.create();
+    this.entries.set(sessionId, entry);
     return entry;
   }
 
@@ -142,10 +147,27 @@ export class SessionRuntimePool<T> {
   }
 
   async closeAll(): Promise<void> {
-    const entries = [...this.entries];
-    this.entries.clear();
-    for (const [, entry] of entries) { this.clearTimer(entry); this.leases.delete(entry); }
-    await Promise.allSettled(entries.map(([key, entry]) => this.disposeEntry(entry, key, "pool-close")));
-    await Promise.allSettled(this.disposing);
+    if (this.closeBarrier) return this.closeBarrier;
+    this.closing = true;
+    const barrier = (async () => {
+      try {
+        // Drain entries that existed at the barrier and any that raced in
+        // before `closing` took effect. New acquisitions are rejected until
+        // every owned runtime has finished teardown.
+        for (;;) {
+          const entries = [...this.entries];
+          this.entries.clear();
+          for (const [, entry] of entries) { this.clearTimer(entry); this.leases.delete(entry); }
+          await Promise.allSettled(entries.map(([key, entry]) => this.disposeEntry(entry, key, "pool-close")));
+          await Promise.allSettled([...this.disposing]);
+          if (this.entries.size === 0) break;
+        }
+      } finally {
+        this.closing = false;
+        this.closeBarrier = undefined;
+      }
+    })();
+    this.closeBarrier = barrier;
+    return barrier;
   }
 }

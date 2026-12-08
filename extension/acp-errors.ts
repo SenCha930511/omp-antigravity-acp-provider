@@ -150,6 +150,10 @@ function sanitizedError(error: unknown): Error {
 }
 
 export function classifyAcpFailure(error: unknown, context: AcpFailureContext = {}): Error {
+  // Classification is a terminal decision. Re-classifying an already
+  // classified failure must not turn a prompt rejection into quota just
+  // because its explanatory text contains the word "quota".
+  if (error instanceof AcpFailure) return error;
   if (isAntigravityAcpError(error)) {
     if (error.code === "aborted") return error;
     const cause = { cause: sanitizedCause(error) };

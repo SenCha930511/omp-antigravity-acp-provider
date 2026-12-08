@@ -7,7 +7,20 @@ import test from "node:test";
 import { loadAdapterConfig, loadRuntimeSourcePreference, readOmpApprovalMode, resolveAdapterPermissionMode, saveAdapterPermissionMode, updateAdapterConfig } from "../extension/adapter-config.ts";
 import { registerOmpAdapter } from "../extension/index.ts";
 import { keychain, secretService, type OmpCommandContext } from "../extension/auth-sync.ts";
-import { resolveDefaultPiConfigPath, resolveLegacyGeminiConfigPath } from "../extension/runtime/config.ts";
+import { loadConfig, resolveDefaultPiConfigPath, resolveLegacyGeminiConfigPath, savePermissionMode } from "../extension/runtime/config.ts";
+
+test("runtime permission config round-trips every supported mode", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "omp-runtime-config-"));
+  const file = path.join(directory, "config.json");
+  try {
+    for (const mode of ["default", "auto_edit", "accept-edits", "yolo"] as const) {
+      savePermissionMode(mode, file);
+      assert.equal(loadConfig(file).permissions, mode);
+    }
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
 
 test("runtimeSource defaults to auto and survives permission updates", () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "omp-config-"));

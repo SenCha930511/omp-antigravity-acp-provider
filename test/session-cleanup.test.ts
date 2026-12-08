@@ -715,6 +715,7 @@ testPosix("duplicate journal IDs stay ambiguous instead of naming a move target"
   const header = JSON.stringify({ type: "session", id: "duplicate" }) + "\n";
   fs.writeFileSync(path.join(root, "workspace", "one.jsonl"), header);
   fs.writeFileSync(path.join(root, "workspace", "backup.jsonl"), header);
+  fs.writeFileSync(path.join(root, "workspace", "third.jsonl"), header);
   const scan = await findSources(root);
   assert.equal(scan.sources.has("duplicate"), false);
   assert.equal(scan.complete, false);

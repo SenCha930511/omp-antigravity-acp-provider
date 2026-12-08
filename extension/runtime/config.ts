@@ -106,7 +106,7 @@ function copyConfig(source: string, destination: string): void {
 }
 
 export function isPermissionMode(value: unknown): value is PermissionMode {
-	return value === "default" || value === "auto_edit" || value === "yolo";
+	return value === "default" || value === "auto_edit" || value === "accept-edits" || value === "yolo";
 }
 
 export function isRuntimeUpdateMode(value: unknown): value is RuntimeUpdateMode {

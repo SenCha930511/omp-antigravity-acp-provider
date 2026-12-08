@@ -17,17 +17,34 @@ test("built writer classifies quota failures before OMP decides to retry", { ski
   assert.match(failure.error.errorMessage, /quota exceeded/);
 });
 
-test("built MCP bridge disables Node server timeouts", { skip: !built }, () => {
-  const text = fs.readFileSync(bundle, "utf8");
-  assert.match(text, /this\.server\.keepAliveTimeout = 0;/);
-  assert.match(text, /this\.server\.requestTimeout = 0;/);
-  assert.match(text, /this\.server\.headersTimeout = 0;/);
+test("built MCP bridge disables Node server timeouts", { skip: !built }, async () => {
+  const { PiMcpBridge } = await import("../extension/runtime.mjs");
+  const bridge = new PiMcpBridge({
+    tools: [{ name: "read", label: "Read", description: "fixture", parameters: { type: "object", properties: {} } }],
+    onCall: async () => ({ content: [] }),
+  });
+  try {
+    await bridge.start();
+    const server = (bridge as unknown as {
+      server: { keepAliveTimeout: number; requestTimeout: number; headersTimeout: number };
+    }).server;
+    assert.equal(server.keepAliveTimeout, 0);
+    assert.equal(server.requestTimeout, 0);
+    assert.equal(server.headersTimeout, 0);
+  } finally {
+    await bridge.close();
+  }
 });
 
-test("built runtime passes the full-context estimate to the final usage projection", { skip: !built }, () => {
-  const text = fs.readFileSync(bundle, "utf8");
-  assert.match(text, /usageFromPrompt2\(response, binding\.ompFallbackContextTokens\)/,
-    "the final response must receive the full OMP context estimate");
+test("built runtime passes the full-context estimate to the final usage projection", { skip: !built }, async () => {
+  const { usageFromPrompt } = await import("../extension/runtime.mjs");
+  const response = { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 } };
+  const estimated = usageFromPrompt(response, 123_456);
+  assert.equal(estimated.contextTokens, 123_456);
+  assert.equal(estimated.contextTokensSource, "estimate");
+  const server = usageFromPrompt({ ...response, _meta: { ompContextTokens: 999 } }, 123_456);
+  assert.equal(server.contextTokens, 999);
+  assert.equal(server.contextTokensSource, "server");
 });
 
 test("built supervisor launches adapter-generated Windows wrappers", { skip: !built }, () => {

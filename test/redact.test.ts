@@ -39,6 +39,17 @@ test("masks bare and quoted OAuth pairs", () => {
   assert.equal(redactSensitiveText("'refresh_token': 'rt42'"), "'refresh_token': \"***\"");
 });
 
+test("masks camelCase, hyphenated, header and bare token shapes", () => {
+  assert.equal(redactSensitiveText('{"apiKey":"secret"}'), '{"apiKey":"***"}');
+  assert.equal(redactSensitiveText("api-key=secret"), "api-key=***");
+  assert.equal(redactSensitiveText("accessToken: secret"), "accessToken: ***");
+  assert.equal(redactSensitiveText("Authorization: Basic dXNlcjpwYXNz"), "Authorization: Basic ***");
+  assert.equal(redactSensitiveText("Cookie: SID=abc; HSID=def"), "Cookie: ***");
+  assert.equal(redactSensitiveText('{"authorization":"Bearer ya29.secret"}'), '{"authorization":"***"}');
+  assert.equal(redactSensitiveText("upstream returned ya29.a0ARrdaM-9x"), "upstream returned ***");
+  assert.equal(redactSensitiveText("refresh 1//0g-abc_DEF"), "refresh ***");
+});
+
 test("keeps diagnostics with ambiguous keys intact", () => {
   assert.equal(redactSensitiveText("process exited with failure, exit code=1"), "process exited with failure, exit code=1");
   assert.equal(redactSensitiveText("state=running"), "state=running");

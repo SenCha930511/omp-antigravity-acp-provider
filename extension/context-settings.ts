@@ -17,6 +17,9 @@ const ranges: Record<keyof ContextOptions, [number, number]> = {
   contextWindow: [4096, 16_777_216], maxTokens: [1, 1_048_576], inputTokenBudget: [1, 16_777_216],
   reserveTokens: [0, 1_048_576], maxTransferBytes: [65_536, 134_217_728], maxImageBytes: [0, 100_663_296],
 };
+function validateModelId(id: string): void {
+  if (!id || ["__proto__", "constructor", "prototype"].includes(id)) throw new Error("Invalid model ID");
+}
 function validate(options: unknown, allowUsage: boolean): void {
   if (!options || typeof options !== "object" || Array.isArray(options)) throw new Error("Context settings must be an object");
   for (const [key, value] of Object.entries(options)) {
@@ -42,23 +45,33 @@ export function loadContextSettings(file: string): ContextSettings {
   validate(defaults, true);
   if (!models || typeof models !== "object" || Array.isArray(models)) throw new Error("models must be an object");
   for (const [id, options] of Object.entries(models)) {
-    if (!id || ["__proto__", "constructor", "prototype"].includes(id)) throw new Error("Invalid model ID");
+    validateModelId(id);
     validate(options, false);
   }
   return { defaults, models };
 }
 export function saveContextSettings(file: string, settings: ContextSettings) {
   validate(settings.defaults, true);
-  for (const options of Object.values(settings.models)) validate(options, false);
+  if (!settings.models || typeof settings.models !== "object" || Array.isArray(settings.models)) {
+    throw new Error("models must be an object");
+  }
+  for (const [id, options] of Object.entries(settings.models)) {
+    validateModelId(id);
+    validate(options, false);
+  }
   writeJsonAtomic(file, settings);
 }
 export function updateContextSettings(settings: ContextSettings, target: string, key: string, value: number | string): ContextSettings {
-  if (["__proto__", "constructor", "prototype"].includes(target)) throw new Error("Invalid model ID");
+  validateModelId(target);
   const next = structuredClone(settings);
   const options: ContextOptions = target === "default" ? next.defaults
-    : Object.hasOwn(next.models, target) ? next.models[target]! : (next.models[target] = {});
-  Reflect.set(options, key, value);
-  validate(options, target === "default");
+    : Object.hasOwn(next.models, target) ? next.models[target]! : {};
+  // A computed object property is own data, so "__proto__" cannot invoke the
+  // legacy prototype setter before validation rejects it.
+  const updated = { ...options, [key]: value };
+  validate(updated, target === "default");
+  if (target === "default") next.defaults = updated;
+  else next.models[target] = updated;
   return next;
 }
 
@@ -72,7 +85,8 @@ export interface ResolvedContextOptions {
 }
 
 export function resolveContextOptions(model: { id: string; contextWindow: number; maxTokens: number }, settings: ContextSettings): ResolvedContextOptions {
-  const options = { ...settings.defaults, ...settings.models[model.id] };
+  const modelOptions = Object.hasOwn(settings.models, model.id) ? settings.models[model.id] : undefined;
+  const options = { ...settings.defaults, ...modelOptions };
   const contextWindow = options.contextWindow ?? model.contextWindow;
   const maxTokens = options.maxTokens ?? model.maxTokens;
   const reserveTokens = options.reserveTokens ?? Math.min(16_384, Math.floor(contextWindow * 0.05));

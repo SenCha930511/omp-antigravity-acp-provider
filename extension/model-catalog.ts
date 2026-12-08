@@ -54,7 +54,11 @@ export function parseThoughtRoute(value: string): { modelId: string; effort: str
 }
 
 export function isKnownGemini1MModel(id: string): boolean {
-  return /^(?:models\/)?gemini-(?:2\.5(?:$|[-/])|3(?:\.\d+)?(?:$|[-/])|4(?:\.\d+)?(?:$|[-/])|pro-agent(?:$|[-/]))/i.test(id);
+  const base = (splitLegacyEffort(id)?.base ?? id).replace(/^models\//i, "").toLowerCase();
+  if (!base.startsWith("gemini-")) return false;
+  const known = KNOWN_MODEL_LIMITS[base];
+  if (known) return known.contextWindow >= 1_000_000;
+  return /^gemini-pro-agent(?:$|[-/])/.test(base);
 }
 
 // Client-side metadata for the partner models Antigravity advertises besides

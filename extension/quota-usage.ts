@@ -1,4 +1,5 @@
 import type { AntigravityQuotaSnapshot } from "./usage-accounting.ts";
+import { redactSensitiveText } from "./redact.ts";
 
 export interface QuotaUsageAmount {
   unit: "percent";
@@ -251,7 +252,7 @@ export function createQuotaUsageProvider(options: {
         detach();
         if (shouldLog) {
           ctx.logger?.debug?.("Antigravity quota unavailable", {
-            error: error instanceof Error ? error.message : String(error),
+            error: redactSensitiveText(error instanceof Error ? error.message : String(error)),
           });
         }
         outcome.resolve(null);

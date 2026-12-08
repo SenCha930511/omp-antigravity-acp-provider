@@ -195,13 +195,13 @@
 - Project OMP tool declarations before hashing so mutable host state cannot trigger history replay; preserve array system-prompt paragraphs.
 - Prevent concurrent identical transcript snapshots from dispatching twice while allowing identical text in a later user turn.
 - Rebuild ambiguous session mappings, clear previous-account mappings on fresh login, and rebuild when cwd or a parked prompt's model changes.
-- Add built-runtime transition regressions and an optional offline integration using real OMP RPC and process restart. See [session transition audit](docs/session-transition-audit-2026-10-30.md).
+- Add built-runtime transition regressions and an optional offline integration using real OMP RPC and process restart. See the session transition audit.
 - Preserve warm idle runtimes when acquiring active work, reduce LRU temporary allocations, and await teardown across concurrent global shutdowns.
 - Validate complete checkpoint mappings before cleanup and release obsolete in-memory activity entries.
 - Keep catalog projections, settings and lookups consistent; restore source limits when overrides are removed and publish refreshes only after successful persistence. Reuse fallback catalogs when the cache is absent.
 - Reject oversized history during serialization, avoid argument-spread stack overflows, and count escaped resource text in wire budgets without copying image base64.
 - Reject overflowing idle timers, surplus command arguments and inherited context-setting keys; safely handle model names that match object methods.
-- Add offline regressions and a before/after resource benchmark with 256 equivalent prompt fixtures. See [the audit](docs/resource-code-audit-2026-10-30.md) for measurements and limits.
+- Add offline regressions and a before/after resource benchmark with 256 equivalent prompt fixtures. See the resource audit for measurements and limits.
 - Cancel any pending followed logout when a fresh Google login succeeds and restore the config apiKey fallback, so command-driven re-login cannot be undone by a stale deferred logout; make login and command logout remove the macOS keychain credential durably.
 - Close five conservative-mode session leaks: discard discovery/login/verify sessions, retire replaced, unrestorable and mode-mismatched saved mappings, and release pre-acquired cleanup leases when session restore fails, while keeping usage baselines while prompts are active.
 - Wait for in-flight teardown of previously visited sessions in the same scope during `session_shutdown`, so a synchronous OMP close cannot outlive the final registry flush.

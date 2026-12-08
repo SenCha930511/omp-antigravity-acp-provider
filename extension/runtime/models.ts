@@ -33,7 +33,7 @@ export const KNOWN_MODEL_LIMITS: Readonly<Record<string, { contextWindow: number
 	"gemini-3.8-flash": { contextWindow: 1_048_576, maxTokens: 65_536 },
 	"gemini-3.8-flash-tiered": { contextWindow: 1_048_576, maxTokens: 65_536 },
 	"gemini-3-flash": { contextWindow: 1_048_576, maxTokens: 65_536 },
-	"gemini-3.1-flash-image": { contextWindow: 65_536, maxTokens: 65_536 },
+	"gemini-3.1-flash-image": { contextWindow: 131_072, maxTokens: 32_768 },
 	"gemini-3.5-flash-lite": { contextWindow: 1_048_576, maxTokens: 65_535 },
 	"gemini-3.1-flash-lite": { contextWindow: 1_048_576, maxTokens: 65_535 },
 	"gemini-2.5-flash": { contextWindow: 1_048_576, maxTokens: 65_535 },

@@ -22,6 +22,9 @@ export class CatalogStore {
   private readonly discoveries = new Map<string, Promise<AdvertisedModel[]>>();
   private readonly refreshes = new Map<string, Promise<ConfiguredCatalogModel[]>>();
   private latestSettings?: ContextSettings;
+  // Bumped on account changes so an in-flight discovery from the previous
+  // account cannot repopulate the catalog or overwrite the fresh cache.
+  private generation = 0;
 
   constructor(
     private readonly cachePath: string,
@@ -35,6 +38,21 @@ export class CatalogStore {
 
   get hasUpstreamCatalog(): boolean {
     return this.upstreamKnown;
+  }
+
+  /** Drop every account-scoped catalog artifact. Credentials may have changed
+   * even when the new login is cancelled, so the old account's models must not
+   * remain selectable or suppress first-use discovery. */
+  invalidate(): void {
+    this.generation++;
+    this.upstreamKnown = false;
+    this.upstreamModels.clear();
+    this.currentModels = [];
+    this.sourceModels = [];
+    this.dynamicCache = undefined;
+    this.discoveries.clear();
+    this.refreshes.clear();
+    try { fs.rmSync(this.cachePath, { force: true }); } catch { /* cache cleanup is best effort */ }
   }
 
   projectWithSettings(models: PublicCatalogModel[], settings: ContextSettings, upstreamKnown = true): ConfiguredCatalogModel[] {
@@ -176,7 +194,9 @@ export class CatalogStore {
     finally { if (this.refreshes.get(key) === pending) this.refreshes.delete(key); }
   }
   private async refreshOnce(apiKey?: string): Promise<ConfiguredCatalogModel[]> {
+    const generation = this.generation;
     const models = await this.discoverModels(apiKey);
+    if (generation !== this.generation) return this.currentModels;
     const sources = projectCatalog(models);
     const settings = this.latestSettings ?? { defaults: {}, models: {} };
     const registered = this.project(sources, settings);

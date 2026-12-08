@@ -209,4 +209,4 @@ jobs:
         env:
           HOME: ${{ runner.temp }}/omp-home
           USERPROFILE: ${{ runner.temp }}/omp-home
-        run: npm run test:marketplace
+        run: npm run test:marketplace -- --remote

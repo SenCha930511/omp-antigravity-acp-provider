@@ -126,7 +126,9 @@ export class AcpSessionStore {
   clear(): Promise<void> {
     let flushNotes = false;
     return this.update(async () => {
-      const existing = await this.read().catch(() => []);
+      // An unreadable registry is not an empty one. Deleting it would lose
+      // every session mapping and the cleanup evidence needed to recover.
+      const existing = await this.read();
       await fs.rm(this.file, { force: true });
       const sink = this.sink();
       if (sink) {
@@ -170,7 +172,10 @@ export class AcpSessionStore {
     let raw: string;
     try { raw = await fs.readFile(this.file, "utf8"); }
     catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
-    const parsed: unknown = JSON.parse(raw);
+    let parsed: unknown;
+    try { parsed = JSON.parse(raw); } catch {
+      throw new Error("Invalid ACP session registry; refusing to overwrite it");
+    }
     if (!Array.isArray(parsed)) throw new Error("Invalid ACP session registry; refusing to overwrite it");
     const valid = (record: unknown): record is SavedSessionRecord => record !== null && typeof record === "object" &&
       ["piSessionId", "acpSessionId", "acpModelId", "cwd", "historyFingerprint"].every(key => typeof Reflect.get(record, key) === "string") &&

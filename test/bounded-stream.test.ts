@@ -1,7 +1,28 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 
+import { AntigravityAcpConnection } from "../extension/runtime/acp/connection.ts";
 import { boundedNdjsonStream } from "../extension/runtime/acp/bounded-stream.ts";
+
+test("invalid frame limits fail before spawning an ACP process", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "acp-frame-limit-"));
+  const marker = path.join(directory, "spawned");
+  try {
+    assert.throws(() => new AntigravityAcpConnection({
+      cwd: directory,
+      command: process.execPath,
+      args: ["-e", `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "spawned")`],
+      maxFrameBytes: 512,
+    }), /maxFrameBytes/);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(fs.existsSync(marker), false);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
 
 test("the NDJSON reader does not drain the child stream ahead of the consumer", async () => {
   const encoder = new TextEncoder();

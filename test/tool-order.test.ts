@@ -27,9 +27,16 @@ interface Projection {
 }
 
 function projection(tools: readonly TestTool[]): Projection {
-  const parsed = JSON.parse(piToolFingerprint(tools)) as [Array<[string, string, unknown]>, Array<{ name: string; reason: string }>];
+  const parsed = JSON.parse(piToolFingerprint(tools)) as [Array<[string, string, string, unknown]>, Array<{ name: string; reason: string }>];
   return { names: parsed[0].map(([mcpName]) => mcpName), omissions: parsed[1] };
 }
+
+test("tool fingerprints distinguish original names that project to the same MCP name", () => {
+  const spaced = [tool("a b")];
+  const punctuated = [tool("a?b")];
+  assert.deepEqual(projection(spaced).names, projection(punctuated).names);
+  assert.notEqual(piToolFingerprint(spaced), piToolFingerprint(punctuated));
+});
 
 test("stableTools preserves OMP input order instead of alphabetizing", () => {
   const tools = [tool("write"), tool("read"), tool("bash"), tool("edit")];

@@ -195,6 +195,34 @@ function safeJson(value: unknown): string {
   try { return JSON.stringify(value) ?? ""; } catch { return ""; }
 }
 
+const PRUNED_TOOL_PLACEHOLDER = "[tool result pruned by OMP]";
+
+function isPrunedToolResult(message: { role: string }): boolean {
+  if (message.role !== "toolResult") return false;
+  const marker = Reflect.get(message, "prunedAt");
+  return typeof marker === "number" && Number.isFinite(marker);
+}
+
+// OMP keeps a prune marker where the tool result was. The old text must not be
+// replayed into a rebuilt ACP session, but retained images/tool-call blocks are
+// still meaningful conversation data.
+function prunedToolContent(content: string | TransferBlock[]): string | TransferBlock[] {
+  if (typeof content === "string") return PRUNED_TOOL_PLACEHOLDER;
+  const blocks: TransferBlock[] = [];
+  let placeholder = false;
+  for (const block of content) {
+    if (block.type === "text") {
+      if (!placeholder) {
+        blocks.push({ type: "text", text: PRUNED_TOOL_PLACEHOLDER });
+        placeholder = true;
+      }
+    } else if (block.type === "image" || block.type === "toolCall") {
+      blocks.push(block);
+    }
+  }
+  return blocks;
+}
+
 function estimateMessageTokens(content: string | TransferBlock[]): number {
   if (typeof content === "string") return estimateTransferTokens(content);
   let tokens = 0;
@@ -217,7 +245,7 @@ export function estimateContextTokens(context: TransferContext): number {
   for (const message of context.messages) {
     // currentSystemInstructions already counts the collapsed system message.
     if (message.role === "system") continue;
-    tokens += estimateMessageTokens(message.content) + 4;
+    tokens += estimateMessageTokens(isPrunedToolResult(message) ? prunedToolContent(message.content) : message.content) + 4;
   }
   if (context.tools?.length) {
     let schemas = "";
@@ -455,6 +483,13 @@ function requestFinalHeader(inProgress: boolean, kind: PromptKind = "main"): str
     (kind === "ephemeral" ? EPHEMERAL_NO_TOOLS_TEXT + "\n\n" : "");
 }
 
+function takeTextChunk(text: string, maxBytes: number): string {
+  const span = takeTextChunkSpan(text, maxBytes);
+  return span.end === text.length ? text : text.slice(0, span.end);
+}
+// Source-level metric tests append their own export for this helper.
+void takeTextChunk;
+
 function takeTextChunkSpan(text: string, maxBytes: number, startOffset = 0): { end: number; bytes: number } {
   if (maxBytes <= 0 || startOffset >= text.length) return { end: startOffset, bytes: 0 };
   const remainingChars = text.length - startOffset;
@@ -489,11 +524,6 @@ function takeTextChunkSpan(text: string, maxBytes: number, startOffset = 0): { e
     return { end: lastNewlineEnd, bytes: lastNewlineBytes };
   }
   return { end, bytes };
-}
-
-function takeTextChunk(text: string, maxBytes: number): string {
-  const span = takeTextChunkSpan(text, maxBytes);
-  return span.end === text.length ? text : text.slice(0, span.end);
 }
 
 function splitOversizedRequest(
@@ -721,7 +751,7 @@ function historyRecordItems(
 }
 
 export function buildPromptParts(context: TransferContext, fresh: boolean, unseenStart?: number,
-  limits: { contextWindow?: number; maxTokens?: number; policy?: ContextOptions; sessionRouting?: boolean; sessionGuidance?: string; promptKind?: PromptKind; deliveryBlocks?: readonly TransferBlock[] } = {}, retryResend = false): PromptParts {
+  limits: { contextWindow?: number; maxTokens?: number; policy?: ContextOptions; sessionRouting?: boolean; sessionGuidance?: string; promptKind?: PromptKind; deliveryBlocks?: readonly TransferBlock[]; estimatedContextTokens?: number } = {}, retryResend = false): PromptParts {
   // catalog-store attaches ompContextPolicy to discovered models; re-resolution
   // is only needed for partial input in tests and standalone callers.
   const policy = limits.policy;
@@ -784,7 +814,7 @@ export function buildPromptParts(context: TransferContext, fresh: boolean, unsee
   for (let index = start; index < end; index++) {
     const message = messages[index]!;
     if (index === latest || index === activeReminderIndex || message.role === "system") continue;
-    const rawContent = message.content;
+    const rawContent = isPrunedToolResult(message) ? prunedToolContent(message.content) : message.content;
     const recordImages: TransferBlock[] = [];
     const recordImageAttachments: number[] = [];
     let content: string | TransferBlock[];
@@ -911,6 +941,6 @@ export function buildPromptParts(context: TransferContext, fresh: boolean, unsee
   const budget = historyBudget(undefined, process.env, options.maxTransferBytes);
   if (bytes > budget) throw new Error(`Request payload too large (413): local ACP transfer needs ${bytes} bytes; budget is ${budget}. Use OMP /compact or raise maxTransferBytes. No history was silently truncated.`);
   if (estimatedTokens > options.inputTokenBudget) throw new Error(`Maximum context length exceeded: local ACP estimate is ${estimatedTokens} tokens; input budget is ${options.inputTokenBudget}. Use OMP /compact. This is a heuristic estimate, not a server token count. No history was silently truncated.`);
-  const estimatedContextTokens = estimateContextTokens(context);
+  const estimatedContextTokens = limits.estimatedContextTokens ?? estimateContextTokens(context);
   return seedSteps?.length ? { prompt, seedSteps, messageCount: messages.length, estimatedContextTokens } : { prompt, messageCount: messages.length, estimatedContextTokens };
 }

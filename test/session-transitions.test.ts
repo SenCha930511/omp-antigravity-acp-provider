@@ -238,17 +238,16 @@ test("quota exhaustion responses fail with their reset time before checkpoint pe
       return true;
     });
     const initialCheckpoint = await f.store.get("quota");
-    assert.equal(initialCheckpoint?.messageCount, 0, "only the pre-prompt checkpoint may survive a quota failure");
-    assert.equal(initialCheckpoint?.expectedAssistantFingerprint, undefined, "the exhausted text must not become an accepted assistant response");
+    assert.equal(initialCheckpoint, undefined, "post-dispatch quota must retire the uncertain checkpoint");
     const connection = f.connections[0];
     assert.equal(connection.prompts.length, 1, "quota exhaustion must not trigger an automatic inference retry");
-    assert.equal(connection.process.alive, true, "a healthy ACP process must remain available after quota exhaustion");
+    assert.equal(connection.process.alive, false, "the uncertain ACP session must be closed");
 
     await f.turn("quota", [user("REQ_QUOTA_RESET")]);
-    assert.equal(f.connections.length, 1, "the next request must reuse the healthy ACP process");
-    assert.equal(f.connections[0], connection);
-    assert.equal(connection.prompts.length, 2, "only the explicit user retry sends another inference");
-    assert.equal((await f.store.get("quota"))!.acpSessionId, connection.id);
+    assert.equal(f.connections.length, 2, "the explicit retry must rebuild on a fresh ACP session");
+    assert.notEqual(f.connections[1], connection);
+    assert.equal(f.connections[1].prompts.length, 1, "only the explicit user retry sends another inference");
+    assert.equal((await f.store.get("quota"))!.acpSessionId, f.connections[1].id);
   } finally { await f.close(); }
 });
 
@@ -263,23 +262,23 @@ test("a quoted quota notice after ordinary text remains a normal assistant answe
   } finally { await f.close(); }
 });
 
-test("quota checkpoints clear in-flight state and restore the healthy session after runtime disposal", async () => {
+test("quota failure retires the checkpoint and rebuilds after runtime disposal", async () => {
   const f = await fixture();
   try {
     const request = user("REQ_QUOTA_RESTORE");
     const originalId = f.connections.length;
     f.actions.push("quota-reset");
     await assert.rejects(f.turn("quota-restore", [request]), /Antigravity quota exceeded/);
-    const acpSessionId = (await f.store.get("quota-restore"))!.acpSessionId;
-    assert.equal((await f.store.get("quota-restore"))!.ompInFlight, false);
+    const acpSessionId = f.connections[0].id;
+    assert.equal(await f.store.get("quota-restore"), undefined);
 
     await f.pool.close("quota-restore");
     await f.turn("quota-restore", [request]);
-    assert.equal(f.connections.length, originalId + 2, "a new runtime owns the restored connection");
+    assert.equal(f.connections.length, originalId + 2, "a new runtime owns the rebuilt connection");
     const restored = f.connections.at(-1);
-    assert.equal(restored.id, acpSessionId, "quota failure must not force a new ACP session after runtime disposal");
-    assert.deepEqual(restored.restored, [{ method: "resume", id: acpSessionId }]);
-    assert.equal(restored.prompts.length, 1, "restoration sends only the explicit retry");
+    assert.notEqual(restored.id, acpSessionId, "the uncertain ACP session must not be resumed");
+    assert.deepEqual(restored.restored, []);
+    assert.equal(restored.prompts.length, 1, "the rebuild sends only the explicit retry");
   } finally { await f.close(); }
 });
 
@@ -860,8 +859,7 @@ test("seed-step usage cannot hide a final quota notice that has no response usag
     });
     assert.ok(f.connections[0].prompts.length >= 2, "the test must include usage-bearing seed steps");
     const checkpoint = await f.store.get("seed-quota");
-    assert.equal(checkpoint?.messageCount, 0);
-    assert.equal(checkpoint?.expectedAssistantFingerprint, undefined);
+    assert.equal(checkpoint, undefined, "the quota-uncertain seed checkpoint must be retired");
   } finally { await f.close(); }
 });
 
@@ -1012,7 +1010,7 @@ test("a queued request reconciles pruning that happens after enqueue", { timeout
 });
 
 for (const action of ["quota-reset", "cancelled"]) {
-  test(`pruning after ${action} preserves the last accepted checkpoint`, async () => {
+  test(`pruning after ${action} ${action === "quota-reset" ? "rebuilds without the pruned output" : "preserves the last accepted checkpoint"}`, async () => {
     const f = await fixture();
     try {
       const older = toolResult("read", "retained-read", "RETAINED_OUTPUT");
@@ -1024,10 +1022,20 @@ for (const action of ["quota-reset", "cancelled"]) {
       prune(older);
       const prefix = action === "cancelled" ? failed : [...history, answer];
       await f.turn("retained", [...prefix, user("RETAINED_NEXT")]);
-      assert.equal(f.connections.length, 1);
-      assert.equal(f.connections[0].prompts.length, 3);
-      assert.match(current(f.connections[0].prompts[2]), /RETAINED_NEXT/);
-      assert.doesNotMatch(payload(f.connections[0].prompts[2]), /RETAINED_OLD|PRUNED_OUTPUT/);
+      if (action === "quota-reset") {
+        // The post-dispatch quota failure retired the old session. The new
+        // cold seed must honor the prune instead of replaying the old output.
+        assert.equal(f.connections.length, 2);
+        const rebuilt = f.connections[1];
+        assert.equal(rebuilt.prompts.length, 1);
+        assert.match(current(rebuilt.prompts[0]), /RETAINED_NEXT/);
+        assert.doesNotMatch(payload(rebuilt.prompts[0]), /PRUNED_OUTPUT/);
+      } else {
+        assert.equal(f.connections.length, 1);
+        assert.equal(f.connections[0].prompts.length, 3);
+        assert.match(current(f.connections[0].prompts[2]), /RETAINED_NEXT/);
+        assert.doesNotMatch(payload(f.connections[0].prompts[2]), /RETAINED_OLD|PRUNED_OUTPUT/);
+      }
     } finally { await f.close(); }
   });
 }

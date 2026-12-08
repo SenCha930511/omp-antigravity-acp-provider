@@ -2,6 +2,7 @@
 // are pure: no ACP session, no child process and no network.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -86,6 +87,45 @@ test("a launch record is spawned through the supervisor", () => {
   assert.deepEqual(spawn.args.slice(2), ["/opt/agy-wrapper", "--app_data_dir=antigravity-acp"]);
   assert.ok(fs.existsSync(resolveSupervisorEntry()), "the supervisor asset must be published");
   assert.match(resolveSupervisorEntry(), /assets[\\/]src[\\/]acp[\\/]supervisor\.mjs$/);
+});
+
+test("the supervisor kills the agent's remaining process group on exit", { skip: process.platform === "win32" }, async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "acp-supervisor-tree-"));
+  const childFile = path.join(directory, "child-pid");
+  const agentCode = [
+    'const { spawn } = require("node:child_process");',
+    'const fs = require("node:fs");',
+    'const child = spawn("sleep", ["30"], { stdio: "ignore" });',
+    `fs.writeFileSync(${JSON.stringify(childFile)}, String(child.pid));`,
+    "child.unref();",
+    "process.exit(0);",
+  ].join("\n");
+  const child = spawn(process.execPath, [resolveSupervisorEntry(), "--command", process.execPath, "-e", agentCode], {
+    // A real ACP transport keeps stdin open; /dev/null would look like a
+    // closed transport and make the supervisor terminate the agent early.
+    stdio: ["pipe", "ignore", "pipe"],
+    timeout: 10_000,
+  });
+  child.stdin.on("error", () => {});
+  try {
+    const exit = new Promise<number | null>(resolve => child.once("exit", code => resolve(code)));
+    assert.equal(await exit, 0);
+    assert.equal(fs.existsSync(childFile), true, "the agent must report its child");
+    const grandchild = Number(fs.readFileSync(childFile, "utf8"));
+    let alive = true;
+    for (let i = 0; i < 1_000 && alive; i++) {
+      const stat = spawnSync("ps", ["-o", "stat=", "-p", String(grandchild)], { encoding: "utf8" }).stdout.trim();
+      if (!stat || stat.startsWith("Z")) alive = false;
+      else await new Promise<void>(resolve => setImmediate(resolve));
+    }
+    if (alive) {
+      try { process.kill(grandchild, "SIGKILL"); } catch { /* already gone */ }
+    }
+    assert.equal(alive, false, "the agent's child must not outlive the supervisor");
+  } finally {
+    child.kill("SIGKILL");
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test("a direct command keeps fixture semantics and bypasses the supervisor", () => {

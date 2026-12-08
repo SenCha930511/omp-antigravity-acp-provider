@@ -35,6 +35,19 @@ test("cost estimation charges reported cached and uncached input separately", ()
   assert.deepEqual(usage.cost, { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 0, total: 24.2 });
 });
 
+test("reasoning tokens are billed at the output rate", () => {
+  const usage = {
+    input: 0,
+    output: 1_000_000,
+    reasoning: 1_000_000,
+    cacheRead: 0,
+    cacheWrite: 0,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  };
+  applyApiCostEstimate("gemini-4-argon", usage);
+  assert.deepEqual(usage.cost, { input: 0, output: 40, cacheRead: 0, cacheWrite: 0, total: 40 });
+});
+
 test("missing token counts do not invent billable usage", () => {
   const usage: any = { input: NaN, output: -5, cacheRead: undefined };
   applyApiCostEstimate("gemini-4-argon", usage);

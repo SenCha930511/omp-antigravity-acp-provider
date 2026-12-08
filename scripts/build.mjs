@@ -8,7 +8,10 @@ const runtime = path.join(root, "extension/runtime");
 const assets = path.join(root, "extension/assets");
 
 // The portable assets are ordinary owned sources next to the runtime. The
-// build only publishes them where the marketplace launcher expects them.
+// build only publishes them where the marketplace launcher expects them. Clear
+// the generated directory first so removed or renamed chunks cannot ride along
+// in a later npm tarball.
+await fs.rm(assets, { recursive: true, force: true });
 await fs.mkdir(path.join(assets, "src/acp"), { recursive: true });
 await fs.copyFile(path.join(runtime, "supervisor.mjs"), path.join(assets, "src/acp/supervisor.mjs"));
 await fs.copyFile(path.join(runtime, "runtime-manifest.json"), path.join(assets, "runtime-manifest.json"));

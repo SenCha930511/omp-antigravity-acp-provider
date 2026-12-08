@@ -437,7 +437,9 @@ function pathsEqual(left: string, right: string, platform: NodeJS.Platform): boo
 function findExecutableOnPath(name: string, env: NodeJS.ProcessEnv): string | undefined {
   for (const directory of (env.PATH ?? env.Path ?? "").split(path.delimiter)) {
     if (!directory) continue;
-    const candidate = path.join(directory, name);
+    // PATH entries are relative to the caller's cwd, which may differ from the
+    // cwd the wrapper or supervisor later uses. Persist an absolute path.
+    const candidate = path.resolve(directory, name);
     if (isExecutableFile(candidate)) return candidate;
   }
   return undefined;

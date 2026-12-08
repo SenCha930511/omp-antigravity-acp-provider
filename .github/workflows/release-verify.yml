@@ -70,7 +70,7 @@ jobs:
         env:
           HOME: ${{ runner.temp }}/omp-home
           USERPROFILE: ${{ runner.temp }}/omp-home
-        run: npm run test:marketplace
+        run: npm run test:marketplace -- --remote
 
       - name: Set the release commit as gitHead
         run: npm pkg set gitHead="$(git rev-parse HEAD)"

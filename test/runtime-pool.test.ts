@@ -40,6 +40,20 @@ test("construction and inspection are lazy", () => {
   assert.equal(count(), 0);
 });
 
+test("falsy runtime values are reused instead of recreated", async () => {
+  let created = 0;
+  const pool = new SessionRuntimePool<number | undefined>(
+    () => (created++ === 0 ? 0 : undefined),
+    async () => {},
+  );
+  assert.equal(pool.get("zero"), 0);
+  assert.equal(pool.get("zero"), 0);
+  assert.equal(pool.get("undefined"), undefined);
+  assert.equal(pool.get("undefined"), undefined);
+  assert.equal(created, 2);
+  await pool.closeAll();
+});
+
 test("planning shutdown leaves the main runtime usable", async () => {
   const { pool, disposed } = fixture();
   const main = pool.get("main");
@@ -181,6 +195,21 @@ test("pinned owners still expire on idle timeout while get protects its returned
   t.mock.timers.tick(1000);
   await Promise.resolve();
   assert.deepEqual(disposed, [["older", "idle-cap"], ["main", "idle-timeout"], ["fresh", "idle-timeout"]]);
+  await pool.closeAll();
+});
+
+test("closeAll rejects acquisition until teardown completes, then the pool is reusable", async () => {
+  const gate = Promise.withResolvers<void>();
+  let created = 0;
+  const pool = new SessionRuntimePool(() => ({ id: ++created }), () => gate.promise);
+  pool.get("entry");
+  const closing = pool.closeAll();
+  assert.throws(() => pool.get("new"), /closing/);
+  assert.throws(() => pool.acquire("new"), /closing/);
+  gate.resolve();
+  await closing;
+  assert.deepEqual(pool.values(), []);
+  assert.equal(pool.get("new").id, 2);
   await pool.closeAll();
 });
 

@@ -162,6 +162,24 @@ test("RE2 rejects word-boundary escapes inside a character class", () => {
   }
 });
 
+test("RE2 rejects lone surrogate code points and raw surrogates", () => {
+  const patterns = [
+    "\\ud800",
+    "\\udc00",
+    "\\u{D800}",
+    "\\u{DFFF}",
+    "\uD800",
+    "\uDFFF",
+    "\\x{D800}",
+    "\\x{DFFF}",
+  ];
+  for (const pattern of patterns) {
+    const projected = projectToolSchema(patternSchema(pattern));
+    assert.equal(patternOf(projected), undefined, `${pattern} must lose the pattern field`);
+    assert.equal(descriptionOf(projected), `pattern: ${pattern}`);
+  }
+});
+
 test("RE2 rejects hex escapes that are not two digits or a braced code point", () => {
   for (const pattern of ["a\\xZZ", "\\x4", "\\x{}", "\\x{110000}"]) {
     const projected = projectToolSchema(patternSchema(pattern));

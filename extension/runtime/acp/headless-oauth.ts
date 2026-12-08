@@ -4,6 +4,7 @@ import path from "node:path";
 
 const CAPTURE_ENV = "PI_ANTIGRAVITY_OAUTH_CAPTURE_FILE";
 const CAPTURE_TIMEOUT_MS = 30_000;
+const CALLBACK_TIMEOUT_MS = 30_000;
 const MAX_CAPTURE_BYTES = 64 * 1024;
 
 export interface CapturedOAuthAuthorization {
@@ -73,11 +74,13 @@ export class HeadlessOAuthRelay {
 		signal?: AbortSignal,
 	): Promise<void> {
 		const callback = callbackUrl(input, authorization);
+		const timeout = AbortSignal.timeout(CALLBACK_TIMEOUT_MS);
+		const callbackSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
 		let response: Response;
 		try {
 			response = await fetch(callback, {
 				redirect: "manual",
-				...(signal ? { signal } : {}),
+				signal: callbackSignal,
 			});
 		} catch (cause) {
 			throw new Error(

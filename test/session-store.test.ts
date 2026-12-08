@@ -69,6 +69,8 @@ test("corrupt/failed registry writes preserve data, clean temporary files, and d
   await fs.writeFile(file, "{corrupt");
   await assert.rejects(store.save(record("bad")));
   assert.equal(await fs.readFile(file, "utf8"), "{corrupt");
+  await assert.rejects(store.clear(), /Invalid ACP session registry/);
+  assert.equal(await fs.readFile(file, "utf8"), "{corrupt", "clear must not delete an unreadable registry");
   await fs.rm(file); await fs.mkdir(file);
   await assert.rejects(store.save(record("bad")));
   assert.deepEqual((await fs.readdir(path.dirname(file))).filter(name => name.endsWith(".tmp")), []);

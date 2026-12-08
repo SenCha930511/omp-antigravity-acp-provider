@@ -9,7 +9,7 @@ import { CatalogStore, type ConfiguredCatalogModel } from "../extension/catalog-
 import { SessionRuntimePool } from "../extension/runtime-pool.ts";
 import { registerOmpAdapter } from "../extension/index.ts";
 import type { OmpCommandContext } from "../extension/auth-sync.ts";
-import { PARTNER_FALLBACK_MODELS, parseThoughtRoute, selectRuntimeModel } from "../extension/model-catalog.ts";
+import { PARTNER_FALLBACK_MODELS, parseThoughtRoute, selectRuntimeModel, type AdvertisedModel } from "../extension/model-catalog.ts";
 import type { RebuildDiagnosticEvent } from "../extension/runtime/runtime.ts";
 import { Type } from "../extension/runtime.mjs";
 
@@ -219,6 +219,32 @@ test("catalog reads and reconfiguration keep current models and lookup state con
     ], defaults), /Invalid token budgets/);
     assert.equal(store.currentModels, before);
     assert.equal(store.upstreamModels.size, 1, "Failed projection cannot partially replace the live catalog");
+  } finally { await fs.rm(state, { recursive: true, force: true }); }
+});
+
+test("catalog invalidation removes the account cache and ignores stale discovery", async () => {
+  const state = await fs.mkdtemp(path.join(os.tmpdir(), "omp-catalog-invalidate-"));
+  try {
+    const file = path.join(state, "models.json");
+    await fs.writeFile(file, JSON.stringify({ schemaVersion: 2, models: [{ modelId: "old-account", name: "Old" }] }));
+    const store = new CatalogStore(file, {} as any, async () => {}, () => []);
+    const settings = { defaults: {}, models: {} };
+    assert.equal(store.loadInitialOrCached(settings).length, 1);
+    assert.equal(store.hasUpstreamCatalog, true);
+    store.invalidate();
+    assert.equal(store.hasUpstreamCatalog, false);
+    assert.equal(store.currentModels.length, 0);
+    assert.equal(store.upstreamModels.size, 0);
+    assert.equal(fsSync.existsSync(file), false);
+
+    const gate = Promise.withResolvers<AdvertisedModel[]>();
+    store.discoverModels = () => gate.promise;
+    const pending = store.refresh(settings);
+    store.invalidate();
+    gate.resolve([{ modelId: "old-account", name: "Old" }]);
+    assert.deepEqual(await pending, []);
+    assert.equal(fsSync.existsSync(file), false, "a stale discovery must not recreate the cache");
+    assert.equal(store.hasUpstreamCatalog, false);
   } finally { await fs.rm(state, { recursive: true, force: true }); }
 });
 

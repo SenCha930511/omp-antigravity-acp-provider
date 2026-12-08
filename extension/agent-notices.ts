@@ -25,9 +25,29 @@ const API_FULL = /^⚠ API error \(attempt \d+\): /;
 const EXHAUSTED_FULL = /^⚠ RESOURCE_EXHAUSTED \(code \d+\): /;
 // The digits and closing punctuation that can still grow into a full head.
 const API_PARTIAL = /^\d*(?:\)(?::(?: )?)?)?$/;
-const FENCE_OPENER = /^\s*(?:```|~~~)/;
 // A short backtick or tilde run may still grow into a fence opener.
 const PARTIAL_FENCE = /^ {0,3}(?:`{1,2}|~{1,2})$/;
+const FENCE_LINE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+const FENCE_CLOSE = /^ {0,3}(`+|~+)\s*$/;
+
+interface Fence {
+  readonly char: "`" | "~";
+  readonly length: number;
+}
+
+function openingFence(line: string): Fence | undefined {
+  const match = FENCE_LINE.exec(line);
+  if (!match) return undefined;
+  const run = match[1]!;
+  // CommonMark forbids a backtick in a backtick fence's info string.
+  if (run[0] === "`" && match[2]!.includes("`")) return undefined;
+  return { char: run[0] as "`" | "~", length: run.length };
+}
+
+function closesFence(line: string, fence: Fence): boolean {
+  const match = FENCE_CLOSE.exec(line);
+  return match?.[1]?.[0] === fence.char && match[1].length >= fence.length;
+}
 const DETAIL_LIMIT = 2000;
 
 export type NoticeVerdict = "drop" | "hold" | "emit";
@@ -73,8 +93,8 @@ interface LineState {
   pending: string;
   // The open line already reached the transcript as model text.
   midLine: boolean;
-  // Inside a ``` / ~~~ fenced code block.
-  fence: boolean;
+  // Open fenced code block; nested/mismatched fence-like lines are content.
+  fence: Fence | undefined;
 }
 
 interface SessionCapture {
@@ -133,7 +153,10 @@ export class AgentNoticeFilter {
         break;
       }
       if (kind === "emit" || kind === "fence") {
-        if (kind === "fence") state.fence = !state.fence;
+        if (kind === "fence") {
+          if (state.fence) state.fence = undefined;
+          else state.fence = openingFence(line);
+        }
         out += lead + line;
         if (end < 0) {
           state.midLine = true;
@@ -231,7 +254,7 @@ export class AgentNoticeFilter {
   private lineState(sessionId: string): LineState {
     let state = this.lines.get(sessionId);
     if (state === undefined) {
-      state = { pending: "", midLine: false, fence: false };
+      state = { pending: "", midLine: false, fence: undefined };
       this.lines.set(sessionId, state);
     }
     return state;
@@ -261,9 +284,10 @@ export class AgentNoticeFilter {
   }
 
   private classify(state: LineState, line: string, complete: boolean): LineKind {
-    if (FENCE_OPENER.test(line)) return "fence";
-    // Everything inside a fence is model text and passes through untouched.
-    if (state.fence) return "emit";
+    // Only the matching closing delimiter ends a fence. Nested or mismatched
+    // fence-like lines are model content, not new delimiters.
+    if (state.fence) return closesFence(line, state.fence) ? "fence" : "emit";
+    if (openingFence(line)) return "fence";
     if (complete && line.trimEnd() === ERROR_LINE) return "terminal";
     if (!complete && couldBecome(line, ERROR_LINE)) return "hold";
     if (complete && (line.trimEnd() === NETWORK_LINE || line.trimEnd() === CREDITS_LINE)) return "terminal";
@@ -273,7 +297,8 @@ export class AgentNoticeFilter {
       // is terminal evidence; a stream interruption invites a continuation.
       if (complete && line.trimEnd() === INVALID_LINE) return "terminal";
       if (complete && line.trimEnd() === INTERRUPT_LINE) return "notice";
-      if (API_FULL.test(line) || EXHAUSTED_FULL.test(line) || AGENT_RETRY_NOTICE.test(line)) return "api";
+      if (complete && (API_FULL.test(line) || EXHAUSTED_FULL.test(line) || AGENT_RETRY_NOTICE.test(line))) return "api";
+      if (!complete && (API_FULL.test(line) || EXHAUSTED_FULL.test(line) || AGENT_RETRY_NOTICE.test(line))) return "hold";
       if (!complete) {
         if (couldBecome(line, INTERRUPT_LINE) || couldBecome(line, INVALID_LINE)) return "hold";
         if (API_HEAD.startsWith(line) || EXHAUSTED_HEAD.startsWith(line)) return "hold";
