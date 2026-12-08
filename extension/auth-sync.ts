@@ -121,13 +121,28 @@ function emailFromTokenJson(raw: string): string | undefined {
   } catch { return undefined; }
 }
 
-// The signed-in Google account from the ACP token file, then the Linux
-// Secret Service metadata when the file is absent. The keyring payload is
-// parsed only for the non-secret email claim.
-export async function antigravityAccountEmail(): Promise<string | undefined> {
+// The agy CLI stores the non-secret account claim at the top level of its file
+// token instead of inside an id_token.
+function emailFromCliTokenJson(raw: string): string | undefined {
   try {
-    const fileEmail = emailFromTokenJson(fs.readFileSync(path.join(resolveAntigravityAcpDirectory(), "acp_token.json"), "utf8"));
+    const parsed = JSON.parse(raw) as { id_token_email?: unknown } | null;
+    const email = parsed?.id_token_email;
+    return typeof email === "string" && email.includes("@") ? email : undefined;
+  } catch { return undefined; }
+}
+
+// The signed-in Google account from the ACP token file, then the agy CLI file
+// token, then the Linux Secret Service metadata when no file is present. The
+// keyring payload is parsed only for the non-secret email claim.
+export async function antigravityAccountEmail(): Promise<string | undefined> {
+  const directory = resolveAntigravityAcpDirectory();
+  try {
+    const fileEmail = emailFromTokenJson(fs.readFileSync(path.join(directory, "acp_token.json"), "utf8"));
     if (fileEmail) return fileEmail;
+  } catch { /* no token file */ }
+  try {
+    const cliEmail = emailFromCliTokenJson(fs.readFileSync(path.join(directory, "antigravity-oauth-token"), "utf8"));
+    if (cliEmail) return cliEmail;
   } catch { /* no token file */ }
   return await secretService.accountEmail?.();
 }

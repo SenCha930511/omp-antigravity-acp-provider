@@ -8,6 +8,7 @@ import {
   KEYCHAIN_ACCOUNTS,
   MARKER,
   OmpAuthCoordinator,
+  antigravityAccountEmail,
   authReady,
   createKeychain,
   formatLogoutSummary,
@@ -435,6 +436,55 @@ test("api-key and token-file logins keep priority over the keyring", async () =>
   }
   assert.equal(process.env.GEMINI_HOME, savedHome);
   assert.equal(process.env.GEMINI_API_KEY, savedKey);
+});
+
+test("a CLI file token makes authReady true without a keychain entry", async () => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "omp-auth-cli-file-"));
+  const savedHome = process.env.GEMINI_HOME;
+  const savedKey = process.env.GEMINI_API_KEY;
+  const originalKeychainPresent = keychain.present;
+  process.env.GEMINI_HOME = home;
+  delete process.env.GEMINI_API_KEY;
+  keychain.present = async () => false;
+  secretService.present = async () => false;
+  try {
+    await fs.mkdir(path.join(home, "antigravity-acp"), { recursive: true });
+    await fs.writeFile(path.join(home, "antigravity-acp", "antigravity-oauth-token"),
+      JSON.stringify({ auth_method: "consumer", token: { refresh_token: "synthetic-cli-refresh" } }));
+    const auth = await inspectAcpAuth();
+    assert.equal(auth.status, "oauth-refreshable");
+    assert.equal(auth.tokenFile, false);
+    assert.equal(await authReady(), true);
+  } finally {
+    keychain.present = originalKeychainPresent;
+    secretService.present = noSecretService;
+    if (savedHome === undefined) delete process.env.GEMINI_HOME; else process.env.GEMINI_HOME = savedHome;
+    if (savedKey === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = savedKey;
+    await fs.rm(home, { recursive: true, force: true });
+  }
+  assert.equal(process.env.GEMINI_HOME, savedHome);
+  assert.equal(process.env.GEMINI_API_KEY, savedKey);
+});
+
+test("the CLI file token supplies the account email when acp_token.json is absent", async () => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "omp-auth-cli-email-"));
+  const savedHome = process.env.GEMINI_HOME;
+  const originalAccountEmail = secretService.accountEmail;
+  let keyringCalls = 0;
+  process.env.GEMINI_HOME = home;
+  secretService.accountEmail = async () => { keyringCalls++; return "keyring@example.com"; };
+  try {
+    await fs.mkdir(path.join(home, "antigravity-acp"), { recursive: true });
+    await fs.writeFile(path.join(home, "antigravity-acp", "antigravity-oauth-token"),
+      JSON.stringify({ id_token_email: "cli@example.com", token: { refresh_token: "synthetic-cli-refresh" } }));
+    assert.equal(await antigravityAccountEmail(), "cli@example.com");
+    assert.equal(keyringCalls, 0, "the file email wins over the keyring fallback");
+  } finally {
+    secretService.accountEmail = originalAccountEmail;
+    if (savedHome === undefined) delete process.env.GEMINI_HOME; else process.env.GEMINI_HOME = savedHome;
+    await fs.rm(home, { recursive: true, force: true });
+  }
+  assert.equal(process.env.GEMINI_HOME, savedHome);
 });
 
 test("fresh login clears a present keyring entry only after runtime shutdown", async () => {
