@@ -69,7 +69,7 @@
     "test:wire-tools-list": "node scripts/build.mjs && node scripts/test-wire-tools-list.ts"
   },
   "devDependencies": {
-    "@agentclientprotocol/sdk": "1.8.0",
+    "@agentclientprotocol/sdk": "2.12.1",
     "@earendil-works/pi-ai": "1.7.0",
     "@modelcontextprotocol/sdk": "1.32.2",
     "esbuild": "0.28.2",
