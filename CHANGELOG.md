@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.10 — 2026-12-08
+
+- Fail closed on logout and credential removal. Every runtime must exit before shared session state is cleared, and a live process aborts logout instead of leaving a false signed-out state. Followed OMP logouts serialize with new logins, recheck the marker before each store deletion, and treat a failed Windows Credential Manager probe as unknown rather than absent. Managed runtime installs require SHA-256 integrity, reject hashless legacy records, and use exclusive stale-lock takeover.
+- Harden process and update lifecycles. Supervisors terminate the agent process group on exit, process close fails when SIGKILL does not reap, managed activation is atomic with rollback, and login locks honor live PIDs. Account changes quarantine an undeletable catalog cache, invalidate startup discovery, and prevent a stale refresh from republishing the previous account's models.
+- Correct protocol and usage accounting. `/usage` cancellation no longer depends on `cancel()` settling, reasoning tokens are not priced twice, unknown model IDs use the conservative 32,768/8,192 floor, OAuth callback waits time out, and initialize cancellation signals propagate. Tool fingerprints include Pi names, oversized MCP bodies return 413, and split API notices wait for a newline.
+- Tighten release and offline verification. Marketplace checks clone the exact tag and require npm publication for the real release gate, packed assets must match exactly, and regression coverage includes the final-response usage call sites.
+
 ## 0.3.9 — 2026-12-08
 
 - Keep warm ACP sessions across OMP's oldest-first `toolResult` pruning. When a completed prefix only loses pruned tool results, the adapter sends the next request without replaying the conversation; the prune marker, tool call ID, name and error status must match, and a changed or pruned-while-closed history rebuilds. The main and `/btw` sessions both use the checkpoint. Fixed in [#55](https://github.com/SenCha930511/omp-antigravity-acp-provider/pull/55).
