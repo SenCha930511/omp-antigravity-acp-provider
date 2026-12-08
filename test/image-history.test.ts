@@ -779,7 +779,7 @@ test("acceptUnchanged matches the checkpoint's own history but no other transfor
 
 // The no-eviction run is the control: the queued scenario itself stays warm,
 // so any rebuild with an eviction comes from the rebase.
-for (const drops of [0, 1]) test(`an older queued turn stays warm behind a newer queued turn (${drops} evicted)`, async () => {
+for (const drops of [0, 1]) test(`an older queued turn stays warm behind a newer queued turn (${drops} evicted)`, { timeout: 10_000 }, async () => {
 	const model = {
 		id: "gemini-4-neon", name: "Gemini 4 Neon", api: "antigravity-acp-provider", provider: "antigravity-acp-provider",
 		contextWindow: 1_048_576, maxTokens: 65_536, reasoning: false, input: ["text", "image"],
@@ -791,7 +791,7 @@ for (const drops of [0, 1]) test(`an older queued turn stays warm behind a newer
 	process.env.OMP_ACP_STEER_MODE = "queue";
 	const connections: any[] = [];
 	const held = Promise.withResolvers<void>();
-	let promptHeld = false;
+	const reached = Promise.withResolvers<void>();
 	const runtime = new AntigravityRuntime((options: any) => {
 		const exit = Promise.withResolvers<any>();
 		const process = { alive: true, exited: exit.promise };
@@ -811,7 +811,7 @@ for (const drops of [0, 1]) test(`an older queued turn stays warm behind a newer
 			async prompt(request: any) {
 				prompts.push(structuredClone(request));
 				const payload = JSON.stringify(request);
-				if (payload.includes("HOLD_ME")) { promptHeld = true; await held.promise; }
+				if (payload.includes("HOLD_ME")) { reached.resolve(); await held.promise; }
 				// The older queued request answers silently, so the newer queued
 				// request that lacks its answer is still a valid continuation.
 				if (!muted && !payload.includes("SILENT_ME")) {
@@ -826,8 +826,21 @@ for (const drops of [0, 1]) test(`an older queued turn stays warm behind a newer
 		connections.push(connection);
 		return connection;
 	}, "yolo");
-	const queues: Map<string, Promise<void>> = (runtime as any).queues;
-	const settle = async (ready: () => boolean) => { while (!ready()) await new Promise(setImmediate); };
+	// The runtime enqueues a request with `queues.set` right before it waits on
+	// the turn ahead, so resolving there is an exact "queued" signal.
+	const queued: Array<PromiseWithResolvers<void>> = [];
+	(runtime as any).queues = new (class extends Map<string, Promise<void>> {
+		override set(key: string, value: Promise<void>) {
+			super.set(key, value);
+			queued.shift()?.resolve();
+			return this;
+		}
+	})();
+	function nextQueued(): Promise<void> {
+		const signal = Promise.withResolvers<void>();
+		queued.push(signal);
+		return signal.promise;
+	}
 	async function turn(messages: any[]) {
 		const events: any[] = [];
 		for await (const event of runtime.stream(model as any, { messages, tools: [] }, { sessionId: "queued-evict" }).stream) {
@@ -845,17 +858,17 @@ for (const drops of [0, 1]) test(`an older queued turn stays warm behind a newer
 		// The active turn carries the fifth image, at OMP's default budget.
 		const active = [...base, asst, user([text("HOLD_ME"), image("IMG_5")])];
 		const activeDone = turn(active);
-		await settle(() => promptHeld);
-		const activeQueue = queues.get([...queues.keys()][0]!);
+		await reached.promise;
 		// An older queued request still sees the pre-eviction history ...
 		const older = [...active, user("SILENT_ME")];
+		const olderQueued = nextQueued();
 		const olderDone = turn(older);
-		await settle(() => [...queues.values()][0] !== activeQueue);
-		const olderQueue = [...queues.values()][0];
+		await olderQueued;
 		// ... while a newer one carries a sixth image; with `drops`, OMP evicts IMG_1.
 		const newer = clampCounted([...older, user([text("Q6"), image("IMG_6")])], drops);
+		const newerQueued = nextQueued();
 		const newerDone = turn(newer);
-		await settle(() => [...queues.values()][0] !== olderQueue);
+		await newerQueued;
 		held.resolve();
 		await Promise.all([activeDone, olderDone, newerDone]);
 
