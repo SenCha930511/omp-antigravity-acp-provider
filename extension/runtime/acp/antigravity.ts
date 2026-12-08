@@ -101,16 +101,38 @@ export function clearAntigravityLogoutMarker(directory = resolveAntigravityAcpDi
 	fs.rmSync(path.join(directory, ANTIGRAVITY_LOGOUT_MARKER), { force: true });
 }
 
+/** The agy CLI nests its refresh token under `token` in
+ * `antigravity-oauth-token`. A malformed or incomplete file is not a login. */
+function cliTokenRefreshToken(file: string): string | undefined {
+	try {
+		const parsed: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+		if (!parsed || typeof parsed !== "object" || !("token" in parsed)) return undefined;
+		const token = parsed.token;
+		if (!token || typeof token !== "object" || !("refresh_token" in token)) return undefined;
+		const refreshToken = token.refresh_token;
+		return typeof refreshToken === "string" && refreshToken.length > 0 ? refreshToken : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 /** Structural local health only. A network probe is required to call an OAuth
  * token valid; secret values are never returned or logged. `env` is the
- * environment whose credentials are inspected, not necessarily this process's. */
+ * environment whose credentials are inspected, not necessarily this process's.
+ *
+ * Two file stores can hold a login in this directory: `acp_token.json` (the
+ * legacy managed runtime) and `antigravity-oauth-token` (the agy CLI, and the
+ * native managed runtime it became). The CLI file is only consulted when the
+ * legacy file is absent. */
 export function inspectAntigravityAuth(
 	directory = resolveAntigravityAcpDirectory(),
 	env: NodeJS.ProcessEnv = process.env,
 ): AntigravityAuthHealth {
 	const tokenPath = path.join(directory, "acp_token.json");
+	const cliTokenPath = path.join(directory, "antigravity-oauth-token");
 	const settingsPath = path.join(directory, "settings.json");
 	const tokenFile = regularFile(tokenPath);
+	const cliTokenFile = regularFile(cliTokenPath);
 	const settingsFile = regularFile(settingsPath);
 	let authType: string | undefined;
 	let settingsCorrupt = false;
@@ -129,7 +151,7 @@ export function inspectAntigravityAuth(
 	// token sync. Without a token file it reports the logged-out state instead of
 	// the settings file's stale auth choice; a token stored by a real login
 	// (including one this adapter never observed) is inspected normally.
-	if (!tokenFile && isAntigravityLoggedOut(directory)) return { status: "missing", tokenFile, settingsFile };
+	if (!tokenFile && !cliTokenFile && isAntigravityLoggedOut(directory)) return { status: "missing", tokenFile, settingsFile };
 	if (tokenFile) {
 		try {
 			const token = JSON.parse(fs.readFileSync(tokenPath, "utf8")) as { refresh_token?: unknown };
@@ -140,6 +162,12 @@ export function inspectAntigravityAuth(
 		} catch {
 			return { status: "corrupt", ...(authType ? { authType } : {}), tokenFile, settingsFile };
 		}
+	}
+	if (cliTokenFile) {
+		if (cliTokenRefreshToken(cliTokenPath)) {
+			return { status: "oauth-refreshable", authType: authType ?? "oauth-personal", tokenFile, settingsFile };
+		}
+		return { status: "corrupt", ...(authType ? { authType } : {}), tokenFile, settingsFile };
 	}
 	if (settingsCorrupt) return { status: "corrupt", ...(authType ? { authType } : {}), tokenFile, settingsFile };
 	if (authType) return { status: "configured-not-authenticated", authType, tokenFile, settingsFile };
