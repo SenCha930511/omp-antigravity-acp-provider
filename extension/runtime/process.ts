@@ -4,7 +4,7 @@ import path from "node:path";
 import { Readable, Writable } from "node:stream";
 
 import { resolveAntigravityAcpLaunch } from "./acp/antigravity.ts";
-import { redactTail } from "./acp/errors.ts";
+import { AntigravityAcpError, redactTail } from "./acp/errors.ts";
 import { applyAcpProxyEnvironment } from "./acp/proxy.ts";
 import { applyCredentialStorageEnvironment, type CredentialStorageOptions } from "./acp/credential-storage.ts";
 import { runtimeAssetPath } from "./asset.ts";
@@ -238,7 +238,16 @@ export class AntigravityProcess {
 		]);
 		if (!exited && this.alive) {
 			this.signal("SIGKILL");
-			await Promise.race([this.exited, delay(KILL_GRACE_MS)]);
+			const killed = await Promise.race([
+				this.exited.then(() => true),
+				delay(KILL_GRACE_MS).then(() => false),
+			]);
+			if (!killed && this.alive) {
+				throw new AntigravityAcpError(
+					"process_exit",
+					"Antigravity ACP did not exit after SIGKILL; its process tree may still be running",
+				);
+			}
 		}
 	}
 

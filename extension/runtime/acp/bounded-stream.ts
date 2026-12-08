@@ -2,6 +2,12 @@ import type { AnyMessage, Stream } from "@agentclientprotocol/sdk";
 
 export const DEFAULT_MAX_FRAME_BYTES = 32 * 1024 * 1024;
 
+export function validateMaxFrameBytes(value: number): void {
+	if (!Number.isSafeInteger(value) || value < 1024) {
+		throw new RangeError("maxFrameBytes must be a safe integer of at least 1024");
+	}
+}
+
 export interface BoundedNdjsonOptions {
 	maxFrameBytes?: number;
 	onProtocolError?: (error: Error) => void;
@@ -20,9 +26,7 @@ export function boundedNdjsonStream(
 	options: BoundedNdjsonOptions = {},
 ): Stream {
 	const maxFrameBytes = options.maxFrameBytes ?? DEFAULT_MAX_FRAME_BYTES;
-	if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes < 1024) {
-		throw new RangeError("maxFrameBytes must be a safe integer of at least 1024");
-	}
+	validateMaxFrameBytes(maxFrameBytes);
 
 	const encoder = new TextEncoder();
 	const decoder = new TextDecoder("utf-8", { fatal: true });

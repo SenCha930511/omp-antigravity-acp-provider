@@ -1,10 +1,8 @@
 import type {
 	Api,
-	ApiStreamOptions,
 	AssistantMessageEventStream,
 	Context,
 	TranscriptContext,
-	Model,
 	Provider,
 	RefreshModelsContext,
 	StreamOptions,

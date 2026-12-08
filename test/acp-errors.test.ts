@@ -161,6 +161,16 @@ test("a prefer-mode instruction fingerprint turns the 429 banner into a prompt r
   assert.doesNotMatch(failure.message, /quota exceeded/);
 });
 
+test("classification is idempotent for an already classified failure", () => {
+  const hint = { promptFingerprinted: true };
+  const first = classifyAcpFailure(new Error("⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted"), hint);
+  assert.ok(first instanceof AcpFailure);
+  assert.equal(first.code, "prompt_rejected");
+  const second = classifyAcpFailure(first, hint);
+  assert.equal(second, first);
+  assert.equal((second as AcpFailure).code, "prompt_rejected");
+});
+
 test("disabled-mode cloaked instructions do not set the fingerprint hint", () => {
   const sent = cloakText(cleanOmpSystemInstructions(FINGERPRINTED_INSTRUCTIONS)).text;
   assert.equal(turnsAway(sent), false);

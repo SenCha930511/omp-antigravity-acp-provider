@@ -6,6 +6,7 @@ import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import type { File as ZipFile } from "unzipper";
+import { z } from "zod";
 
 import { loadConfig, type RuntimeUpdateMode } from "./config.ts";
 import { resolveAntigravityAcpDirectory, resolveAntigravityAcpLaunch, type AntigravityLaunch } from "./acp/antigravity.ts";
@@ -60,17 +61,29 @@ interface CachedOfficialRelease {
 	release: OfficialRegistryRelease;
 }
 
-interface RuntimeInstallRecord {
-	version: string;
-	platform: string;
-	archive: string;
-	archiveSha256: string;
-	archiveBytes: number;
-	binaryName: string;
-	binaryBytes: number;
-	harnessName: string;
-	harnessBytes: number;
-	installedAt: string;
+const runtimeInstallRecordSchema = z.object({
+	version: z.string(),
+	platform: z.string(),
+	archiveSha256: z.string(),
+	binaryName: z.string().refine(isPlainBasename, "must be a plain basename"),
+	binarySha256: z.string().regex(/^[0-9a-f]{64}$/i, "must be a SHA-256 hex digest"),
+	harnessName: z.string().refine(isPlainBasename, "must be a plain basename"),
+	harnessSha256: z.string().regex(/^[0-9a-f]{64}$/i, "must be a SHA-256 hex digest"),
+	// Older records omitted these fields; downstream release checks still
+	// require the archive identity and payload sizes before trusting them.
+	archive: z.string().optional(),
+	archiveBytes: z.number().optional(),
+	binaryBytes: z.number().optional(),
+	harnessBytes: z.number().optional(),
+	installedAt: z.string().optional(),
+});
+
+type RuntimeInstallRecord = z.infer<typeof runtimeInstallRecordSchema>;
+
+function isPlainBasename(value: string): boolean {
+	return value.length > 0 && value !== "." && value !== ".." &&
+		!value.includes("\0") && !value.includes(":") &&
+		path.posix.basename(value) === value && path.win32.basename(value) === value;
 }
 
 export interface RuntimeSetupStatus {
@@ -174,7 +187,9 @@ export async function prepareManagedRuntime(
 	plan: RuntimeLaunchPlan,
 	options: PrepareManagedRuntimeOptions = {},
 ): Promise<RuntimeLaunchPlan> {
-	if (!plan.installManaged || plan.target) return plan;
+	if (!plan.installManaged) return plan;
+	// A target may already exist, but the managed channel still owns update and
+	// integrity checks. ensureManagedRuntime decides whether work is needed.
 	const install = options.install ?? ((onProgress?: (message: string) => void) => ensureManagedRuntime(onProgress));
 	await install(options.onProgress);
 	const managed = (options.resolveManaged
@@ -249,8 +264,24 @@ async function ensureOnce(
 	// exactly the stale-wrapper case the plan already decided to replace.
 	const managedLaunch = launch?.source === "managed" ? launch : undefined;
 	if (mode === "auto" && launch && !managedLaunch) return;
-	if (managedLaunch) repairRuntimeExecutablePermissions(path.dirname(managedLaunch.command));
-	if (managedLaunch && loadConfig().runtimeUpdates !== "automatic") return;
+	const updateMode = loadConfig().runtimeUpdates;
+	const managedDirectory = managedLaunch ? path.dirname(managedLaunch.command) : undefined;
+	if (managedDirectory) {
+		try {
+			repairRuntimeExecutablePermissions(managedDirectory);
+		} catch (error) {
+			// Automatic mode can reinstall a damaged payload; manual/notify keep
+			// the existing fail-closed behavior rather than silently updating.
+			if (updateMode !== "automatic") throw error;
+		}
+	}
+	if (managedLaunch && updateMode !== "automatic") {
+		const record = managedDirectory ? readInstallRecord(managedDirectory) : undefined;
+		if (!managedDirectory || !record || !(await verifyRuntimeRecordPayload(managedDirectory, record))) {
+			throw new Error("The managed Antigravity ACP runtime is damaged. Run /antigravity-acp update to repair it.");
+		}
+		return;
+	}
 
 	const latestRelease = seams.resolveLatestRelease ?? resolveLatestRelease;
 	const install = seams.installRuntime ?? installRuntime;
@@ -263,8 +294,19 @@ async function ensureOnce(
 		throw error;
 	}
 	const { release } = resolved;
-	const installedVersion = managedLaunch ? readInstallRecord(path.dirname(managedLaunch.command))?.version : undefined;
-	if (installedVersion && compareRuntimeVersions(installedVersion, release.version) >= 0) return;
+	const installedRecord = managedDirectory ? readInstallRecord(managedDirectory) : undefined;
+	const installedVersion = installedRecord?.version;
+	if (installedVersion && managedDirectory && installedRecord) {
+		const comparison = compareRuntimeVersions(installedVersion, release.version);
+		const intact = await verifyRuntimeRecordPayload(managedDirectory, installedRecord);
+		if (comparison > 0) {
+			// Never downgrade a newer valid payload just because the signed
+			// manifest currently approves an older release.
+			if (intact) return;
+			throw new Error(`Managed Antigravity ACP ${installedVersion} is damaged and newer than the approved ${release.version}. Reinstall it manually.`);
+		}
+		if (comparison === 0 && intact && isInstalledRelease(managedDirectory, release)) return;
+	}
 	await install(release, onProgress);
 }
 
@@ -356,8 +398,7 @@ async function installRuntime(
 		onProgress?.(`Preparing Antigravity ACP ${release.version}…`);
 		const root = runtimeRoot();
 		return await withInstallLock(root, async () => {
-			adoptLegacyCurrentRelease(root, release);
-			const current = currentManagedRecord(root);
+			const current = await currentManagedRecord(root);
 			if (
 				current?.record.archiveSha256 === release.archiveSha256 &&
 				isInstalledRelease(path.dirname(current.binary), release)
@@ -370,7 +411,7 @@ async function installRuntime(
 
 			const destination = path.join(root, "versions", release.archiveSha256);
 			const binary = path.join(destination, release.binaryName);
-			const destinationValid = isInstalledRelease(destination, release);
+			const destinationValid = await isInstalledReleasePayload(destination, release);
 			const changed = current?.record.archiveSha256 !== release.archiveSha256 || !destinationValid;
 			if (!destinationValid) await installRelease(destination, release, onProgress);
 			pointCurrentAt(root, destination);
@@ -417,6 +458,10 @@ async function installRelease(
 		}
 		onProgress?.("Starting the downloaded runtime for ACP validation…");
 		await validateRuntime(runtime, release);
+		const [binarySha256, harnessSha256] = await Promise.all([
+			fileSha256(path.join(runtime, release.binaryName)),
+			fileSha256(path.join(runtime, release.harnessName)),
+		]);
 		const record: RuntimeInstallRecord = {
 			version: release.version,
 			platform: release.platform,
@@ -425,8 +470,10 @@ async function installRelease(
 			archiveBytes: release.archiveBytes,
 			binaryName: release.binaryName,
 			binaryBytes: release.binaryBytes,
+			binarySha256,
 			harnessName: release.harnessName,
 			harnessBytes: release.harnessBytes,
+			harnessSha256,
 			installedAt: new Date().toISOString(),
 		};
 		fs.writeFileSync(path.join(runtime, "install-integrity.json"), `${JSON.stringify(record, null, 2)}\n`, {
@@ -435,7 +482,16 @@ async function installRelease(
 		try {
 			fs.renameSync(runtime, destination);
 		} catch (error) {
-			if (!isInstalledRelease(destination, release)) throw error;
+			if (await isInstalledReleasePayload(destination, release)) {
+				// Another installer completed the same verified release.
+			} else if (fs.existsSync(destination)) {
+				// A same-size corrupt payload must not satisfy the old size-only
+				// check and suppress the repair we just downloaded.
+				fs.rmSync(destination, { recursive: true, force: true });
+				fs.renameSync(runtime, destination);
+			} else {
+				throw error;
+			}
 		}
 	} finally {
 		fs.rmSync(staging, { recursive: true, force: true });
@@ -574,66 +630,43 @@ function readInstallRecord(directory: string): RuntimeInstallRecord | undefined 
 	try {
 		const file = path.join(directory, "install-integrity.json");
 		if (fs.statSync(file).size > 8 * 1024) return undefined;
-		const value = JSON.parse(fs.readFileSync(file, "utf8")) as RuntimeInstallRecord;
-		if (
-			typeof value.version !== "string" ||
-			typeof value.platform !== "string" ||
-			typeof value.archiveSha256 !== "string" ||
-			typeof value.binaryName !== "string" ||
-			typeof value.harnessName !== "string"
-		) {
-			return undefined;
-		}
-		compareRuntimeVersions(value.version, value.version);
-		return value;
+		const parsed = runtimeInstallRecordSchema.safeParse(JSON.parse(fs.readFileSync(file, "utf8")));
+		if (!parsed.success) return undefined;
+		compareRuntimeVersions(parsed.data.version, parsed.data.version);
+		return parsed.data;
 	} catch {
 		return undefined;
 	}
 }
 
-export function adoptLegacyCurrentRelease(root: string, release: ResolvedRuntimeRelease): void {
-	const directory = path.join(root, "current");
-	const file = path.join(directory, "install-integrity.json");
-	try {
-		const legacy = JSON.parse(fs.readFileSync(file, "utf8")) as {
-			version?: unknown;
-			platform?: unknown;
-			archiveSha256?: unknown;
-			installedAt?: unknown;
-		};
-		if (
-			legacy.version !== release.version ||
-			legacy.platform !== release.platform ||
-			legacy.archiveSha256 !== release.archiveSha256 ||
-			!validRuntimeFile(path.join(directory, release.binaryName), release.binaryBytes) ||
-			!validRuntimeFile(path.join(directory, release.harnessName), release.harnessBytes)
-		) {
-			return;
-		}
-		const record: RuntimeInstallRecord = {
-			version: release.version,
-			platform: release.platform,
-			archive: release.archive,
-			archiveSha256: release.archiveSha256,
-			archiveBytes: release.archiveBytes,
-			binaryName: release.binaryName,
-			binaryBytes: release.binaryBytes,
-			harnessName: release.harnessName,
-			harnessBytes: release.harnessBytes,
-			installedAt: typeof legacy.installedAt === "string" ? legacy.installedAt : new Date().toISOString(),
-		};
-		writeTextAtomic(file, `${JSON.stringify(record, null, 2)}\n`);
-	} catch {
-		// A legacy install is adopted only when every signed field can be proven.
-	}
+function validRuntimeRecordPayload(directory: string, record: RuntimeInstallRecord): boolean {
+	return (
+		typeof record.binaryBytes === "number" &&
+		typeof record.harnessBytes === "number" &&
+		validRuntimeFile(path.join(directory, record.binaryName), record.binaryBytes) &&
+		validRuntimeFile(path.join(directory, record.harnessName), record.harnessBytes)
+	);
 }
 
-function currentManagedRecord(root: string): { record: RuntimeInstallRecord; binary: string } | undefined {
+async function verifyRuntimeRecordPayload(directory: string, record: RuntimeInstallRecord): Promise<boolean> {
+	if (!validRuntimeRecordPayload(directory, record)) return false;
+	const [binarySha256, harnessSha256] = await Promise.all([
+		fileSha256(path.join(directory, record.binaryName)),
+		fileSha256(path.join(directory, record.harnessName)),
+	]);
+	return binarySha256 === record.binarySha256 && harnessSha256 === record.harnessSha256;
+}
+
+async function isInstalledReleasePayload(directory: string, release: ResolvedRuntimeRelease): Promise<boolean> {
+	const record = readInstallRecord(directory);
+	return record !== undefined && isInstalledRelease(directory, release) && await verifyRuntimeRecordPayload(directory, record);
+}
+
+async function currentManagedRecord(root: string): Promise<{ record: RuntimeInstallRecord; binary: string } | undefined> {
 	const current = path.join(root, "current");
 	const record = readInstallRecord(current);
-	if (!record) return undefined;
-	const binary = path.join(current, record.binaryName);
-	return validRuntimeFile(binary, record.binaryBytes) ? { record, binary } : undefined;
+	if (!record || !(await verifyRuntimeRecordPayload(current, record))) return undefined;
+	return { record, binary: path.join(current, record.binaryName) };
 }
 
 function readCachedManifest(): CachedManifest | undefined {
@@ -707,22 +740,178 @@ function runtimeRoot(): string {
 	return path.join(os.homedir(), ".local", "opt", "agy-acp");
 }
 
-async function withInstallLock<T>(root: string, operation: () => Promise<T>): Promise<T> {
+const LOCK_OWNER_FILE = "owner.json";
+const LOCK_TAKEOVER_CLAIM = ".stale-takeover";
+const LOCK_CLAIM_STALE_MS = 1_000;
+
+interface LockOwner {
+	pid: number;
+	createdAt: number;
+	token: string;
+}
+
+interface LockRecord {
+	pid?: unknown;
+	createdAt?: unknown;
+	token?: unknown;
+}
+
+function readLockRecord(file: string): LockRecord | undefined {
+	try {
+		const value = JSON.parse(fs.readFileSync(file, "utf8")) as unknown;
+		if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+		return value as LockRecord;
+	} catch {
+		return undefined;
+	}
+}
+
+function validLockOwner(record: LockRecord | undefined): record is LockOwner {
+	return (
+		typeof record?.pid === "number" && Number.isInteger(record.pid) && record.pid > 0 &&
+		typeof record.createdAt === "number" && typeof record.token === "string"
+	);
+}
+
+function processIsAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		// EPERM means the process exists but belongs to another user. Only
+		// ESRCH proves it is gone; unknown errors must not steal a live lock.
+		return (error as NodeJS.ErrnoException).code !== "ESRCH";
+	}
+}
+
+export function isStaleLock(lock: string): boolean {
+	const record = readLockRecord(path.join(lock, LOCK_OWNER_FILE));
+	if (record) {
+		if (typeof record.pid === "number" && Number.isInteger(record.pid) && record.pid > 0) {
+			// A live PID never expires by age, even if its timestamp is old.
+			return !processIsAlive(record.pid);
+		}
+		if (typeof record.createdAt !== "number") return true;
+		return Date.now() - record.createdAt > LOCK_STALE_MS;
+	}
+	try {
+		return Date.now() - fs.statSync(lock).mtimeMs > LOCK_STALE_MS;
+	} catch {
+		return true;
+	}
+}
+
+function readTakeoverClaim(claim: string): LockOwner | undefined {
+	const record = readLockRecord(claim);
+	return validLockOwner(record) ? record : undefined;
+}
+
+function ownsTakeoverClaim(lock: string, ownerToken: string): boolean {
+	return readTakeoverClaim(path.join(lock, LOCK_TAKEOVER_CLAIM))?.token === ownerToken;
+}
+
+function releaseTakeoverClaim(lock: string, ownerToken: string): void {
+	if (!ownsTakeoverClaim(lock, ownerToken)) return;
+	try {
+		fs.rmSync(path.join(lock, LOCK_TAKEOVER_CLAIM), { force: true });
+	} catch {
+		// The lock or claim is already gone.
+	}
+}
+
+function sameFile(left: fs.Stats, right: fs.Stats): boolean {
+	if (left.dev !== right.dev || left.ino !== right.ino) return false;
+	if (left.ino !== 0) return true;
+	return left.size === right.size && left.mtimeMs === right.mtimeMs;
+}
+
+// A claim left by a crashed taker must not block recovery forever. Rename the
+// observed claim to a unique quarantine path, then verify that the moved file
+// is the same one we inspected. If another taker won the race, put its claim
+// back instead of deleting it.
+function recoverStaleTakeoverClaim(lock: string): boolean {
+	const claim = path.join(lock, LOCK_TAKEOVER_CLAIM);
+	let observed: fs.Stats;
+	try {
+		observed = fs.lstatSync(claim);
+	} catch {
+		return true;
+	}
+	const record = observed.isFile() ? readLockRecord(claim) : undefined;
+	if (record && typeof record.pid === "number" && Number.isInteger(record.pid) && record.pid > 0) {
+		if (processIsAlive(record.pid)) return false;
+	} else if (Date.now() - observed.mtimeMs <= LOCK_CLAIM_STALE_MS) {
+		// A concurrent taker may still be writing its claim.
+		return false;
+	}
+	const quarantine = path.join(lock, `.stale-takeover-${process.pid}-${randomUUID()}`);
+	try {
+		fs.renameSync(claim, quarantine);
+	} catch {
+		return false;
+	}
+	let moved: fs.Stats;
+	try {
+		moved = fs.lstatSync(quarantine);
+	} catch {
+		return true;
+	}
+	if (!sameFile(observed, moved)) {
+		try {
+			fs.linkSync(quarantine, claim);
+			fs.rmSync(quarantine, { force: true });
+		} catch {
+			// Leave the quarantined claim; its owner will fail closed.
+		}
+		return false;
+	}
+	fs.rmSync(quarantine, { recursive: true, force: true });
+	return true;
+}
+
+export function tryClaimStaleLock(lock: string, ownerToken: string): boolean {
+	const claim = path.join(lock, LOCK_TAKEOVER_CLAIM);
+	const record: LockOwner = { pid: process.pid, createdAt: Date.now(), token: ownerToken };
+	for (;;) {
+		try {
+			fs.writeFileSync(claim, JSON.stringify(record), { flag: "wx", mode: 0o600 });
+			return true;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "ENOENT") return false;
+			if (code !== "EEXIST") throw error;
+		}
+		const existing = readLockRecord(claim);
+		if (existing?.token === ownerToken && existing.pid === process.pid) return true;
+		if (!recoverStaleTakeoverClaim(lock)) return false;
+	}
+}
+
+export async function withInstallLock<T>(root: string, operation: () => Promise<T>): Promise<T> {
 	fs.mkdirSync(root, { recursive: true, mode: 0o700 });
 	const lock = path.join(root, ".update-lock");
+	const ownerToken = randomUUID();
 	const deadline = Date.now() + INSTALL_TIMEOUT_MS;
 	for (;;) {
 		try {
 			fs.mkdirSync(lock, { mode: 0o700 });
-			fs.writeFileSync(path.join(lock, "owner.json"), JSON.stringify({ pid: process.pid, createdAt: Date.now() }), {
+			fs.writeFileSync(path.join(lock, LOCK_OWNER_FILE), JSON.stringify({ pid: process.pid, createdAt: Date.now(), token: ownerToken }), {
 				mode: 0o600,
 			});
 			break;
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-			if (isStaleLock(lock)) {
-				fs.rmSync(lock, { recursive: true, force: true });
-				continue;
+			if (isStaleLock(lock) && tryClaimStaleLock(lock, ownerToken)) {
+				if (ownsTakeoverClaim(lock, ownerToken) && isStaleLock(lock)) {
+					try {
+						fs.rmSync(lock, { recursive: true, force: true });
+					} catch (error) {
+						releaseTakeoverClaim(lock, ownerToken);
+						throw error;
+					}
+					continue;
+				}
+				releaseTakeoverClaim(lock, ownerToken);
 			}
 			if (Date.now() >= deadline) throw new Error("Timed out waiting for another ACP runtime update");
 			await delay(LOCK_POLL_MS);
@@ -731,29 +920,14 @@ async function withInstallLock<T>(root: string, operation: () => Promise<T>): Pr
 	try {
 		return await operation();
 	} finally {
-		fs.rmSync(lock, { recursive: true, force: true });
-	}
-}
-
-function isStaleLock(lock: string): boolean {
-	try {
-		const value = JSON.parse(fs.readFileSync(path.join(lock, "owner.json"), "utf8")) as {
-			pid?: unknown;
-			createdAt?: unknown;
-		};
-		if (typeof value.createdAt !== "number" || Date.now() - value.createdAt > LOCK_STALE_MS) return true;
-		if (typeof value.pid !== "number") return true;
+		// A stale-lock takeover may have replaced this directory while the
+		// operation was running. Never remove the new owner's lock.
 		try {
-			process.kill(value.pid, 0);
-			return false;
+			if (readLockRecord(path.join(lock, LOCK_OWNER_FILE))?.token === ownerToken) {
+				fs.rmSync(lock, { recursive: true, force: true });
+			}
 		} catch {
-			return true;
-		}
-	} catch {
-		try {
-			return Date.now() - fs.statSync(lock).mtimeMs > LOCK_STALE_MS;
-		} catch {
-			return true;
+			// The lock is already gone or owned by someone else.
 		}
 	}
 }
@@ -788,15 +962,52 @@ export function repairRuntimeExecutablePermissions(
 
 function pointCurrentAt(root: string, destination: string): void {
 	const current = path.join(root, "current");
-	const temporary = path.join(root, `.current-${process.pid}`);
-	fs.rmSync(temporary, { recursive: true, force: true });
+	const temporary = path.join(root, `.current-${process.pid}-${randomUUID()}`);
 	fs.symlinkSync(
 		process.platform === "win32" ? destination : path.relative(root, destination),
 		temporary,
 		process.platform === "win32" ? "junction" : "dir",
 	);
-	fs.rmSync(current, { recursive: true, force: true });
-	fs.renameSync(temporary, current);
+	let replaceDirectly = process.platform !== "win32";
+	if (replaceDirectly) {
+		try {
+			// A legacy `current` may be a real directory, which POSIX rename
+			// cannot replace with a symlink. Use the backup path for it.
+			if (!fs.lstatSync(current).isSymbolicLink()) replaceDirectly = false;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+				fs.rmSync(temporary, { recursive: true, force: true });
+				throw error;
+			}
+		}
+	}
+	if (replaceDirectly) {
+		// POSIX rename replaces the old symlink atomically, so there is no
+		// window in which the managed runtime has no `current` entry.
+		fs.renameSync(temporary, current);
+		return;
+	}
+	// Windows cannot rename over an existing junction, and legacy installs may
+	// have a real directory. Move the old entry aside, install the new one, and
+	// roll back if the second rename fails.
+	const backup = path.join(root, `.current-old-${process.pid}-${randomUUID()}`);
+	let moved = false;
+	try {
+		fs.renameSync(current, backup);
+		moved = true;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+			fs.rmSync(temporary, { recursive: true, force: true });
+			throw error;
+		}
+	}
+	try {
+		fs.renameSync(temporary, current);
+	} catch (error) {
+		if (moved) fs.renameSync(backup, current);
+		throw error;
+	}
+	if (moved) fs.rmSync(backup, { recursive: true, force: true });
 }
 
 function configureDefaultAuth(): void {
@@ -832,6 +1043,12 @@ export function isMuslLinux(): boolean {
 	if (fs.existsSync("/etc/alpine-release")) return true;
 	const report = process.report?.getReport() as { header?: { glibcVersionRuntime?: string } } | undefined;
 	return !report?.header?.glibcVersionRuntime;
+}
+
+async function fileSha256(file: string): Promise<string> {
+	const hash = createHash("sha256");
+	for await (const chunk of fs.createReadStream(file)) hash.update(chunk as Buffer);
+	return hash.digest("hex");
 }
 
 function validRuntimeFile(file: string, bytes: number): boolean {

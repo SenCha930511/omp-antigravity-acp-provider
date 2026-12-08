@@ -32,7 +32,7 @@ export function resolveAntigravityAcpLaunch(): AntigravityLaunch {
 
 	for (const directory of (process.env.PATH ?? process.env.Path ?? "").split(path.delimiter)) {
 		if (!directory) continue;
-		const candidate = path.join(directory, executableName);
+		const candidate = path.resolve(directory, executableName);
 		if (executable(candidate)) return directOrWrapper(candidate, "path");
 	}
 

@@ -32,6 +32,27 @@ test("malformed MCP JSON returns a JSON-RPC parse error instead of a generic 500
   }
 });
 
+test("oversized MCP JSON returns 413 instead of a generic 500", async () => {
+  const bridge = new PiMcpBridge({ tools: [tool], onCall: async () => ({ content: [] }) });
+  const server = await bridge.start();
+  assert.ok(server);
+  const authorization = server.headers?.find(header => header.name === "Authorization")?.value;
+  assert.ok(authorization);
+  try {
+    const response = await fetch(server.url, {
+      method: "POST",
+      headers: { authorization, "content-type": "application/json" },
+      body: "x".repeat(1024 * 1024 + 1),
+    });
+    assert.equal(response.status, 413);
+    const body = await response.json() as { error?: { code?: number; message?: string } };
+    assert.equal(body.error?.code, -32600);
+    assert.equal(body.error?.message, "Request body too large");
+  } finally {
+    await bridge.close();
+  }
+});
+
 test("tools/list entries carry the antigravity alwaysLoad meta", async () => {
   const metaTool = {
     name: "sourced",

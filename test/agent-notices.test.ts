@@ -54,6 +54,14 @@ test("counts only dropped retry and interruption notices as activity", () => {
   }
 });
 
+test("holds a complete API notice until its line ends", () => {
+  const filter = new AgentNoticeFilter();
+  assert.equal(filter.accept("s", "⚠ API error (attempt 1): upstream"), undefined);
+  assert.equal(filter.accept("s", " detail\n"), undefined);
+  assert.equal(filter.dropped, 1);
+  assert.equal(filter.captured("s").apiDetail, "⚠ API error (attempt 1): upstream detail");
+});
+
 test("counts a held interruption only once when the stream boundary settles it", () => {
   for (const settle of ["flush", "captureHeldNotice"] as const) {
     const filter = new AgentNoticeFilter();
@@ -188,6 +196,19 @@ test("passes notice-looking lines inside a code fence through untouched", () => 
   assert.equal(filter.dropped, 1);
 });
 
+test("nested and mismatched fence-like lines stay inside the outer fence", () => {
+  const filter = new AgentNoticeFilter();
+  const nested = "````markdown\n```ts\n⚠ Your AI credits balance is too low to continue.\n```\n````\n";
+  assert.equal(filter.accept("s", nested), nested);
+  assert.equal(filter.dropped, 0);
+  assert.equal(filter.terminalNotice("s"), undefined);
+
+  const mismatched = "~~~text\n```\n⚠ Agent execution terminated due to error.\n```\n~~~\n";
+  assert.equal(filter.accept("t", mismatched), mismatched);
+  assert.equal(filter.dropped, 0);
+  assert.equal(filter.terminalNotice("t"), undefined);
+});
+
 test("keeps fence and capture state isolated per session", () => {
   const filter = new AgentNoticeFilter();
   assert.equal(filter.accept("a", "```\n"), "```\n");
@@ -254,9 +275,9 @@ test("TierConnection delivers retry activity before remaining text, including af
     await connection["handlers"].onUpdate!({ sessionId: "next", update: { sessionUpdate: "plan", entries: [] } });
     await send("next", "answer");
     assert.deepEqual(seen, [
+      // Both notices arrived in one chunk after the first was held to its
+      // newline, so one activity signal covers them and no blank line leaks.
       ["initial", "activity", "first"],
-      ["initial", "activity", "first"],
-      ["initial", "text", "\n"],
       ["rebound", "activity", "next"],
       ["rebound", "activity", "next"],
       ["rebound", "text", "answer"],

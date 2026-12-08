@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { FALLBACK_MODELS, KNOWN_MODEL_LIMITS, modelLimits, projectModels } from "../extension/runtime/models.ts";
+import { projectCatalog } from "../extension/model-catalog.ts";
 
 function limitsOf(id: string, name = id) {
   const [model] = projectModels([{ modelId: id, name }]);
@@ -16,7 +17,7 @@ test("known non-gemini partner models resolve their catalog limits", () => {
 
 test("effort-suffixed ids resolve to their base model limits", () => {
   assert.deepEqual(limitsOf("gemini-4-argon-high"), { contextWindow: 1_048_576, maxTokens: 65_536 });
-  assert.deepEqual(limitsOf("gemini-3.1-flash-image-high"), { contextWindow: 65_536, maxTokens: 65_536 });
+  assert.deepEqual(limitsOf("gemini-3.1-flash-image-high"), { contextWindow: 131_072, maxTokens: 32_768 });
 });
 
 test("grouped effort variants collapse to the canonical base id and its limits", () => {
@@ -32,9 +33,36 @@ test("grouped effort variants collapse to the canonical base id and its limits",
   );
 });
 
-test("unknown ids keep the generic default limits", () => {
-  assert.deepEqual(limitsOf("future-model-x"), { contextWindow: 1_000_000, maxTokens: 65_536 });
-  assert.deepEqual(limitsOf("gemini-3.7-flash"), { contextWindow: 1_000_000, maxTokens: 65_536 });
+test("unknown ids keep the conservative floor", () => {
+  assert.deepEqual(limitsOf("future-model-x"), { contextWindow: 32_768, maxTokens: 8_192 });
+  assert.deepEqual(limitsOf("gemini-3-future"), { contextWindow: 32_768, maxTokens: 8_192 });
+  assert.deepEqual(modelLimits("claude-example"), { contextWindow: 32_768, maxTokens: 8_192 });
+});
+
+test("catalog and runtime agree on unknown Gemini and non-Gemini limits", () => {
+  for (const id of ["gemini-3-future", "gemini-4-future", "future-model-x", "claude-example"]) {
+    const [catalog] = projectCatalog([{ modelId: id, name: id, selector: true }]);
+    assert.ok(catalog, id);
+    assert.deepEqual(
+      { contextWindow: catalog.contextWindow, maxTokens: catalog.maxTokens },
+      limitsOf(id),
+      id,
+    );
+    assert.deepEqual(limitsOf(id), { contextWindow: 32_768, maxTokens: 8_192 }, id);
+  }
+});
+
+test("fallback Gemini models keep their intended 1M limits", () => {
+  for (const id of ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.1-pro"]) {
+    const model = FALLBACK_MODELS.find(candidate => candidate.id === id);
+    assert.ok(model, id);
+    assert.deepEqual(
+      { contextWindow: model.contextWindow, maxTokens: model.maxTokens },
+      { contextWindow: 1_048_576, maxTokens: 65_536 },
+      id,
+    );
+  }
+  assert.deepEqual(modelLimits("gemini-pro-agent"), { contextWindow: 1_048_576, maxTokens: 65_536 });
 });
 
 test("fallback models pick up limits where the catalog knows them", () => {
@@ -52,5 +80,5 @@ test("alias and extended-effort ids resolve the same limits as the catalog", () 
   assert.deepEqual(modelLimits("claude-opus-4-6-max"), { contextWindow: 250_000, maxTokens: 64_000 });
   assert.deepEqual(modelLimits("gemini-4-carbon-max"), { contextWindow: 1_048_576, maxTokens: 262_144 });
   assert.deepEqual(modelLimits("gemini-pro-orchestrator-neon"), { contextWindow: 1_048_576, maxTokens: 65_536 });
-  assert.deepEqual(modelLimits("gemini-3.1-flash-image-high"), { contextWindow: 65_536, maxTokens: 65_536 });
+  assert.deepEqual(modelLimits("gemini-3.1-flash-image-high"), { contextWindow: 131_072, maxTokens: 32_768 });
 });

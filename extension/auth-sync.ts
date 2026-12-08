@@ -5,7 +5,6 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import {
-  clearAntigravityCredentials,
   clearAntigravityLogoutMarker,
   inspectAntigravityAuth,
   resolveAntigravityAcpDirectory,
@@ -13,6 +12,7 @@ import {
 import type { AntigravityAuthHealth } from "./runtime/acp/antigravity.ts";
 import { createSecretService, runSecretTool } from "./secret-service.ts";
 import type { TierConnection } from "./tier-connection.ts";
+import { redactSensitiveText } from "./redact.ts";
 
 export const MARKER = "pi-antigravity-acp:managed-by-antigravity";
 
@@ -74,7 +74,9 @@ export function createKeychain(
           // A stored item repeats the target inside its own credential block.
           if (stdout.split(target).length > 2) return true;
         } catch {
-          continue;
+          // A failed probe cannot prove absence. Callers must fail closed
+          // instead of treating an unreachable Credential Manager as logged out.
+          return undefined;
         }
       }
       return false;
@@ -86,6 +88,20 @@ export function createKeychain(
     return false;
   };
   const remove = async (): Promise<boolean | undefined> => {
+    if (platform === "win32") {
+      let removed = false;
+      for (const account of KEYCHAIN_ACCOUNTS) {
+        const target = `target=${KEYCHAIN_SERVICE}:${account}`;
+        try {
+          await runWindows([`/delete:LegacyGeneric:${target}`]);
+          removed = true;
+        } catch {
+          // `removeStoreDurably` verifies the store afterwards; an entry that
+          // never existed is an idempotent success, a failed delete is not.
+        }
+      }
+      return removed;
+    }
     if (platform !== "darwin") return undefined;
     let removed = false;
     for (const account of KEYCHAIN_ACCOUNTS) {
@@ -94,7 +110,7 @@ export function createKeychain(
     return removed;
   };
   return {
-    applicable: platform === "darwin",
+    applicable: platform === "darwin" || platform === "win32",
     // Check existence only: the item's ACL does not authorize the security
     // CLI, so a `find-generic-password -w` would pop the macOS keychain
     // password dialog. Attribute-only lookups stay prompt-free.
@@ -161,14 +177,15 @@ export function formatLogoutSummary(options: {
   ompMarker?: "removed" | "absent" | "unavailable";
   followed?: boolean;
 }): string {
+  const keychainName = process.platform === "win32" ? "the Windows Credential Manager entry" : "the macOS keychain entry";
   const cleared = ["Google credentials", "saved ACP sessions"];
-  if (options.keychainRemoved === true) cleared.push("the macOS keychain entry");
+  if (options.keychainRemoved === true) cleared.push(keychainName);
   if (options.keyringRemoved === true) cleared.push("the system keyring entry");
   if (options.ompMarker === "removed") cleared.push("the OMP marker record");
   const list = cleared.slice(0, -1).join(", ") + " and " + cleared[cleared.length - 1];
   return `${options.followed ? "Antigravity ACP: finished the logout OMP started — " : "Antigravity ACP: logged out — "}${list} cleared.` +
     (options.ompMarker === "unavailable" ? " The OMP marker record could not be removed; run /logout to drop it." : "") +
-    (options.keychainRemoved === false ? " The macOS keychain entry was not present or not removable." : "") +
+    (options.keychainRemoved === false ? ` ${keychainName[0]!.toUpperCase()}${keychainName.slice(1)} was not present or not removable.` : "") +
     (options.keyringRemoved === false ? " The system keyring entry was not present or not removable." : "");
 }
 
@@ -213,9 +230,10 @@ export async function inspectAcpAuth(directory?: string, env: NodeJS.ProcessEnv 
     settingsFile: base.settingsFile === true,
     ...(typeof base.authType === "string" ? { authType: base.authType } : {}),
   };
-  // An API key or a refreshable token file is a complete login on its own; the
-  // keyring is only consulted when the file store reports no credential.
-  if (status !== "missing" && status !== "configured-not-authenticated") return health;
+  // An API key or a refreshable token file is a complete login on its own. A
+  // corrupt or unauthenticated file store must still fall through: the ACP
+  // server reads the keyring first, so a valid keyring login remains usable.
+  if (status === "api-key-env" || status === "oauth-refreshable") return health;
   if ((await secretService.present()) !== true) return health;
   return { ...health, status: "oauth-refreshable", authType: health.authType ?? "oauth-personal", keyring: true };
 }
@@ -271,7 +289,7 @@ export function ompCredentialSummary(ctx: OmpCommandContext | undefined) {
       authorizedAt: typeof stored.authorizedAt === "number" ? new Date(stored.authorizedAt).toISOString() : undefined,
     };
   } catch (error: unknown) {
-    return { present: undefined, error: error instanceof Error ? error.message : String(error) };
+    return { present: undefined, error: redactSensitiveText(error instanceof Error ? error.message : String(error)) };
   }
 }
 
@@ -295,8 +313,15 @@ export interface AuthCoordinatorDeps {
   stateDir?: string;
   isPoolBusy: () => boolean;
   logoutAllRuntimes: () => Promise<void>;
+  /** Clear saved ACP sessions. The coordinator re-checks OMP's logout marker
+   * before and after this await before touching credentials. */
+  clearSessions: () => Promise<void>;
+  /** Remove local token files after the coordinator's marker guard. */
+  clearCredentials: () => void;
   closeAllRuntimes: () => Promise<void>;
   onSyncProvider: () => void;
+  /** Drop account-scoped catalog state after login/logout. */
+  onCatalogInvalidate?: () => void;
 }
 
 const freshGoogleLoginBrand = Symbol("fresh google login attempt");
@@ -331,18 +356,26 @@ interface CredentialStore {
 // idempotent success; a store whose availability is unknown is never deleted
 // blind and never certified; a removal that claims success but leaves the item
 // in place is retried and then reported as unconfirmed.
-async function removeStoreDurably(store: CredentialStore): Promise<boolean | undefined> {
+async function removeStoreDurably(
+  store: CredentialStore,
+  shouldContinue: () => boolean,
+): Promise<boolean | undefined> {
   if (!store.applicable) return undefined;
   let foundPresent = false;
   for (let attempt = 0; attempt < 3; attempt++) {
+    if (!shouldContinue()) return foundPresent ? false : undefined;
     const present = await store.present();
     if (present === false) return true;
     if (present === undefined) return foundPresent ? false : undefined;
     foundPresent = true;
+    // A marker/new login can appear while present() is in flight. Do not
+    // delete the entry that appeared after the probe started.
+    if (!shouldContinue()) return false;
     const removed = await store.remove();
     if (removed !== true) return false;
     await delay(logoutFollow.removalRetryMs);
   }
+  if (!shouldContinue()) return false;
   return (await store.present()) === false;
 }
 
@@ -363,6 +396,7 @@ export class OmpAuthCoordinator implements CommandAuthCoordinator {
   apiKeyFallback = true;
   private followTimer: NodeJS.Timeout | undefined;
   private followRetry: NodeJS.Timeout | undefined;
+  private followedLogout: Promise<void> | undefined;
   private loginLockToken: string | undefined;
 
   constructor(private readonly deps: AuthCoordinatorDeps) {}
@@ -389,11 +423,13 @@ export class OmpAuthCoordinator implements CommandAuthCoordinator {
     try {
       const raw = JSON.parse(fs.readFileSync(file, "utf8")) as { pid?: unknown; token?: unknown; startedAt?: unknown } | null;
       if (typeof raw?.pid !== "number" || typeof raw?.token !== "string" || typeof raw?.startedAt !== "number") return undefined;
-      const age = Date.now() - raw.startedAt;
-      if (age > 10 * 60_000 || age < -60_000 || !this.isProcessAlive(raw.pid)) {
+      if (!this.isProcessAlive(raw.pid)) {
         try { fs.rmSync(file, { force: true }); } catch { /* Stale lock cleanup is best effort. */ }
         return undefined;
       }
+      // A live owner keeps the lock regardless of wall-clock age. A long
+      // browser sign-in must not let a second OMP instance start a competing
+      // login and overwrite the account.
       return { pid: raw.pid, token: raw.token, startedAt: raw.startedAt };
     } catch {
       return undefined;
@@ -495,12 +531,35 @@ export class OmpAuthCoordinator implements CommandAuthCoordinator {
     } catch { return undefined; }
   }
 
+  private async awaitFollowedLogout(): Promise<void> {
+    // A login or explicit logout must not start deleting platform credentials
+    // while the logout OMP started is still doing the same work.
+    while (this.followedLogout) await this.followedLogout;
+  }
+
+  private requirePlatformCredentialsRemoved(result: {
+    keychainRemoved: boolean | undefined;
+    keyringRemoved: boolean | undefined;
+  }): void {
+    if ((keychain.applicable && result.keychainRemoved !== true)
+      || (secretService.applicable && result.keyringRemoved !== true)) {
+      throw new Error("Unable to confirm removal of the Antigravity credentials");
+    }
+  }
+
   // A dying ACP server can flush its in-memory token back to the keychain (or
   // the Secret Service) racing a plain deletion and restoring the previous
   // account. Wait for this adapter's server processes to fully exit first, then
   // verify both stores.
-  async removeCredentialsDurably(): Promise<{ keychainRemoved: boolean | undefined; keyringRemoved: boolean | undefined }> {
-    const pending = [...this.deps.connections].map(connection => connection.process.exited.catch(() => undefined));
+  async removeCredentialsDurably(options: {
+    beforeRemove?: () => void | Promise<void>;
+    shouldContinue?: () => boolean;
+  } = {}): Promise<{ keychainRemoved: boolean | undefined; keyringRemoved: boolean | undefined }> {
+    const shouldContinue = options.shouldContinue ?? (() => true);
+    if (!shouldContinue()) return { keychainRemoved: undefined, keyringRemoved: undefined };
+    const owned = [...this.deps.connections];
+    const pending = owned.filter(connection => connection.process.alive)
+      .map(connection => connection.process.exited.catch(() => undefined));
     if (pending.length > 0) {
       let timer: NodeJS.Timeout | undefined;
       try {
@@ -515,10 +574,20 @@ export class OmpAuthCoordinator implements CommandAuthCoordinator {
         clearTimeout(timer);
       }
     }
-    return {
-      keychainRemoved: await removeStoreDurably(keychain),
-      keyringRemoved: await removeStoreDurably(secretService),
-    };
+    if (!shouldContinue()) return { keychainRemoved: undefined, keyringRemoved: undefined };
+    // A surviving ACP server can flush its token after a delete and make the
+    // logout look successful while restoring the old login. Fail closed.
+    if ([...this.deps.connections].some(connection => connection.process.alive)) {
+      throw new Error("Antigravity ACP is still running; credentials were not removed. Close it and retry logout.");
+    }
+    // The caller may clear file credentials here: every owned process is now
+    // known to be gone, and a failure still prevents the platform-store delete.
+    await options.beforeRemove?.();
+    if (!shouldContinue()) return { keychainRemoved: undefined, keyringRemoved: undefined };
+    const keychainRemoved = await removeStoreDurably(keychain, shouldContinue);
+    if (!shouldContinue()) return { keychainRemoved, keyringRemoved: undefined };
+    const keyringRemoved = await removeStoreDurably(secretService, shouldContinue);
+    return { keychainRemoved, keyringRemoved };
   }
 
   // /login must mean a fresh Google sign-in: drop stored credentials (and this
@@ -568,6 +637,7 @@ export class OmpAuthCoordinator implements CommandAuthCoordinator {
   }
 
   async beginFreshGoogleLogin(): Promise<FreshGoogleLoginAttempt> {
+    await this.awaitFollowedLogout();
     if (this.deps.isPoolBusy()) {
       throw new Error("Wait for active Antigravity requests to finish before logging in.");
     }
@@ -582,24 +652,26 @@ export class OmpAuthCoordinator implements CommandAuthCoordinator {
     }
     this.activeLogins.add(attempt);
     this.suppressFollow = true;
-    try {
+try {
       clearTimeout(this.followTimer);
       this.followTimer = undefined;
       clearTimeout(this.followRetry);
       this.followRetry = undefined;
       await this.deps.closeAllRuntimes();
-      // A different Google login must not restore the previous account's ACP
+      // A different Google login must not restore the previous account's
       // mappings. OMP retains its transcript for a fresh backend reconstruction.
       await this.deps.logoutAllRuntimes();
-      clearAntigravityCredentials();
+      // The previous account's catalog and cache must not leak into the new
+      // login, even if the browser sign-in is later cancelled or refused.
+      this.deps.onCatalogInvalidate?.();
       // The old credentials must be gone before a new sign-in can start; an
       // unconfirmed removal refuses the login instead of silently reusing it.
-      const { keychainRemoved, keyringRemoved } = await this.removeCredentialsDurably();
-      if (keychainRemoved === false || keyringRemoved === false
-        || (keychain.applicable && keychainRemoved !== true)
-        || (secretService.applicable && keyringRemoved !== true)) {
-        throw new Error("Unable to confirm removal of the Antigravity credentials");
-      }
+      // removeCredentialsDurably first proves every owned process has exited,
+      // so a surviving server cannot flush its token back after the delete.
+      const { keychainRemoved, keyringRemoved } = await this.removeCredentialsDurably({
+        beforeRemove: () => this.deps.clearCredentials(),
+      });
+      this.requirePlatformCredentialsRemoved({ keychainRemoved, keyringRemoved });
       return attempt;
     } catch (error) {
       // A refused or aborted login cleans up its own identity. The caller has
@@ -614,6 +686,7 @@ export class OmpAuthCoordinator implements CommandAuthCoordinator {
   }
 
   async performCommandLogout(ctx: OmpCommandContext): Promise<CommandLogoutResult> {
+    await this.awaitFollowedLogout();
     if (this.deps.isPoolBusy()) {
       throw new Error("Wait for active Antigravity requests to finish before logging out.");
     }
@@ -623,7 +696,11 @@ export class OmpAuthCoordinator implements CommandAuthCoordinator {
     this.followRetry = undefined;
     await this.deps.logoutAllRuntimes();
     await this.deps.closeAllRuntimes();
-    const { keychainRemoved, keyringRemoved } = await this.removeCredentialsDurably();
+    const { keychainRemoved, keyringRemoved } = await this.removeCredentialsDurably({
+      beforeRemove: () => this.deps.clearCredentials(),
+    });
+    this.requirePlatformCredentialsRemoved({ keychainRemoved, keyringRemoved });
+    this.deps.onCatalogInvalidate?.();
     // Removing the marker ourselves must not trigger the follow-up logout.
     this.selfLogout = true;
     let ompMarker: "removed" | "absent" | "unavailable";
@@ -656,12 +733,23 @@ export class OmpAuthCoordinator implements CommandAuthCoordinator {
       this.followRetry.unref?.();
       return;
     }
-    await this.deps.logoutAllRuntimes();
+    // Close the runtimes first so a dying ACP server cannot flush its token back
+    // after the file credentials are removed. Then re-check OMP's marker before
+    // touching credentials: a quick re-login may have restored it while the
+    // asynchronous teardown was in flight.
     await this.deps.closeAllRuntimes();
-    // A quick re-login can restore the marker while the steps above await;
-    // a restored or unknown marker keeps the new credentials untouched.
     if (this.ompMarkerStored(this.activeContext) !== false) return;
-    const { keychainRemoved, keyringRemoved } = await this.removeCredentialsDurably();
+    await this.deps.clearSessions();
+    // The session clear is also asynchronous; re-check before deleting the
+    // platform keychain/keyring entries. Only the synchronous file-credential
+    // clear happens after this final guard.
+    if (this.ompMarkerStored(this.activeContext) !== false) return;
+    const shouldContinue = () => this.ompMarkerStored(this.activeContext) === false;
+    const { keychainRemoved, keyringRemoved } = await this.removeCredentialsDurably({ shouldContinue });
+    if (!shouldContinue()) return;
+    this.requirePlatformCredentialsRemoved({ keychainRemoved, keyringRemoved });
+    this.deps.clearCredentials();
+    this.deps.onCatalogInvalidate?.();
     // Keep the confirmation terse; /antigravity-acp account shows the details.
     try {
       this.activeContext?.ui?.notify?.(
@@ -672,10 +760,14 @@ export class OmpAuthCoordinator implements CommandAuthCoordinator {
   // The follow-up runs detached from timer callbacks; a failure must not
   // become an unhandled rejection, and the notice stays credential-free.
   private runFollowedLogout(): void {
-    void this.finishFollowedLogout().catch(() => {
+    const tracked = this.finishFollowedLogout().catch(() => {
       try {
         this.activeContext?.ui?.notify?.("Antigravity ACP: the logout OMP started could not be finished. Run /antigravity-acp logout to retry.", "error");
       } catch { /* the host UI may already be gone */ }
+    });
+    this.followedLogout = tracked;
+    void tracked.then(() => {
+      if (this.followedLogout === tracked) this.followedLogout = undefined;
     });
   }
 

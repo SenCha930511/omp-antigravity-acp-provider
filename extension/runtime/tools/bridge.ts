@@ -102,7 +102,10 @@ export function piToolFingerprint(tools: readonly Tool[]): string {
 }
 
 function projectionFingerprint(tools: BridgeTool[], omissions: ToolOmission[]): string {
-	return JSON.stringify([tools.map((tool) => [tool.mcpName, tool.description, tool.inputSchema]), omissions]);
+	// The projected MCP name is lossy (different OMP names can sanitize to the
+	// same MCP name), but a warm ACP session must still rebuild when the
+	// underlying tool set changes.
+	return JSON.stringify([tools.map((tool) => [tool.mcpName, tool.piName, tool.description, tool.inputSchema]), omissions]);
 }
 
 export function planToolProjection(tools: readonly ToolProjectionInput[]): ToolOmission[] {
@@ -342,6 +345,11 @@ export class PiMcpBridge {
 			if (error instanceof SyntaxError) {
 				response.writeHead(400, { "content-type": "application/json" });
 				response.end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }));
+				return;
+			}
+			if (error instanceof AntigravityAcpError && error.code === "invalid_input") {
+				response.writeHead(413, { "content-type": "application/json" });
+				response.end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Request body too large" } }));
 				return;
 			}
 			throw error;

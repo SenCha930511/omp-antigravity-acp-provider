@@ -16,7 +16,7 @@ import {
 } from "@agentclientprotocol/sdk";
 
 import { PACKAGE_VERSION } from "../constants.ts";
-import { boundedNdjsonStream } from "./bounded-stream.ts";
+import { boundedNdjsonStream, DEFAULT_MAX_FRAME_BYTES, validateMaxFrameBytes } from "./bounded-stream.ts";
 import { abortError, AntigravityAcpError, redact } from "./errors.ts";
 import { AntigravityProcess, type AntigravityProcessOptions } from "../process.ts";
 import { PromptWatchdog } from "./prompt-watchdog.ts";
@@ -66,6 +66,8 @@ export class AntigravityAcpConnection {
 	private readonly protocolFailure: Promise<never>;
 	private readonly processFailure: Promise<never>;
 	private readonly sessions = new Map<string, SessionState>();
+	protected readonly usageCommands = new Set<string>();
+	protected readonly usageCommandWaiters = new Map<string, Set<(available: boolean) => void>>();
 	private handlers: AntigravityConnectionHandlers;
 	private closePromise?: Promise<void>;
 
@@ -76,6 +78,7 @@ export class AntigravityAcpConnection {
 		this.promptWorkIdleTimeoutMs = options.promptWorkIdleTimeoutMs ?? 60 * 60_000;
 		// Validate before spawning a process, including programmatic timeout overrides.
 		new PromptWatchdog(this.promptIdleTimeoutMs, this.promptWorkIdleTimeoutMs, () => undefined).dispose();
+		validateMaxFrameBytes(options.maxFrameBytes ?? DEFAULT_MAX_FRAME_BYTES);
 		this.process = new AntigravityProcess(options);
 		let rejectProtocolFailure!: (error: Error) => void;
 		this.protocolFailure = new Promise<never>((_resolve, reject) => {
@@ -116,7 +119,9 @@ export class AntigravityAcpConnection {
 				},
 				sessionUpdate: async (notification) => {
 					this.watchdogs.get(notification.sessionId)?.noteUpdate(notification);
-					if (notification.update.sessionUpdate === "config_option_update") {
+					if (notification.update.sessionUpdate === "available_commands_update") {
+						this.updateUsageCommands(notification.sessionId, notification.update.availableCommands);
+					} else if (notification.update.sessionUpdate === "config_option_update") {
 						this.updateSessionState(notification.sessionId, notification.update);
 					} else if (notification.update.sessionUpdate === "current_mode_update") {
 						const state = this.getSessionState(notification.sessionId);
@@ -211,6 +216,8 @@ export class AntigravityAcpConnection {
 		}
 		const session = { ...response, ...decodeSessionState(response) };
 		this.sessions.set(session.sessionId, session);
+		const commands = (response as { availableCommands?: AvailableCommand[] | null }).availableCommands;
+		if (commands) this.updateUsageCommands(session.sessionId, commands);
 		return session;
 	}
 
@@ -388,7 +395,45 @@ export class AntigravityAcpConnection {
 		const commands = (response as { availableCommands?: AvailableCommand[] | null }).availableCommands;
 		const state = { ...this.sessions.get(sessionId), ...decodeSessionState(response), ...(commands === undefined ? {} : { availableCommands: commands }) };
 		this.sessions.set(sessionId, state);
+		if (commands) this.updateUsageCommands(sessionId, commands);
 		return state;
+	}
+
+	protected updateUsageCommands(sessionId: string, commands: readonly AvailableCommand[]): void {
+		const available = commands.some(command => command.name === "usage");
+		if (available) this.usageCommands.add(sessionId);
+		else this.usageCommands.delete(sessionId);
+		this.resolveUsageCommandWaiters(sessionId, available);
+	}
+
+	protected resolveUsageCommandWaiters(sessionId: string, available: boolean): void {
+		const waiters = this.usageCommandWaiters.get(sessionId);
+		this.usageCommandWaiters.delete(sessionId);
+		if (waiters) for (const settle of waiters) settle(available);
+	}
+
+	async waitForUsageCommand(sessionId: string, timeoutMs = 5_000, signal?: AbortSignal): Promise<boolean> {
+		if (this.usageCommands.has(sessionId)) return true;
+		if (timeoutMs <= 0 || signal?.aborted) return false;
+		const { promise, resolve } = Promise.withResolvers<boolean>();
+		let waiters = this.usageCommandWaiters.get(sessionId);
+		if (!waiters) {
+			waiters = new Set();
+			this.usageCommandWaiters.set(sessionId, waiters);
+		}
+		const settle = (available: boolean) => {
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", onAbort);
+			waiters.delete(settle);
+			if (!waiters.size && this.usageCommandWaiters.get(sessionId) === waiters) this.usageCommandWaiters.delete(sessionId);
+			resolve(available);
+		};
+		waiters.add(settle);
+		const onAbort = () => settle(false);
+		signal?.addEventListener("abort", onAbort, { once: true });
+		const timer = setTimeout(() => settle(false), timeoutMs);
+		timer.unref?.();
+		return promise;
 	}
 
 	protected async setSelector(

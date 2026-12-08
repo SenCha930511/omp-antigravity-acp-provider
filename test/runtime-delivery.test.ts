@@ -120,9 +120,12 @@ test("a prompt throw after a decided batch leaves the relay obligation open", as
     assert.match(failed.error, /quota exceeded/);
     assert.match(promptText(f.connections[0]), /<tool_result/,
       "the batch must be decided before the prompt so the envelope is actually sent");
-    assert.deepEqual(binding.delivery.open(), ["call-1"],
-      "a prompt that threw must not deliver the batch");
-    assert.equal(hasUndeliveredRelay(binding.delivery, ["call-1"]), true);
+    assert.equal(f.binding(), undefined, "the uncertain binding must be retired");
+    const retried = await f.run([user("FIRST_ASK"), first.message, user("NEXT_ASK")]);
+    assert.equal(retried.error, undefined);
+    assert.match(promptText(f.connections[1]), /<tool_result/,
+      "the retained obligation must be delivered by the rebuilt session");
+    assert.deepEqual(f.binding()?.delivery.open(), [], "the successful retry commits the batch");
   } finally {
     await f.close();
   }
@@ -142,8 +145,12 @@ test("a quota notice after a decided batch leaves the relay obligation open", as
     assert.ok(failed.error, "quota exhaustion must fail the turn");
     assert.match(failed.error, /quota exceeded/);
     assert.match(promptText(f.connections[0]), /<tool_result/);
-    assert.deepEqual(binding.delivery.open(), ["call-1"],
-      "a quota classification must run before the batch is committed");
+    assert.equal(f.binding(), undefined, "the quota-uncertain binding must be retired");
+    const retried = await f.run([user("FIRST_ASK"), first.message, user("NEXT_ASK")]);
+    assert.equal(retried.error, undefined);
+    assert.match(promptText(f.connections[1]), /<tool_result/,
+      "the retained obligation must be delivered by the rebuilt session");
+    assert.deepEqual(f.binding()?.delivery.open(), [], "the successful retry commits the batch");
   } finally {
     await f.close();
   }

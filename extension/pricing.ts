@@ -94,6 +94,7 @@ export function applyApiCostEstimate(
   usage: {
     input?: unknown;
     output?: unknown;
+    reasoning?: unknown;
     cacheRead?: unknown;
     cacheWrite?: unknown;
     cost?: unknown;
@@ -103,9 +104,12 @@ export function applyApiCostEstimate(
   const rates = officialApiCost(modelId, at);
   if (!rates || !usage) return;
   const tokens = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
+  // pi-ai's Usage contract defines reasoning as a subset of output, so the
+  // reported output count already includes it. Adding it again bills it twice.
+  const outputTokens = tokens(usage.output);
   const cost = {
     input: rates.input * tokens(usage.input) / 1_000_000,
-    output: rates.output * tokens(usage.output) / 1_000_000,
+    output: rates.output * outputTokens / 1_000_000,
     cacheRead: rates.cacheRead * tokens(usage.cacheRead) / 1_000_000,
     cacheWrite: rates.cacheWrite * tokens(usage.cacheWrite) / 1_000_000,
     total: 0,

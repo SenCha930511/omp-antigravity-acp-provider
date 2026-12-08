@@ -13,3 +13,5 @@ coverage/
 docs/
 dist/
 release/
+.audit/
+.test-build/

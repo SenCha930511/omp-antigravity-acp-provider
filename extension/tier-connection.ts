@@ -111,8 +111,6 @@ export class TierConnection extends AntigravityAcpConnection {
   private readonly usageBaselines = new Map<string, SessionUsage>();
   private readonly usageCaptures = new Map<string, { text: string }>();
   private readonly usageReads = new Map<string, Promise<SessionUsage | undefined>>();
-  private readonly usageCommands = new Set<string>();
-  private readonly usageCommandWaiters = new Map<string, Set<(available: boolean) => void>>();
   private cleanup?: SessionCleanup;
   private diagnostics?: Diagnostics;
   private readonly firstOutput = new Map<string, number>();
@@ -197,6 +195,9 @@ export class TierConnection extends AntigravityAcpConnection {
       };
       this.permissionIdentity?.record(notification.sessionId, this.permissionTurn(notification.sessionId), update);
       if (this.noticeClosed?.has(notification.sessionId) && STEER_FROZEN_UPDATES.has(update.sessionUpdate ?? "")) return;
+      // The base connection also tracks this on the real sessionUpdate path;
+      // keep the wrapper path in sync for callers that invoke the installed
+      // handler directly (standby/rebind tests and synthetic transports).
       if (update.sessionUpdate === "available_commands_update" && update.availableCommands) {
         this.updateUsageCommands(notification.sessionId, update.availableCommands);
       }
@@ -271,42 +272,6 @@ export class TierConnection extends AntigravityAcpConnection {
   configureUsage(mode: "auto" | "off") {
     this.usageMode = mode;
     this.usageBaselines.clear();
-  }
-
-  private updateUsageCommands(sessionId: string, commands: readonly AvailableCommand[]): void {
-    const available = commands.some(command => command.name === "usage");
-    if (available) this.usageCommands.add(sessionId);
-    else this.usageCommands.delete(sessionId);
-    this.resolveUsageCommandWaiters(sessionId, available);
-  }
-
-  async waitForUsageCommand(sessionId: string, timeoutMs = 5_000, signal?: AbortSignal): Promise<boolean> {
-    if (this.usageCommands.has(sessionId)) return true;
-    if (timeoutMs <= 0 || signal?.aborted) return false;
-    const { promise, resolve } = Promise.withResolvers<boolean>();
-    let waiters = this.usageCommandWaiters.get(sessionId);
-    if (!waiters) {
-      waiters = new Set();
-      this.usageCommandWaiters.set(sessionId, waiters);
-    }
-    const settle = (available: boolean) => {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
-      waiters.delete(settle);
-      if (!waiters.size && this.usageCommandWaiters.get(sessionId) === waiters) this.usageCommandWaiters.delete(sessionId);
-      resolve(available);
-    };
-    waiters.add(settle);
-    const onAbort = () => settle(false);
-    signal?.addEventListener("abort", onAbort, { once: true });
-    const timer = setTimeout(() => settle(false), timeoutMs);
-    return promise;
-  }
-
-  private resolveUsageCommandWaiters(sessionId: string, available: boolean): void {
-    const waiters = this.usageCommandWaiters?.get(sessionId);
-    this.usageCommandWaiters?.delete(sessionId);
-    if (waiters) for (const settle of waiters) settle(available);
   }
 
   setOmpContextWindow(sessionId: string, contextWindow: number): void {
@@ -607,9 +572,21 @@ export class TierConnection extends AntigravityAcpConnection {
         timer = setTimeout(() => {
           // /usage is an optional side query. Cancel its turn without passing
           // an abort signal into the shared prompt path, which would close the
-          // whole warm connection after its grace period.
+          // whole warm connection after its grace period. Wait for the prompt
+          // to settle so the next turn does not hit the still-registered
+          // watchdog. If cancellation does not drain it, close the transport;
+          // the runtime then rebuilds instead of reusing an occupied session.
+          // The grace must not depend on cancel() settling: a wedged cancel
+          // would otherwise leave the read and its session occupied forever.
+          const grace = setTimeout(() => {
+            void this.close().catch(() => undefined).finally(() => resolve(undefined));
+          }, 500);
+          grace.unref?.();
+          void pending.catch(() => undefined).then(() => {
+            clearTimeout(grace);
+            resolve(undefined);
+          });
           void this.cancel(sessionId).catch(() => undefined);
-          resolve(undefined);
         }, 5_000);
         timer.unref?.();
       });

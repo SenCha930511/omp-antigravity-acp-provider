@@ -148,12 +148,13 @@ function emitCodePoint(cp: number): string {
 // code point so an astral pattern character stays a single RE2 atom.
 // `\\u00e9` (a literal backslash before the letters u00e9) is left alone, and
 // the `\x{...}` output is never re-translated, so the rewrite is idempotent.
-function translateUnicodeEscapes(source: string): string {
+function translateUnicodeEscapes(source: string): string | undefined {
 	let out = "";
 	let index = 0;
 	while (index < source.length) {
 		const parsed = parseUnicodeEscape(source, index);
 		if (parsed) {
+			if (parsed.cp > 0x10ffff) return undefined;
 			const next = parseUnicodeEscape(source, parsed.end);
 			if (isHighSurrogate(parsed.cp) && next && isLowSurrogate(next.cp)) {
 				out += emitCodePoint(joinSurrogates(parsed.cp, next.cp));
@@ -166,6 +167,9 @@ function translateUnicodeEscapes(source: string): string {
 				index = parsed.end + 1;
 				continue;
 			}
+			// RE2 rejects lone UTF-16 surrogates: they are not Unicode scalar
+			// values, so the pattern must degrade to a description hint.
+			if (isHighSurrogate(parsed.cp) || isLowSurrogate(parsed.cp)) return undefined;
 			out += emitCodePoint(parsed.cp);
 			index = parsed.end;
 			continue;
@@ -188,7 +192,9 @@ function translateUnicodeEscapes(source: string): string {
 				index += 2;
 				continue;
 			}
+			return undefined;
 		}
+		if (isLowSurrogate(code)) return undefined;
 		out += source[index++]!;
 	}
 	return out;
@@ -221,7 +227,8 @@ function isRE2Safe(source: string): boolean {
 			if (next === "x") {
 				const braced = /^\{([0-9a-fA-F]+)\}/.exec(source.slice(index + 1));
 				if (braced) {
-					if (Number.parseInt(braced[1]!, 16) > 0x10ffff) return false;
+					const cp = Number.parseInt(braced[1]!, 16);
+					if (cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return false;
 					index += braced[0].length;
 					continue;
 				}
@@ -263,7 +270,7 @@ function isRE2Safe(source: string): boolean {
 // The RE2-safe rewrite of a pattern, or undefined when it must be dropped.
 function toRE2Pattern(original: string): string | undefined {
 	const translated = translateUnicodeEscapes(original);
-	return isRE2Safe(translated) ? translated : undefined;
+	return translated !== undefined && isRE2Safe(translated) ? translated : undefined;
 }
 
 // Bridge-style hint: appended in parentheses after an existing description,

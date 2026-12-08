@@ -772,7 +772,7 @@ export class AntigravityRuntime {
 			...(relay ? { env: relay.env } : {}),
 		});
 		try {
-			const initialize = await connection.initialize();
+			const initialize = await connection.initialize(signal);
 			this.assertEpoch(epoch);
 			const method = initialize.authMethods?.find((candidate) =>
 				/log\s*in\s+with\s+google|google\s+account|oauth-personal/iu.test(
@@ -834,7 +834,7 @@ export class AntigravityRuntime {
 		this.assertEpoch(epoch);
 		const connection = this.createConnection({ cwd: process.cwd() });
 		try {
-			const initialize = await connection.initialize();
+			const initialize = await connection.initialize(signal);
 			this.assertEpoch(epoch);
 			await authenticateForCredential(connection, initialize, apiKey, signal);
 			this.assertEpoch(epoch);
@@ -856,11 +856,20 @@ export class AntigravityRuntime {
 		}
 	}
 
-	async logout(): Promise<void> {
+	async logout(options: { clearSharedState?: boolean } = {}): Promise<void> {
 		this.disposed = true;
 		this.quotaCache = undefined;
 		this.quotaCacheOwner = undefined;
 		await this.closeBindings();
+		// closeBindings is intentionally best-effort for shutdown, but logout
+		// must not clear credentials while a surviving server can rewrite them.
+		if ([...this.activeConnections].some(connection => connection.process.alive)) {
+			throw new AntigravityAcpError(
+				"process_exit",
+				"Antigravity ACP is still running; credentials were not removed. Close it and retry logout.",
+			);
+		}
+		if (options.clearSharedState === false) return;
 		await this.sessionStore?.clear();
 		clearAntigravityCredentials();
 	}
@@ -1455,7 +1464,9 @@ export class AntigravityRuntime {
 				});
 			}
 			if (response.stopReason === 'end_turn' || (!fresh && (response.stopReason === 'max_tokens' || response.stopReason === 'max_turn_requests'))) { await binding.connection.confirmReplacement?.(key, binding.session.sessionId); }
-			if (!persistent) { await binding.connection.discardSession?.(binding.session.sessionId); await this.dropBinding(key, binding); }
+			// Ephemeral sessions have no resume path. Retire them before the
+			// terminal event so callers observe cleanup as soon as the stream ends.
+			if (!persistent) await this.dropBinding(key, binding);
 			switch (response.stopReason) {
 				case "cancelled":
 					throw abortError();
@@ -1507,10 +1518,12 @@ export class AntigravityRuntime {
 				await this.invalidateBinding(binding);
 				this.authReplayedWriters.add(writer);
 				throw new AcpAuthReplay();
-			} else if (ompDispatched && !binding.ompInvalidated && !binding.ompSeeding && error instanceof AntigravityAcpError && error.code === "quota") {
-				binding.ompInFlight = false;
-				try { await this.persistBinding(binding); } catch (checkpointError) { this.retainDelivery(binding); await this.invalidateBinding(binding); throw checkpointError; }
-			} else if (ompDispatched && !binding.ompInvalidated) { this.retainDelivery(binding); await this.invalidateBinding(binding); }
+			} else if (ompDispatched && !binding.ompInvalidated) {
+				// The prompt may have reached the server before a quota refusal.
+				// Never keep the pre-dispatch checkpoint as a resumable boundary:
+				// doing so can replay context the server already absorbed.
+				this.retainDelivery(binding); await this.invalidateBinding(binding);
+			}
 			else binding.ompInFlight = false;
 			if (!binding.connection.process.alive) { this.retainDelivery(binding); await this.dropBinding(key, binding); }
 			throw error;
@@ -1624,13 +1637,15 @@ export class AntigravityRuntime {
 			? undefined
 			: ompToolGuidance(binding.initialize, routing?.nativeTools ?? "prefer", bridgeConfigured,
 				"ephemeral", binding.bridge?.projectedToolNames ?? []);
+		// OMP's occupancy signal describes the whole side context, not the delta
+		// bytes this turn happened to send. Compute it once and pass it through
+		// instead of estimating both the dispatch slice and the full context.
+		const estimatedContextTokens = estimateContextTokens(context);
 		const planned = adaptPromptToCapabilities(
-			buildPromptParts(dispatchContext, fresh, unseenStart, { contextWindow: model.contextWindow, maxTokens: model.maxTokens, policy: model.ompContextPolicy, sessionRouting: sessionAppend, sessionGuidance, promptKind: "ephemeral" }, plan.kind === "retry"),
+			buildPromptParts(dispatchContext, fresh, unseenStart, { contextWindow: model.contextWindow, maxTokens: model.maxTokens, policy: model.ompContextPolicy, sessionRouting: sessionAppend, sessionGuidance, promptKind: "ephemeral", estimatedContextTokens }, plan.kind === "retry"),
 			binding.initialize,
 		);
-		// OMP's occupancy signal describes the whole side context, not the delta
-		// bytes this turn happened to send.
-		const parts = { ...planned, estimatedContextTokens: estimateContextTokens(context) };
+		const parts = { ...planned, estimatedContextTokens };
 
 		let completeTurn: (() => void) | undefined;
 		binding.writer = writer;
@@ -1935,7 +1950,7 @@ export class AntigravityRuntime {
               };
               this.assertEpoch(epoch);
             }
-			const initialize = await connection.initialize();
+			const initialize = await connection.initialize(signal);
 			this.assertEpoch(epoch);
 			// initialize has completed and the MCP capability is known, so the
 			// session RPCs below can carry the complete instruction through the
@@ -2284,9 +2299,9 @@ export class AntigravityRuntime {
           if (removeSaved) binding.ompInvalidated = true;
           if (binding.ompDropPromise) {
             await binding.ompDropPromise;
-            if (!binding.piSessionId) {
-              await this.discardBindingSession(binding);
-            } else if (removeSaved) {
+            // The first drop already discarded a sessionless binding. Only a
+            // later explicit removal of a persisted mapping still has work.
+            if (binding.piSessionId && removeSaved) {
               await binding.connection.retireForReplacement?.(key, binding.session.sessionId);
               await this.ompRemoveSaved(binding.piSessionId, binding.session.sessionId);
             }

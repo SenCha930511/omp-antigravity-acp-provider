@@ -1,6 +1,6 @@
 // Public OMP models are derived only from server-advertised IDs and choices.
 import { EFFORTS, splitLegacyEffort } from "./efforts.ts";
-import { KNOWN_MODEL_LIMITS } from "./runtime/models.ts";
+import { KNOWN_MODEL_LIMITS, UNKNOWN_MODEL_LIMITS } from "./runtime/models.ts";
 export { EFFORTS, splitLegacyEffort };
 export interface AdvertisedModel {
   modelId: string;
@@ -54,7 +54,11 @@ export function parseThoughtRoute(value: string): { modelId: string; effort: str
 }
 
 export function isKnownGemini1MModel(id: string): boolean {
-  return /^(?:models\/)?gemini-(?:2\.5(?:$|[-/])|3(?:\.\d+)?(?:$|[-/])|4(?:\.\d+)?(?:$|[-/])|pro-agent(?:$|[-/]))/i.test(id);
+  const base = (splitLegacyEffort(id)?.base ?? id).replace(/^models\//i, "").toLowerCase();
+  if (!base.startsWith("gemini-")) return false;
+  const known = KNOWN_MODEL_LIMITS[base];
+  if (known) return known.contextWindow >= 1_000_000;
+  return /^gemini-pro-agent(?:$|[-/])/.test(base);
 }
 
 // Client-side metadata for the partner models Antigravity advertises besides
@@ -98,8 +102,8 @@ function publicModel(id: string, name: string, map: Record<string, string> = {},
     id, name, api: "antigravity-acp-provider", provider: "antigravity-acp-provider", baseUrl: "",
     reasoning: efforts.length > 0, input: ["text", "image"],
     // These are conservative client metadata defaults, not inferred server limits.
-    contextWindow: known?.contextWindow ?? 32_768,
-    maxTokens: known?.maxTokens ?? 8_192,
+    contextWindow: known?.contextWindow ?? UNKNOWN_MODEL_LIMITS.contextWindow,
+    maxTokens: known?.maxTokens ?? UNKNOWN_MODEL_LIMITS.maxTokens,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     ...(efforts.length ? {
       thinkingLevelMap: Object.fromEntries(EFFORTS.map(effort => [effort, map[effort] ?? null])),

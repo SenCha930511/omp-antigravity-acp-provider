@@ -130,6 +130,26 @@ function assertPlanUntouched(stateDir: string, env: NodeJS.ProcessEnv, label: st
   assert.equal(fs.existsSync(recordPath(stateDir)), false);
 }
 
+// A relative PATH entry is resolved to an absolute executable path before it
+// is persisted in the wrapper or the runtime selection record.
+{
+  stubAgy(`if [ "$1" = "acp" ] && [ "$2" = "--version" ]; then
+  echo 9.9.9
+  exit 0
+fi
+exit 0`);
+  const relativeBin = path.relative(process.cwd(), bin);
+  const env = { PATH: `${relativeBin}${path.delimiter}/usr/bin:/bin` };
+  const stateDir = freshStateDir();
+  const plan = await planFor(stateDir, { env });
+  assert.equal(plan.source, "cli");
+  assert.deepEqual(plan.quota, { kind: "cli", cliPath: path.join(bin, "agy") });
+  const record = JSON.parse(fs.readFileSync(recordPath(stateDir), "utf8"));
+  assert.equal(record.cliPath, path.join(bin, "agy"));
+  const script = fs.readFileSync(wrapperPath(stateDir), "utf8");
+  assert.ok(script.includes(`exec '${path.join(bin, "agy")}' acp`));
+}
+
 // A working CLI takes over through a generated executable wrapper, records the
 // decision, and exposes the wrapper as the only CLI spawn target.
 {

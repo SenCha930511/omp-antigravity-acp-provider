@@ -45,7 +45,8 @@ export interface AdapterEngine {
   isAntigravitySelection(event: unknown): boolean;
   notifyAcpCompactions(ctx: OmpCommandContext): Promise<void>;
   refreshModelsOnStartup(): Promise<void>;
-  requestWarmup(): void;
+  requestWarmup(expectedEpoch?: number): void;
+  warmupEpoch(): number;
   invalidateWarmup(): void;
   stopWarmup(): Promise<void>;
   closePool(): Promise<void>;
@@ -159,6 +160,7 @@ export function attachHostBinding(engine: AdapterEngine, pi: OmpHostApi) {
   pi.on("session_shutdown", (_event, ctx) => shutdownHost(engine, host, ctx));
   pi.on("session_start", async (_event, ctx) => {
     if (engine.disposed) return;
+    const warmupEpoch = engine.warmupEpoch();
     activeHosts.add(host);
     routing.clearPending({ excludeIds: otherTranscriptIds(activeHosts, host) });
     auth.watchOmpCredentials(ctx, host);
@@ -172,7 +174,7 @@ export function attachHostBinding(engine: AdapterEngine, pi: OmpHostApi) {
     // the session without its plugin hooks. The catalog updates in place when
     // the refresh settles; /antigravity-acp refresh still forces one.
     void engine.refreshModelsOnStartup();
-    if (activeHosts.has(host)) engine.requestWarmup();
+    if (activeHosts.has(host)) engine.requestWarmup(warmupEpoch);
   });
   pi.on("agent_end", async (_event, ctx) => { await trackSource(ctx); await engine.notifyAcpCompactions(ctx); });
   pi.on("session_switch", handleTransition);

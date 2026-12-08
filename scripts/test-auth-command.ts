@@ -154,6 +154,45 @@ try {
   SessionRuntimePool.prototype.values = originalPoolValues;
   assert.ok(ompCredentials.has("antigravity-acp-provider"), "Refused logout must keep the OMP marker");
 
+  // logout with one failing runtime must not let another runtime clear shared
+  // sessions or credentials. The auth coordinator clears those only after the
+  // whole pool has closed successfully.
+  await fs.writeFile(path.join(geminiHome, "antigravity-acp", "acp_token.json"), JSON.stringify({ refresh_token: "secret-ref" }));
+  await fs.writeFile(path.join(stateDir, "sessions.json"), JSON.stringify([sessionRecord], null, 2));
+  let sharedSessionClears = 0;
+  const sharedSessionStore = { clear: async () => { sharedSessionClears++; } };
+  const runtimeA = Object.create(AntigravityRuntime.prototype) as AntigravityRuntime;
+  Object.assign(runtimeA, {
+    disposed: false,
+    quotaCache: undefined,
+    quotaCacheOwner: undefined,
+    closeBindings: async () => {},
+    activeConnections: new Set(),
+    sessionStore: sharedSessionStore,
+  });
+  const runtimeB = Object.create(AntigravityRuntime.prototype) as AntigravityRuntime;
+  Object.assign(runtimeB, {
+    disposed: false,
+    quotaCache: undefined,
+    quotaCacheOwner: undefined,
+    closeBindings: async () => {},
+    activeConnections: new Set([{ process: { alive: true } }]),
+    sessionStore: sharedSessionStore,
+  });
+  SessionRuntimePool.prototype.values = function () {
+    return [
+      { runtime: runtimeA, isBusy: () => false },
+      { runtime: runtimeB, isBusy: () => false },
+    ];
+  } as any;
+  await assert.rejects(command.handler("logout", context), /still running; credentials were not removed/);
+  SessionRuntimePool.prototype.values = originalPoolValues;
+  assert.equal(sharedSessionClears, 0, "a surviving runtime must not let a peer clear shared sessions");
+  assert.equal(await fs.readFile(path.join(geminiHome, "antigravity-acp", "acp_token.json"), "utf8"),
+    JSON.stringify({ refresh_token: "secret-ref" }));
+  assert.equal(JSON.parse(await fs.readFile(path.join(stateDir, "sessions.json"), "utf8")).length, 1);
+  assert.ok(ompCredentials.has("antigravity-acp-provider"), "Failed global logout must keep the OMP marker");
+
   // logout: real upstream runtime.logout() against isolated directories.
   await fs.writeFile(path.join(geminiHome, "antigravity-acp", "acp_token.json"), JSON.stringify({ refresh_token: "secret-ref" }));
   await command.handler("logout", context);

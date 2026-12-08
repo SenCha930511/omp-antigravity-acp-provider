@@ -63,7 +63,14 @@ try {
   assert.ok(files.includes("extension/ambient.d.ts"));
   assert.ok(files.includes("extension/runtime.d.mts"));
   assert.ok(files.includes("extension/tool-relay-protocol.d.mts"));
+  assert.ok(files.includes("CHANGELOG.md"));
   assert.ok(!files.some(file => /(?:^|\/)(?:\.env|node_modules|sessions)(?:\/|$)/.test(file)));
+  const assetRoot = "extension/assets/";
+  const assets = files.filter(file => file.startsWith(assetRoot))
+    .map(file => file.slice(assetRoot.length))
+    .sort();
+  assert.deepEqual(assets, ["runtime-manifest.json", "src/acp/supervisor.mjs", "zip-archive.mjs"],
+    `packed extension/assets must be exact: ${JSON.stringify(assets)}`);
   console.log(`Packed ${path.basename(tarballPath)}: ${packedSize} bytes`);
 
   const install = path.join(temporary, "consumer");
@@ -79,7 +86,8 @@ try {
   assert.equal(typeof exports.AntigravityRuntime, "function");
   // Every shipped path must be an owned adapter path: no runtime sources are
   // copied in beside the bundle, and no stray tree rides along.
-  const unexpected = files.filter(file => !/^(?:extension\/|licenses\/|package\.json$|README\.md$|AGENT_INSTALL\.md$|LICENSE$|THIRD_PARTY_NOTICES\.md$|THIRD_PARTY_LICENSES\.txt$)/.test(file));
+  const unexpected = files.filter(file => !file.startsWith(assetRoot)
+    && !/^(?:extension\/|licenses\/|package\.json$|README\.md$|AGENT_INSTALL\.md$|CHANGELOG\.md$|LICENSE$|THIRD_PARTY_NOTICES\.md$|THIRD_PARTY_LICENSES\.txt$)/.test(file));
   assert.deepEqual(unexpected, [], `unexpected packed paths: ${JSON.stringify(unexpected)}`);
   await access(path.join(installed, "extension/assets/src/acp/supervisor.mjs"));
   await access(path.join(installed, "extension/assets/runtime-manifest.json"));

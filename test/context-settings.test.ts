@@ -28,6 +28,9 @@ test("per-model options and usage preference persist independently without mutat
     assert.equal(resolveContextOptions({ id: "other", contextWindow: 1_000_000, maxTokens: 65536 }, settings).contextWindow, 1_000_000);
     assert.throws(() => updateContextSettings(settings, "default", "maxTransferBytes", "bad"), /Invalid/);
     assert.throws(() => updateContextSettings(settings, "__proto__", "contextWindow", 8192), /Invalid/);
+    assert.throws(() => updateContextSettings(settings, "", "contextWindow", 8192), /Invalid/);
+    assert.throws(() => updateContextSettings(settings, "gemini", "__proto__", 8192), /Invalid/);
+    assert.equal({}.contextWindow, undefined, "validation must not mutate Object.prototype");
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 test("invalid token combinations are rejected rather than silently changing the advertised window", () => {
@@ -49,5 +52,14 @@ test("setting validation rejects inherited keys and model names never mutate inh
   } finally {
     if (before) Object.defineProperty(method, "contextWindow", before);
     else Reflect.deleteProperty(method, "contextWindow");
+  }
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-context-settings-"));
+  try {
+    const file = path.join(root, "context.json");
+    const polluted = JSON.parse('{"defaults":{},"models":{"__proto__":{"contextWindow":8192}}}') as { defaults: {}; models: Record<string, { contextWindow: number }> };
+    assert.throws(() => saveContextSettings(file, polluted), /Invalid model ID/);
+    assert.throws(() => saveContextSettings(file, { defaults: {}, models: { "": { contextWindow: 8192 } } }), /Invalid model ID/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

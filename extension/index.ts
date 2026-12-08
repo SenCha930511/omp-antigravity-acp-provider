@@ -118,6 +118,14 @@ function warmupSetting(env: NodeJS.ProcessEnv = process.env): boolean {
   return raw === "on" || raw === "1" || raw === "true" || raw === "yes" || raw === "auto";
 }
 
+// An empty environment variable is a common shell artifact, not an explicit
+// zero. Treat it as unset so it cannot silently disable idle/cap/standby
+// behavior that the documented defaults enable.
+function envNumber(name: string, fallback: number): number {
+  const raw = process.env[name];
+  return raw === undefined || raw.trim() === "" ? fallback : Number(raw);
+}
+
 // The identity a standby must share with a real request before it is reused.
 interface WarmupSignature {
   cwd: string;
@@ -346,11 +354,11 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
   }
 
   const connections = new Set<TierConnection>();
-  const idleTimeoutMs = Number(process.env.OMP_ACP_IDLE_TIMEOUT_MS ?? 900_000);
+  const idleTimeoutMs = envNumber("OMP_ACP_IDLE_TIMEOUT_MS", 900_000);
   if (!Number.isSafeInteger(idleTimeoutMs) || idleTimeoutMs < 0 || idleTimeoutMs > 2_147_483_647 || (idleTimeoutMs > 0 && idleTimeoutMs < 1000)) {
     throw new Error("OMP_ACP_IDLE_TIMEOUT_MS must be 0 (disabled) or an integer between 1000 and 2147483647");
   }
-  const maxIdleEntries = Number(process.env.OMP_ACP_MAX_IDLE_RUNTIMES ?? 1);
+  const maxIdleEntries = envNumber("OMP_ACP_MAX_IDLE_RUNTIMES", 1);
   if (!Number.isSafeInteger(maxIdleEntries) || maxIdleEntries < 0) throw new Error("OMP_ACP_MAX_IDLE_RUNTIMES must be a nonnegative integer (0 disables the cap)");
   const toolProjectionMemo = createStructuredFingerprintMemo();
   let toolRevision = 0;
@@ -436,7 +444,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     signature: WarmupSignature;
     idleTimer?: NodeJS.Timeout;
   }
-  const standbyTtlMs = Number(process.env.OMP_ACP_STANDBY_TTL_MS ?? 300_000);
+  const standbyTtlMs = envNumber("OMP_ACP_STANDBY_TTL_MS", 300_000);
   if (!Number.isSafeInteger(standbyTtlMs) || standbyTtlMs < 0 || standbyTtlMs > 2_147_483_647) {
     throw new Error("OMP_ACP_STANDBY_TTL_MS must be 0 or an integer between 1 and 2147483647");
   }
@@ -611,9 +619,9 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     ]);
   }
 
-  function requestWarmup(): void {
-    if (!warmupEnabled) return;
-    const epoch = warmupEpoch;
+  function requestWarmup(expectedEpoch = warmupEpoch): void {
+    if (!warmupEnabled || expectedEpoch !== warmupEpoch) return;
+    const epoch = expectedEpoch;
     const start = () => { if (epoch === warmupEpoch) startWarmup(); };
     // The startup refresh already runs a discovery connection. Warm up after
     // it settles so two ACP processes never race for the same state.
@@ -679,19 +687,24 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     for (const host of activeHosts) host.tryRegisterProvider();
   }
 
+  let invalidateCatalog = () => {};
   const auth = new OmpAuthCoordinator({
     connections,
     stateDir,
     isPoolBusy: () => runtimes.values().some(bundle => bundle.isBusy()),
     logoutAllRuntimes: async () => {
-      await Promise.all(runtimes.values().map(bundle => bundle.runtime.logout()));
+      // A runtime must not clear shared state while another runtime is still
+      // alive. The auth coordinator clears credentials after closeAllRuntimes.
+      await Promise.all(runtimes.values().map(bundle => bundle.runtime.logout({ clearSharedState: false })));
       // Finish the Antigravity-side cleanup even when the pool is empty,
       // instead of instantiating a runtime just to log it out.
       await sessionStore.clear();
-      clearAntigravityCredentials();
     },
+    clearSessions: () => sessionStore.clear(),
+    clearCredentials: clearAntigravityCredentials,
     closeAllRuntimes: closePool,
     onSyncProvider: () => { for (const host of activeHosts) host.syncProviderRegistration(); },
+    onCatalogInvalidate: () => invalidateCatalog(),
   });
 
   const notifyAcpCompactions = async (ctx: OmpCommandContext) => {
@@ -742,6 +755,20 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       initialModels = catalogStore.projectWithSettings(offlineFallbackModels(), contextSettings, false);
     }
   }
+  invalidateCatalog = () => {
+    // The next session_start must discover the new account instead of reusing
+    // the previous account's memoized startup refresh. Invalidate the
+    // generation first so an older refresh cannot publish after this point.
+    startupGeneration++;
+    startupRefresh = undefined;
+    catalogStore.invalidate();
+    try {
+      initialModels = catalogStore.loadInitialOrCached(contextSettings);
+    } catch {
+      initialModels = catalogStore.projectWithSettings(offlineFallbackModels(), contextSettings, false);
+    }
+    registerAllHostProviders();
+  };
 
   // A model selection is the first moment the next turn's target is known.
   // Only this provider's selection warms; another provider's selection must
@@ -990,23 +1017,31 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
   };
 
   let startupRefresh: Promise<void> | undefined;
+  let startupGeneration = 0;
   function refreshModelsOnStartup() {
     if (startupRefresh) return startupRefresh;
+    const generation = startupGeneration;
     // Best effort: a missing login or ACP startup failure must not break the
-    // session. The explicit refresh command remains available.
-    startupRefresh = catalogStore.refresh(contextSettings)
+    // session. Clear the memoized attempt on failure so the next session start
+    // can retry instead of staying stale for the whole process.
+    let tracked: Promise<void>;
+    const pending = catalogStore.refresh(contextSettings)
       .then(models => {
+        if (generation !== startupGeneration) return;
         initialModels = models;
         registerAllHostProviders();
-      })
-      .catch(() => { /* Keep the cached catalog. */ });
-    return startupRefresh;
+      });
+    tracked = pending.catch(() => {
+      if (generation === startupGeneration && startupRefresh === tracked) startupRefresh = undefined;
+    });
+    startupRefresh = tracked;
+    return tracked;
   }
 
   const engine: AdapterEngine = {
     activeHosts, disposed: false, lifecycle, runtimes, routing, cleanup, sessionStore, auth,
     commandDeps, permissionTool, notifyAcpCompactions, isAntigravitySelection, refreshModelsOnStartup,
-    requestWarmup, invalidateWarmup, stopWarmup, closePool,
+    requestWarmup, warmupEpoch: () => warmupEpoch, invalidateWarmup, stopWarmup, closePool,
     providerConfig: () => ({ ...provider, models: initialModels, apiKey: auth.apiKeyFallback ? MARKER : undefined }),
     evict() {
       if (!options.shared) return;

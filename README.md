@@ -52,9 +52,9 @@ Google browser consent works on every platform. The ACP server stores the result
 
 - **macOS.** The adapter checks the login keychain item `gemini` / `antigravity-acp` with `/usr/bin/security`. The attribute-only lookup does not prompt for the keychain password. Logout removes that item. Keychain-stored tokens expose no account email, so `account` shows the address only when a token file exists.
 - **Linux.** Secret Service holds the same item as `service=gemini`, `username=antigravity`. The adapter needs `secret-tool` from libsecret to detect or delete it; install it from your distribution's libsecret package. A confirmed missing item is distinct from an unavailable or locked backend. Without `secret-tool`, the backend's state cannot be confirmed. Login readiness falls back to the token file under `~/.gemini/antigravity-acp/` and to `GEMINI_API_KEY`. A login that exists only in Secret Service is not detected in that state, while token-file and API-key inference still work.
-- **Windows.** The adapter checks the Credential Manager entries `LegacyGeneric:target=gemini:antigravity-acp` and `LegacyGeneric:target=gemini:antigravity` with `cmdkey`. This existence-only lookup does not read the secret. Logout does not remove these entries. The token file and `GEMINI_API_KEY` are also supported credential sources.
+- **Windows.** The adapter checks the Credential Manager entries `LegacyGeneric:target=gemini:antigravity-acp` and `LegacyGeneric:target=gemini:antigravity` with `cmdkey`. This existence-only lookup does not read the secret. Logout removes these entries. The token file and `GEMINI_API_KEY` are also supported credential sources.
 
-On Windows, CLI discovery searches for `agy` and `agy.exe`. Set `AGY_ACP_BIN` explicitly for an npm-generated `.cmd` shim. The `.cmd` supervisor wrapper has not been exercised on Windows.
+On Windows, CLI discovery searches for `agy.exe`, `agy.cmd`, `agy.bat`, and `agy`. Set `AGY_ACP_BIN` explicitly for an npm-generated `.cmd` shim. The `.cmd` supervisor wrapper has not been exercised on Windows.
 
 ## Install: for human
 
@@ -82,7 +82,7 @@ Or install the published npm package directly:
 omp plugin install npm:omp-antigravity-acp-provider
 ```
 
-To pin this version, use `omp plugin install npm:omp-antigravity-acp-provider@0.2.4`.
+To pin a release, replace `X.Y.Z` with its version: `omp plugin install npm:omp-antigravity-acp-provider@X.Y.Z`.
 
 Do not install both. Remove or disable any older Antigravity ACP adapter first.
 
@@ -306,7 +306,7 @@ A `refusal` stop reason is reported as an explicit provider refusal. An empty `e
 - No configurable per-tool native allowlist; `native-tools` supports `prefer`, `disabled`, and a fixed `search` allowlist for native web search, and global MCP servers remain.
 - No standalone client; a usable ACP server, either the `agy` CLI or the managed runtime, is required.
 
-Detailed behavior, advanced settings and limitations: [docs/](docs/) and [CHANGELOG.md](CHANGELOG.md).
+Detailed behavior, advanced settings and limitations: [CHANGELOG.md](CHANGELOG.md).
 
 ## Release tooling
 
