@@ -1,7 +1,12 @@
 // Prompt planning: turn OMP context into the ACP prompt, seed steps and
 // transfer budget. Pure planning only; the runtime owns transport and state.
 import { getCurrentSystemPrompt } from "@earendil-works/pi-ai/utils/transcript";
-import { estimateTransferTokens, resolveContextOptions, type ContextOptions, type ResolvedContextOptions } from "../context-settings.ts";
+import { AcpFailure } from "../acp-errors.ts";
+import {
+  DEFAULT_MAX_COLD_HISTORY_SEED_STEPS, MAX_COLD_HISTORY_SEED_STEPS_RANGE,
+  estimateTransferTokens, resolveContextOptions, resolveEffectiveMaxColdSeedSteps,
+  type ContextOptions, type ResolvedContextOptions,
+} from "../context-settings.ts";
 export interface TransferBlock {
   type: string;
   text?: string;
@@ -71,6 +76,26 @@ interface HistoryMetrics {
 // 192,000 UTF-8 bytes. Reserve room for USER_REQUEST/time metadata added by ACP;
 // otherwise a cold replay can silently lose its newest question at the tail.
 export const ACP_STEP_TEXT_BYTES = 188_000;
+
+export class ColdRebuildSeedOverflowError extends AcpFailure {
+  readonly requiredSteps: number;
+  readonly maxColdSeedSteps: number;
+
+  constructor(requiredSteps: number, maxColdSeedSteps: number) {
+    const max = MAX_COLD_HISTORY_SEED_STEPS_RANGE[1];
+    const guidance = requiredSteps <= max
+      ? `You can also raise the limit with /antigravity-acp context set default maxColdSeedSteps ${requiredSteps} ` +
+        `(or set it for the current model). If OMP_ACP_MAX_COLD_SEED_STEPS is set, change it to ${requiredSteps} instead.`
+      : `The highest configurable limit is ${max} steps.`;
+    super("context", `Maximum context length exceeded: cold ACP session rebuild requires ${
+      requiredSteps} hidden history seed steps (safe limit is ${maxColdSeedSteps}). ` +
+      `Shorten the conversation with /compact or /shake, or start a new conversation with /new. ${guidance} ` +
+      "No history or current request was sent or silently truncated.", { requiresCompaction: true });
+    this.name = "ColdRebuildSeedOverflowError";
+    this.requiredSteps = requiredSteps;
+    this.maxColdSeedSteps = maxColdSeedSteps;
+  }
+}
 
 // A shadow side turn never executes tools, so no prompt text on that flow may
 // invite one. Every ephemeral header, boundary and retry text reuses this
@@ -759,6 +784,7 @@ export function buildPromptParts(context: TransferContext, fresh: boolean, unsee
       inputTokenBudget: policy.inputTokenBudget,
       maxTransferBytes: policy.maxTransferBytes,
       maxImageBytes: policy.maxImageBytes,
+      maxColdSeedSteps: policy.maxColdSeedSteps ?? DEFAULT_MAX_COLD_HISTORY_SEED_STEPS,
     }
     : resolveContextOptions({ id: "transfer", contextWindow: fallbackWindow, maxTokens: fallbackMaxTokens },
       { defaults: limits.policy ?? {}, models: {} });
@@ -888,15 +914,20 @@ export function buildPromptParts(context: TransferContext, fresh: boolean, unsee
   checkStepTextBytes(promptTextBytes(tailBlocks));
 
   let prompt = assembleStep(instructionsBlock, recordItems, tailBlocks, framing);
-  const historySeedSteps: TransferBlock[][] = [];
+  let historySeedSteps: TransferBlock[][] | undefined;
   if (promptTextBytes(prompt) > ACP_STEP_TEXT_BYTES) {
     const planned = planHistorySteps(instructionsBlock, recordItems, tailBlocks, framing);
     prompt = planned.prompt;
-    historySeedSteps.push(...planned.seedSteps);
+    historySeedSteps = planned.seedSteps;
   }
-  const seedSteps = historySeedSteps.length || requestSeedSteps.length
-    ? [...historySeedSteps, ...requestSeedSteps]
-    : undefined;
+  const maxColdSeedSteps = resolveEffectiveMaxColdSeedSteps(options.maxColdSeedSteps);
+  const requiredSteps = historySeedSteps?.length ?? 0;
+  if (fresh && recordItems.length > 0 && requiredSteps > maxColdSeedSteps) {
+    throw new ColdRebuildSeedOverflowError(requiredSteps, maxColdSeedSteps);
+  }
+  const seedSteps = historySeedSteps?.length
+    ? requestSeedSteps.length ? historySeedSteps.concat(requestSeedSteps) : historySeedSteps
+    : requestSeedSteps;
 
   // Image base64 size is not a text-token estimate. Bound its actual memory
   // footprint separately, and reserve a conservative text-equivalent allowance.
@@ -912,7 +943,7 @@ export function buildPromptParts(context: TransferContext, fresh: boolean, unsee
   // Embedded history is JSON inside a resource string: its quotes and slashes
   // are escaped again on the wire. Count actual envelopes/escaping without
   // copying potentially large base64 data (ASCII with no JSON escaping).
-  const allSteps = seedSteps?.length ? [...seedSteps, prompt] : [prompt];
+  const allSteps = seedSteps.length ? [...seedSteps, prompt] : [prompt];
   let bytes = imageWireChars;
   let estimatedTokens = 0;
   for (const step of allSteps) {
@@ -935,5 +966,5 @@ export function buildPromptParts(context: TransferContext, fresh: boolean, unsee
   if (bytes > budget) throw new Error(`Request payload too large (413): local ACP transfer needs ${bytes} bytes; budget is ${budget}. Use OMP /compact or raise maxTransferBytes. No history was silently truncated.`);
   if (estimatedTokens > options.inputTokenBudget) throw new Error(`Maximum context length exceeded: local ACP estimate is ${estimatedTokens} tokens; input budget is ${options.inputTokenBudget}. Use OMP /compact. This is a heuristic estimate, not a server token count. No history was silently truncated.`);
   const estimatedContextTokens = limits.estimatedContextTokens ?? estimateContextTokens(context);
-  return seedSteps?.length ? { prompt, seedSteps, messageCount: messages.length, estimatedContextTokens } : { prompt, messageCount: messages.length, estimatedContextTokens };
+  return seedSteps.length ? { prompt, seedSteps, messageCount: messages.length, estimatedContextTokens } : { prompt, messageCount: messages.length, estimatedContextTokens };
 }

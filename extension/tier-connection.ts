@@ -3,6 +3,7 @@
 import { AntigravityAcpConnection, type AntigravityConnectionHandlers, type SessionMeta } from "./runtime/acp/connection.ts";
 import { resolveAntigravityAcpDirectory } from "./runtime/acp/antigravity.ts";
 import type { AcpNewSessionResponse, SessionState } from "./runtime/acp/session-state.ts";
+import type { OmpRoutedConnection } from "./runtime/runtime.ts";
 import { choices, resolveSelection, selector } from "./selectors.ts";
 import { normalizeInitializeResponse, sessionRoutingRequest, type NativeToolMode, type SessionRpcRequest, type SessionRoutingKind } from "./tool-routing.ts";
 import { showAcpUpdate } from "./activity-presentation.ts";
@@ -93,14 +94,14 @@ export function mergeContinuationResponse(first: PromptResponse, next: PromptRes
 }
 
 type UpdateHandler = NonNullable<NonNullable<ConstructorParameters<typeof AntigravityAcpConnection>[0]["handlers"]>["onUpdate"]>;
-export class TierConnection extends AntigravityAcpConnection {
+export class TierConnection extends AntigravityAcpConnection implements OmpRoutedConnection {
   confirmedThinking: { model: string; effort: string } | undefined;
   debugToolUpdates: boolean;
   activePrompts = 0;
   usageQueryCount = 0;
   usageQueryMs = 0;
   usageMode: "auto" | "off" = "auto";
-  readonly contextUsage = new Map<string, { used: number; size: number }>();
+  readonly contextUsage = new Map<string, { used: number; size: number; rev: number; promptStartRev: number }>();
   readonly compactions = new Map<string, Map<string, AcpCompactionRecord>>();
   readonly usageStatus = new Map<string, { source: string; cache: string; error?: string }>();
   // Session SQLite stores live under the ACP app-data directory; injected in
@@ -201,8 +202,17 @@ export class TierConnection extends AntigravityAcpConnection {
       if (update.sessionUpdate === "available_commands_update" && update.availableCommands) {
         this.updateUsageCommands(notification.sessionId, update.availableCommands);
       }
-      if (update.sessionUpdate === "usage_update" && typeof update.used === "number" && Number.isSafeInteger(update.used) && typeof update.size === "number" && Number.isSafeInteger(update.size)) {
-        this.contextUsage.set(notification.sessionId, { used: update.used, size: update.size });
+      const capture = this.usageCaptures.get(notification.sessionId);
+      // Supplemental /usage prompts are accounting reads, not model boundaries.
+      if (!capture && update.sessionUpdate === "usage_update"
+        && typeof update.used === "number" && Number.isSafeInteger(update.used) && update.used >= 0
+        && typeof update.size === "number" && Number.isSafeInteger(update.size) && update.size > 0) {
+        const id = notification.sessionId;
+        const previous = this.contextUsage.get(id);
+        this.contextUsage.set(id, {
+          used: update.used, size: update.size,
+          rev: (previous?.rev ?? 0) + 1, promptStartRev: previous?.promptStartRev ?? 0,
+        });
       }
       if (update.sessionUpdate === "compaction_update" || update.sessionUpdate === "compaction_summary_chunk") {
         await this.emitHeldNotice(notification.sessionId);
@@ -213,7 +223,6 @@ export class TierConnection extends AntigravityAcpConnection {
         return;
       }
       const isToolUpdate = update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update";
-      const capture = this.usageCaptures.get(notification.sessionId);
       if (capture) {
         if (isToolUpdate) handlers.onHiddenToolAttempt?.(notification.sessionId);
         if (update.sessionUpdate === "agent_message_chunk" && update.content?.type === "text" && typeof update.content.text === "string") {
@@ -280,6 +289,17 @@ export class TierConnection extends AntigravityAcpConnection {
 
   getOmpContextWindow(sessionId: string): number | undefined {
     return this.ompContextWindows.get(sessionId);
+  }
+
+  getContextUsageRevision(sessionId: string): number {
+    return this.contextUsage.get(sessionId)?.rev ?? 0;
+  }
+
+  getFreshContextTokens(sessionId: string, sinceRev: number): number | undefined {
+    const context = this.contextUsage.get(sessionId);
+    if (!context || !(context.rev > Math.max(sinceRev, context.promptStartRev))) return undefined;
+    const aligned = alignContextTokens(context.used, context.size, this.getOmpContextWindow(sessionId));
+    return aligned > 0 ? aligned : undefined;
   }
 
   recordCompaction(sessionId: string, update: {
@@ -621,18 +641,35 @@ export class TierConnection extends AntigravityAcpConnection {
     return undefined;
   }
 
+  private promptForModel(request: Parameters<AntigravityAcpConnection["prompt"]>[0], signal?: AbortSignal) {
+    // Automatic continuations are physical prompts too. Their tool yields and
+    // final response must not inherit occupancy from the preceding prompt.
+    const context = this.contextUsage.get(request.sessionId);
+    if (context) context.promptStartRev = context.rev;
+    return super.prompt(request, signal);
+  }
+
   private async promptWithContinuations(request: Parameters<AntigravityAcpConnection["prompt"]>[0], signal?: AbortSignal) {
-    let response = await super.prompt(request, signal);
+    let response = await this.promptForModel(request, signal);
     for (let count = 0; count < this.maxContinuations && !signal?.aborted; count++) {
       if (response.stopReason !== "max_tokens" && response.stopReason !== "max_turn_requests") break;
       if (this.noticeFilter.consumeOutputLimitNotice(request.sessionId)) break;
-      const continued = await super.prompt({ sessionId: request.sessionId, prompt: [{ type: "text", text: CONTINUATION_PROMPT }] }, signal);
+      const continued = await this.promptForModel({ sessionId: request.sessionId, prompt: [{ type: "text", text: CONTINUATION_PROMPT }] }, signal);
       response = mergeContinuationResponse(response, continued);
     }
     return response;
   }
 
   override async prompt(request: Parameters<AntigravityAcpConnection["prompt"]>[0], signal?: AbortSignal): Promise<PromptResponse> {
+    const startRev = this.getContextUsageRevision(request.sessionId);
+    return this.promptWithMinUsageRev(request, signal, () => startRev);
+  }
+
+  async promptWithMinUsageRev(
+    request: Parameters<AntigravityAcpConnection["prompt"]>[0],
+    signal: AbortSignal | undefined,
+    minUsageRev: () => number,
+  ): Promise<PromptResponse> {
     this.activePrompts++;
     const id = request.sessionId;
     // A previous turn that threw before its capture was consumed must not leak
@@ -681,16 +718,24 @@ export class TierConnection extends AntigravityAcpConnection {
       const response = await this.promptWithContinuations(request, deferred?.signal ?? signal);
       this.diagnostics?.record("acp.prompt", performance.now() - started);
       if (abortedAt !== undefined && ["cancelled", "end_turn"].includes(response.stopReason)) this.diagnostics?.record("acp.cancel-confirmation", performance.now() - abortedAt);
+      // Observe completion before issuing optional supplemental billing requests.
+      const ompContextTokens = this.getFreshContextTokens(id, minUsageRev());
+      const context = ompContextTokens === undefined ? undefined : this.contextUsage.get(id);
       const withContext = (value: PromptResponse): PromptResponse => {
-        const context = this.contextUsage.get(id);
-        if (!context) return value;
-        const ompContextWindow = this.ompContextWindows?.get(id);
+        if (ompContextTokens === undefined || context === undefined) {
+          const meta = value._meta;
+          if (!meta || !("ompContextTokens" in meta || "ompAcpContext" in meta)) return value;
+          const { ompContextTokens: _tokens, ompAcpContext: _context, ...rest } = meta;
+          return { ...value, _meta: rest };
+        }
+        const { used, size } = context;
+        const ompContextWindow = this.getOmpContextWindow(id);
         return {
           ...value,
           _meta: {
             ...value._meta,
-            ompContextTokens: alignContextTokens(context.used, context.size, ompContextWindow),
-            ompAcpContext: { used: context.used, size: context.size, ...(ompContextWindow ? { ompContextWindow } : {}) },
+            ompContextTokens,
+            ompAcpContext: { used, size, ...(ompContextWindow ? { ompContextWindow } : {}) },
           },
         };
       };

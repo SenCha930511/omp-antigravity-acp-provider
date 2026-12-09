@@ -41,6 +41,18 @@ test("side streams do not consume the main routing slot or owner transition", ()
   assert.equal(routing.take("route-main"), "route-main");
 });
 
+test("summary IDs never replace the source's queued foreground route", () => {
+  const routing = new TranscriptRouting(), old = scopeOwner(), fresh = scopeOwner();
+  routing.noteStream("chat", old);
+  routing.take("chat", "chat.jsonl");
+  routing.noteStream("fresh", fresh, old);
+  for (const id of ["compact:once", "chat:compact:once:prefix", "chat:side:foo:compact:once"]) {
+    assert.equal(routing.noteStream(id, scopeOwner(), old), undefined);
+  }
+  assert.equal(routing.take("chat", "chat.jsonl"), "fresh");
+  assert.equal(routing.ownerOfTranscript("chat"), fresh);
+});
+
 test("a replaced owner scope migrates only its proven source", () => {
   const routing = new TranscriptRouting();
   const oldOwner = scopeOwner(), nextOwner = scopeOwner(), unrelatedOwner = scopeOwner();

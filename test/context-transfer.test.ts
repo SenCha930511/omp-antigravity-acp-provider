@@ -359,7 +359,7 @@ test("ephemeral prompt kind forbids every tool call while main keeps delegation"
 });
 test("ephemeral history planning keeps the step budget with its own header", () => {
   const output = buildPromptParts({ messages: [user("HISTORY_" + "x".repeat(1_200_000)), user("LATEST")] },
-    true, undefined, { contextWindow: 1_000_000, promptKind: "ephemeral" });
+    true, undefined, { contextWindow: 1_000_000, promptKind: "ephemeral", policy: { maxColdSeedSteps: 16 } });
   assert.ok(output.seedSteps?.length);
   const all = JSON.stringify([...output.seedSteps, output.prompt]);
   assert.match(all, /No tools may be called in this side turn/);
@@ -478,7 +478,8 @@ test("cold transfer retains old text beyond the former 32000-character cutoff", 
   assert.equal(output.prompt.at(-1).text, "LATEST");
 });
 test("overflow fails explicitly instead of silently losing history or tool results", () => {
-  assert.throws(() => buildPromptParts({ messages: [user("x".repeat(1_500_000)), user("LATEST")] }, true, undefined, { contextWindow: 1_000_000, policy: { inputTokenBudget: 400_000 } }), /Maximum context length exceeded/);
+  assert.throws(() => buildPromptParts({ messages: [user("x".repeat(1_500_000)), user("LATEST")] }, true, undefined,
+    { contextWindow: 1_000_000, policy: { inputTokenBudget: 400_000, maxColdSeedSteps: 16 } }), /Maximum context length exceeded: local ACP estimate/);
 });
 test("wire sizing masks only direct image blocks and checks bytes before token estimates", () => {
   const context = { messages: [user([{ type: "toolCall", id: "call", name: "fixture", arguments: {
@@ -539,12 +540,59 @@ test("wire budgets remain independent and oversized history splits instead of by
   assert.equal(historyBudget(1_000_000, { OMP_ACP_HISTORY_BYTES: "33554432" }), 33_554_432);
   assert.throws(() => historyBudget(1_000_000, { OMP_ACP_HISTORY_BYTES: "NaN" }), /must be/);
   const output = buildPromptParts({ messages: [user("HISTORY_" + "x".repeat(1_200_000)), user("LATEST")] },
-    true, undefined, { contextWindow: 1_000_000 });
+    true, undefined, { contextWindow: 1_000_000, policy: { maxColdSeedSteps: 16 } });
   assert.ok(output.seedSteps?.length);
   for (const step of [...output.seedSteps, output.prompt]) {
     assert.ok(promptTextBytes(step) <= ACP_STEP_TEXT_BYTES);
   }
   assert.match(JSON.stringify([...output.seedSteps, output.prompt]), /HISTORY_/);
+});
+
+test("cold history fits exactly six hidden steps and takes the compaction path on the seventh", t => {
+  const previous = process.env.OMP_ACP_MAX_COLD_SEED_STEPS;
+  delete process.env.OMP_ACP_MAX_COLD_SEED_STEPS;
+  t.after(() => {
+    if (previous !== undefined) process.env.OMP_ACP_MAX_COLD_SEED_STEPS = previous;
+  });
+  // One 150 kB record fits beside the latest request; pairs cannot share a step.
+  const record = user("x".repeat(150_000));
+  const history = Array(7).fill(record);
+  const latest = user("LATEST");
+  const limits = { contextWindow: 1_000_000 };
+  assert.equal(buildPromptParts({ messages: [...history, latest] }, true, undefined, limits).seedSteps?.length, 6);
+  assert.throws(() => buildPromptParts({ messages: [...history, record, latest] }, true, undefined, limits),
+    { code: "context", requiresCompaction: true, requiredSteps: 7, maxColdSeedSteps: 6,
+      message: /requires 7 hidden history seed steps.*safe limit is 6.*\/compact/ });
+});
+
+test("oversized cold history fails the seed cap before the image, wire, or token budget", () => {
+  const record = user("x".repeat(150_000));
+  // Reuse one record to cross the 16 MiB wire budget without a large input fixture.
+  const messages = [...Array(114).fill(record), user("LATEST")];
+  const overflow = {
+    code: "context", requiresCompaction: true, requiredSteps: 113,
+    message: /requires 113 hidden history seed steps.*\/compact/,
+  };
+  const limits = { contextWindow: 1_000_000, policy: { maxColdSeedSteps: 6, maxImageBytes: 0 } };
+  assert.throws(() => buildPromptParts({ messages }, true, undefined, limits), overflow);
+
+  const latestWithImage = user([{ type: "image", data: "AA==", mimeType: "image/png" }, { type: "text", text: "LATEST" }]);
+  const imageLimits = { ...limits, policy: { ...limits.policy, maxColdSeedSteps: 0 } };
+  assert.throws(() => buildPromptParts({ messages: [record, record, latestWithImage] }, true, undefined, imageLimits),
+    { code: "context", requiresCompaction: true, requiredSteps: 1 });
+});
+
+test("zero cold seed cap leaves warm deltas and current-request seed steps independent", () => {
+  const limits = { contextWindow: 1_000_000, policy: { maxColdSeedSteps: 0 } };
+  const record = user("x".repeat(150_000));
+  const delta = { messages: [user("OLD"), record, record, user("LATEST")] };
+  assert.equal(buildPromptParts(delta, false, 1, limits).seedSteps?.length, 1);
+  const cold = { messages: [user("OLD_HISTORY"), user("NEW_REQUEST_" + "y".repeat(220_000))] };
+  const output = buildPromptParts(cold, true, undefined, limits);
+  assert.equal(output.seedSteps?.length, 1);
+  assert.match(JSON.stringify(output.seedSteps), /NEW_REQUEST_/);
+  assert.match(JSON.stringify(output.prompt), /Current OMP user request \(final part\)/);
+  assert.match(JSON.stringify(output.prompt), /OLD_HISTORY/);
 });
 
 test("oversized non-text history stops serialization before inspecting later tool payloads", () => {
@@ -840,7 +888,7 @@ test("oversized warm records keep user and continuation boundaries and respect s
 
 test("empty history can seed instructions before a split current request", () => {
   const output = buildPromptParts({ systemPrompt: "P".repeat(180_000), messages: [user("Q".repeat(400_000))] },
-    true, undefined, { contextWindow: 1_000_000 });
+    true, undefined, { contextWindow: 1_000_000, policy: { maxColdSeedSteps: 0 } });
   assert.ok(output.seedSteps?.[0]?.some(block => block.resource?.uri.endsWith(":instructions")));
   const steps = [...output.seedSteps, output.prompt];
   assert.ok(!steps.some(step => step.some(block => block.resource?.uri.endsWith(":history"))));

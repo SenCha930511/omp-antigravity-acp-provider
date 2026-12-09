@@ -9,6 +9,7 @@ import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { lock } from "proper-lockfile";
 import { AcpSessionStore } from "../extension/runtime.mjs";
+import * as sourceStore from "../extension/session-store.ts";
 
 const record = (id: string) => ({ piSessionId: id, acpSessionId: id, acpModelId: "flash", cwd: "/synthetic",
   messageCount: 1, historyFingerprint: "digest", lastActive: Date.now(), ompCancelledCheckpoint: true });
@@ -116,4 +117,59 @@ test("duplicate records for one OMP identity force reconstruction instead of sel
   const store = new AcpSessionStore(file);
   await fs.writeFile(file, JSON.stringify([record("A"), { ...record("A"), acpSessionId: "other-A" }]));
   assert.equal(await store.get("A"), undefined);
+}));
+
+test("all same-directory stores notify when a session is replaced, removed, evicted or expired", async () => fixture(async file => {
+  const store = new sourceStore.AcpSessionStore(file), cleanupStore = new sourceStore.AcpSessionStore(file);
+  const notices: unknown[][] = [];
+  const stop = sourceStore.registerSessionStoreMutationObserver(path.join(path.dirname(file), "."), {
+    onRemoved: (...args) => { notices.push(args); },
+    onCleared: () => { notices.push(["clear"]); },
+  });
+  try {
+    assert.equal(await store.save(record("chat")), true);
+    assert.equal(await store.save(record("chat")), true);
+    assert.deepEqual(notices.splice(0), [], "a same-ACP re-save does not retire the mapping");
+    assert.equal(await store.save({ ...record("chat"), acpSessionId: "chat-v2" }), true);
+    assert.deepEqual(notices.splice(0), [["chat"]]);
+    assert.equal(await cleanupStore.removeIfMatches("chat", "unrelated-acp"), false);
+    assert.deepEqual(notices.splice(0), []);
+    assert.equal(await cleanupStore.removeIfMatches("chat", "chat-v2"), true);
+    assert.deepEqual(notices.splice(0), [["chat"]]);
+    await cleanupStore.remove("no-row");
+    const expired = Date.now() - 31 * 24 * 60 * 60_000;
+    await fs.writeFile(file, JSON.stringify([
+      { ...record("oldest"), lastActive: expired - 1 },
+      { ...record("expired"), lastActive: expired },
+      ...Array.from({ length: 254 }, (_, i) => record(`new-${i}`)),
+    ]));
+    assert.equal(await cleanupStore.get("expired"), undefined);
+    assert.equal(await store.save(record("newest")), true);
+    assert.equal((await store.list()).some(row => row.piSessionId === "oldest"), false);
+    assert.equal(await store.save({ ...record("self-evicted"), lastActive: expired - 2 }), false);
+    assert.equal((await store.list()).some(row => row.piSessionId === "self-evicted"), false);
+    await cleanupStore.clear();
+    assert.deepEqual(notices, [
+      ["no-row"],
+      ["expired"],
+      ["oldest"],
+      ["self-evicted"],
+      ["clear"],
+    ]);
+  } finally { stop(); }
+  await cleanupStore.remove("after-detach");
+  assert.equal(notices.some(([id]) => id === "after-detach"), false);
+}));
+
+test("a temporary summary cannot displace a foreground checkpoint from a full registry", async () => fixture(async file => {
+  const now = Date.now();
+  const records = Array.from({ length: 256 }, (_, index) => ({
+    ...record(`foreground-${index}`), lastActive: now - (256 - index) * 1000,
+  }));
+  await fs.writeFile(file, JSON.stringify(records));
+  const store = new AcpSessionStore(file);
+  const summary = "foreground-255:side:mixed:compact:summary";
+  assert.equal(await store.save({ ...record(summary), lastActive: now }), false);
+  assert.deepEqual(await store.get("foreground-0"), records[0]);
+  assert.equal(await store.get(summary), undefined, "retire the temporary row before evicting any foreground state");
 }));

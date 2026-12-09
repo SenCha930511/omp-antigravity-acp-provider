@@ -1,4 +1,5 @@
 import type { OmpProviderSessionState } from "./omp-session-lifecycle.ts";
+import { isCompactionSummaryRoutingId } from "./runtime/routing.ts";
 
 interface Source {
   transcriptId: string;
@@ -132,7 +133,7 @@ export class TranscriptRouting {
   }
 
   noteStream(id: string | undefined, owner?: OmpProviderSessionState, replacedOwner?: OmpProviderSessionState): RoutingAttempt | undefined {
-    if (!id || id.includes(":side:")) return undefined;
+    if (!id || id.includes(":side:") || isCompactionSummaryRoutingId(id)) return undefined;
     const attempt: RoutingAttempt = { id, owner, replacedOwner, state: "active", claims: new Map() };
     const oldReplacement = this.replacementsById.get(id);
     if (oldReplacement) this.retireReplacement(oldReplacement);
