@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
 import { setImmediate } from "node:timers/promises";
+import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { MARKER, type OmpCommandContext } from "../extension/auth-sync.ts";
 import { Diagnostics } from "../extension/diagnostics.ts";
@@ -97,6 +99,241 @@ test("no-ID child shutdown forgets both /fresh identities without closing a shar
   const resumed = await f.attach("child");
   await resumed.event("session_start");
   assert.equal(trackSource.mock.calls.at(-1)?.arguments[0], "child", "a future host must not resolve the forgotten alias");
+});
+
+test("mixed-ID summaries close independently and only final release retires their saved mapping", async t => {
+  const f = await sharedHostFixture(t);
+  const foreground = await f.attach("main");
+  const main = await turn(f, foreground, "warm foreground");
+  const store = new AcpSessionStore(path.join(f.state, "sessions.json"));
+  const id = "main:side:foo:compact:summary";
+  const releasedHost = await f.attach("release-host");
+  const released = await turn(f, releasedHost, "isolated summary to release", id);
+  assert.notEqual(released, main);
+  const cleanup = released.options.ompCleanup!;
+  await cleanup.release(await cleanup.acquire(released.sessionId, true, process.pid));
+  assert.equal((await store.get(id))?.acpSessionId, released.sessionId);
+  releasedHost.owner.get(providerId)!.releaseSession!(id);
+  await releasedHost.event("session_shutdown");
+  assert.equal(released.closed, true);
+  assert.equal(main.closed, false);
+  assert.equal(await store.get(id), undefined);
+
+  const closedHost = await f.attach("close-host");
+  const closed = await turn(f, closedHost, "isolated summary to close", id);
+  closedHost.owner.get(providerId)!.close();
+  await closedHost.event("session_shutdown");
+  assert.equal(closed.closed, true);
+  assert.equal((await store.get(id))?.acpSessionId, closed.sessionId);
+  assert.equal(await turn(f, foreground, "foreground still warm"), main);
+});
+
+test("returning an isolated summary lease cannot evict a foreground runtime at the idle cap", async t => {
+  const f = await sharedHostFixture(t);
+  process.env.OMP_ACP_MAX_IDLE_RUNTIMES = "1";
+  const host = await f.attach("main");
+  // A foreground request can finish before a transcript event pins its route.
+  const main = await turn(f, host, "keep this conversation warm");
+  const summary = await turn(f, host, "summarize the prefix", "main:compact:split:prefix");
+  await setImmediate();
+  assert.equal(summary.closed, false, "the summary can be reused until OMP releases the route");
+  assert.equal(main.closed, false, "the summary must not spend the foreground runtime's idle slot");
+  assert.equal(await turn(f, host, "continue in the same ACP conversation"), main);
+});
+
+for (const removal of ["remove", "clear", "cleanup"] as const) {
+  test(`${removal} clears the retained mark after idle eviction`, async t => {
+    const f = await sharedHostFixture(t);
+    process.env.OMP_ACP_MAX_IDLE_RUNTIMES = "1";
+    const host = await f.attach("main");
+    const conn = await turn(f, host, "start the foreground");
+    Object.assign(conn, {
+      async promptWithMinUsageRev(request: Parameters<Connection["prompt"]>[0]) {
+        return { ...await conn.prompt(request), _meta: { ompContextTokens: 55_000 } };
+      },
+    });
+    await turn(f, host, "publish fresh occupancy");
+    const scope = host.owner.get(providerId)!;
+    const query = { sessionId: "main", model: { provider: providerId, api: providerId, id: "gemini-3.8-flash" } };
+    const store = new AcpSessionStore(path.join(f.state, "sessions.json"));
+    const cleanup = conn.options.ompCleanup!;
+    if (removal === "cleanup") await cleanup.release(await cleanup.acquire(conn.sessionId, true, process.pid));
+    await turn(f, host, "evict the foreground", "other");
+    await conn.process.exited;
+    assert.equal(scope.managesServerContext!(query), true, "an idle-evicted route uses its saved mark");
+    if (removal === "remove") await store.remove("main");
+    else if (removal === "clear") await store.clear();
+    else await cleanup.releaseSession("main");
+    assert.equal(scope.managesServerContext!(query), false, "retained eligibility is lost without another store read");
+  });
+}
+
+for (const queuedDuplicate of [false, true]) {
+  test(`checkpoint self-eviction preserves ${queuedDuplicate ? "queued duplicate rejection after process exit" : "only live occupancy"}`,
+    { timeout: 3000 }, async t => {
+      const f = await sharedHostFixture(t);
+      process.env.OMP_ACP_MAX_IDLE_RUNTIMES = "1";
+      const host = await f.attach("main");
+      const modelId = "gemini-3.8-flash";
+      const query = { sessionId: "main", model: { provider: providerId, api: providerId, id: modelId } };
+      const store = new AcpSessionStore(path.join(f.state, "sessions.json"));
+      const now = Date.now();
+      await fs.writeFile(store.file, JSON.stringify(Array.from({ length: 256 }, (_, i) => ({
+        piSessionId: `existing-${i}`, acpSessionId: `acp-existing-${i}`, acpModelId: modelId,
+        cwd: process.cwd(), messageCount: 1, historyFingerprint: "existing", lastActive: now,
+      }))));
+
+      const saved = Promise.withResolvers<boolean>(), finishSave = Promise.withResolvers<void>();
+      const save = AcpSessionStore.prototype.save;
+      const capture = t.mock.method(AcpSessionStore.prototype, "save", async function (
+        this: AcpSessionStore, row: Parameters<AcpSessionStore["save"]>[0],
+      ) {
+        const retained = await save.call(this, row);
+        if (row.piSessionId === "main" && row.ompInFlight === false && row.messageCount > 0) {
+          saved.resolve(retained);
+          if (queuedDuplicate) await finishSave.promise;
+        }
+        return retained;
+      });
+
+      const messages = [{ role: "user", content: "complete this prompt only once", timestamp: now }] as const;
+      async function request() {
+        const provider = f.latest();
+        for await (const event of provider.streamSimple(provider.models.find(model => model.id === modelId)!, { messages: [...messages] },
+          { sessionId: "main", providerSessionState: host.owner })) {
+          if (event.type === "done" || event.type === "error") return event;
+        }
+      }
+
+      const clock = t.mock.method(Date, "now", () => now - 10_000);
+      const connected = f.nextConnection();
+      const owner = request();
+      let duplicate: ReturnType<typeof request> | undefined;
+      try {
+        const conn = await connected;
+        Object.assign(conn, {
+          async promptWithMinUsageRev(request: Parameters<Connection["prompt"]>[0]) {
+            return { ...await conn.prompt(request), _meta: { ompContextTokens: 55_000 } };
+          },
+        });
+        assert.equal(await saved.promise, false, "the successful write did not retain its own checkpoint");
+        assert.equal(await store.get("main"), undefined);
+        const scope = host.owner.get(providerId)!;
+        if (queuedDuplicate) {
+          // Observe the real duplicate stream entering the runtime while the preceding
+          // turn is still holding its queue slot, then take away its in-memory binding.
+          const entered = Promise.withResolvers<void>();
+          const stream = AntigravityRuntime.prototype.stream;
+          const observe = t.mock.method(AntigravityRuntime.prototype, "stream", function (
+            this: AntigravityRuntime, ...args: Parameters<AntigravityRuntime["stream"]>
+          ) {
+            const writer = stream.apply(this, args);
+            entered.resolve();
+            return writer;
+          });
+          try { duplicate = request(); await entered.promise; }
+          finally { observe.mock.restore(); }
+          const connections = f.connections.length;
+          await conn.close();
+          finishSave.resolve();
+          assert.equal((await owner)?.type, "done");
+          const rejection = await duplicate;
+          assert.equal(rejection?.type, "error");
+          assert.match(rejection.error.errorMessage, /already processed.*refusing duplicate dispatch/);
+          assert.equal(f.connections.length, connections, "the duplicate must not open a replacement ACP session");
+          assert.equal(conn.prompts.length, 1);
+        } else {
+          assert.equal((await owner)?.type, "done");
+          assert.equal(scope.managesServerContext!(query), true, "live ACP occupancy does not depend on disk capacity");
+          clock.mock.restore();
+          await turn(f, host, "evict warm connection", "other");
+          await conn.process.exited;
+          assert.equal(scope.managesServerContext!(query), false, "self-eviction did not authorize a retained mark");
+        }
+      } finally {
+        finishSave.resolve();
+        clock.mock.restore();
+        capture.mock.restore();
+        await Promise.all([owner, duplicate]);
+      }
+    });
+}
+
+test("a scope cannot claim occupancy measured by another owner of the same routing ID", async t => {
+  const f = await sharedHostFixture(t);
+  const oldHost = await f.attach("main");
+  const oldConnection = await turn(f, oldHost, "original transcript");
+  Object.assign(oldConnection, {
+    async promptWithMinUsageRev(request: Parameters<Connection["prompt"]>[0]) {
+      return { ...await oldConnection.prompt(request), _meta: { ompContextTokens: 55_000 } };
+    },
+  });
+  await turn(f, oldHost, "measure the original transcript");
+  const query = { sessionId: "main", model: { provider: providerId, api: providerId, id: "gemini-3.8-flash" } };
+  const oldScope = oldHost.owner.get(providerId)!;
+  assert.equal(oldScope.managesServerContext!(query), true);
+
+  const newHost = await f.attach("replacement-host");
+  const created = f.nextConnection();
+  const replacement = turn(f, newHost, "different transcript", "main");
+  const connection = await created;
+  Object.assign(connection, {
+    async promptWithMinUsageRev(request: Parameters<Connection["prompt"]>[0]) {
+      return { ...await connection.prompt(request), _meta: { ompContextTokens: 40_000 } };
+    },
+  });
+  assert.equal(await replacement, connection);
+  assert.equal(newHost.owner.get(providerId)!.managesServerContext!(query), true);
+  assert.equal(oldScope.managesServerContext!(query), false);
+});
+
+test("the read-only probe keeps a valid retained mark until separate cleanup retires it", { timeout: 3000 }, async t => {
+  const f = await sharedHostFixture(t);
+  process.env.OMP_ACP_MAX_IDLE_RUNTIMES = "2";
+  const host = await f.attach("main");
+  const connection = await turn(f, host, "warm without measured occupancy");
+  const modelId = f.latest().models.find(model => model.id === "gemini-3.8-flash")!.id;
+  const scope = host.owner.get(providerId)!;
+  const query = { sessionId: "main", model: { provider: providerId, api: providerId, id: modelId } };
+  assert.equal(scope.managesServerContext!(query), false);
+  Object.assign(connection, {
+    async promptWithMinUsageRev(request: Parameters<Connection["prompt"]>[0]) {
+      return { ...await connection.prompt(request), _meta: { ompContextTokens: 55_000 } };
+    },
+  });
+  const recent = Date.now() - 10_000;
+  const clock = t.mock.method(Date, "now", () => recent);
+  try { assert.equal(await turn(f, host, "publish an earlier clean checkpoint"), connection); }
+  finally { clock.mock.restore(); }
+  assert.equal(scope.managesServerContext!(query), true);
+  const store = new AcpSessionStore(path.join(f.state, "sessions.json"));
+  const saved = await store.get("main");
+  assert.equal(saved?.acpSessionId, connection.sessionId);
+  for (let i = 0; i < 256; i++) {
+    await store.save({ ...saved!, piSessionId: `other-${i}`, acpSessionId: `acp-${i}`, lastActive: recent + 1 });
+  }
+  assert.equal(await store.get("main"), undefined);
+  assert.equal(scope.managesServerContext!(query), true, "row eviction does not discard live occupancy");
+  assert.equal(await turn(f, host, "publish a new checkpoint on the same ACP session"), connection);
+  const replacement = await store.get("main");
+  assert.equal(replacement?.acpSessionId, connection.sessionId);
+  assert.ok(replacement.lastActive > saved!.lastActive);
+  const cleanup = connection.options.ompCleanup!;
+  await cleanup.release(await cleanup.acquire(connection.sessionId, true, process.pid));
+
+  await turn(f, host, "fill the second idle slot", "middle");
+  assert.equal(scope.managesServerContext!(query), true);
+  await turn(f, host, "evict the oldest idle pool entry", "newest");
+  // The probe must not touch the LRU: the main process, not middle, exits.
+  await connection.process.exited;
+  assert.equal(scope.managesServerContext!(query), true);
+  const cwd = t.mock.method(process, "cwd", () => f.state);
+  try {
+    assert.equal(scope.managesServerContext!(query), false, "retained occupancy does not cross working directories");
+  } finally { cwd.mock.restore(); }
+  await cleanup.releaseSession("main");
+  assert.equal(await store.get("main"), undefined);
+  assert.equal(scope.managesServerContext!(query), false, "the cleanup instance notified the retained scope");
 });
 
 test("no-ID child shutdown trims surplus idle runtimes but retains the surviving host's current session", async t => {

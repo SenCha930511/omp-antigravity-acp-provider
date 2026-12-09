@@ -3,7 +3,7 @@ import { saveAdapterPermissionMode, updateAdapterConfig, type AdapterPermissionM
 import { antigravityAccountEmail, authReady, formatLogoutSummary, inspectAcpAuth, keychain, ompCredentialSummary, type CommandAuthCoordinator, type OmpCommandContext } from "./auth-sync.ts";
 import { parseNativeToolMode, type NativeToolMode } from "./tool-routing.ts";
 import { saveToolPolicy, type ToolPolicy } from "./tool-policy.ts";
-import { DEFAULT_USAGE_MODE, updateContextSettings, resolveContextOptions, saveContextSettings, type ContextSettings } from "./context-settings.ts";
+import { DEFAULT_MAX_COLD_HISTORY_SEED_STEPS, DEFAULT_USAGE_MODE, updateContextSettings, resolveContextOptions, resolveEffectiveMaxColdSeedSteps, saveContextSettings, type ContextSettings } from "./context-settings.ts";
 import { ensureProviderModelsEnabled, PROVIDER_MODEL_SELECTOR, resolveOmpConfigPath } from "./omp-model-whitelist.ts";
 import { errorMessageOf } from "./fs-atomic.ts";
 import type { CatalogStore, ConfiguredCatalogModel } from "./catalog-store.ts";
@@ -122,6 +122,7 @@ const CONTEXT_SETTING_KEYS: Array<[label: string, description: string]> = [
   ["reserveTokens", "Tokens reserved for replies"],
   ["maxTransferBytes", "Context transfer byte budget"],
   ["maxImageBytes", "Per-image byte budget"],
+  ["maxColdSeedSteps", "Maximum hidden history seed steps when rebuilding a cold ACP session"],
 ];
 
 const SUBCOMMANDS: SubcommandSpec[] = [
@@ -249,10 +250,21 @@ function formatDays(value: number): string {
   return `${formatNumber(value)} ${value === 1 ? "day" : "days"}`;
 }
 
+function formatSteps(value: number): string {
+  return `${formatNumber(value)} ${value === 1 ? "step" : "steps"}`;
+}
+
 function formatContextValue(key: string, value: number | string | undefined): string | undefined {
   if (value === undefined) return undefined;
   if (typeof value === "string") return value;
+  if (key === "maxColdSeedSteps") return formatSteps(value);
   return key.endsWith("Bytes") ? formatBytes(value) : `${formatNumber(value)} tokens`;
+}
+
+function formatEffectiveColdSeedSteps(configured = DEFAULT_MAX_COLD_HISTORY_SEED_STEPS): string {
+  const effective = formatSteps(resolveEffectiveMaxColdSeedSteps(configured));
+  return process.env.OMP_ACP_MAX_COLD_SEED_STEPS === undefined ? effective
+    : `${effective} (env OMP_ACP_MAX_COLD_SEED_STEPS; configured: ${formatSteps(configured)})`;
 }
 
 function formatUsageRecord(metrics: RuntimeSnapshotView["metrics"]): string | undefined {
@@ -383,10 +395,15 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
             ["Input budget", formatContextValue("inputTokenBudget", effective.inputTokenBudget)],
             ["Transfer limit", formatContextValue("maxTransferBytes", effective.maxTransferBytes)],
             ["Image limit", formatContextValue("maxImageBytes", effective.maxImageBytes)],
+            ["Cold rebuild seed limit", formatEffectiveColdSeedSteps(effective.maxColdSeedSteps)],
             ["Overrides", overrides || undefined],
           ]));
         }
-        if (!deps.catalog.currentModels.length) sections.push("Models\n  None cached; run /antigravity-acp refresh.");
+        if (!deps.catalog.currentModels.length) {
+          sections.push(section("Effective shared limits", [
+            ["Cold rebuild seed limit", formatEffectiveColdSeedSteps(currentSettings.defaults.maxColdSeedSteps)],
+          ]), "Models\n  None cached; run /antigravity-acp refresh.");
+        }
         ctx.ui.notify(["ACP context settings", ...sections].join("\n\n"), "info");
       }
       return;

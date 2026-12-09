@@ -1,10 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { OmpSessionLifecycle, type LifecycleCloseEvent, type OmpProviderSessionState } from "../extension/omp-session-lifecycle.ts";
+import { OmpSessionLifecycle, type LifecycleCloseEvent, type OmpProviderSessionState, type ServerManagedSessionMark } from "../extension/omp-session-lifecycle.ts";
 import type { RuntimePoolCloseReason } from "../extension/runtime-pool.ts";
 import { toolDeclarations, normalizeOmpSystemDeltas } from "../extension/omp-context.ts";
 import { AntigravityRuntime, Type } from "../extension/runtime.mjs";
-import { ownerRoutingId } from "../extension/runtime/routing.ts";
+import { ownerRoutingId, resolveSessionRoute, sessionOwnerId } from "../extension/runtime/routing.ts";
+import { TranscriptRouting } from "../extension/transcript-routing.ts";
 
 function fixture(ownerOf?: (id: string | undefined) => string | undefined, onClose?: (event: LifecycleCloseEvent) => void) {
   const bundles = new Map<string | undefined, object>(), closed: Array<string | undefined> = [];
@@ -19,7 +20,7 @@ function fixture(ownerOf?: (id: string | undefined) => string | undefined, onClo
   }, async id => { released.push(id); await releaseGates.get(id); }, ownerOf, event => {
     closeEvents.push(event);
     onClose?.(event);
-  });
+  }, (_id, modelId, retained) => retained?.catalogModelId === modelId && retained.cwd === "/workspace" && retained.wireMode === "yolo");
   const scope = () => new Map<string, OmpProviderSessionState>();
   function bind(id: string, host: Map<string, OmpProviderSessionState>) {
     const ticket = lifecycle.capture(id, host), bundle = {};
@@ -278,4 +279,141 @@ test("a failing close observer cannot block disposal or replace the scoped teard
   await assert.rejects(closing, error => error === original);
   assert.deepEqual(f.closed, ["sid"]);
   assert.deepEqual(f.closeEvents.map(event => event.reason), ["session-shutdown"]);
+});
+
+test("even a mixed side/compaction ID is admitted and retired under its own routing owner", async () => {
+  const f = fixture(ownerRoutingId), main = f.scope();
+  const id = "main:side:foo:compact:summary";
+  for (const summary of [id, "main:compact:summary:prefix", "compact:summary"]) {
+    assert.deepEqual(resolveSessionRoute(summary, "main"), { kind: "main", routingId: summary });
+    assert.equal(sessionOwnerId(summary, "main"), summary);
+    assert.equal(ownerRoutingId(summary), summary);
+  }
+  f.bind("main", main);
+  const releasing = f.scope(), closing = f.scope();
+  f.bind(id, releasing).scope.releaseSession!(id);
+  await f.lifecycle.waitClosing();
+  assert.deepEqual(f.released, [id]);
+  assert.deepEqual(f.closed, [id]);
+  assert.ok(f.bundles.has("main"));
+
+  f.bind(id, closing).scope.close();
+  await f.lifecycle.waitClosing();
+  assert.deepEqual(f.released, [id], "ordinary scope close preserves saved mappings");
+  assert.deepEqual(f.closed, [id, id]);
+  assert.ok(f.bundles.has("main"));
+  await f.lifecycle.closeAll();
+});
+
+for (const rotateTwice of [false, true]) {
+  test(`compaction summary cannot claim the transcript across ${rotateTwice ? "repeated" : "one"} /fresh rotation`, async () => {
+    const f = fixture(ownerRoutingId), host = f.scope(), routing = new TranscriptRouting();
+    function dispatch(id: string, foreground: boolean) {
+      let predecessor: OmpProviderSessionState | undefined;
+      const ticket = f.lifecycle.capture(id, host, previous => { predecessor = previous; }, { foreground });
+      routing.noteStream(id, ticket.scope, predecessor);
+      f.bundles.set(id, {});
+      f.lifecycle.attach(ticket, f.bundles.get(id)!);
+      f.lifecycle.finish(ticket);
+      return ticket.scope;
+    }
+    const old = dispatch("header", true);
+    assert.equal(routing.take("header", "chat.jsonl"), "header");
+    old.close();
+    const temporary = dispatch("header:compact:summary", false);
+    temporary.releaseSession!("header:compact:summary");
+    await f.lifecycle.waitClosing();
+    if (rotateTwice) temporary.close();
+    const foreground = dispatch("rotated", true);
+    assert.equal(routing.take("header", "chat.jsonl"), "rotated");
+    assert.equal(routing.ownerOfTranscript("header"), foreground);
+    await f.lifecycle.closeSession(routing.forget("header", "chat.jsonl"));
+    assert.deepEqual(f.closed, ["header", "header:compact:summary", "rotated"]);
+    assert.deepEqual(f.released, ["header:compact:summary"]);
+  });
+}
+
+const serverModel = { api: "antigravity-acp-provider", provider: "antigravity-acp-provider", id: "server" };
+const query = { model: serverModel, sessionId: "main" };
+const mark = (lastActive = Date.now()): ServerManagedSessionMark =>
+  ({ lastActive, catalogModelId: "server", cwd: "/workspace", wireMode: "yolo" });
+
+test("only the owning scope can publish or clear a retained session mark", async () => {
+  const f = fixture(), ticket = f.bind("main", f.scope()), other = f.bind("other", f.scope());
+  const continuity = f.lifecycle.continuity(ticket), unrelated = f.lifecycle.continuity(other);
+  const managed = () => ticket.scope.managesServerContext!(query);
+  unrelated.setServerManagedMark("main", mark());
+  assert.equal(managed(), false);
+  continuity.setServerManagedMark("main", mark());
+  unrelated.clearServerManagedMark("main");
+  assert.equal(managed(), true);
+  assert.equal(other.scope.managesServerContext!(query), false);
+  continuity.clearServerManagedMark("main");
+  assert.equal(managed(), false);
+
+  continuity.setServerManagedMark("main", mark());
+  f.lifecycle.clearServerManagedMark("main");
+  assert.equal(managed(), false);
+  continuity.setServerManagedMark("main", mark());
+  unrelated.setServerManagedMark("other", mark());
+  f.lifecycle.clearAllServerManagedMarks();
+  assert.equal(managed(), false);
+  assert.equal(other.scope.managesServerContext!({ ...query, sessionId: "other" }), false);
+  await f.lifecycle.closeAll();
+});
+
+test("idle retention checks TTL synchronously and cannot be claimed by a foreign model or routing scope", async () => {
+  const f = fixture(), host = f.scope(), ticket = f.bind("main", host);
+  const continuity = f.lifecycle.continuity(ticket);
+  const managed = (input = query) => ticket.scope.managesServerContext!(input);
+  const publication = mark();
+  continuity.setServerManagedMark("main", publication);
+  const bundle = f.bundles.get("main")!; f.bundles.delete("main");
+  await f.lifecycle.disposeRuntime("main", bundle, async () => {}, "idle-cap");
+  assert.equal(managed(), true);
+  assert.equal(managed({ ...query, model: { ...serverModel, id: "another-model" } }), false);
+  assert.equal(managed({ ...query, model: { ...serverModel, api: "other-api" } }), false);
+  assert.equal(managed({ ...query, model: { ...serverModel, provider: "other-provider" } }), false);
+  for (const sessionId of ["main:side:short", "main:compact:short"]) {
+    const excluded = f.bind(sessionId, host);
+    f.lifecycle.continuity(excluded).setServerManagedMark(sessionId, mark());
+    assert.equal(managed({ ...query, sessionId }), false);
+  }
+  const unrelated = f.bind("other", f.scope());
+  assert.equal(unrelated.scope.managesServerContext!(query), false);
+
+  const clock = Date.now;
+  try {
+    Date.now = () => publication.lastActive + 30 * 24 * 60 * 60_000 + 1;
+    assert.equal(managed(), false, "an expired checkpoint fails closed without a store read");
+  } finally { Date.now = clock; }
+  assert.equal(managed(), false, "an expired mark is discarded, not revived by the clock");
+  await f.lifecycle.closeAll();
+});
+
+test("closing a scope releases its marks and prevents its old owner from publishing to a replacement", async () => {
+  const f = fixture(), host = f.scope(), ticket = f.bind("main", host);
+  const continuity = f.lifecycle.continuity(ticket);
+  continuity.setServerManagedMark("main", mark());
+  await ticket.scope.close();
+  const replacement = f.bind("main", host);
+  continuity.setServerManagedMark("main", mark());
+  assert.equal(ticket.scope.managesServerContext!(query), false);
+  assert.equal(replacement.scope.managesServerContext!(query), false);
+  assert.deepEqual([...f.lifecycle["activeScopes"]], [replacement.scope], "closed owners are no longer held by the lifecycle");
+  await replacement.scope.close();
+});
+
+test("a pool reset clears occupancy without losing a later final release", async () => {
+  const f = fixture(), ticket = f.bind("main", f.scope());
+  const continuity = f.lifecycle.continuity(ticket);
+  continuity.setServerManagedMark("main", mark());
+  assert.equal(ticket.scope.managesServerContext!(query), true);
+
+  await f.lifecycle.closeAll();
+  assert.equal(ticket.scope.managesServerContext!(query), false);
+  assert.deepEqual(f.released, [], "pool reset closes processes without retiring saved mappings");
+  ticket.scope.releaseSession!("main");
+  await f.lifecycle.waitClosing();
+  assert.deepEqual(f.released, ["main"], "the still-open provider scope can finally release its mapping");
 });

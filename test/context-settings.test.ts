@@ -4,6 +4,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { estimateTransferTokens, loadContextSettings, resolveContextOptions, saveContextSettings, updateContextSettings } from "../extension/context-settings.ts";
+import { CatalogStore } from "../extension/catalog-store.ts";
+import { createAntigravityCommandHandler, type CommandControllerDeps } from "../extension/commands.ts";
+import type { OmpCommandContext } from "../extension/auth-sync.ts";
+import { PARTNER_FALLBACK_MODELS } from "../extension/model-catalog.ts";
+import { buildPromptParts } from "../extension/runtime/prompt.ts";
+import { SessionCleanup } from "../extension/session-cleanup.ts";
 
 test("NCHC-sized client window leaves enough token budget for OMP to compact at 85%", () => {
   const model = { id: "gemini-3.8-flash", contextWindow: 1_000_000, maxTokens: 65536 };
@@ -62,4 +68,81 @@ test("setting validation rejects inherited keys and model names never mutate inh
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("cold seed settings accept both bounds and apply the saved model override before the shared default", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-cold-seed-settings-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "context.json");
+  const model = { id: "gemini-3.8-flash", contextWindow: 1_000_000, maxTokens: 65_536 };
+  let settings = loadContextSettings(file);
+  assert.equal(resolveContextOptions(model, settings).maxColdSeedSteps, 6);
+  settings = updateContextSettings(settings, "default", "maxColdSeedSteps", 64);
+  settings = updateContextSettings(settings, model.id, "maxColdSeedSteps", 0);
+  saveContextSettings(file, settings);
+  settings = loadContextSettings(file);
+  assert.equal(resolveContextOptions(model, settings).maxColdSeedSteps, 0);
+  assert.equal(resolveContextOptions({ ...model, id: "other" }, settings).maxColdSeedSteps, 64);
+  for (const invalid of [-1, 65, 2.5, "1"]) {
+    assert.throws(() => updateContextSettings(settings, model.id, "maxColdSeedSteps", invalid), /maxColdSeedSteps.*0\.\.64/);
+  }
+  assert.throws(() => resolveContextOptions(model, { defaults: { maxColdSeedSteps: 65 }, models: {} }),
+    /maxColdSeedSteps.*0\.\.64/);
+});
+
+test("catalog defaults, model overrides, environment and CLI agree on the cold seed limit", async t => {
+  const key = "OMP_ACP_MAX_COLD_SEED_STEPS";
+  const previous = process.env[key];
+  delete process.env[key];
+  t.after(() => {
+    if (previous === undefined) delete process.env[key];
+    else process.env[key] = previous;
+  });
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-catalog-cold-seed-"));
+  const cleanup = new SessionCleanup(root, path.join(root, "acp"));
+  t.after(async () => {
+    await cleanup.stop();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const models = PARTNER_FALLBACK_MODELS.slice(0, 2).map(model => ({ ...model, contextWindow: 1_000_000 }));
+  const catalog = new CatalogStore(path.join(root, "models.json"), cleanup,
+    async () => { throw new Error("offline context settings must not start ACP"); }, () => models);
+  const settings = { defaults: { maxColdSeedSteps: 0 }, models: { [models[0]!.id]: { maxColdSeedSteps: 1 } } };
+  const [overrideModel, sharedModel] = catalog.projectWithSettings(models, settings);
+  const history = { messages: [
+    { role: "user", content: "x".repeat(150_000) },
+    { role: "user", content: "y".repeat(150_000) },
+    { role: "user", content: "latest" },
+  ] };
+  const plan = (policy: typeof overrideModel.ompContextPolicy) =>
+    buildPromptParts(history, true, undefined, { policy });
+  assert.equal(plan(overrideModel!.ompContextPolicy).seedSteps?.length, 1);
+  assert.throws(() => plan(sharedModel!.ompContextPolicy), { requiredSteps: 1, maxColdSeedSteps: 0 });
+
+  let report = "";
+  const deps = {
+    auth: { watchOmpCredentials() {} } as CommandControllerDeps["auth"],
+    catalog,
+    getContextSettings: () => settings,
+  };
+  const command = createAntigravityCommandHandler(deps as CommandControllerDeps);
+  const ctx = { ui: { notify: (text: string) => { report = text; } } } as OmpCommandContext;
+  await command("context", ctx);
+  assert.match(report, /Cold rebuild seed limit:\s+1 step\b/);
+  assert.match(report, /Cold rebuild seed limit:\s+0 steps\b/);
+
+  process.env[key] = "0";
+  assert.throws(() => plan(overrideModel!.ompContextPolicy), { requiredSteps: 1, maxColdSeedSteps: 0 });
+  assert.throws(() => buildPromptParts(history, true, undefined,
+    { contextWindow: 1_000_000, policy: { maxColdSeedSteps: 1 } }), { requiredSteps: 1, maxColdSeedSteps: 0 });
+  await command("context", ctx);
+  assert.match(report, /Cold rebuild seed limit:\s+0 steps \(env OMP_ACP_MAX_COLD_SEED_STEPS; configured: 1 step\)/);
+
+  process.env[key] = "1";
+  assert.equal(plan(sharedModel!.ompContextPolicy).seedSteps?.length, 1);
+  for (const invalid of ["-1", "65", "abc", "", "1.5"]) {
+    process.env[key] = invalid;
+    assert.throws(() => plan(overrideModel!.ompContextPolicy), /OMP_ACP_MAX_COLD_SEED_STEPS must be an integer between 0 and 64/);
+  }
+  await assert.rejects(command("context", ctx), /OMP_ACP_MAX_COLD_SEED_STEPS must be an integer between 0 and 64/);
 });

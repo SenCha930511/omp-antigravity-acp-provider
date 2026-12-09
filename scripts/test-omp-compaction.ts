@@ -34,7 +34,11 @@ const summary = await generateSummary(history, model, 4096, "offline-fixture", u
     // Match the adapter wrapper's string system-prompt boundary.
     const routed = { ...context,
       systemPrompt: Array.isArray(context.systemPrompt) ? context.systemPrompt.join("\n\n") : context.systemPrompt };
-    try { buildPromptParts(routed, true, undefined, { contextWindow: model.contextWindow }); }
+    // The adapter may have a tighter input budget than the OMP model advertises.
+    // Hold it below the large summary window so this exercises overflow recovery.
+    try { buildPromptParts(routed, true, undefined, {
+      contextWindow: model.contextWindow, policy: { inputTokenBudget: 80_000 },
+    }); }
     catch (error) {
       rejected++;
       const message = (error as Error).message;

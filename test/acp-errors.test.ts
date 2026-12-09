@@ -4,6 +4,9 @@ import { AcpFailure, classifyAcpFailure } from "../extension/acp-errors.ts";
 import { AntigravityAcpError, redactTail } from "../extension/runtime/acp/errors.ts";
 import { cloakText, turnsAway } from "../extension/prompt-cloak.ts";
 import { cleanOmpSystemInstructions } from "../extension/tool-routing.ts";
+import { ColdRebuildSeedOverflowError } from "../extension/runtime/prompt.ts";
+import { PiEventWriter } from "../extension/runtime/stream/pi-events.ts";
+import { usageFromPrompt } from "../extension/usage.ts";
 
 function classify(message: string): AcpFailure {
   const failure = classifyAcpFailure(new Error(message));
@@ -179,4 +182,67 @@ test("disabled-mode cloaked instructions do not set the fingerprint hint", () =>
   assert.ok(failure instanceof AcpFailure);
   assert.equal(failure.code, "quota");
   assert.match(failure.message, /quota exceeded/);
+});
+
+test("typed failures redact diagnostics on construction and keep their classification", () => {
+  const original = new AcpFailure("protocol", "code 429 access_token=hidden-message", {
+    cause: new Error("refresh_token=hidden-cause"),
+    requiresCompaction: true,
+  });
+  assert.match(original.message, /code 429 access_token=\*\*\*/);
+  assert.match(original.stack ?? "", /access_token=\*\*\*/);
+  assert.match((original.cause as Error).message, /refresh_token=\*\*\*/);
+  assert.match((original.cause as Error).stack ?? "", /refresh_token=\*\*\*/);
+  assert.doesNotMatch(`${original.message}\n${original.stack}\n${(original.cause as Error).stack}`, /hidden-(?:message|cause)/);
+  const classified = classifyAcpFailure(original, { promptFingerprinted: true });
+  assert.equal(classified, original);
+  assert.equal(original.code, "protocol", "the diagnostic's 429 must not turn this into a quota error");
+  assert.equal(original.requiresCompaction, true);
+});
+
+for (const steps of [7, 64, 429, 500]) {
+  test(`cold rebuild reports exactly ${steps} steps and valid recovery commands`, async () => {
+    const writer = new PiEventWriter({ id: "fixture" });
+    writer.fail(new ColdRebuildSeedOverflowError(steps, 6));
+    const message = await writer.stream.result() as typeof writer.message;
+    assert.equal(message.stopReason, "error");
+    const text = message.errorMessage!;
+    assert.ok(text.includes(`${steps} hidden history seed steps (safe limit is 6)`), text);
+    assert.match(text, /\/compact\b/);
+    assert.match(text, /\/shake\b/);
+    assert.match(text, /\/new\b/);
+    assert.doesNotMatch(text, /\/fresh\b/);
+    if (steps <= 64) {
+      assert.ok(text.includes(`context set default maxColdSeedSteps ${steps}`), text);
+      assert.match(text, /OMP_ACP_MAX_COLD_SEED_STEPS/);
+    } else {
+      assert.match(text, /highest configurable limit is 64 steps/);
+      assert.doesNotMatch(text, /context set default maxColdSeedSteps/);
+    }
+    assert.equal(message.errorRequiresCompaction, true);
+  });
+}
+
+test("an aborted cold rebuild does not request compaction", async () => {
+  const writer = new PiEventWriter({ id: "fixture" });
+  writer.fail(new ColdRebuildSeedOverflowError(7, 6), true);
+  const aborted = await writer.stream.result() as typeof writer.message;
+  assert.equal(aborted.stopReason, "aborted");
+  assert.equal(aborted.errorRequiresCompaction, undefined);
+});
+
+test("parked writer reports server occupancy without changing billing or mutating a completed turn", async () => {
+  const writer = new PiEventWriter({ id: "fixture" });
+  writer.message.usage = usageFromPrompt({
+    stopReason: "end_turn", usage: { inputTokens: 72_000, cachedReadTokens: 65_000, outputTokens: 300 },
+  });
+  writer.noteServerContextTokens(55_000);
+  writer.done("toolUse");
+  writer.noteServerContextTokens(56_000);
+  const message = await writer.stream.result() as typeof writer.message;
+  assert.equal(message.stopReason, "toolUse");
+  assert.equal(message.usage.contextTokens, 55_000);
+  assert.equal(message.usage.contextTokensSource, "server");
+  assert.equal(message.usage.cacheRead, 65_000);
+  assert.equal(message.usage.totalTokens, 72_300);
 });

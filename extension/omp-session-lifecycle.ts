@@ -1,4 +1,7 @@
 import type { RuntimePoolCloseReason } from "./runtime-pool.ts";
+import { SESSION_STORE_TTL_MS, type OmpSessionContinuity } from "./runtime.mjs";
+import type { PermissionMode } from "./runtime/config.ts";
+import { isCompactionSummaryRoutingId } from "./runtime/routing.ts";
 
 export type LifecycleCloseReason =
   | "owner-replaced"
@@ -25,11 +28,49 @@ const POOL_CLOSE_REASONS: Record<RuntimePoolCloseReason, LifecycleCloseReason> =
   "pool-close": "pool-close",
 };
 
-export interface OmpProviderSessionState { close(): void; releaseSession?(sessionId: string): void }
+export interface ServerManagedContextQuery {
+  readonly model: { readonly api?: string; readonly provider?: string; readonly id?: string };
+  readonly sessionId: string;
+}
+
+export interface OmpProviderSessionState {
+  close(): void;
+  releaseSession?(sessionId: string): void;
+  managesServerContext?(query: ServerManagedContextQuery): boolean;
+}
+
+export interface ServerManagedSessionMark {
+  readonly catalogModelId: string;
+  readonly cwd: string;
+  readonly wireMode: PermissionMode;
+  readonly lastActive: number;
+}
+
+/** A live pool entry takes precedence over a retained checkpoint, including a negative live result. */
+type ServerManagedContextProbe = (
+  sessionId: string, catalogModelId: string, retained: ServerManagedSessionMark | undefined,
+  scope: OmpProviderSessionState,
+) => boolean;
+const PROVIDER_ID = "antigravity-acp-provider";
+
 type RoutingId = string | undefined;
-interface Ticket { id: RoutingId; closed: boolean; users: number; scope: Scope; bundle?: object }
+interface Ticket {
+  id: RoutingId;
+  closed: boolean;
+  users: number;
+  scope: Scope;
+  bundle?: object;
+  continuity?: OmpSessionContinuity;
+}
 interface Scope extends OmpProviderSessionState {
-  closed: boolean; sessions: Map<RoutingId, Ticket>; retainedIds: Set<RoutingId>; predecessor?: Promise<void>; closing?: Promise<void>;
+  close(): Promise<void>;
+  closed: boolean;
+  sessions: Map<RoutingId, Ticket>;
+  retainedIds: Set<RoutingId>;
+  predecessor?: Promise<void>;
+  closing?: Promise<void>;
+  pendingReplacedOwner?: OmpProviderSessionState;
+  serverManagedMarks: Map<string, ServerManagedSessionMark>;
 }
 
 // OMP can rotate provider routing identity without changing its transcript ID
@@ -43,14 +84,16 @@ export class OmpSessionLifecycle {
   private readonly bundles = new WeakMap<object, Set<Ticket>>();
   private readonly closing = new Map<RoutingId, Promise<void>>();
   private readonly closingOwners = new Map<RoutingId, number>();
-  private readonly fallback = this.newScope();
+  private readonly activeScopes = new Set<Scope>();
+  private fallback?: Scope;
 
   constructor(private readonly closeRuntime: (id: RoutingId) => Promise<void>,
     private readonly releaseRuntime: (id: RoutingId) => Promise<void> = async () => {},
     // A side routing id shares its parent's runtime. Only a full owner close
     // may tear that runtime down; a one-shot release must leave it warm.
     private readonly ownerOf: OwnerOf = id => id,
-    private readonly onClose?: LifecycleCloseObserver) {}
+    private readonly onClose?: LifecycleCloseObserver,
+    private readonly probeServerManagedContext?: ServerManagedContextProbe) {}
 
   private observeClose(id: RoutingId, reason: LifecycleCloseReason, released = false, sharedOwner?: boolean): void {
     try {
@@ -63,43 +106,54 @@ export class OmpSessionLifecycle {
   private newScope(predecessor?: Promise<void>): Scope {
     // Observe failures immediately; ready() still surfaces them before dispatch.
     void predecessor?.catch(() => {});
-    const scope: Scope = { closed: false, sessions: new Map(), retainedIds: new Set(), predecessor,
+    const scope: Scope = {
+      closed: false, sessions: new Map(), retainedIds: new Set(), predecessor,
+      serverManagedMarks: new Map(),
+      managesServerContext: query => this.managesServerContext(scope, query),
       close: () => {
         if (scope.closing) return scope.closing;
         scope.closed = true;
-        const ids = new Set([...scope.sessions.keys(), ...scope.retainedIds]);
+        this.activeScopes.delete(scope);
+        scope.serverManagedMarks.clear();
+        const ids = new Set(scope.retainedIds);
+        for (const id of scope.sessions.keys()) ids.add(id);
         scope.retainedIds.clear();
-        return scope.closing = Promise.allSettled([...ids].map(id => this.closeSession(id, false, "scope-close"))).then(() => {});
+        const teardown = [scope.predecessor];
+        for (const id of ids) teardown.push(this.closeSession(id, false, "scope-close"));
+        return scope.closing = Promise.allSettled(teardown).then(() => {});
       },
       releaseSession: id => {
         if (scope.sessions.has(id) || scope.retainedIds.has(id)) {
-          scope.retainedIds.delete(id);
           void this.closeSession(id, true, "session-release").catch(() => {});
         }
       },
     };
+    this.activeScopes.add(scope);
     return scope;
   }
 
   capture(id: RoutingId, host?: Map<string, OmpProviderSessionState>,
-    onOwnerReplaced?: (previous: OmpProviderSessionState) => void): Ticket {
-    let scope = this.fallback, replaced: Scope | undefined;
+    onOwnerReplaced?: (previous: OmpProviderSessionState) => void,
+    options?: { readonly foreground?: boolean }): Ticket {
+    let scope: Scope;
     if (host) {
       const previous = this.scopes.get(host);
-      const existing = host.get("antigravity-acp-provider");
+      const existing = host.get(PROVIDER_ID);
       if (previous && !previous.closed && existing === previous) scope = previous;
       else {
-        replaced = previous;
-        let predecessor = existing === previous ? previous?.closing : undefined;
+        let predecessor = previous?.close();
         if (existing && existing !== previous) {
           this.observeClose(id, "owner-replaced");
-          try { predecessor = Promise.resolve(existing.close()); }
-          catch (error) { predecessor = Promise.reject(error); }
+          try {
+            const replaced = Promise.resolve(existing.close());
+            predecessor = predecessor ? Promise.all([predecessor, replaced]).then(() => {}) : replaced;
+          } catch (error) { predecessor = Promise.reject(error); }
         }
         scope = this.newScope(predecessor);
-        this.scopes.set(host, scope); host.set("antigravity-acp-provider", scope);
+        scope.pendingReplacedOwner = previous?.pendingReplacedOwner ?? previous;
+        this.scopes.set(host, scope); host.set(PROVIDER_ID, scope);
       }
-    }
+    } else scope = this.fallback ??= this.newScope();
     let ticket = scope.sessions.get(id);
     if (!ticket || ticket.closed) {
       ticket = { id, closed: false, users: 0, scope };
@@ -109,9 +163,48 @@ export class OmpSessionLifecycle {
       entries.add(ticket);
     }
     ticket.users++;
-    // Transcript routing also needs local scope replacements such as /fresh.
-    if (replaced) onOwnerReplaced?.(replaced);
+    // Leave the last transcript owner available across summary-only /fresh generations.
+    if (options?.foreground !== false && id && !id.includes(":side:") && !isCompactionSummaryRoutingId(id)
+      && scope.pendingReplacedOwner) {
+      const replaced = scope.pendingReplacedOwner;
+      scope.pendingReplacedOwner = undefined;
+      onOwnerReplaced?.(replaced);
+    }
     return ticket;
+  }
+
+  clearAllServerManagedMarks(): void {
+    for (const scope of this.activeScopes) scope.serverManagedMarks.clear();
+  }
+
+  clearServerManagedMark(id: string): void {
+    for (const scope of this.activeScopes) scope.serverManagedMarks.delete(id);
+  }
+
+  private managesServerContext(scope: Scope, { model, sessionId }: ServerManagedContextQuery): boolean {
+    if (scope.closed || !sessionId || model.api !== PROVIDER_ID || model.provider !== PROVIDER_ID || !model.id
+      || !scope.retainedIds.has(sessionId) || sessionId.includes(":side:") || isCompactionSummaryRoutingId(sessionId)) return false;
+    let mark = scope.serverManagedMarks.get(sessionId);
+    if (mark && Date.now() - mark.lastActive > SESSION_STORE_TTL_MS) {
+      scope.serverManagedMarks.delete(sessionId);
+      mark = undefined;
+    }
+    return this.probeServerManagedContext?.(sessionId, model.id, mark, scope) ?? false;
+  }
+
+  continuity(ticket: Ticket): OmpSessionContinuity {
+    if (ticket.continuity) return ticket.continuity;
+    const { scope } = ticket;
+    const owns = () => !scope.closed && !ticket.closed && scope.sessions.get(ticket.id) === ticket;
+    return ticket.continuity = {
+      scope,
+      setServerManagedMark: (id, mark) => {
+        if (id === ticket.id && owns()) scope.serverManagedMarks.set(id, mark);
+      },
+      clearServerManagedMark: id => {
+        if (id === ticket.id && owns()) scope.serverManagedMarks.delete(id);
+      },
+    };
   }
 
   async ready(ticket: Ticket) {
@@ -176,7 +269,20 @@ export class OmpSessionLifecycle {
   }
 
   closeSession(id: RoutingId, released = false, reason: LifecycleCloseReason = released ? "session-release" : "session-shutdown"): Promise<void> {
-    for (const ticket of [...this.tickets.get(id) ?? []]) { ticket.closed = true; ticket.scope.retainedIds.delete(id); this.forget(ticket); }
+    if (released || reason === "session-shutdown") {
+      for (const scope of this.activeScopes) {
+        if (!scope.retainedIds.delete(id) && !scope.sessions.has(id)) continue;
+        if (id !== undefined) scope.serverManagedMarks.delete(id);
+      }
+    }
+    const tickets = this.tickets.get(id);
+    if (tickets) for (const ticket of tickets) {
+      ticket.closed = true;
+      // A pool reset does not close the provider scope. It may still release
+      // this saved mapping after its runtime has been drained.
+      if (reason !== "pool-close") ticket.scope.retainedIds.delete(id);
+      this.forget(ticket);
+    }
     // A released one-shot side id shares its parent's runtime: releasing it
     // retires the id and its cleanup mapping but must leave the parent (and the
     // warm shadow inside it) alive. A full close always tears the owner down.
@@ -206,6 +312,7 @@ export class OmpSessionLifecycle {
   }
 
   async closeAll(reason: LifecycleCloseReason = "pool-close"): Promise<void> {
+    this.clearAllServerManagedMarks();
     await Promise.allSettled([...this.tickets.keys()].map(id => this.closeSession(id, false, reason)));
     await this.waitClosing();
   }
