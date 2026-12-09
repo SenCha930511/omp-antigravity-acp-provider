@@ -184,4 +184,9 @@ test("quota exhaustion parses agy 1.5.27 warning quota banners with compact Go d
     undefined,
     "unprefixed prose must not be misclassified as an agy banner",
   );
+  assert.equal(
+    quotaExhaustion("⚠ Individual quota reached.\nSecond line of model prose", now),
+    undefined,
+    "multiline prose must not match a single-line agy warning banner",
+  );
 });

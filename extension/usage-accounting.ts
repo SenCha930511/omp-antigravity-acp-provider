@@ -292,7 +292,7 @@ export function quotaExhaustion(text: string, now = Date.now()): { resetAt?: str
     // wording is new; never invent a timestamp or treat it as assistant output.
     return resetAt ? { resetAt } : {};
   }
-  if (QUOTA_BANNER_HEAD.test(notice)) {
+  if (!notice.includes("\n") && QUOTA_BANNER_HEAD.test(notice)) {
     const match = QUOTA_BANNER_RESET.exec(notice);
     const reset = match?.[2];
     const resetAt = reset

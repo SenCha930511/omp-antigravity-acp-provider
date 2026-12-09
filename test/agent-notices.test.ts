@@ -498,3 +498,11 @@ test("isRefused429 recognizes Individual quota reached on 429 RESOURCE_EXHAUSTED
   assert.equal(filter.captured("s").refusedDetail, banner);
   assert.equal(filter.retryNotices, 0);
 });
+
+test("consecutive turn-start banners stay silent without leaking blank lines", () => {
+  const filter = new AgentNoticeFilter();
+  const chunk = "\n⚠ API error (attempt 1): upstream reset\n\n⚠ Individual quota reached. Resets in 1h.\n";
+  assert.equal(filter.accept("s", chunk), undefined);
+  assert.equal(filter.dropped, 2);
+  assert.equal(filter.terminalNotice("s"), "⚠ Individual quota reached. Resets in 1h.");
+});

@@ -197,6 +197,7 @@ export class AgentNoticeFilter {
     let rest = state.pending + text;
     state.pending = "";
     let out = "";
+    let pendingLead = "";
     let consumed = false;
     while (rest.length > 0) {
       if (state.midLine) {
@@ -217,7 +218,8 @@ export class AgentNoticeFilter {
       const lead = rest[0] === "\n" ? "\n" : "";
       const body = rest.slice(lead.length);
       if (body.length === 0) {
-        out += lead;
+        out += pendingLead + lead;
+        pendingLead = "";
         if (lead.length > 0) state.emitted = true;
         break;
       }
@@ -225,7 +227,7 @@ export class AgentNoticeFilter {
       const line = end < 0 ? body : body.slice(0, end);
       const kind = this.classify(state, line, end >= 0);
       if (kind === "hold") {
-        state.pending = rest;
+        state.pending = pendingLead && !lead ? pendingLead + rest : rest;
         consumed = true;
         break;
       }
@@ -234,7 +236,8 @@ export class AgentNoticeFilter {
           if (state.fence) state.fence = undefined;
           else state.fence = openingFence(line);
         }
-        out += lead + line;
+        out += pendingLead + lead + line;
+        pendingLead = "";
         state.emitted = true;
         if (end < 0) {
           state.midLine = true;
@@ -245,10 +248,11 @@ export class AgentNoticeFilter {
       }
       // A notice line is dropped together with its terminating newline; the
       // newline before it stays when surrounding model text precedes or follows
-      // it, while a standalone `\n⚠ ...\n` banner at turn start stays silent.
+      // it, while standalone turn-start `\n⚠ ...\n` banners stay silent.
       consumed = true;
       this.recordNotice(sessionId, line, kind);
-      if (state.emitted || out.length > 0 || (end >= 0 && end + 1 < body.length)) out += lead;
+      if (state.emitted || out.length > 0) out += lead;
+      else if (lead.length > 0 && pendingLead.length === 0) pendingLead = lead;
       if (end < 0) break;
       rest = body.slice(end + 1);
     }

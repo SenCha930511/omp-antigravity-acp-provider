@@ -1509,15 +1509,16 @@ export class AntigravityRuntime {
 			this.metrics.record(response, usage);
 			const noticeCapture = binding.connection.consumeNoticeCapture?.(binding.session.sessionId);
 			const turnText = activeWriter.message.content.map(block => block.type === "text" ? block.text : "").join("");
-			const quota = response.stopReason === "cancelled" ? undefined : quotaFromEvidence(turnText, noticeCapture);
+			const substantive = hasSubstantiveOutput(activeWriter.message.content);
+			const failureCapture = !substantive || noticeCapture?.terminal !== undefined ? noticeCapture : undefined;
+			const quota = response.stopReason === "cancelled" ? undefined : quotaFromEvidence(turnText, failureCapture);
 			if (quota) await this.ompThrowQuota(binding, quota);
-			// agy reports its own failures as dropped notice lines; a terminal or
-			// 429 refusal banner always fails the turn, and any captured detail
-			// fails a turn that produced no substantive output.
-			if (noticeCapture && response.stopReason !== "cancelled"
-				&& (noticeCapture.terminal !== undefined || noticeCapture.refusedDetail !== undefined
-					|| !hasSubstantiveOutput(activeWriter.message.content))) {
-				throw captureFailure(noticeCapture, activeWriter.failureContext);
+			// agy reports its own failures as dropped notice lines; a terminal
+			// banner always fails the turn, and any captured detail fails a turn
+			// that produced no substantive output (while allowing a transient
+			// attempt-1 retry that recovered with a real answer).
+			if (failureCapture && response.stopReason !== "cancelled") {
+				throw captureFailure(failureCapture, activeWriter.failureContext, undefined, substantive);
 			}
 			// The batch is only delivered once this prompt turn actually consumed
 			// it; a throw, a quota/banner failure or a cancellation leaves the
@@ -1783,12 +1784,12 @@ export class AntigravityRuntime {
 			this.metrics.record(response, usage);
 			const shadowNoticeCapture = binding.connection.consumeNoticeCapture?.(binding.session.sessionId);
 			const turnText = activeWriter.message.content.map(block => block.type === "text" ? block.text : "").join("");
-			const quota = response.stopReason === "cancelled" ? undefined : quotaFromEvidence(turnText, shadowNoticeCapture);
+			const substantive = hasSubstantiveOutput(activeWriter.message.content);
+			const failureCapture = !substantive || shadowNoticeCapture?.terminal !== undefined ? shadowNoticeCapture : undefined;
+			const quota = response.stopReason === "cancelled" ? undefined : quotaFromEvidence(turnText, failureCapture);
 			if (quota) await this.ompThrowQuota(binding, quota);
-			if (shadowNoticeCapture && response.stopReason !== "cancelled"
-				&& (shadowNoticeCapture.terminal !== undefined || shadowNoticeCapture.refusedDetail !== undefined
-					|| !hasSubstantiveOutput(activeWriter.message.content))) {
-				throw captureFailure(shadowNoticeCapture, activeWriter.failureContext);
+			if (failureCapture && response.stopReason !== "cancelled") {
+				throw captureFailure(failureCapture, activeWriter.failureContext, undefined, substantive);
 			}
 			activeWriter.message.rawStopReason = response.stopReason;
 			if (response.stopReason === "cancelled") throw abortError();
@@ -2945,6 +2946,7 @@ function captureFailure(
 	capture: { terminal?: string; apiDetail?: string; refusedDetail?: string },
 	context?: AcpFailureContext,
 	seed?: SeedStepMeta,
+	hadOutput = false,
 ): AcpFailure {
 	const fixedTerminal = isFixedTerminalNotice(capture.terminal) ? capture.terminal : undefined;
 	const detail = capture.refusedDetail ?? capture.apiDetail ?? (fixedTerminal ? "" : capture.terminal ?? "");
@@ -2960,14 +2962,17 @@ function captureFailure(
 	if (fixedTerminal) {
 		const classified = classifyAcpFailure(new Error(fixedTerminal), context);
 		const code = classified instanceof AcpFailure ? classified.code : "server";
-		return new AcpFailure(code, `Antigravity ended the turn with its own error banner (${fixedTerminal}) and produced no output`);
+		const message = seed
+			? `Antigravity ended history seed step ${seed.stepIndex}/${seed.stepCount} with its own error banner (${fixedTerminal})`
+			: `Antigravity ended the turn with its own error banner (${fixedTerminal})${hadOutput ? "" : " and produced no output"}`;
+		return new AcpFailure(code, message);
 	}
 	if (seed) {
 		return new AcpFailure("server", `Antigravity ended history seed step ${seed.stepIndex}/${seed.stepCount} with its own error banner`);
 	}
 	// Unlike free-form API detail, the notice filter only sets terminal on
 	// exact known banners. Preserve their specific network/credits diagnosis.
-	return new AcpFailure("server", `Antigravity ended the turn with its own error banner (${capture.terminal ?? "error"}) and produced no output`);
+	return new AcpFailure("server", `Antigravity ended the turn with its own error banner (${capture.terminal ?? "error"})${hadOutput ? "" : " and produced no output"}`);
 }
 
 function isAbort(error: unknown): boolean {

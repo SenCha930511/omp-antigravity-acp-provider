@@ -362,4 +362,23 @@ test("a terminal error banner after thinking fails the turn and Individual quota
   } finally {
     await quotaFixture.runtime.close();
   }
+
+  const recovered = await fixture({
+    prompt: async (connection, handlers) => {
+      handlers.onUpdate({ sessionId: connection.request.sessionId, update: {
+        sessionUpdate: "agent_message_chunk", content: { type: "text", text: "RECOVERED_ANSWER" } } });
+      return { stopReason: "end_turn" };
+    },
+    capture: () => ({
+      apiDetail: "⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 1h.",
+      refusedDetail: "⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 1h.",
+    }),
+  });
+  try {
+    const result = await recovered.turn("recovered-429-retry");
+    assert.equal(result.error, undefined, `a turn that recovered with real text must not fail, got ${result.error}`);
+    assert.match(result.message.content[0].text, /RECOVERED_ANSWER/);
+  } finally {
+    await recovered.runtime.close();
+  }
 });
