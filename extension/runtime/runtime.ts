@@ -512,6 +512,9 @@ export class AntigravityRuntime {
             if (!this.ompRelayConfig().enabled) return undefined;
             return tools.find(tool => projectedMcpName(tool.name) === TOOL_RELAY_CONTROL_NAME)?.name;
           }
+          private ompTurnTools(route: SessionRoute, tools: Context["tools"]): NonNullable<Context["tools"]> {
+            return isCompactionSummaryRoutingId(route.routingId) ? [] : tools ?? [];
+          }
           private ompCanSyncTools(binding: Binding, tools: NonNullable<Context["tools"]>): boolean {
             if (binding.relayFingerprint !== this.ompRelayConfig().fingerprint) return false;
             const nextFp = this.ompToolsFingerprint(tools);
@@ -1129,7 +1132,7 @@ export class AntigravityRuntime {
 				throw new AntigravityAcpError("invalid_input", "ACP request/continuation is already in progress for this session");
 			}
 		}
-		const tools = context.tools ?? [];
+		const tools = this.ompTurnTools(binding.route, context.tools);
 		const preEnqueueRebuild = this.classifyPreEnqueueRebuild(binding, acpModelId, tools, Boolean(binding.turnCompletion) && hasContinuation);
 		if (preEnqueueRebuild) {
 			this.recordMainRebuild(binding, preEnqueueRebuild, context.messages.length);
@@ -1317,7 +1320,7 @@ export class AntigravityRuntime {
 				binding = liveBinding;
 			} else {
 				const mainRoute: SessionRoute = { kind: "main", routingId: options.sessionId ?? "" };
-				binding = await this.getBinding(key, mainRoute, model, acpModelId, writer, context.tools,
+				binding = await this.getBinding(key, mainRoute, model, acpModelId, writer, this.ompTurnTools(mainRoute, context.tools),
 					{ text: currentSystemInstructions(context), fingerprint: instructionFingerprint(context) }, options);
 			}
 			// Reuse the proof only on the synchronous path that evaluated this
@@ -1341,7 +1344,8 @@ export class AntigravityRuntime {
 	): Promise<void> {
 		const { key, route } = binding;
 		const persistent = Boolean(options.sessionId);
-		const tools = context.tools ?? [];
+		const sessionKind = isCompactionSummaryRoutingId(route.routingId) ? "ephemeral" : "main";
+		const tools = this.ompTurnTools(route, context.tools);
 		const instructions = currentSystemInstructions(context);
 		const setup = { text: instructions, fingerprint: instructionFingerprint(context) };
 		const { prefix, prefixFingerprint } = evaluation;
@@ -1424,7 +1428,7 @@ export class AntigravityRuntime {
 			const sessionGuidance = sessionAppend
 				? undefined
 				: ompToolGuidance(binding.initialize, routing?.nativeTools ?? "prefer", bridgeConfigured,
-					"main", binding.bridge?.projectedToolNames ?? []);
+					sessionKind, binding.bridge?.projectedToolNames ?? []);
 			const deliveryDecision = this.ompDeliveryDecision(binding, context);
 			deliveryBatch = deliveryDecision?.batch;
 			deliveryOwner = binding;
@@ -1432,7 +1436,7 @@ export class AntigravityRuntime {
 			const parts = adaptPromptToCapabilities(
 				buildPromptParts(context, fresh, unseenStart, {
 					contextWindow: model.contextWindow, maxTokens: model.maxTokens, policy: model.ompContextPolicy,
-					sessionRouting: sessionAppend, sessionGuidance, deliveryBlocks: deliveryBatch?.blocks,
+					sessionRouting: sessionAppend, sessionGuidance, promptKind: sessionKind, deliveryBlocks: deliveryBatch?.blocks,
 				}, ompRetryResend),
 				binding.initialize,
 			);
@@ -2068,7 +2072,7 @@ export class AntigravityRuntime {
 			// binding routes the ephemeral tool guidance, never the main one.
 			const routed = connection as AntigravityAcpConnection & OmpRoutedConnection;
 			routed.setOmpSystemInstructions?.(instructions.text);
-			routed.setOmpSessionKind?.(route.kind === "shadow" ? "ephemeral" : "main");
+			routed.setOmpSessionKind?.(route.kind === "shadow" || isCompactionSummaryRoutingId(route.routingId) ? "ephemeral" : "main");
 			await authenticateForCredential(connection, initialize, apiKey, signal);
 			this.assertEpoch(epoch);
 			const omittedTools = initialize.agentCapabilities?.mcpCapabilities?.http === true
@@ -2363,14 +2367,19 @@ export class AntigravityRuntime {
 		});
 	}
 
+	private ompHasPermissionLoop(binding: Binding | undefined): binding is Binding {
+		return binding !== undefined && binding.route.kind !== "shadow" &&
+			!isCompactionSummaryRoutingId(binding.route.routingId);
+	}
+
 	private requestPermission(
 		binding: Binding | undefined,
 		request: RequestPermissionRequest,
 	): Promise<RequestPermissionResponse> {
-		// A side turn has no OMP tool loop to answer a permission prompt, so it
-		// must cancel rather than park the prompt for the permission timeout.
 		if (binding?.ompSeedGuard && request.sessionId === binding.session.sessionId) binding.ompSeedGuard.rejectTool();
-		if (!binding || binding.route.kind === "shadow" || !binding.writer || binding.writer.finished || binding.permission || binding.abortRequested || request.sessionId !== binding.session.sessionId) {
+		if (!this.ompHasPermissionLoop(binding) ||
+			!binding.writer || binding.writer.finished || binding.permission || binding.abortRequested ||
+			request.sessionId !== binding.session.sessionId) {
 			return Promise.resolve({ outcome: { outcome: "cancelled" } });
 		}
 		const id = crypto.randomUUID();
