@@ -5,7 +5,8 @@ import { writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { TestContext } from "node:test";
-import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
+import type { RequestPermissionResponse } from "@agentclientprotocol/sdk";
+import type { AssistantMessage, Message, Tool } from "@earendil-works/pi-ai";
 import { registerOmpAdapter, type OmpAdapterOptions } from "../../extension/index.ts";
 import { keychain, secretService, type OmpCommandContext } from "../../extension/auth-sync.ts";
 import type { OmpProviderSessionState } from "../../extension/omp-session-lifecycle.ts";
@@ -19,7 +20,7 @@ type HostApi = Parameters<typeof registerOmpAdapter>[0];
 interface Provider {
   models: { id: string }[];
   apiKey?: string;
-  streamSimple(model: { id: string }, context: { messages: Message[] }, options: object): AsyncIterable<{
+  streamSimple(model: { id: string }, context: { messages: Message[]; tools?: Tool[] }, options: object): AsyncIterable<{
     type: string; message: AssistantMessage; error: { errorMessage: string };
   }>;
 }
@@ -30,6 +31,8 @@ class RecordingConnection {
   readonly exit = Promise.withResolvers<void>();
   readonly process = { alive: true, exited: this.exit.promise, pid: process.pid };
   readonly prompts: string[] = [];
+  readonly sessionRequests: { mcpServers: unknown[] }[] = [];
+  readonly permissionProbes: Promise<RequestPermissionResponse>[] = [];
   readonly sessionId = randomUUID();
   readonly authentications: string[] = [];
   newSessions = 0;
@@ -37,10 +40,14 @@ class RecordingConnection {
   onClose?: () => Promise<void>;
   handlers: Options["handlers"];
   constructor(readonly options: Options) { this.handlers = options.handlers; }
-  async initialize() { return { protocolVersion: 1, agentCapabilities: {},
+  async initialize() { return { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } },
     authMethods: [{ id: "oauth-personal", name: "Log in with Google" }] }; }
   async authenticate(request: { methodId: string }) { this.authentications.push(request.methodId); }
-  async newSession() { this.newSessions++; return { sessionId: this.sessionId, ...this.getSessionState() }; }
+  async newSession(_cwd?: string, _signal?: unknown, mcpServers: unknown[] = []) {
+    this.newSessions++;
+    this.sessionRequests.push({ mcpServers });
+    return { sessionId: this.sessionId, ...this.getSessionState() };
+  }
   getSessionState() { return {
     modes: { currentModeId: "yolo", availableModes: [{ id: "yolo", name: "Yolo" }] },
     models: { currentModelId: modelId, availableModels: [{ modelId, name: "Fixture Flash" }] },
@@ -52,6 +59,10 @@ class RecordingConnection {
     assert.equal(this.closed, false);
     const payload = JSON.stringify(request.prompt);
     this.prompts.push(payload);
+    if (payload.includes("fixture-permission-probe")) {
+      const probe = this.handlers?.onPermission?.({ sessionId: this.sessionId, toolCall: { toolCallId: "fixture" }, options: [] });
+      if (probe) this.permissionProbes.push(probe);
+    }
     await this.handlers?.onUpdate?.({ sessionId: this.sessionId, update: { sessionUpdate: "agent_message_chunk",
       content: { type: "text", text: payload.includes("Reply only with: OK") ? "OK" : "fixture reply" } } });
     return { stopReason: "end_turn" };
@@ -133,11 +144,11 @@ export async function sharedHostFixture(t: TestContext) {
     }
     return { owner, context, event, notices, registrations,
       command: (args: string, ctx = context) => command.handler(args, ctx),
-      async turn(text: string, routingId = id) {
+      async turn(text: string, routingId = id, tools: Tool[] = []) {
         messages.push({ role: "user", content: text, timestamp: messages.length + 1 });
         const provider = latest();
         let answer: AssistantMessage | undefined;
-        for await (const e of provider.streamSimple(provider.models.find(m => m.id === modelId)!, { messages },
+        for await (const e of provider.streamSimple(provider.models.find(m => m.id === modelId)!, { messages, tools },
           { sessionId: routingId, providerSessionState: owner })) {
           if (e.type === "error") throw new Error(e.error.errorMessage);
           if (e.type === "done") answer = e.message;

@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import { setImmediate } from "node:timers/promises";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
+import type { Tool } from "@earendil-works/pi-ai";
 import { MARKER, type OmpCommandContext } from "../extension/auth-sync.ts";
 import { Diagnostics } from "../extension/diagnostics.ts";
 import { AcpSessionStore, AntigravityRuntime, SessionCleanup } from "../extension/runtime.mjs";
@@ -15,9 +16,9 @@ type Connection = Fixture["connections"][number];
 const providerId = "antigravity-acp-provider";
 const noId = (host: Host) => host.event("session_shutdown", {}, { ui: host.context.ui });
 
-async function turn(f: Fixture, host: Host, text: string, routingId?: string): Promise<Connection> {
+async function turn(f: Fixture, host: Host, text: string, routingId?: string, tools: Tool[] = []): Promise<Connection> {
   const counts = new Map(f.connections.map(connection => [connection, connection.prompts.length]));
-  await host.turn(text, routingId);
+  await host.turn(text, routingId, tools);
   const prompted = f.connections.filter(connection => connection.prompts.length > (counts.get(connection) ?? 0));
   assert.equal(prompted.length, 1, "the real adapter dispatched the turn to exactly one ACP connection");
   return prompted[0]!;
@@ -139,6 +140,29 @@ test("returning an isolated summary lease cannot evict a foreground runtime at t
   assert.equal(summary.closed, false, "the summary can be reused until OMP releases the route");
   assert.equal(main.closed, false, "the summary must not spend the foreground runtime's idle slot");
   assert.equal(await turn(f, host, "continue in the same ACP conversation"), main);
+});
+
+test("a compaction summary exposes no OMP tools and uses the no-tools guidance", async t => {
+  const f = await sharedHostFixture(t);
+  const host = await f.attach("main");
+  const tool: Tool = { name: "shell", description: "run a command", parameters: { type: "object", properties: {} } };
+  const foreground = await turn(f, host, "warm foreground", "main", [tool]);
+  const summary = await turn(f, host, "summarize the prefix", "main:compact:split:tools", [tool]);
+  assert.notEqual(summary, foreground);
+  assert.ok((foreground.sessionRequests.at(-1)?.mcpServers.length ?? 0) > 0, "foreground exposes OMP tools");
+  assert.equal(summary.sessionRequests.at(-1)?.mcpServers.length, 0, "summary exposes no OMP tools");
+  assert.match(summary.prompts.at(-1) ?? "", /no tools may be called/i);
+  assert.doesNotMatch(summary.prompts.at(-1) ?? "", /omp_task/);
+});
+
+test("a compaction summary cancels its permission request instead of parking it", async t => {
+  const f = await sharedHostFixture(t);
+  const host = await f.attach("main");
+  const summary = await turn(f, host, "fixture-permission-probe", "main:compact:permission");
+  const probe = summary.permissionProbes.at(-1);
+  assert.ok(probe, "the fixture requested permission");
+  const outcome = await Promise.race([probe, Promise.resolve("pending")]);
+  assert.deepEqual(outcome, { outcome: { outcome: "cancelled" } });
 });
 
 for (const removal of ["remove", "clear", "cleanup"] as const) {
