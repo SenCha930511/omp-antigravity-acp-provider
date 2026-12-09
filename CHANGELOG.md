@@ -1,9 +1,11 @@
 # Changelog
 
-**Unreleased**
+## 0.4.0 — 2026-12-09
 
 - Keep OMP's local compaction summaries separate from the active ACP conversation. Warm ACP sessions can use fresh server-reported occupancy to guide automatic compaction, even when the saved OMP transcript is larger. An old occupancy measurement is not reused after tool or permission results.
 - Request OMP compaction before replaying oversized history into a cold ACP session, with bounded recovery when compaction cannot reduce the replay enough. Configure the hidden history step limit with `maxColdSeedSteps` or `OMP_ACP_MAX_COLD_SEED_STEPS` (default 6, range 0–64). Warm turns and splitting a large current request aren't subject to this limit.
+- Keep compaction summaries tool-free. Summary turns expose no OMP tools, use the ephemeral no-tools guidance, and cancel permission requests instead of parking them as OMP permission calls. Fixed in [#65](https://github.com/SenCha930511/omp-antigravity-acp-provider/pull/65).
+- Report `gemini-4-neon` with a 1,048,576-token context window and a 65,536-token output limit instead of the conservative unknown-model floor. Fixed in [#64](https://github.com/SenCha930511/omp-antigravity-acp-provider/pull/64).
 
 ## 0.3.10 — 2026-12-08
 
