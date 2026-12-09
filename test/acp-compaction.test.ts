@@ -1,11 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import type { PromptRequest, PromptResponse, SessionNotification } from "@agentclientprotocol/sdk";
 import {
   alignContextTokens,
   applyCompactionUpdate,
   formatCompactionNotice,
 } from "../extension/acp-compaction.ts";
-import { AntigravityAcpConnection } from "../extension/runtime/acp/connection.ts";
+import { AntigravityAcpConnection, type AntigravityConnectionHandlers } from "../extension/runtime/acp/connection.ts";
 import { TierConnection } from "../extension/tier-connection.ts";
 
 function bareConnection() {
@@ -90,30 +91,176 @@ test("ACP context size is normalized to OMP's model context window", () => {
   assert.equal(alignContextTokens(500, 1_000, undefined), 500);
 });
 
-test("TierConnection reports calibrated context occupancy to OMP", async () => {
-  const original = AntigravityAcpConnection.prototype.prompt;
-  AntigravityAcpConnection.prototype.prompt = async () => ({ stopReason: "end_turn" });
-  const connection: any = Object.assign(Object.create(TierConnection.prototype), {
-    activePrompts: 0,
-    usageQueryCount: 0,
-    usageQueryMs: 0,
-    contextUsage: new Map([["session", { used: 500, size: 1_000 }]]),
-    ompContextWindows: new Map([["session", 524_288]]),
-    compactions: new Map(),
-    usageStatus: new Map(),
-    usageBaselines: new Map(),
-    usageCommands: new Set(),
-    usageCaptures: new Map(),
-    firstOutput: new Map(),
-    steerMuted: new Set(),
-    steerActivity: new Map(),
+const contextRequest = { sessionId: "session", prompt: [] };
+
+function tierWithUsageUpdates(prompt: (connection: TierConnection, request: PromptRequest) => Promise<PromptResponse>): TierConnection {
+  const connection = new TierConnection({
+    cwd: process.cwd(),
+    command: process.execPath,
+    args: ["-e", "process.stdin.resume()"],
+    ompAcpDirectory: "",
+  });
+  Object.defineProperty(connection, "connection", { value: { prompt: (request: PromptRequest) => prompt(connection, request) } });
+  return connection;
+}
+
+async function reportUpdate(connection: TierConnection, sessionId: string, update: SessionNotification["update"]) {
+  // Inject at the wire handler boundary; Tier still validates and accounts for the notification.
+  const { handlers } = connection as unknown as { handlers: Required<Pick<AntigravityConnectionHandlers, "onUpdate">> };
+  await handlers.onUpdate({ sessionId, update });
+}
+
+async function reportContext(connection: TierConnection, used: number, size: number, sessionId = contextRequest.sessionId) {
+  await reportUpdate(connection, sessionId, { sessionUpdate: "usage_update", used, size });
+}
+
+test("two-argument Tier prompts report only context occupancy observed during that turn", async () => {
+  let first = true;
+  const connection = tierWithUsageUpdates(async tier => {
+    if (first) {
+      first = false;
+      await reportContext(tier, 500, 1_000);
+    } else {
+      await reportContext(tier, 750, 1_000, "other-session");
+    }
+    return { stopReason: "end_turn" };
   });
   try {
-    const response = await connection.prompt({ sessionId: "session", prompt: [] });
-    assert.equal(response._meta.ompContextTokens, 262_144);
-    assert.deepEqual(response._meta.ompAcpContext, { used: 500, size: 1_000, ompContextWindow: 524_288 });
+    connection.setOmpContextWindow(contextRequest.sessionId, 524_288);
+    const response = await connection.prompt(contextRequest, undefined);
+    assert.equal(response._meta?.ompContextTokens, 262_144);
+    assert.deepEqual(response._meta?.ompAcpContext, { used: 500, size: 1_000, ompContextWindow: 524_288 });
+
+    const next = await connection.prompt(contextRequest, undefined);
+    assert.equal(next._meta?.ompContextTokens, undefined, "the previous turn and another session cannot supply occupancy");
   } finally {
-    AntigravityAcpConnection.prototype.prompt = original;
+    await connection.close();
+  }
+});
+
+for (const { newUsage, finalOccupancy } of [
+  { newUsage: false, finalOccupancy: undefined },
+  { newUsage: true, finalOccupancy: 600 },
+]) {
+  test(`Tier final occupancy ${newUsage ? "reports new usage" : "omits stale usage"} after a writer boundary advances`, async () => {
+    let boundary = 0;
+    let yieldOccupancy: number | undefined;
+    const connection = tierWithUsageUpdates(async tier => {
+      await reportContext(tier, 100, 200);
+      yieldOccupancy = tier.getFreshContextTokens?.(contextRequest.sessionId, boundary);
+      // OMP swaps writers and delivers the tool result without sending another ACP prompt.
+      boundary = tier.getContextUsageRevision?.(contextRequest.sessionId) ?? 0;
+      if (newUsage) await reportContext(tier, 150, 200);
+      return { stopReason: "end_turn" };
+    });
+    try {
+      connection.setOmpContextWindow(contextRequest.sessionId, 800);
+      const response = await (connection.promptWithMinUsageRev?.(contextRequest, undefined, () => boundary)
+        ?? connection.prompt(contextRequest, undefined));
+      assert.equal(response._meta?.ompContextTokens, finalOccupancy);
+      assert.equal(yieldOccupancy, 400, "the same usage was fresh at the earlier writer");
+    } finally {
+      await connection.close();
+    }
+  });
+}
+
+test("the supplemental /usage query cannot supply the completed turn's server occupancy", async () => {
+  const previous = process.env.OMP_ACP_USAGE;
+  process.env.OMP_ACP_USAGE = "auto";
+  let queries = 0;
+  const connection = tierWithUsageUpdates(async (tier, request) => {
+    if (request.prompt.some(block => block.type === "text" && block.text === "/usage")) {
+      queries++;
+      await reportContext(tier, 500, 1_000);
+    }
+    return { stopReason: "end_turn" };
+  });
+  try {
+    connection.configureUsage("auto");
+    await reportUpdate(connection, contextRequest.sessionId, {
+      sessionUpdate: "available_commands_update", availableCommands: [{ name: "usage", description: "Show usage" }],
+    });
+    const response = await connection.prompt(contextRequest, undefined);
+    assert.equal(queries, 2, "the fixture must exercise both supplemental queries");
+    assert.equal(response._meta?.ompContextTokens, undefined);
+  } finally {
+    if (previous === undefined) delete process.env.OMP_ACP_USAGE;
+    else process.env.OMP_ACP_USAGE = previous;
+    await connection.close();
+  }
+});
+
+test("Tier drops adapter provenance keys from prompt response metadata without a fresh usage update", async () => {
+  const connection = tierWithUsageUpdates(async () => ({
+    stopReason: "end_turn", _meta: { ompContextTokens: 500, ompAcpContext: { used: 500, size: 1_000 }, other: "preserved" },
+  }));
+  try {
+    const response = await connection.prompt(contextRequest, undefined);
+    assert.deepEqual(response._meta, { other: "preserved" });
+  } finally {
+    await connection.close();
+  }
+});
+
+for (const continuationTokens of [undefined, 800]) {
+  test(`an automatic output continuation ${continuationTokens === undefined ? "cannot reuse first-prompt occupancy" : "publishes its own fresh occupancy"}`, async () => {
+    let calls = 0;
+    let parkedOccupancy: number | undefined;
+    const connection = tierWithUsageUpdates(async tier => {
+      if (++calls === 1) {
+        await reportContext(tier, 100, 1_000);
+        return { stopReason: "max_tokens", usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 } };
+      }
+      parkedOccupancy = tier.getFreshContextTokens(contextRequest.sessionId, 0);
+      if (continuationTokens !== undefined) await reportContext(tier, continuationTokens, 1_000);
+      return { stopReason: "end_turn", usage: { inputTokens: 18, outputTokens: 3, totalTokens: 21 } };
+    });
+    try {
+      const response = await connection.prompt(contextRequest, undefined);
+      assert.equal(calls, 2);
+      assert.equal(parkedOccupancy, undefined, "a tool yield in the continuation would need a new usage update");
+      assert.equal(response._meta?.ompContextTokens, continuationTokens);
+      assert.equal(response.usage?.totalTokens, 33, "billing continues to aggregate both physical calls");
+    } finally {
+      await connection.close();
+    }
+  });
+}
+
+test("malformed usage updates cannot turn stale occupancy into fresh server usage", async () => {
+  const connection = tierWithUsageUpdates(async tier => {
+    await reportContext(tier, -1, 1_000);
+    await reportContext(tier, 200, -1);
+    await reportContext(tier, 200.5, 1_000);
+    await reportContext(tier, 200, Number.MAX_SAFE_INTEGER + 1);
+    await reportContext(tier, 200, 0);
+    return { stopReason: "end_turn" };
+  });
+  try {
+    await reportContext(connection, 100, 1_000);
+    const start = connection.getContextUsageRevision?.(contextRequest.sessionId);
+    const response = await connection.prompt(contextRequest, undefined);
+    assert.equal(response._meta?.ompContextTokens, undefined);
+    assert.equal(connection.getContextUsageRevision?.(contextRequest.sessionId), start);
+  } finally {
+    await connection.close();
+  }
+});
+
+test("a valid usage update that aligns to zero does not establish server occupancy", async () => {
+  const connection = tierWithUsageUpdates(async tier => {
+    await reportContext(tier, 1, 1_000);
+    return { stopReason: "end_turn" };
+  });
+  try {
+    connection.setOmpContextWindow(contextRequest.sessionId, 100);
+    const response = await connection.prompt(contextRequest, undefined);
+    assert.equal(response._meta?.ompContextTokens, undefined);
+    assert.equal(connection.getFreshContextTokens?.(contextRequest.sessionId, 0), undefined);
+    assert.ok((connection.getContextUsageRevision?.(contextRequest.sessionId) ?? 0) > 0);
+  } finally {
+    await connection.close();
   }
 });
 

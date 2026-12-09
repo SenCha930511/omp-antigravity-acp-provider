@@ -1,12 +1,19 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import type { SessionNotification } from "@agentclientprotocol/sdk";
+import type { AssistantMessageEvent } from "@earendil-works/pi-ai";
+import type { OmpAssistantMessage } from "../extension/runtime/stream/pi-events.ts";
+import type { OmpSessionContinuity } from "../extension/runtime/runtime.ts";
+import { OmpSessionLifecycle } from "../extension/omp-session-lifecycle.ts";
 import type { AgentNoticeCapture } from "../extension/agent-notices.ts";
 import { Diagnostics, instrumentRuntime } from "../extension/diagnostics.ts";
 
 import { HistorySeedError, HistorySeedGuard } from "../extension/runtime/history-seed.ts";
-import { AntigravityRuntime } from "../extension/runtime.mjs";
+import { AcpSessionStore, AntigravityRuntime } from "../extension/runtime.mjs";
 
 const abortable = (signal: AbortSignal): Promise<never> => new Promise((_, reject) => {
 	signal.addEventListener("abort", () => reject(signal.reason), { once: true });
@@ -140,10 +147,11 @@ interface SeedPeer {
 	capture(evidence: Partial<AgentNoticeCapture>): void;
 }
 
-function fixture(history = SEEDED) {
+function fixture(history = SEEDED, coldLimit?: number, store?: AcpSessionStore) {
 	const model = { id: "gemini-3.8-flash", name: "Flash", api: "antigravity-acp-provider", provider: "antigravity-acp-provider",
 		contextWindow: 524288, maxTokens: 32000, reasoning: false, input: ["text"],
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
+	if (coldLimit !== undefined) Object.assign(model, { ompContextPolicy: { maxColdSeedSteps: coldLimit } });
 	const modes = { currentModeId: "yolo", availableModes: [{ id: "yolo", name: "Yolo" }] };
 	const models = { currentModelId: model.id, availableModels: [{ modelId: model.id, name: "Flash" }] };
 	const connections: any[] = [];
@@ -156,6 +164,10 @@ function fixture(history = SEEDED) {
 		const update = (update: SessionNotification["update"]) => options.handlers.onUpdate({ sessionId: id, update });
 		const connection: any = {
 			process, prompts: [], toolResults: [],
+			...(coldLimit === undefined ? {} : {
+				toolRouting: { nativeTools: "prefer", channel: "system-append" },
+				setOmpSystemInstructions(text: string) { connection.instructions = text; },
+			}),
 			async initialize() {
 				return { protocolVersion: 1, agentCapabilities: { promptCapabilities: { embeddedContext: true } } };
 			},
@@ -209,15 +221,19 @@ function fixture(history = SEEDED) {
 		};
 		connections.push(connection);
 		return connection;
-	}, "yolo");
-	async function turn(messages = history, ids: { sessionId?: string; parentSessionId?: string } = {}) {
-		const events: any[] = [];
-		for await (const event of runtime.stream(model as any, { messages, tools: [] },
-			{ sessionId: ids.sessionId ?? "history-seed", parentSessionId: ids.parentSessionId }).stream) {
+	}, "yolo", store);
+	async function turn(messages = history, ids: { sessionId?: string; parentSessionId?: string;
+		instructions?: string; signal?: AbortSignal; continuity?: OmpSessionContinuity } = {}) {
+		const events: AssistantMessageEvent[] = [];
+		for await (const event of runtime.stream(model as any, { messages, tools: [], systemPrompt: ids.instructions },
+			{ sessionId: ids.sessionId ?? "history-seed", parentSessionId: ids.parentSessionId,
+				signal: ids.signal, ompSessionContinuity: ids.continuity }).stream) {
 			events.push(structuredClone(event));
 		}
-		const error = events.find((event) => event.type === "error");
-		if (error) throw new Error(error.error.errorMessage, { cause: error.reason });
+		const error = events.find(event => event.type === "error");
+		if (error?.error) throw Object.assign(new Error(error.error.errorMessage, { cause: error.reason }), {
+			requiresCompaction: (error.error as OmpAssistantMessage).errorRequiresCompaction,
+		});
 		return events.find((event) => event.type === "done")?.message;
 	}
 	const side = (question: string, sessionId = "history-seed:side:conversation:btw:a:0") => turn([
@@ -227,6 +243,68 @@ function fixture(history = SEEDED) {
 	], { sessionId, parentSessionId: "history-seed" });
 	return { runtime, connections, actions, turn, side };
 }
+
+for (const route of ["main", "shadow"] as const) {
+	test(`cold ${route} seed overflow sends nothing and replaces an empty binding only when setup changes`, async () => {
+		const f = fixture(SEEDED, 0);
+		const ids = route === "main" ? { sessionId: "cold" } : {
+			sessionId: "cold:side:conversation:btw:a:0", parentSessionId: "cold",
+		};
+		const turn = (messages: typeof SEEDED, instructions: string) => f.turn(messages, { ...ids, instructions });
+		try {
+			for (let i = 0; i < 3; i++) {
+				await assert.rejects(turn(SEEDED, "setup A"), { requiresCompaction: true });
+				assert.equal(f.connections.length, 1, "repeated rejections reuse the compatible empty session");
+				assert.equal(f.connections[0].prompts.length, 0, "not even the first hidden prompt may be sent");
+			}
+			await assert.rejects(turn(SEEDED, "setup B"), { requiresCompaction: true });
+			assert.equal(f.connections[0].process.alive, false);
+			assert.equal(f.connections.length, 2);
+			assert.equal(f.connections[1].instructions, "setup B");
+			assert.equal(f.connections[1].prompts.length, 0);
+			await turn([user("fits")], "setup B");
+			assert.equal(f.connections.length, 2, "matching instructions must reuse the ready empty session");
+			assert.equal(f.connections[1].prompts.length, 1);
+		} finally { await f.runtime.close(); }
+	});
+}
+
+test("a fitting retry aborted before dispatch leaves later cold rebuilds subject to the seed limit", async t => {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "acp-cold-retry-"));
+	t.after(() => fs.rm(dir, { recursive: true, force: true }));
+	const controller = new AbortController();
+	let failDispatch = false;
+	class Store extends AcpSessionStore {
+		override async save(checkpoint: Parameters<AcpSessionStore["save"]>[0]) {
+			const retained = await super.save(checkpoint);
+			if (failDispatch && checkpoint.ompInFlight) controller.abort();
+			return retained;
+		}
+	}
+	const store = new Store(path.join(dir, "sessions.json"));
+	const original = fixture(SEEDED, 0, store);
+	const next = fixture(SEEDED, 0, store);
+	const lifecycle = new OmpSessionLifecycle(async () => {});
+	const host = new Map();
+	const ticket = lifecycle.capture("cold", host);
+	const ids = { sessionId: "cold", continuity: lifecycle.continuity(ticket) };
+	try {
+		await assert.rejects(original.turn(SEEDED, ids), { requiresCompaction: true });
+		failDispatch = true;
+		await assert.rejects(original.turn([user("fits")], { ...ids, signal: controller.signal }), /abort|cancel/i);
+		assert.ok(original.connections.every(connection => connection.prompts.length === 0));
+		await original.runtime.close();
+		failDispatch = false;
+
+		await assert.rejects(next.turn(SEEDED, ids), { requiresCompaction: true });
+		assert.equal(next.connections.length, 1);
+		assert.equal(next.connections[0].prompts.length, 0);
+	} finally {
+		lifecycle.finish(ticket);
+		ticket.scope.close();
+		await Promise.all([original.runtime.close(), next.runtime.close()]);
+	}
+});
 
 const SEED_FAILURES = [
 	["tool", /requested a tool or permission/],

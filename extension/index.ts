@@ -19,7 +19,7 @@ import {
 } from "./runtime/launch.ts";
 import { loadAdapterConfig, resolveAdapterPermissionMode, type AdapterPermissionMode, type EffectivePermissionMode } from "./adapter-config.ts";
 import { SessionRuntimePool } from "./runtime-pool.ts";
-import { ownerRoutingId, sessionOwnerId } from "./runtime/routing.ts";
+import { isCompactionSummaryRoutingId, ownerRoutingId, resolveSessionRoute } from "./runtime/routing.ts";
 import { createStructuredFingerprintMemo } from "./runtime/binding.ts";
 import { Diagnostics, instrumentRuntime } from "./diagnostics.ts";
 import { stableTools } from "./tool-order.ts";
@@ -42,7 +42,7 @@ import {
   type OmpCommandContext,
 } from "./auth-sync.ts";
 import { CatalogStore, type ConfiguredCatalogModel } from "./catalog-store.ts";
-import type { CommandControllerDeps, RuntimeBundleView, ToolAuditSummary } from "./commands.ts";
+import type { CommandControllerDeps, ToolAuditSummary } from "./commands.ts";
 import { formatCompactionNotice } from "./acp-compaction.ts";
 import { classifyAcpFailure } from "./acp-errors.ts";
 import {
@@ -61,9 +61,11 @@ import {
   loadConfig,
   planToolProjection,
   prepareManagedRuntime,
+  registerSessionStoreMutationObserver,
   resolveAntigravityAcpDirectory,
   resolveAntigravityCliTokenPath,
   usableApiKey,
+  type OmpStreamOptions,
 } from "./runtime.mjs";
 
 export { keychain, logoutFollow };
@@ -632,13 +634,18 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
 
   // A side routing id shares its parent's runtime entry, so a new one-shot id
   // never spawns a fresh process. Only a full owner close tears it down.
-  const lifecycle: OmpSessionLifecycle = new OmpSessionLifecycle(id => runtimes.close(ownerRoutingId(id)), async id => {
+  const lifecycle: OmpSessionLifecycle = new OmpSessionLifecycle(owner => runtimes.close(owner), async id => {
     if (id) await cleanup.releaseSession(id);
   }, ownerRoutingId, event => {
     diagnostics.record(`lifecycle.close.${event.reason}`, 0);
     if (process.env.OMP_ACP_TRACE === "1") console.error("[ACP lifecycle]", JSON.stringify({ ...event, activeHosts: activeHosts.size }));
+  }, (id, modelId, retained, scope) => {
+    const cwd = process.cwd(), wireMode = currentPermissionProfile().wireMode;
+    const live = runtimes.peek(id);
+    if (live) return live.runtime.hasWarmServerManagedContext(id, modelId, cwd, wireMode, scope);
+    return retained?.catalogModelId === modelId && retained.cwd === cwd && retained.wireMode === wireMode;
   });
-  const runtimes: SessionRuntimePool<RuntimeBundleView> = new SessionRuntimePool<RuntimeBundleView>(() => {
+  const runtimes = new SessionRuntimePool(() => {
     const ownedConnections = new Set<TierConnection>();
     const runtime = new AntigravityRuntime((options: ConstructorParameters<typeof TierConnection>[0]) => {
       const requested = {
@@ -672,6 +679,8 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     timeoutMs: idleTimeoutMs,
     maxIdleEntries: maxIdleEntries === 0 ? 0 : () => Math.max(1, activeHosts.size) + maxIdleEntries - 1,
     isPinned: id => {
+      // OMP releases summaries explicitly; until then they use no foreground idle slot.
+      if (isCompactionSummaryRoutingId(id)) return true;
       if (id !== undefined) for (const host of activeHosts) if (host.currentOwnerId === id) return true;
       return false;
     },
@@ -680,7 +689,12 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
 
   // Logout, policy changes and a full shutdown all land here: a standby must
   // never outlive the pool it would serve.
-  async function closePool() { await stopWarmup(); await lifecycle.closeAll(); await runtimes.closeAll(); }
+  async function closePool() {
+    lifecycle.clearAllServerManagedMarks();
+    await stopWarmup();
+    await lifecycle.closeAll();
+    await runtimes.closeAll();
+  }
 
   const routing = new TranscriptRouting();
   function registerAllHostProviders() {
@@ -693,6 +707,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     stateDir,
     isPoolBusy: () => runtimes.values().some(bundle => bundle.isBusy()),
     logoutAllRuntimes: async () => {
+      lifecycle.clearAllServerManagedMarks();
       // A runtime must not clear shared state while another runtime is still
       // alive. The auth coordinator clears credentials after closeAllRuntimes.
       await Promise.all(runtimes.values().map(bundle => bundle.runtime.logout({ clearSharedState: false })));
@@ -869,7 +884,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     streamSimple(
       model: { id: string },
       context: { tools?: Tool[]; systemPrompt?: string | string[]; messages: Message[] },
-      options?: { apiKey?: string; sessionId?: string; parentSessionId?: string; promptCacheKey?: string; reasoning?: string; signal?: AbortSignal; providerSessionState?: Map<string, OmpProviderSessionState> },
+      options?: Omit<OmpStreamOptions, "ompSessionContinuity"> & { providerSessionState?: Map<string, OmpProviderSessionState> },
     ) {
       const inputTools = toolDeclarations(context.tools ?? []);
       let tools: Tool[];
@@ -908,10 +923,12 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       // loading/selecting/listing models performs no ACP process activity.
       const deferred = new PiEventWriter(model);
       const routingId = options?.sessionId;
-      const ownerId = sessionOwnerId(routingId, options?.parentSessionId);
+      const route = resolveSessionRoute(routingId, options?.parentSessionId);
+      const ownerId = route.kind === "shadow" ? route.parentRoutingId : route.routingId || undefined;
+      const foreground = route.kind === "main" && !isCompactionSummaryRoutingId(routingId);
       let replacedOwner: OmpProviderSessionState | undefined;
       const ticket = lifecycle.capture(routingId, options?.providerSessionState,
-        previous => { replacedOwner = previous; });
+        previous => { replacedOwner = previous; }, { foreground });
       const routingAttempt: RoutingAttempt | undefined = routing.noteStream(routingId, ticket.scope, replacedOwner);
       let routingFailed = false;
       void (async () => {
@@ -939,7 +956,9 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
           try {
             lifecycle.attach(ticket, lease.value);
             await runtime.setPermissionMode(currentPermissionProfile().wireMode);
-            const stream = provider.streamSimple(selectRuntimeModel(original, options?.reasoning), routedContext, { ...options, sessionId: routingId });
+            const stream = provider.streamSimple(selectRuntimeModel(original, options?.reasoning), routedContext, {
+              ...options, sessionId: routingId, ompSessionContinuity: lifecycle.continuity(ticket),
+            });
             for await (const event of stream) {
               const message = "message" in event ? event.message : "partial" in event ? event.partial : undefined;
               if (message?.usage) applyApiCostEstimate(model.id, message.usage, message.timestamp ?? Date.now());
@@ -1044,10 +1063,16 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     requestWarmup, warmupEpoch: () => warmupEpoch, invalidateWarmup, stopWarmup, closePool,
     providerConfig: () => ({ ...provider, models: initialModels, apiKey: auth.apiKeyFallback ? MARKER : undefined }),
     evict() {
-      if (!options.shared) return;
+      if (engine.disposed) return;
       engine.disposed = true;
+      stopObservingSessionStore();
+      lifecycle.clearAllServerManagedMarks();
       if (sharedEngines.get(stateDir) === engine) sharedEngines.delete(stateDir);
     },
   };
+  const stopObservingSessionStore = registerSessionStoreMutationObserver(stateDir, {
+    onRemoved: id => lifecycle.clearServerManagedMark(id),
+    onCleared: () => lifecycle.clearAllServerManagedMarks(),
+  });
   return engine;
 }

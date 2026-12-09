@@ -1,4 +1,5 @@
-import { classifyAcpFailure, type AcpFailureContext } from "../../acp-errors.ts";
+import { AcpFailure, classifyAcpFailure, type AcpFailureContext } from "../../acp-errors.ts";
+import type { PromptUsageResult } from "../../usage.ts";
 import {
 	type Api,
 	type AssistantMessage,
@@ -13,9 +14,15 @@ import { AntigravityAcpError, errorMessage } from "../acp/errors.ts";
 import { isJsonObject } from "./json.ts";
 import { emptyUsage } from "./usage.ts";
 
+// OMP consumes these fields, but the pinned Pi API predates their declarations.
+export type OmpAssistantMessage = AssistantMessage & {
+	usage: PromptUsageResult;
+	errorRequiresCompaction?: boolean;
+};
+
 export class PiEventWriter {
 	readonly stream: AssistantMessageEventStream;
-	readonly message: AssistantMessage;
+	readonly message: OmpAssistantMessage;
 	private open: { kind: "text" | "thinking"; index: number } | undefined;
 	private started = false;
 	private terminal = false;
@@ -91,6 +98,13 @@ export class PiEventWriter {
 		this.stream.push({ type: "toolcall_end", contentIndex, toolCall, partial: this.message });
 	}
 
+	// A parked ACP prompt may report occupancy before its final billing usage.
+	noteServerContextTokens(contextTokens: number): void {
+		if (this.terminal) return;
+		this.message.usage.contextTokens = contextTokens;
+		this.message.usage.contextTokensSource = "server";
+	}
+
 	done(reason: Extract<StopReason, "stop" | "length" | "toolUse">): void {
 		if (this.terminal) return;
 		this.ensureStarted();
@@ -107,7 +121,11 @@ export class PiEventWriter {
 		this.closeOpen();
 		this.terminal = true;
 		this.message.stopReason = aborted ? "aborted" : "error";
-		this.message.errorMessage = errorMessage(classifyAcpFailure(cause, this.context));
+		const classified = classifyAcpFailure(cause, this.context);
+		this.message.errorMessage = errorMessage(classified);
+		if (!aborted && classified instanceof AcpFailure && classified.requiresCompaction === true) {
+			this.message.errorRequiresCompaction = true;
+		}
 		this.stream.push({
 			type: "error",
 			reason: aborted ? "aborted" : "error",

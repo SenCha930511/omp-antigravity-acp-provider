@@ -22,10 +22,21 @@ export interface AcpFailureContext {
   promptFingerprinted?: boolean;
 }
 
+export interface AcpFailureOptions extends ErrorOptions {
+  readonly requiresCompaction?: boolean;
+}
+
 export class AcpFailure extends Error {
-  constructor(readonly code: AcpFailureCode, message: string, options?: ErrorOptions) {
-    super(message, options);
+  readonly code: AcpFailureCode;
+  readonly requiresCompaction?: boolean;
+
+  constructor(code: AcpFailureCode, message: string, options?: AcpFailureOptions) {
+    const cause = options?.cause;
+    super(redactSensitiveText(message), cause === undefined ? undefined : { cause: sanitizedCause(cause) });
     this.name = "AcpFailure";
+    this.code = code;
+    this.requiresCompaction = options?.requiresCompaction;
+    if (this.stack !== undefined) this.stack = redactSensitiveText(this.stack);
   }
 }
 
@@ -150,40 +161,37 @@ function sanitizedError(error: unknown): Error {
 }
 
 export function classifyAcpFailure(error: unknown, context: AcpFailureContext = {}): Error {
-  // Classification is a terminal decision. Re-classifying an already
-  // classified failure must not turn a prompt rejection into quota just
-  // because its explanatory text contains the word "quota".
   if (error instanceof AcpFailure) return error;
   if (isAntigravityAcpError(error)) {
     if (error.code === "aborted") return error;
-    const cause = { cause: sanitizedCause(error) };
-    if (error.code === "auth") return new AcpFailure("auth", redactSensitiveText(appendHint(error.message, AUTH_RULE)), cause);
+    const cause = { cause: error };
+    if (error.code === "auth") return new AcpFailure("auth", appendHint(error.message, AUTH_RULE), cause);
     if (error.code === "quota") {
       if (context.promptFingerprinted && !QUOTA_RULE.ensure.test(error.message) && PROMPT_REJECTED_RULE.match.test(error.message)) {
-        return new AcpFailure("prompt_rejected", redactSensitiveText(appendHint(error.message, PROMPT_REJECTED_RULE)), cause);
+        return new AcpFailure("prompt_rejected", appendHint(error.message, PROMPT_REJECTED_RULE), cause);
       }
-      return new AcpFailure("quota", redactSensitiveText(appendHint(error.message, QUOTA_RULE)), cause);
+      return new AcpFailure("quota", appendHint(error.message, QUOTA_RULE), cause);
     }
-    if (error.code === "timeout") return new AcpFailure("timeout", redactSensitiveText(appendHint(error.message, TIMEOUT_RULE)), cause);
-    if (error.code === "spawn" || error.code === "process_exit") return new AcpFailure("transport", redactSensitiveText(appendHint(error.message, TRANSPORT_RULE)), cause);
+    if (error.code === "timeout") return new AcpFailure("timeout", appendHint(error.message, TIMEOUT_RULE), cause);
+    if (error.code === "spawn" || error.code === "process_exit") return new AcpFailure("transport", appendHint(error.message, TRANSPORT_RULE), cause);
     if ((error.code === "protocol" || error.code === "invalid_input")
       && OAUTH_NETWORK_REFRESH.test(error.message) && !/invalid_grant/i.test(error.message)) {
-      return new AcpFailure("transport", redactSensitiveText(appendHint(error.message, TRANSPORT_RULE)), cause);
+      return new AcpFailure("transport", appendHint(error.message, TRANSPORT_RULE), cause);
     }
-    if (error.code === "protocol" || error.code === "invalid_input") return new AcpFailure("protocol", redactSensitiveText(appendHint(error.message, PROTOCOL_RULE)), cause);
-    if (error.code === "model") return new AcpFailure("model", redactSensitiveText(error.message), cause);
+    if (error.code === "protocol" || error.code === "invalid_input") return new AcpFailure("protocol", appendHint(error.message, PROTOCOL_RULE), cause);
+    if (error.code === "model") return new AcpFailure("model", error.message, cause);
   }
   const message = error instanceof Error ? error.message : String(error);
   if (!message.trim()) return needsSanitization(error) ? sanitizedError(error) : error instanceof Error ? error : new Error(message);
   if (OAUTH_NETWORK_REFRESH.test(message) && !/invalid_grant/i.test(message)) {
-    return new AcpFailure("transport", redactSensitiveText(appendHint(message, TRANSPORT_RULE)), { cause: sanitizedCause(error) });
+    return new AcpFailure("transport", appendHint(message, TRANSPORT_RULE), { cause: error });
   }
   if (context.promptFingerprinted && !QUOTA_RULE.ensure.test(message) && PROMPT_REJECTED_RULE.match.test(message)) {
-    return new AcpFailure("prompt_rejected", redactSensitiveText(appendHint(message, PROMPT_REJECTED_RULE)), { cause: sanitizedCause(error) });
+    return new AcpFailure("prompt_rejected", appendHint(message, PROMPT_REJECTED_RULE), { cause: error });
   }
   for (const rule of RULES) {
     if (rule.match.test(message)) {
-      return new AcpFailure(rule.code, redactSensitiveText(appendHint(message, rule)), { cause: sanitizedCause(error) });
+      return new AcpFailure(rule.code, appendHint(message, rule), { cause: error });
     }
   }
   const redacted = redactSensitiveText(message);

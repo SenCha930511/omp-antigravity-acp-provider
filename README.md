@@ -194,11 +194,17 @@ CLI ACP 1.5.3 omits `mcpCapabilities` from its initialization response, but it s
 
 ### Context occupancy and compaction
 
-ACP may report live occupancy with `usage_update`. When it does, the adapter forwards that server value. When a runtime (for example CLI ACP 1.5.4) reports only cumulative billable usage, the adapter estimates the full OMP context from the system prompt, retained messages and tool schemas with `estimateTransferTokens`, then sets `usage.contextTokens` and marks `contextTokensSource: "estimate"`. The billable `input`, `cacheRead` and `output` counters are left untouched.
+ACP may report live occupancy with `usage_update`. On a warm session, OMP can use a fresh server measurement to decide when to compact, rather than treating all history saved on disk as active model context. Tool and permission continuations need a new measurement after their results are sent; an earlier measurement is not reused. Without a fresh reading, the adapter estimates occupancy from the OMP context, and OMP uses its normal local compaction checks. Billable `input`, `cacheRead` and `output` counters are left untouched.
+
+Use an OMP build that supports isolated compaction summaries and provider-directed recovery for these continuity guarantees. Local `/compact` summaries get a separate ACP session and do not replace the warm conversation.
 
 The estimate is a heuristic, not a server measurement. To use managed ACP when exact occupancy matters, set `AGY_ACP_BIN` to the managed binary. CLI-first selection does not switch automatically. In this source checkout, `scripts/with-managed-context.sh` starts OMP with the installed managed binary while preserving an explicit `AGY_ACP_BIN`. Run `/antigravity-acp refresh` afterward to inspect the models that runtime actually advertises.
 
 Keep `compaction.autoContinue` enabled for normal long-running work. The false context rollover was fixed at the occupancy signal, not by disabling automatic continuation.
+
+When ACP has to rebuild a session from OMP history, the adapter limits the number of hidden history replay steps before sending the request. The default is **6**. If the rebuild needs more, OMP can compact the conversation and retry instead of starting a long replay. If recovery stalls or reaches its retry limit, it stops and shows how to proceed. Use `/shake` or `/compact` to shorten the history, or `/new` to start a new conversation. Warm turns and steps needed to send a single large current request aren't subject to this history limit.
+
+Set the limit with `/antigravity-acp context set default maxColdSeedSteps NUMBER`, or replace `default` with a model ID. Valid values are **0–64**; `0` allows history that fits in the final request but no extra history replay steps. `OMP_ACP_MAX_COLD_SEED_STEPS` overrides both saved defaults and model settings. `/antigravity-acp context` shows the effective limit.
 
 ### Supplemental per-turn usage
 
@@ -245,7 +251,7 @@ OMP's built-in `omp usage`, interactive `/usage`, and the statusline `usage` seg
 
 | Subcommand and options | Purpose |
 | --- | --- |
-| `context` | Show saved shared defaults separately from each cached model's effective limits and model-only overrides. Effective values include the input, output, reserve, transfer and image budgets used by runtime compatibility checks. |
+| `context` | Show saved shared defaults separately from each cached model's effective limits and model-only overrides. Effective values include the input, output, reserve, transfer, image and cold history replay budgets used by the runtime. |
 | `context set default KEY NUMBER` | Change a shared numeric context setting. |
 | `context set MODEL KEY NUMBER` | Change one model override. Reselect the model or restart OMP to refresh its displayed limits. |
 | `context set default usageMode auto\|off` | Equivalent to `usage auto\|off`. |
@@ -263,7 +269,7 @@ OMP's built-in `omp usage`, interactive `/usage`, and the statusline `usage` seg
 | `permissions auto-edit` | Auto-accept edits. |
 | `permissions yolo` | Auto-accept everything; changing modes recreates runtimes to avoid reusing an unsafe process. |
 
-Context `KEY` is one of `contextWindow`, `maxTokens`, `inputTokenBudget`, `reserveTokens`, `maxTransferBytes` or `maxImageBytes`.
+Context `KEY` is one of `contextWindow`, `maxTokens`, `inputTokenBudget`, `reserveTokens`, `maxTransferBytes`, `maxImageBytes` or `maxColdSeedSteps`.
 
 The OMP input autocompletes this command. Type `/antigravity-acp ` to list the subcommands, and keep typing to filter them. Fixed values such as `permissions` modes and `context set` targets (default plus the cached model IDs) complete the same way.
 
