@@ -288,3 +288,78 @@ test("a transient API retry capture does not fail a shadow seed step that acknow
     await runtime.close();
   }
 });
+
+test("an unknown model key banner replays once on a fresh process and recovers", async () => {
+  let calls = 0;
+  const { runtime, connections, turn } = await fixture({
+    prompt: async (connection, handlers) => {
+      calls++;
+      if (calls > 1) {
+        handlers.onUpdate({ sessionId: connection.request.sessionId, update: {
+          sessionUpdate: "agent_message_chunk", content: { type: "text", text: "MODEL_RECOVERED" } } });
+      }
+      return { stopReason: "end_turn" };
+    },
+    capture: () => calls === 1
+      ? { terminal: "⚠ agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M535: model not found" }
+      : undefined,
+  });
+  try {
+    const result = await turn("stale-model-replay");
+    assert.equal(result.error, undefined, `fresh process should recover, got ${result.error}`);
+    assert.match(result.message.content[0].text, /MODEL_RECOVERED/);
+    assert.equal(connections.length, 2, "the poisoned process must be replaced exactly once");
+  } finally {
+    await runtime.close();
+  }
+});
+
+test("a persistent unknown model key banner stops after one replay and reports the model error", async () => {
+  const { runtime, connections, turn } = await fixture({
+    prompt: async () => ({ stopReason: "end_turn" }),
+    capture: () => ({ terminal: "⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found" }),
+  });
+  try {
+    const result = await turn("persistent-unknown-model");
+    assert.ok(result.error, "a persistent unknown model key must fail");
+    assert.match(result.error, /unknown model key MODEL_PLACEHOLDER_M535/i);
+    assert.equal(connections.length, 2, "must not loop replays");
+  } finally {
+    await runtime.close();
+  }
+});
+
+test("a terminal error banner after thinking fails the turn and Individual quota reports reset time", async () => {
+  const { runtime, turn } = await fixture({
+    prompt: async (connection, handlers) => {
+      handlers.onUpdate({ sessionId: connection.request.sessionId, update: {
+        sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "still thinking" } } });
+      return { stopReason: "end_turn" };
+    },
+    capture: () => ({ terminal: "⚠ NOT_FOUND (code 404): Requested entity was not found." }),
+  });
+  try {
+    const result = await turn("thinking-then-404");
+    assert.ok(result.error, "a terminal banner after thinking must fail the turn");
+    assert.match(result.error, /NOT_FOUND \(code 404\).*server error/i);
+  } finally {
+    await runtime.close();
+  }
+
+  const quotaFixture = await fixture({
+    prompt: async (connection, handlers) => {
+      handlers.onUpdate({ sessionId: connection.request.sessionId, update: {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset on Nov 12, 2026 01:02 UTC." } } });
+      return { stopReason: "end_turn" };
+    },
+    capture: () => ({ apiDetail: "⚠ API error (attempt 1): 503" }),
+  });
+  try {
+    const result = await quotaFixture.turn("quota-with-prior-retry");
+    assert.ok(result.error, "quota text alongside a prior retry capture must still report quota exhaustion");
+    assert.match(result.error, /quota exceeded.*2026-11-12T01:02:00\.000Z/i);
+  } finally {
+    await quotaFixture.runtime.close();
+  }
+});

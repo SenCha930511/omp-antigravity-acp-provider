@@ -1,4 +1,5 @@
 import { AcpFailure, acpFailureHint, classifyAcpFailure, type AcpFailureContext } from "../acp-errors.ts";
+import { isFixedTerminalNotice } from "../agent-notices.ts";
 import { ToolRelay, resolveRelayConfig, relayControlTool, projectedMcpName, TOOL_RELAY_CONTROL_NAME } from "./tools/relay.ts";
 import { RelayDelivery, hasUndeliveredRelay, relayNoticeCallId, type DeliveryBatch, type DeliveryDecision, type DeliveryEntry } from "./tools/delivery.ts";
 import { claimContinuation } from "../continuation-claim.ts";
@@ -1508,14 +1509,14 @@ export class AntigravityRuntime {
 			this.metrics.record(response, usage);
 			const noticeCapture = binding.connection.consumeNoticeCapture?.(binding.session.sessionId);
 			const turnText = activeWriter.message.content.map(block => block.type === "text" ? block.text : "").join("");
-			const noticeEvidence = noticeCapture
-				? [noticeCapture.terminal, noticeCapture.apiDetail, noticeCapture.refusedDetail].filter(Boolean).join("\n")
-				: "";
-			const quota = response.stopReason === "cancelled" ? undefined : quotaExhaustion(noticeEvidence ? `${turnText}\n${noticeEvidence}` : turnText);
+			const quota = response.stopReason === "cancelled" ? undefined : quotaFromEvidence(turnText, noticeCapture);
 			if (quota) await this.ompThrowQuota(binding, quota);
-			// agy reports its own failures as dropped notice lines; an empty turn
-			// with captured failure evidence is a failed turn, not model silence.
-			if (noticeCapture && response.stopReason !== "cancelled" && activeWriter.message.content.length === 0) {
+			// agy reports its own failures as dropped notice lines; a terminal or
+			// 429 refusal banner always fails the turn, and any captured detail
+			// fails a turn that produced no substantive output.
+			if (noticeCapture && response.stopReason !== "cancelled"
+				&& (noticeCapture.terminal !== undefined || noticeCapture.refusedDetail !== undefined
+					|| !hasSubstantiveOutput(activeWriter.message.content))) {
 				throw captureFailure(noticeCapture, activeWriter.failureContext);
 			}
 			// The batch is only delivered once this prompt turn actually consumed
@@ -1583,8 +1584,8 @@ export class AntigravityRuntime {
 			if (previousPrefix) Object.assign(binding, previousPrefix);
 			const replayWriter = binding.writer ?? writer;
 			const authReplay = ompDispatched && !binding.ompInvalidated && !binding.abortRequested && !isAbort(error) &&
-				replayWriter.message.content.length === 0 && !this.authReplayedWriters.has(writer) &&
-				isAuthExpiryFailure(error);
+				replayWriter === writer && replayWriter.message.content.length === 0 &&
+				!this.authReplayedWriters.has(writer) && isProcessReplayFailure(error);
 			if (!authReplay) binding.writer?.fail(error, isAbort(error));
 			if (isAbort(error) || binding.abortRequested) {
 				abortTurn(binding);
@@ -1782,12 +1783,11 @@ export class AntigravityRuntime {
 			this.metrics.record(response, usage);
 			const shadowNoticeCapture = binding.connection.consumeNoticeCapture?.(binding.session.sessionId);
 			const turnText = activeWriter.message.content.map(block => block.type === "text" ? block.text : "").join("");
-			const shadowEvidence = shadowNoticeCapture
-				? [shadowNoticeCapture.terminal, shadowNoticeCapture.apiDetail, shadowNoticeCapture.refusedDetail].filter(Boolean).join("\n")
-				: "";
-			const quota = response.stopReason === "cancelled" ? undefined : quotaExhaustion(shadowEvidence ? `${turnText}\n${shadowEvidence}` : turnText);
+			const quota = response.stopReason === "cancelled" ? undefined : quotaFromEvidence(turnText, shadowNoticeCapture);
 			if (quota) await this.ompThrowQuota(binding, quota);
-			if (shadowNoticeCapture && response.stopReason !== "cancelled" && activeWriter.message.content.length === 0) {
+			if (shadowNoticeCapture && response.stopReason !== "cancelled"
+				&& (shadowNoticeCapture.terminal !== undefined || shadowNoticeCapture.refusedDetail !== undefined
+					|| !hasSubstantiveOutput(activeWriter.message.content))) {
 				throw captureFailure(shadowNoticeCapture, activeWriter.failureContext);
 			}
 			activeWriter.message.rawStopReason = response.stopReason;
@@ -1818,8 +1818,8 @@ export class AntigravityRuntime {
 			binding.ompInFlight = false;
 			const replayWriter = binding.writer ?? writer;
 			const authReplay = !binding.ompInvalidated && !binding.abortRequested && !isAbort(error) &&
-				replayWriter.message.content.length === 0 && !this.authReplayedWriters.has(writer) &&
-				isAuthExpiryFailure(error);
+				replayWriter === writer && replayWriter.message.content.length === 0 &&
+				!this.authReplayedWriters.has(writer) && isProcessReplayFailure(error);
 			if (!authReplay) binding.writer?.fail(error, isAbort(error));
 			if (authReplay) {
 				// A side turn has no checkpoint worth keeping: drop the expired
@@ -1886,12 +1886,14 @@ export class AntigravityRuntime {
 			const capture = binding.connection.consumeNoticeCapture?.(sessionId);
 			const text = guard.text;
 			// A filtered retry must not hide a genuine quota notice's reset time.
-			const quota = quotaExhaustion(text) ?? (capture && quotaExhaustion(
-				[text, capture.terminal, capture.apiDetail, capture.refusedDetail].filter(Boolean).join("\n"),
-			));
+			const quota = quotaFromEvidence(text, capture);
 			if (quota) await this.ompThrowQuota(binding, quota);
 			if (capture && (capture.terminal !== undefined || capture.refusedDetail !== undefined || (completed && text.trim() !== "OK"))) {
 				throw captureFailure(capture, failureContext, meta);
+			}
+			const banner = extractStandaloneWarningBanner(text);
+			if (banner) {
+				throw captureFailure({ terminal: banner, apiDetail: banner }, failureContext, meta);
 			}
 		};
 		binding.ompSeedGuard = guard;
@@ -2904,9 +2906,34 @@ class AcpAuthReplay extends Error {
 	}
 }
 
-function isAuthExpiryFailure(error: unknown): boolean {
+function isProcessReplayFailure(error: unknown): boolean {
 	const classified = classifyAcpFailure(error);
-	return classified instanceof AcpFailure && classified.code === "auth";
+	if (classified instanceof AcpFailure && classified.code === "auth") return true;
+	// A long-lived agy process can lose a previously selected model key after a
+	// background fetchAvailableModels refresh (e.g. "unknown model key ...").
+	// Replaying once on a fresh process reloads the model catalog cleanly.
+	const message = error instanceof Error ? error.message : String(error);
+	return /\bunknown model key\b/i.test(message);
+}
+
+function quotaFromEvidence(
+	text: string,
+	capture?: { terminal?: string; apiDetail?: string; refusedDetail?: string },
+): { resetAt?: string } | undefined {
+	return quotaExhaustion(text)
+		?? (capture?.terminal ? quotaExhaustion(capture.terminal) : undefined)
+		?? (capture?.refusedDetail ? quotaExhaustion(capture.refusedDetail) : undefined)
+		?? (capture?.apiDetail ? quotaExhaustion(capture.apiDetail) : undefined);
+}
+
+function extractStandaloneWarningBanner(text: string): string | undefined {
+	const trimmed = text.replace(/\r\n?/gu, "\n").trim();
+	if (!trimmed.startsWith("⚠ ") || trimmed.length <= 2 || trimmed.includes("\n")) return undefined;
+	return trimmed;
+}
+
+function hasSubstantiveOutput(content: readonly { type: string; text?: string }[]): boolean {
+	return content.some(block => block.type === "toolCall" || (block.type === "text" && (block.text?.trim().length ?? 0) > 0));
 }
 
 // agy banners dropped from the stream still explain the failure: classify the
@@ -2919,7 +2946,8 @@ function captureFailure(
 	context?: AcpFailureContext,
 	seed?: SeedStepMeta,
 ): AcpFailure {
-	const detail = capture.refusedDetail ?? capture.apiDetail ?? "";
+	const fixedTerminal = isFixedTerminalNotice(capture.terminal) ? capture.terminal : undefined;
+	const detail = capture.refusedDetail ?? capture.apiDetail ?? (fixedTerminal ? "" : capture.terminal ?? "");
 	if (detail) {
 		const classified = classifyAcpFailure(new Error(detail), context);
 		if (classified instanceof AcpFailure) {
@@ -2928,6 +2956,14 @@ function captureFailure(
 			// that the stream writer can still classify without the raw detail.
 			return new AcpFailure(classified.code, `Antigravity ended history seed step ${seed.stepIndex}/${seed.stepCount} with its own error banner: ${acpFailureHint(classified.code)}`);
 		}
+	}
+	if (fixedTerminal) {
+		const classified = classifyAcpFailure(new Error(fixedTerminal), context);
+		const code = classified instanceof AcpFailure ? classified.code : "server";
+		return new AcpFailure(code, `Antigravity ended the turn with its own error banner (${fixedTerminal}) and produced no output`);
+	}
+	if (seed) {
+		return new AcpFailure("server", `Antigravity ended history seed step ${seed.stepIndex}/${seed.stepCount} with its own error banner`);
 	}
 	// Unlike free-form API detail, the notice filter only sets terminal on
 	// exact known banners. Preserve their specific network/credits diagnosis.

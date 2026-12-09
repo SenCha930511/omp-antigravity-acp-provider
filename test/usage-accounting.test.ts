@@ -158,3 +158,30 @@ test("quota exhaustion accepts relative and absolute reset times only on the off
   assert.equal(quotaExhaustion("Usage Limit Reached\n\nUnrelated text"), undefined);
   assert.equal(quotaExhaustion("A quoted notice follows\nUsage Limit Reached\n\nYou have reached your current quota for this period."), undefined);
 });
+
+test("quota exhaustion parses agy 1.5.27 warning quota banners with compact Go durations", () => {
+  const now = Date.UTC(2026, 11, 9, 10, 46, 28);
+  const expectedReset = new Date(now + ((83 * 3600) + (59 * 60) + 20) * 1000).toISOString();
+  assert.deepEqual(
+    quotaExhaustion("\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 83h59m20s.\n", now),
+    { resetAt: expectedReset },
+  );
+  assert.deepEqual(
+    quotaExhaustion("⚠ RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 83h59m20s.", now),
+    { resetAt: expectedReset },
+  );
+  assert.deepEqual(
+    quotaExhaustion("⚠ agent executor error: generating and executing: transport error (ResourceExhausted, HTTP 429): Individual quota reached. Resets in 4h5m0s.: RESOURCE_EXHAUSTED (code 429): Individual quota reached.", now),
+    { resetAt: new Date(now + ((4 * 3600) + (5 * 60)) * 1000).toISOString() },
+  );
+  assert.deepEqual(
+    quotaExhaustion("⚠ You have exhausted your capacity on this model. Your quota will reset after 15m30s.", now),
+    { resetAt: new Date(now + (15 * 60 + 30) * 1000).toISOString() },
+  );
+  assert.deepEqual(quotaExhaustion("⚠ Individual quota reached.", now), {});
+  assert.equal(
+    quotaExhaustion("Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 83h59m20s.", now),
+    undefined,
+    "unprefixed prose must not be misclassified as an agy banner",
+  );
+});

@@ -53,6 +53,9 @@ export const QUOTA_NOTICE_PREFIX = "Usage Limit Reached\n\nYou have reached your
 const QUOTA_NOTICE_RESET = /^ Your limit will reset (.+)\.$/u;
 const QUOTA_RELATIVE_RESET = /^in ((?:\d+ (?:day|hour|minute|second)s?(?:, )?)+)$/u;
 const QUOTA_ABSOLUTE_RESET = new RegExp(`^on (${MONTHS.join("|")}) (\\d{1,2}), (\\d{4}) (\\d{2}):(\\d{2}) UTC$`, "u");
+const QUOTA_BANNER_HEAD = /^⚠\s+(?:(?:agent executor error:\s*)?(?:generating and executing:\s*)?(?:transport error \([^)]*\):\s*)?)?(?:RESOURCE_EXHAUSTED \(code 429\):\s*)?(?:Individual quota reached\.|You have exhausted your capacity on this model\.|You have reached your current quota\b)/iu;
+const QUOTA_BANNER_RESET = /(?:resets?\s+(in|after)\s+|limit will reset\s+)([^\n]+?)(?:\.(?:[:\s]|$)|$)/iu;
+const COMPACT_DURATION = /^(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?$/u;
 
 function quotaResetDate(month: string, day: string, year: string, hours: string, minutes: string): Date | undefined {
   const monthIndex = MONTHS.indexOf(month);
@@ -241,30 +244,61 @@ function runWithoutTerminal(command: string, args: readonly string[], timeoutMs:
   return promise;
 }
 
-export function quotaExhaustion(text: string, now = Date.now()): { resetAt?: string } | undefined {
-  const notice = text.replace(/\r\n?/gu, "\n").trim();
-  if (!notice.startsWith(QUOTA_NOTICE_PREFIX)) return undefined;
-  const suffix = notice.slice(QUOTA_NOTICE_PREFIX.length);
-  if (!suffix) return {};
-  const reset = QUOTA_NOTICE_RESET.exec(suffix)?.[1];
-  if (!reset) return undefined;
-  const relative = QUOTA_RELATIVE_RESET.exec(reset)?.[1];
+function parseCompactDurationMs(text: string): number | undefined {
+  const match = COMPACT_DURATION.exec(text.trim());
+  if (!match || (!match[1] && !match[2] && !match[3] && !match[4])) return undefined;
+  const ms = (Number(match[1] ?? 0) * 86_400_000)
+    + (Number(match[2] ?? 0) * 3_600_000)
+    + (Number(match[3] ?? 0) * 60_000)
+    + (Number(match[4] ?? 0) * 1_000);
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
+function parseQuotaResetAt(reset: string, now: number): string | undefined {
+  const trimmed = reset.trim();
+  const compactMs = parseCompactDurationMs(trimmed);
+  if (compactMs !== undefined) {
+    const resetAt = new Date(now + compactMs);
+    return Number.isFinite(resetAt.getTime()) ? resetAt.toISOString() : undefined;
+  }
+  const relative = QUOTA_RELATIVE_RESET.exec(trimmed)?.[1];
   if (relative) {
     let ms = 0;
     for (const [, count, unit] of relative.matchAll(/(\d+) (day|hour|minute|second)/gu)) {
       ms += Number(count) * UNIT_MS[unit!]!;
-      if (!Number.isFinite(ms)) return {};
+      if (!Number.isFinite(ms)) return undefined;
     }
     const resetAt = new Date(now + ms);
-    return Number.isFinite(resetAt.getTime()) ? { resetAt: resetAt.toISOString() } : {};
+    return Number.isFinite(resetAt.getTime()) ? resetAt.toISOString() : undefined;
   }
-  const absolute = QUOTA_ABSOLUTE_RESET.exec(reset);
+  const absolute = QUOTA_ABSOLUTE_RESET.exec(trimmed);
   if (absolute) {
     const [, month, day, year, hours, minutes] = absolute;
     const resetAt = quotaResetDate(month!, day!, year!, hours!, minutes!);
-    return resetAt ? { resetAt: resetAt.toISOString() } : {};
+    return resetAt ? resetAt.toISOString() : undefined;
   }
-  // The exact official notice remains quota exhaustion even when its reset
-  // wording is new; never invent a timestamp or treat it as assistant output.
-  return {};
+  return undefined;
+}
+
+export function quotaExhaustion(text: string, now = Date.now()): { resetAt?: string } | undefined {
+  const notice = text.replace(/\r\n?/gu, "\n").trim();
+  if (notice.startsWith(QUOTA_NOTICE_PREFIX)) {
+    const suffix = notice.slice(QUOTA_NOTICE_PREFIX.length);
+    if (!suffix) return {};
+    const reset = QUOTA_NOTICE_RESET.exec(suffix)?.[1];
+    if (!reset) return undefined;
+    const resetAt = parseQuotaResetAt(reset, now);
+    // The exact official notice remains quota exhaustion even when its reset
+    // wording is new; never invent a timestamp or treat it as assistant output.
+    return resetAt ? { resetAt } : {};
+  }
+  if (QUOTA_BANNER_HEAD.test(notice)) {
+    const match = QUOTA_BANNER_RESET.exec(notice);
+    const reset = match?.[2];
+    const resetAt = reset
+      ? parseQuotaResetAt(reset, now) ?? (match[1] ? parseQuotaResetAt(`in ${reset}`, now) : undefined)
+      : undefined;
+    return resetAt ? { resetAt } : {};
+  }
+  return undefined;
 }

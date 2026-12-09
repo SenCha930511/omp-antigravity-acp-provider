@@ -246,3 +246,27 @@ test("parked writer reports server occupancy without changing billing or mutatin
   assert.equal(message.usage.cacheRead, 65_000);
   assert.equal(message.usage.totalTokens, 72_300);
 });
+
+test("agy 1.5.27 quota, credits, model, and 404 banners classify cleanly even when fingerprinted", () => {
+  const individual = classifyAcpFailure(
+    new Error("⚠ RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 83h59m20s."),
+    { promptFingerprinted: true },
+  );
+  assert.ok(individual instanceof AcpFailure);
+  assert.equal(individual.code, "quota");
+  assert.match(individual.message, /quota exceeded/i);
+  assert.doesNotMatch(individual.message, /fingerprint/i);
+
+  const credits = classifyAcpFailure(new Error("⚠ Your AI credits balance is too low to continue."), { promptFingerprinted: true });
+  assert.ok(credits instanceof AcpFailure);
+  assert.equal(credits.code, "quota");
+
+  const missingModel = classifyAcpFailure(new Error("⚠ agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M535: model not found"));
+  assert.ok(missingModel instanceof AcpFailure);
+  assert.equal(missingModel.code, "model");
+
+  const notFound = classifyAcpFailure(new Error("⚠ NOT_FOUND (code 404): Requested entity was not found."));
+  assert.ok(notFound instanceof AcpFailure);
+  assert.equal(notFound.code, "server");
+  assert.match(notFound.message, /server error/i);
+});

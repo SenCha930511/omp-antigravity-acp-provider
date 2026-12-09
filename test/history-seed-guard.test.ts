@@ -226,6 +226,29 @@ test("runaway quota-like output fails as soon as the normalized prefix and suffi
 	assert.equal(quotaExhaustion(guard.text), undefined);
 });
 
+test("a single-line agy warning banner stays within the grace window while multi-line or emoji warnings fail immediately", async (t) => {
+	const tick = clock(t);
+	const guard = new HistorySeedGuard();
+	const step = start(guard);
+	tick(1_000);
+	guard.appendText("\n⚠ Individual ");
+	tick(1_000);
+	guard.appendText("quota reached. Resets in 2h.\n");
+	step.resolve("end_turn");
+	assert.deepEqual(await step.result, { value: "end_turn" });
+	assert.equal(guard.text, "\n⚠ Individual quota reached. Resets in 2h.\n");
+	assert.throws(() => guard.assertAcknowledged(), /did not acknowledge with OK/);
+
+	const multiline = new HistorySeedGuard();
+	const multiStep = start(multiline);
+	multiline.appendText("⚠ Warning\nSecond line of model prose");
+	await failure(multiStep, "non_ok");
+
+	const emoji = new HistorySeedGuard();
+	const emojiStep = start(emoji);
+	emoji.appendText("⚠️ markdown warning");
+	await failure(emojiStep, "non_ok");
+});
 test("late quota evidence remains available without reviving a failed guard or replacing its failure", async (t) => {
 	const tick = clock(t);
 	const guard = new HistorySeedGuard();

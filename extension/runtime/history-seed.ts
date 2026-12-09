@@ -68,6 +68,15 @@ function isTimeout(value: number, min: number): boolean {
 	return Number.isSafeInteger(value) && value >= min && value <= MAX_TIMEOUT_MS;
 }
 
+// Collect a single-line agy `⚠ <error>` banner instead of aborting on the first
+// chunk as non-OK, so quota/model/server banners are classified accurately even
+// if a newer agy release adds a banner format not yet in AgentNoticeFilter.
+function isAgentErrorBannerPrefix(lead: string): boolean {
+	if (lead.length > QUOTA_GRACE_LIMIT || !lead.startsWith("⚠")) return false;
+	if (lead.length === 1) return true;
+	if (lead[1] !== " ") return false;
+	return !lead.trimEnd().includes("\n");
+}
 function readTimeout(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
 	const raw = env[name];
 	if (raw === undefined) return fallback;
@@ -175,7 +184,8 @@ export class HistorySeedGuard {
 		this.textChunks++;
 		this.textChars += delta.length;
 		if ((this.buffer.length <= WHITESPACE_ONLY_LIMIT && (ACK.startsWith(lead) || lead.trimEnd() === ACK))
-			|| (lead.length <= QUOTA_GRACE_LIMIT && (QUOTA_NOTICE_PREFIX.startsWith(lead) || lead.startsWith(QUOTA_NOTICE_PREFIX)))) {
+			|| (lead.length <= QUOTA_GRACE_LIMIT && (QUOTA_NOTICE_PREFIX.startsWith(lead) || lead.startsWith(QUOTA_NOTICE_PREFIX)))
+			|| isAgentErrorBannerPrefix(lead)) {
 			this.noteProgress();
 		} else {
 			this.fail("non_ok");
