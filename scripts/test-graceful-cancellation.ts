@@ -4,6 +4,8 @@ process.env.OMP_ACP_STEER_MODE = "steer";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
+import type { PromptRequest } from "@agentclientprotocol/sdk";
+import type { AntigravityConnectionHandlers } from "../extension/runtime/acp/connection.ts";
 import { AntigravityRuntime, TierConnection } from "../extension/runtime.mjs";
 
 const model = { id: "gemini-3.8-flash", name: "Flash", api: "antigravity-acp-provider", provider: "antigravity-acp-provider",
@@ -234,18 +236,36 @@ console.log("Async checkpoint barriers protect follow-ups, shutdown and cancelle
 console.log("Mode-change shutdown cannot deadlock with queued requests: PASS");
 
 {
-  const base: any = Object.getPrototypeOf(TierConnection.prototype);
-  const originalPrompt = base.prompt;
-  let queries = 0;
-  const c: any = Object.assign(Object.create(TierConnection.prototype), {
-    activePrompts: 0, usageMode: "auto", usageCommands: new Set(["test"]), usageBaselines: new Map([["test", {}]]),
-    usageStatus: new Map(), contextUsage: new Map([["test", { used: 123, size: 1000 }]]),
-    async readUsage() { queries++; throw new Error("Cancelled turns must not query usage"); },
+  const connection = new TierConnection({
+    cwd: process.cwd(),
+    command: process.execPath,
+    args: ["-e", "process.stdin.resume()"],
+    ompAcpDirectory: "",
+    ompUsageMode: "auto",
   });
+  // Inject the fake transport's notifications at the normal Tier update handler.
+  const { handlers } = connection as unknown as { handlers: Required<Pick<AntigravityConnectionHandlers, "onUpdate">> };
+  let usageQueries = 0;
+  Object.defineProperty(connection, "connection", { value: {
+    prompt: async ({ sessionId, prompt }: PromptRequest) => {
+      if (prompt[0]?.type === "text" && prompt[0].text === "/usage") {
+        usageQueries++;
+        await handlers.onUpdate({ sessionId, update: { sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "**Session total:** 100 tokens (prompt: 80, completion: 20)" } } });
+        return { stopReason: "end_turn" };
+      }
+      await handlers.onUpdate({ sessionId, update: { sessionUpdate: "usage_update", used: 123, size: 1_000 } });
+      return { stopReason: "cancelled" };
+    },
+  } });
   try {
-    base.prompt = async () => ({ stopReason: "cancelled" });
-    const response = await c.prompt({ sessionId: "test", prompt: [] });
-    assert.equal(queries, 0); assert.equal(response._meta.ompContextTokens, 123);
-    console.log("Cancelled turns skip supplemental queries and preserve context occupancy: PASS");
-  } finally { base.prompt = originalPrompt; }
+    await handlers.onUpdate({ sessionId: "test", update: {
+      sessionUpdate: "available_commands_update", availableCommands: [{ name: "usage", description: "fixture" }],
+    } });
+    const response = await connection.prompt({ sessionId: "test", prompt: [] });
+    assert.equal(response.stopReason, "cancelled");
+    assert.equal(usageQueries, process.env.OMP_ACP_USAGE === "off" ? 0 : 1, "cancelled turns do not query a post-turn delta");
+    assert.equal(response._meta?.ompContextTokens, 123);
+    console.log("Cancelled turns skip supplemental queries and preserve fresh context occupancy: PASS");
+  } finally { await connection.close(); }
 }

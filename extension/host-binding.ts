@@ -34,7 +34,7 @@ export interface AdapterEngine {
   disposed: boolean;
   evict(): void;
   readonly lifecycle: OmpSessionLifecycle;
-  readonly runtimes: SessionRuntimePool<RuntimeBundleView>;
+  readonly runtimes: Pick<SessionRuntimePool<RuntimeBundleView>, "closeIdle" | "trim" | "values">;
   readonly cleanup: SessionCleanup;
   readonly sessionStore: AcpSessionStore;
   readonly routing: TranscriptRouting;

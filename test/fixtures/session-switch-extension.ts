@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { McpServer as AcpMcpServer } from "@agentclientprotocol/sdk";
+import type { PromptRequest } from "@agentclientprotocol/sdk";
 import { registerOmpAdapter } from "../../extension/index.ts";
 import { bridgeExecutionSchema } from "../../extension/runtime/tools/bridge.ts";
 import type { Tool } from "@earendil-works/pi-ai";
@@ -32,6 +33,7 @@ export default async function(pi: any) {
   let autoCompactionTriggered = false;
   let cleanupConfigured = false;
   const quotaText = process.env.OMP_ACP_SESSION_TEST_QUOTA_TEXT;
+  const continuityTest = process.env.OMP_ACP_SESSION_TEST_CONTINUITY === "1";
   const models = ["gemini-3.8-flash", "fixture-other"];
   const modes = ["yolo", "default", "auto_edit"];
   const createConnection = (options: any): any => {
@@ -42,8 +44,19 @@ export default async function(pi: any) {
     const mcpClients: Client[] = [];
     const mcpTools = new Map<string, Client>();
     let contextNotesCallStarted = false;
+    let revision = 0;
+    let occupancy: number | undefined;
     const c: any = { process: { alive: true, pid: process.pid, exited: exit.promise, generation: ++serial }, activePrompts: 0,
       contextUsage: new Map(), usageStatus: new Map(),
+      getContextUsageRevision() { return revision; },
+      getFreshContextTokens(_id: string, minimum: number) {
+        return revision > minimum ? occupancy : undefined;
+      },
+      async promptWithMinUsageRev(request: PromptRequest, signal: AbortSignal | undefined, minimum: () => number) {
+        const response = await c.prompt(request, signal);
+        const fresh = c.getFreshContextTokens(request.sessionId, minimum());
+        return fresh === undefined ? response : { ...response, _meta: { ompContextTokens: fresh } };
+      },
       async initialize() { return { protocolVersion: 1, agentInfo: { name: "offline-fixture", version: "1.0.0" },
         agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} }, promptCapabilities: { embeddedContext: true, image: true }, mcpCapabilities: { http: true } } }; },
       getSessionState() { return server[c.id]; },
@@ -67,6 +80,10 @@ export default async function(pi: any) {
         return { sessionId: c.id, ...server[c.id] };
       },
       async resumeSession(id: string) {
+        if (continuityTest && fs.existsSync(path.join(state, "reject-resume"))) {
+          log({ kind: "resume-rejected", id });
+          throw new Error("Fixture session expired");
+        }
         if (!server[id]) throw new Error("Unknown fixture session");
         cleanupLease = await options.ompCleanup.acquire(id, false, process.pid);
         c.id = id; log({ kind: "resume", id }); return server[id];
@@ -79,9 +96,12 @@ export default async function(pi: any) {
       waitForUsageCommand() { return quotaText !== undefined; },
       async prompt(request: any, signal?: AbortSignal) {
         c.activePrompts++;
+        const currentText = request.prompt.filter((b: { type: string }) => b.type === "text").at(-1)?.text?.trim() ?? "";
+        const hiddenSeed = currentText.endsWith("Reply only with: OK");
         log({ kind: "prompt", id: c.id, model: server[c.id].models.currentModelId,
-          mode: server[c.id].modes.currentModeId, prompt: request.prompt });
-        const currentText = request.prompt.filter((b: any) => b.type === "text").at(-1)?.text?.trim() ?? "";
+          mode: server[c.id].modes.currentModeId, ...(continuityTest
+            ? { label: currentText.match(/CONTINUITY_[A-Z0-9_]+/)?.[0], hiddenSeed }
+            : { prompt: request.prompt }) });
         const abort = () => { void c.cancel(c.id); };
         try {
           if (quotaText !== undefined && currentText === "/usage") {
@@ -118,8 +138,12 @@ export default async function(pi: any) {
                   .map(block => block.text.slice(0, 4000)) });
             }
           }
+          if (continuityTest) {
+            occupancy = currentText.startsWith("CONTINUITY_WARM_0") ? 60_000 : 5_000;
+            revision++;
+          }
           await options.handlers.onUpdate({ sessionId: c.id, update: { sessionUpdate: "agent_message_chunk",
-            content: { type: "text", text: "Completed offline fixture request." } } });
+            content: { type: "text", text: continuityTest && hiddenSeed ? "OK" : "Completed offline fixture request." } } });
           return {
             stopReason: "end_turn",
             ...(process.env.OMP_ACP_SESSION_TEST_BILLING_USAGE === "1"
@@ -145,6 +169,25 @@ export default async function(pi: any) {
       ...(name === "session_compact" ? { details: event.compactionEntry?.details } : {}),
       transcriptId: ctx.sessionManager.getSessionId(), file: ctx.sessionManager.getSessionFile() }));
   }
+  if (continuityTest && process.env.OMP_ACP_SESSION_TEST_RECOVERY_CAP === "1") {
+    let compactedTurns = 0;
+    // Make each compaction real but deliberately partial: after two cuts enough
+    // of the warm transcript remains to trip the real adapter gate a third time.
+    pi.on("session_before_compact", ({ branchEntries, preparation }: {
+      branchEntries: readonly { id: string; type: string; message?: { role: string } }[];
+      preparation: { tokensBefore: number };
+    }) => {
+      const users = branchEntries.filter(entry => entry.type === "message" && entry.message?.role === "user");
+      return { compaction: {
+        summary: "Offline partial summary.",
+        firstKeptEntryId: users[++compactedTurns].id,
+        tokensBefore: preparation.tokensBefore,
+      } };
+    });
+    // A real extension may keep metadata after compaction. This lets the next
+    // partial pass consider the retained tail rather than skipping a fresh leaf.
+    pi.on("session_compact", () => pi.appendEntry("offline-partial-compaction", compactedTurns));
+  }
   pi.on("before_agent_start", () => ({ systemPrompt: ["FIXTURE_SYSTEM_ONE", "FIXTURE_SYSTEM_TWO"] }));
   pi.registerCommand("fixture-one-shot", { description: "Offline one-shot lifecycle probe",
     handler: async (_args: string, ctx: any) => {
@@ -160,7 +203,8 @@ export default async function(pi: any) {
       const original = provider.streamSimple;
       provider.streamSimple = (model: any, context: any, options: any) => {
         log({ kind: "stream", model: model.id, sessionId: options?.sessionId, parentSessionId: options?.parentSessionId,
-          promptCacheKey: options?.promptCacheKey, systemPrompt: context.systemPrompt, cwd: process.cwd(), messages: context.messages,
+          promptCacheKey: options?.promptCacheKey, systemPrompt: context.systemPrompt, cwd: process.cwd(),
+          ...(continuityTest ? { messageCount: context.messages.length } : { messages: context.messages }),
           tools: (context.tools ?? [])
             .filter((tool: { name: string }) => tool.name === "context_notes" || tool.name === "new_context")
             .map((tool: { name: string; description: string; parameters: Tool["parameters"] }) => ({
@@ -178,7 +222,11 @@ export default async function(pi: any) {
               event.message.usage.contextTokens = 50000;
               log({ kind: "synthetic-auto-compaction-trigger", used: 50000 });
             }
-            if (event.type === "done") log({ kind: "done-usage", usage: event.message.usage });
+            if (event.type === "done") log({ kind: "done-usage", sessionId: options?.sessionId, usage: event.message.usage });
+            if (continuityTest && event.type === "error") log({
+              kind: "adapter-error", sessionId: options?.sessionId,
+              requiresCompaction: event.error.errorRequiresCompaction, message: event.error.errorMessage,
+            });
             yield event;
           }
         })();

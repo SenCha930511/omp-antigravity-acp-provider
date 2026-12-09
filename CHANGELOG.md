@@ -1,5 +1,10 @@
 # Changelog
 
+**Unreleased**
+
+- Keep OMP's local compaction summaries separate from the active ACP conversation. Warm ACP sessions can use fresh server-reported occupancy to guide automatic compaction, even when the saved OMP transcript is larger. An old occupancy measurement is not reused after tool or permission results.
+- Request OMP compaction before replaying oversized history into a cold ACP session, with bounded recovery when compaction cannot reduce the replay enough. Configure the hidden history step limit with `maxColdSeedSteps` or `OMP_ACP_MAX_COLD_SEED_STEPS` (default 6, range 0–64). Warm turns and splitting a large current request aren't subject to this limit.
+
 ## 0.3.10 — 2026-12-08
 
 - Fail closed on logout and credential removal. Every runtime must exit before shared session state is cleared, and a live process aborts logout instead of leaving a false signed-out state. Followed OMP logouts serialize with new logins, recheck the marker before each store deletion, and treat a failed Windows Credential Manager probe as unknown rather than absent. Managed runtime installs require SHA-256 integrity, reject hashless legacy records, and use exclusive stale-lock takeover.

@@ -7,19 +7,35 @@ export interface ContextOptions {
   reserveTokens?: number;
   maxTransferBytes?: number;
   maxImageBytes?: number;
+  maxColdSeedSteps?: number;
 }
 export interface ContextSettings {
   defaults: ContextOptions & { usageMode?: "auto" | "off" };
   models: Record<string, ContextOptions>;
 }
 export const DEFAULT_USAGE_MODE: "auto" | "off" = "off";
-const ranges: Record<keyof ContextOptions, [number, number]> = {
+export const DEFAULT_MAX_COLD_HISTORY_SEED_STEPS = 6;
+export const MAX_COLD_HISTORY_SEED_STEPS_RANGE = [0, 64] as const;
+const ranges: Record<keyof ContextOptions, readonly [number, number]> = {
   contextWindow: [4096, 16_777_216], maxTokens: [1, 1_048_576], inputTokenBudget: [1, 16_777_216],
   reserveTokens: [0, 1_048_576], maxTransferBytes: [65_536, 134_217_728], maxImageBytes: [0, 100_663_296],
+  maxColdSeedSteps: MAX_COLD_HISTORY_SEED_STEPS_RANGE,
 };
 function validateModelId(id: string): void {
   if (!id || ["__proto__", "constructor", "prototype"].includes(id)) throw new Error("Invalid model ID");
 }
+function isIntegerInRange(value: unknown, [min, max]: readonly [number, number]): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max;
+}
+
+function configuredColdSeedSteps(steps = DEFAULT_MAX_COLD_HISTORY_SEED_STEPS): number {
+  const range = MAX_COLD_HISTORY_SEED_STEPS_RANGE;
+  if (!isIntegerInRange(steps, range)) {
+    throw new Error(`Invalid context setting maxColdSeedSteps; expected ${range[0]}..${range[1]}`);
+  }
+  return steps;
+}
+
 function validate(options: unknown, allowUsage: boolean): void {
   if (!options || typeof options !== "object" || Array.isArray(options)) throw new Error("Context settings must be an object");
   for (const [key, value] of Object.entries(options)) {
@@ -28,7 +44,7 @@ function validate(options: unknown, allowUsage: boolean): void {
       continue;
     }
     const range = Object.hasOwn(ranges, key) ? ranges[key as keyof ContextOptions] : undefined;
-    if (!range || !Number.isSafeInteger(value) || (value as number) < range[0] || (value as number) > range[1]) {
+    if (!range || !isIntegerInRange(value, range)) {
       throw new Error(`Invalid context setting ${key}${range ? `; expected ${range[0]}..${range[1]}` : ""}`);
     }
   }
@@ -82,6 +98,19 @@ export interface ResolvedContextOptions {
   inputTokenBudget: number;
   maxTransferBytes: number;
   maxImageBytes: number;
+  /** Saved model or shared limit, before any environment override. */
+  maxColdSeedSteps: number;
+}
+
+export function resolveEffectiveMaxColdSeedSteps(configuredSteps?: number, env = process.env): number {
+  const raw = env.OMP_ACP_MAX_COLD_SEED_STEPS;
+  if (raw === undefined) return configuredColdSeedSteps(configuredSteps);
+  const steps = raw.trim() ? Number(raw) : NaN;
+  const range = MAX_COLD_HISTORY_SEED_STEPS_RANGE;
+  if (!isIntegerInRange(steps, range)) {
+    throw new Error(`OMP_ACP_MAX_COLD_SEED_STEPS must be an integer between ${range[0]} and ${range[1]}`);
+  }
+  return steps;
 }
 
 export function resolveContextOptions(model: { id: string; contextWindow: number; maxTokens: number }, settings: ContextSettings): ResolvedContextOptions {
@@ -95,7 +124,8 @@ export function resolveContextOptions(model: { id: string; contextWindow: number
   if (automatic <= 0 || inputTokenBudget > automatic) throw new Error(`Invalid token budgets for ${model.id}: input + output + reserve must fit contextWindow`);
   return { contextWindow, maxTokens, reserveTokens, inputTokenBudget,
     maxTransferBytes: options.maxTransferBytes ?? 16_777_216,
-    maxImageBytes: options.maxImageBytes ?? 8_388_608 };
+    maxImageBytes: options.maxImageBytes ?? 8_388_608,
+    maxColdSeedSteps: configuredColdSeedSteps(options.maxColdSeedSteps) };
 }
 
 // Lightweight estimate, not a Gemini tokenizer. Do not download tokenizers or

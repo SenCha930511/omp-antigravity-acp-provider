@@ -5,6 +5,10 @@ import { setTimeout as delay } from "node:timers/promises";
 import { lock } from "proper-lockfile";
 import { releaseAfter } from "./lock-release.ts";
 import { resolvePiAgentDir } from "./runtime/config.ts";
+import { isCompactionSummaryRoutingId } from "./runtime/routing.ts";
+
+export const SESSION_STORE_TTL_MS = 30 * 24 * 60 * 60_000;
+const SESSION_STORE_CAPACITY = 256;
 
 interface SavedSessionRecord {
   piSessionId: string; acpSessionId: string; acpModelId: string; cwd: string;
@@ -21,8 +25,28 @@ export interface SessionStoreCleanupSink {
   noteStoreDiscarded(id: string): void;
   flushStoreNotes?(): Promise<void>;
 }
+
+export interface SessionStoreMutationObserver {
+  onRemoved(piSessionId: string): void;
+  onCleared(): void;
+}
+
 const tails = new Map<string, Promise<unknown>>();
 const cleanupSinks = new Map<string, SessionStoreCleanupSink>();
+const mutationObservers = new Map<string, Set<SessionStoreMutationObserver>>();
+
+export function registerSessionStoreMutationObserver(stateDir: string, observer: SessionStoreMutationObserver): () => void {
+  const key = path.resolve(stateDir);
+  let observers = mutationObservers.get(key);
+  if (!observers) mutationObservers.set(key, observers = new Set());
+  observers.add(observer);
+  return () => {
+    if (mutationObservers.get(key) !== observers) return;
+    observers.delete(observer);
+    if (!observers.size) mutationObservers.delete(key);
+  };
+}
+
 export function registerSessionStoreCleanup(stateDir: string, sink: SessionStoreCleanupSink): void {
   cleanupSinks.set(path.resolve(stateDir), sink);
 }
@@ -59,6 +83,12 @@ export class AcpSessionStore {
   private sink(): SessionStoreCleanupSink | undefined {
     return cleanupSinks.get(path.dirname(this.file));
   }
+  private notifyRemoved(id: string): void {
+    const observers = mutationObservers.get(path.dirname(this.file));
+    if (!observers) return;
+    for (const observer of observers) observer.onRemoved(id);
+  }
+
   get(id: string): Promise<SavedSessionRecord | undefined> {
     return this.enqueue(async () => {
       const records = await this.read();
@@ -75,7 +105,8 @@ export class AcpSessionStore {
       for (const other of records) {
         if (other !== record && other.acpSessionId === record.acpSessionId) return undefined;
       }
-      if (Date.now() - record.lastActive <= 30 * 24 * 60 * 60_000) return record;
+      if (Date.now() - record.lastActive <= SESSION_STORE_TTL_MS) return record;
+      this.notifyRemoved(id);
       const sink = this.sink();
       if (sink) {
         sink.noteStoreRetired(`sid:${record.piSessionId}`, record.acpSessionId);
@@ -85,42 +116,73 @@ export class AcpSessionStore {
     });
   }
   list(): Promise<SavedSessionRecord[]> { return this.enqueue(() => this.read()); }
-  save(record: SavedSessionRecord): Promise<void> {
+  save(record: SavedSessionRecord): Promise<boolean> {
     const captured = { ...record };
     let flushNotes = false;
+    let retained = false;
     return this.update(async () => {
       const existing = await this.read();
       if (existing.some(value => value.piSessionId !== captured.piSessionId && value.acpSessionId === captured.acpSessionId)) {
         throw new Error("ACP session is already mapped to another OMP session; refusing to share conversation state");
       }
-      const replaced = existing.filter(value => value.piSessionId === captured.piSessionId && value.acpSessionId !== captured.acpSessionId);
-      const records = existing.filter(value => value.piSessionId !== captured.piSessionId);
+      const replaced: SavedSessionRecord[] = [], records: SavedSessionRecord[] = [];
+      for (const previous of existing) {
+        if (previous.piSessionId === captured.piSessionId) replaced.push(previous);
+        else records.push(previous);
+      }
       records.push(captured);
-      records.sort((a, b) => b.lastActive - a.lastActive);
-      const evicted = records.slice(256);
-      await this.write(records.slice(0, 256));
+      if (records.length > SESSION_STORE_CAPACITY) {
+        // Preserve foreground recovery before keeping temporary summary mappings.
+        records.sort((a, b) => Number(isCompactionSummaryRoutingId(a.piSessionId)) -
+          Number(isCompactionSummaryRoutingId(b.piSessionId)) || b.lastActive - a.lastActive);
+      } else {
+        records.sort((a, b) => b.lastActive - a.lastActive);
+      }
+      const evicted = records.splice(SESSION_STORE_CAPACITY);
+      retained = !evicted.includes(captured);
+      await this.write(records);
+      for (const old of replaced) {
+        if (old.acpSessionId !== captured.acpSessionId) this.notifyRemoved(old.piSessionId);
+      }
+      for (const old of evicted) this.notifyRemoved(old.piSessionId);
       const sink = this.sink();
-      if (sink && (replaced.length > 0 || evicted.length > 0)) {
-        for (const old of replaced) sink.noteStoreRetired(`sid:${old.piSessionId}`, old.acpSessionId);
+      if (sink) {
+        for (const old of replaced) {
+          if (old.acpSessionId === captured.acpSessionId) continue;
+          sink.noteStoreRetired(`sid:${old.piSessionId}`, old.acpSessionId);
+          flushNotes = true;
+        }
         for (const old of evicted) sink.noteStoreDiscarded(old.acpSessionId);
-        flushNotes = true;
+        flushNotes ||= evicted.length > 0;
       }
     }).then(() => {
-      if (!flushNotes) return;
-      // Do not await the cleanup ledger here: save() may be called from a
-      // cleanup transaction that is itself waiting for the mapping store.
-      void this.sink()?.flushStoreNotes?.().catch(() => { /* Retried by a later transaction. */ });
+      if (flushNotes) {
+        // Do not await the cleanup ledger here: save() may be called from a
+        // cleanup transaction that is itself waiting for the mapping store.
+        void this.sink()?.flushStoreNotes?.().catch(() => { /* Retried by a later transaction. */ });
+      }
+      return retained;
     });
   }
   remove(id: string): Promise<void> {
-    return this.update(async () => this.write((await this.read()).filter(record => record.piSessionId !== id)));
+    return this.update(async () => {
+      await this.write((await this.read()).filter(record => record.piSessionId !== id));
+      this.notifyRemoved(id);
+    });
   }
   removeIfMatches(id: string, acpSessionId: string): Promise<boolean> {
     let removed = false;
     return this.update(async () => {
       const records = await this.read();
-      removed = records.some(record => record.piSessionId === id && record.acpSessionId === acpSessionId);
-      if (removed) await this.write(records.filter(record => record.piSessionId !== id || record.acpSessionId !== acpSessionId));
+      const keep: SavedSessionRecord[] = [], retired: SavedSessionRecord[] = [];
+      for (const record of records) {
+        (record.piSessionId === id && record.acpSessionId === acpSessionId ? retired : keep).push(record);
+      }
+      if (retired.length) {
+        await this.write(keep);
+        removed = true;
+        this.notifyRemoved(id);
+      }
     }).then(() => removed);
   }
   clear(): Promise<void> {
@@ -130,6 +192,8 @@ export class AcpSessionStore {
       // every session mapping and the cleanup evidence needed to recover.
       const existing = await this.read();
       await fs.rm(this.file, { force: true });
+      const observers = mutationObservers.get(path.dirname(this.file));
+      if (observers) for (const observer of observers) observer.onCleared();
       const sink = this.sink();
       if (sink) {
         for (const record of existing) sink.noteStoreDiscarded(record.acpSessionId);
