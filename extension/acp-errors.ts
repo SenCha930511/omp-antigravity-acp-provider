@@ -55,10 +55,13 @@ const AUTH_RULE: FailureRule = {
 };
 const QUOTA_RULE: FailureRule = {
   code: "quota",
-  match: /quota|resource.?exhausted|limit reached|exceeded your|insufficient_quota|out of budget|billing/i,
+  match: /quota|resource.?exhausted|limit reached|exceeded your|insufficient_quota|out of budget|billing|ai credits balance/i,
   ensure: /quota exceeded|insufficient_quota|billing/i,
   append: "quota exceeded",
 };
+// Explicit metered-quota wording always means account/model quota, even when
+// a session's instructions carried a phrase agy also refuses with 429s.
+const EXPLICIT_QUOTA = /quota exceeded|quota reached|usage limit reached|ai credits balance|insufficient_quota|billing/i;
 
 // agy answers known third-party harness prompt lines with 429s whatever quota
 // is left. When the session's instructions carried such a phrase, quota is the
@@ -94,9 +97,15 @@ const PROTOCOL_RULE: FailureRule = {
   ensure: /protocol|ownership|permission mode|already/i,
   append: "protocol error",
 };
+const MODEL_RULE: FailureRule = {
+  code: "model",
+  match: /unknown model key|model not found|unsupported model|no longer advertises model/i,
+  ensure: /model/i,
+  append: "model error",
+};
 const SERVER_RULE: FailureRule = {
   code: "server",
-  match: /internal.?error|server.?error|5\d\d|service.?(?:is.?)?(?:temporarily.?)?unavailable/i,
+  match: /internal.?error|server.?error|5\d\d|service.?(?:is.?)?(?:temporarily.?)?unavailable|\b(?:NOT_FOUND|INTERNAL|UNAVAILABLE|DATA_LOSS)\s*\(code\s*\d+\)|requested entity was not found/i,
   ensure: /server|5\d\d|unavailable/i,
   append: "server error",
 };
@@ -114,6 +123,7 @@ const RULES: FailureRule[] = [
   CONTEXT_RULE,
   TIMEOUT_RULE,
   PROTOCOL_RULE,
+  MODEL_RULE,
   SERVER_RULE,
   TRANSPORT_RULE,
 ];
@@ -167,7 +177,7 @@ export function classifyAcpFailure(error: unknown, context: AcpFailureContext = 
     const cause = { cause: error };
     if (error.code === "auth") return new AcpFailure("auth", appendHint(error.message, AUTH_RULE), cause);
     if (error.code === "quota") {
-      if (context.promptFingerprinted && !QUOTA_RULE.ensure.test(error.message) && PROMPT_REJECTED_RULE.match.test(error.message)) {
+      if (context.promptFingerprinted && !EXPLICIT_QUOTA.test(error.message) && PROMPT_REJECTED_RULE.match.test(error.message)) {
         return new AcpFailure("prompt_rejected", appendHint(error.message, PROMPT_REJECTED_RULE), cause);
       }
       return new AcpFailure("quota", appendHint(error.message, QUOTA_RULE), cause);
@@ -186,7 +196,7 @@ export function classifyAcpFailure(error: unknown, context: AcpFailureContext = 
   if (OAUTH_NETWORK_REFRESH.test(message) && !/invalid_grant/i.test(message)) {
     return new AcpFailure("transport", appendHint(message, TRANSPORT_RULE), { cause: error });
   }
-  if (context.promptFingerprinted && !QUOTA_RULE.ensure.test(message) && PROMPT_REJECTED_RULE.match.test(message)) {
+  if (context.promptFingerprinted && !EXPLICIT_QUOTA.test(message) && PROMPT_REJECTED_RULE.match.test(message)) {
     return new AcpFailure("prompt_rejected", appendHint(message, PROMPT_REJECTED_RULE), { cause: error });
   }
   for (const rule of RULES) {

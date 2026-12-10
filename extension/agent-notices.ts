@@ -23,6 +23,45 @@ const API_HEAD = "⚠ API error (attempt ";
 const EXHAUSTED_HEAD = "⚠ RESOURCE_EXHAUSTED (code ";
 const API_FULL = /^⚠ API error \(attempt \d+\): /;
 const EXHAUSTED_FULL = /^⚠ RESOURCE_EXHAUSTED \(code \d+\): /;
+// agy 1.5.27+ streams the specific terminal failure as `\n⚠ <error>\n` instead
+// of only the generic "Agent execution terminated due to error." banner.
+const GRPC_TERMINAL_STATUSES = [
+  "NOT_FOUND",
+  "UNAVAILABLE",
+  "INTERNAL",
+  "DEADLINE_EXCEEDED",
+  "UNAUTHENTICATED",
+  "PERMISSION_DENIED",
+  "INVALID_ARGUMENT",
+  "FAILED_PRECONDITION",
+  "ABORTED",
+  "CANCELLED",
+  "DATA_LOSS",
+  "OUT_OF_RANGE",
+  "UNIMPLEMENTED",
+  "ALREADY_EXISTS",
+  "UNKNOWN",
+] as const;
+const GRPC_TERMINAL_HEADS = GRPC_TERMINAL_STATUSES.map(status => `⚠ ${status} (code `);
+const GRPC_TERMINAL_FULL = new RegExp(`^⚠ (?:${GRPC_TERMINAL_STATUSES.join("|")}) \\(code \\d+\\): `);
+const TERMINAL_PREFIXES = [
+  "⚠ agent executor error: ",
+  "⚠ failed to construct executor: ",
+  "⚠ generating and executing: ",
+  "⚠ transport error (",
+  "⚠ inference connection failed (",
+  "⚠ inference connection failed:",
+  "⚠ permanent client error: ",
+  "⚠ unknown model key ",
+  "⚠ Individual quota reached.",
+  "⚠ You have exhausted your capacity on this model.",
+  "⚠ You have reached your current quota",
+  "⚠ No capacity available for model ",
+  "⚠ You are not logged into Antigravity.",
+] as const;
+const AUTH_REQUIRED_HEAD = "⚠ Authentication required";
+const AUTH_REQUIRED_FULL = /^⚠ Authentication required(?:[.:!]|$)/;
+const HTTP_CLIENT_ERROR_FULL = /^⚠ (?:Post|Get) "https?:\/\/[^"]+": /;
 // The digits and closing punctuation that can still grow into a full head.
 const API_PARTIAL = /^\d*(?:\)(?::(?: )?)?)?$/;
 // A short backtick or tilde run may still grow into a fence opener.
@@ -71,12 +110,20 @@ export function classifyOutputLimitNotice(raw: string): NoticeVerdict {
   return "emit";
 }
 
+// Fixed literal terminal banners carry no user/transcript text and can always
+// be quoted verbatim in diagnostics (even for hidden history seed steps).
+export function isFixedTerminalNotice(detail: string | undefined): boolean {
+  if (!detail) return false;
+  const trimmed = detail.trimEnd();
+  return trimmed === ERROR_LINE || trimmed === NETWORK_LINE || trimmed === CREDITS_LINE || trimmed === INVALID_LINE;
+}
+
 // A 429 RESOURCE_EXHAUSTED detail is a quota refusal, not a retry.
 export function isRefused429(detail: string | undefined): boolean {
   const text = String(detail ?? "");
-  return /code 429\b/i.test(text) && /resource has been exhausted/i.test(text);
+  return /code 429\b/i.test(text)
+    && /(?:resource has been exhausted|individual quota reached|quota reached|quota exceeded|usage limit reached|exhausted your capacity)/i.test(text);
 }
-
 // Failure evidence the connection reads once the stream has ended: the first
 // terminal banner, the latest API detail and the first 429 refusal detail.
 export interface AgentNoticeCapture {
@@ -93,6 +140,8 @@ interface LineState {
   pending: string;
   // The open line already reached the transcript as model text.
   midLine: boolean;
+  // Whether any model text has already been emitted on this turn.
+  emitted: boolean;
   // Open fenced code block; nested/mismatched fence-like lines are content.
   fence: Fence | undefined;
 }
@@ -109,6 +158,31 @@ function couldBecome(line: string, notice: string): boolean {
   return notice.startsWith(line) || (line.trimEnd() === notice && line.length <= notice.length + 16);
 }
 
+function isTerminalDetailBanner(line: string): boolean {
+  return GRPC_TERMINAL_FULL.test(line)
+    || TERMINAL_PREFIXES.some(prefix => line.startsWith(prefix))
+    || AUTH_REQUIRED_FULL.test(line)
+    || HTTP_CLIENT_ERROR_FULL.test(line);
+}
+
+function couldBecomeHttpClientError(line: string): boolean {
+  if (line.length > 256) return false;
+  if ("⚠ Post \"https://".startsWith(line) || "⚠ Post \"http://".startsWith(line)
+    || "⚠ Get \"https://".startsWith(line) || "⚠ Get \"http://".startsWith(line)) return true;
+  return /^⚠ (?:Post|Get) "https?:\/\/[^"]*(?:"(?::(?: )?)?)?$/.test(line);
+}
+
+function couldBecomeTerminalDetailBanner(line: string): boolean {
+  if (isTerminalDetailBanner(line)) return true;
+  if (TERMINAL_PREFIXES.some(prefix => prefix.startsWith(line))) return true;
+  if (AUTH_REQUIRED_HEAD.startsWith(line)) return true;
+  if (couldBecomeHttpClientError(line)) return true;
+  return GRPC_TERMINAL_HEADS.some(head =>
+    head.startsWith(line)
+    || (line.startsWith(head) && line.length <= head.length + 16 && API_PARTIAL.test(line.slice(head.length))),
+  );
+}
+
 // ACP notifications from several sessions share one connection callback, so
 // the line state is keyed by session and never leaks across streams.
 export class AgentNoticeFilter {
@@ -123,6 +197,7 @@ export class AgentNoticeFilter {
     let rest = state.pending + text;
     state.pending = "";
     let out = "";
+    let pendingLead = "";
     let consumed = false;
     while (rest.length > 0) {
       if (state.midLine) {
@@ -131,9 +206,11 @@ export class AgentNoticeFilter {
         const end = rest.indexOf("\n");
         if (end < 0) {
           out += rest;
+          state.emitted = true;
           break;
         }
         out += rest.slice(0, end);
+        if (end > 0) state.emitted = true;
         rest = rest.slice(end);
         state.midLine = false;
         continue;
@@ -141,14 +218,16 @@ export class AgentNoticeFilter {
       const lead = rest[0] === "\n" ? "\n" : "";
       const body = rest.slice(lead.length);
       if (body.length === 0) {
-        out += lead;
+        out += pendingLead + lead;
+        pendingLead = "";
+        if (lead.length > 0) state.emitted = true;
         break;
       }
       const end = body.indexOf("\n");
       const line = end < 0 ? body : body.slice(0, end);
       const kind = this.classify(state, line, end >= 0);
       if (kind === "hold") {
-        state.pending = rest;
+        state.pending = pendingLead && !lead ? pendingLead + rest : rest;
         consumed = true;
         break;
       }
@@ -157,7 +236,9 @@ export class AgentNoticeFilter {
           if (state.fence) state.fence = undefined;
           else state.fence = openingFence(line);
         }
-        out += lead + line;
+        out += pendingLead + lead + line;
+        pendingLead = "";
+        state.emitted = true;
         if (end < 0) {
           state.midLine = true;
           break;
@@ -166,10 +247,12 @@ export class AgentNoticeFilter {
         continue;
       }
       // A notice line is dropped together with its terminating newline; the
-      // newline before it stays so surrounding model text keeps its shape.
+      // newline before it stays when surrounding model text precedes or follows
+      // it, while standalone turn-start `\n⚠ ...\n` banners stay silent.
       consumed = true;
       this.recordNotice(sessionId, line, kind);
-      out += lead;
+      if (state.emitted || out.length > 0) out += lead;
+      else if (lead.length > 0 && pendingLead.length === 0) pendingLead = lead;
       if (end < 0) break;
       rest = body.slice(end + 1);
     }
@@ -186,6 +269,7 @@ export class AgentNoticeFilter {
     if (held === "") return undefined;
     if (this.capturePendingNotice(sessionId, state)) return undefined;
     state.pending = "";
+    state.emitted = true;
     return held;
   }
 
@@ -254,7 +338,7 @@ export class AgentNoticeFilter {
   private lineState(sessionId: string): LineState {
     let state = this.lines.get(sessionId);
     if (state === undefined) {
-      state = { pending: "", midLine: false, fence: undefined };
+      state = { pending: "", midLine: false, emitted: false, fence: undefined };
       this.lines.set(sessionId, state);
     }
     return state;
@@ -271,7 +355,7 @@ export class AgentNoticeFilter {
 
   private recordTerminal(sessionId: string, line: string): void {
     const capture = this.sessionCapture(sessionId);
-    if (capture.terminal === undefined) capture.terminal = line.trimEnd();
+    if (capture.terminal === undefined) capture.terminal = line.trimEnd().slice(0, DETAIL_LIMIT);
   }
 
   private recordApiDetail(sessionId: string, line: string): boolean {
@@ -298,12 +382,14 @@ export class AgentNoticeFilter {
       if (complete && line.trimEnd() === INVALID_LINE) return "terminal";
       if (complete && line.trimEnd() === INTERRUPT_LINE) return "notice";
       if (complete && (API_FULL.test(line) || EXHAUSTED_FULL.test(line) || AGENT_RETRY_NOTICE.test(line))) return "api";
+      if (complete && isTerminalDetailBanner(line)) return "terminal";
       if (!complete && (API_FULL.test(line) || EXHAUSTED_FULL.test(line) || AGENT_RETRY_NOTICE.test(line))) return "hold";
       if (!complete) {
         if (couldBecome(line, INTERRUPT_LINE) || couldBecome(line, INVALID_LINE)) return "hold";
         if (API_HEAD.startsWith(line) || EXHAUSTED_HEAD.startsWith(line)) return "hold";
         if (line.startsWith(API_HEAD) && line.length <= API_HEAD.length + 16 && API_PARTIAL.test(line.slice(API_HEAD.length))) return "hold";
         if (line.startsWith(EXHAUSTED_HEAD) && line.length <= EXHAUSTED_HEAD.length + 16 && API_PARTIAL.test(line.slice(EXHAUSTED_HEAD.length))) return "hold";
+        if (couldBecomeTerminalDetailBanner(line)) return "hold";
       }
     } else if (!complete && PARTIAL_FENCE.test(line)) {
       return "hold";

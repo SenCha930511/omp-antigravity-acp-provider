@@ -454,3 +454,55 @@ test("TierConnection reports identity-rejected permissions without forwarding th
     await connection.close();
   }
 });
+
+test("drops and captures agy 1.5.27 specific terminal banners without leaking a leading newline", () => {
+  const cases = [
+    "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 83h59m20s.",
+    "⚠ NOT_FOUND (code 404): Requested entity was not found.",
+    "⚠ agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M535: model not found",
+    "⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found",
+    "⚠ Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:fetchUserInfo\": context deadline exceeded",
+  ];
+  for (const banner of cases) {
+    const filter = new AgentNoticeFilter();
+    assert.equal(filter.accept("s", `\n${banner}\n`), undefined, banner);
+    assert.equal(filter.dropped, 1, banner);
+    assert.equal(filter.retryNotices, 0, banner);
+    assert.equal(filter.terminalNotice("s"), banner);
+  }
+});
+
+test("holds split agy 1.5.27 banners and leaves ordinary warning prose untouched", () => {
+  const filter = new AgentNoticeFilter();
+  assert.equal(filter.accept("s", "\n⚠ Individual "), undefined);
+  assert.equal(filter.accept("s", "quota reached. Resets in 10m.\n"), undefined);
+  assert.equal(filter.terminalNotice("s"), "⚠ Individual quota reached. Resets in 10m.");
+
+  const split = new AgentNoticeFilter();
+  assert.equal(split.accept("s", "\n⚠ NOT_FOUND (co"), undefined);
+  assert.equal(split.accept("s", "de 404): Requested entity was not found.\n"), undefined);
+  assert.equal(split.terminalNotice("s"), "⚠ NOT_FOUND (code 404): Requested entity was not found.");
+
+  const prose = new AgentNoticeFilter();
+  assert.equal(prose.accept("s", "⚠ Note: check permissions before running.\n"), "⚠ Note: check permissions before running.\n");
+  assert.equal(prose.accept("s", "⚠️ watchdog alert\n"), "⚠️ watchdog alert\n");
+  assert.equal(prose.dropped, 0);
+  assert.equal(prose.terminalNotice("s"), undefined);
+});
+
+test("isRefused429 recognizes Individual quota reached on 429 RESOURCE_EXHAUSTED", () => {
+  const banner = "⚠ RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 83h59m20s.";
+  assert.equal(isRefused429(banner), true);
+  const filter = new AgentNoticeFilter();
+  assert.equal(filter.accept("s", `\n${banner}\n`), undefined);
+  assert.equal(filter.captured("s").refusedDetail, banner);
+  assert.equal(filter.retryNotices, 0);
+});
+
+test("consecutive turn-start banners stay silent without leaking blank lines", () => {
+  const filter = new AgentNoticeFilter();
+  const chunk = "\n⚠ API error (attempt 1): upstream reset\n\n⚠ Individual quota reached. Resets in 1h.\n";
+  assert.equal(filter.accept("s", chunk), undefined);
+  assert.equal(filter.dropped, 2);
+  assert.equal(filter.terminalNotice("s"), "⚠ Individual quota reached. Resets in 1h.");
+});

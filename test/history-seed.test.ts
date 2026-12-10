@@ -569,3 +569,34 @@ for (const [source, expected] of [
 		} finally { await f.runtime.close(); }
 	});
 }
+
+test("agy 1.5.27 quota, 404, and unlisted warning banners during seed steps report their real cause instead of non-OK", async () => {
+	for (const [label, send, expected] of [
+		["captured-individual-quota", (peer: SeedPeer) => {
+			peer.capture({ terminal: "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h0m0s." });
+		}, /Antigravity quota exceeded.*Resets at/i],
+		["streamed-individual-quota", (peer: SeedPeer) => {
+			peer.text("\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h0m0s.\n");
+		}, /Antigravity quota exceeded.*Resets at/i],
+		["captured-404", (peer: SeedPeer) => {
+			peer.capture({ terminal: "⚠ NOT_FOUND (code 404): Requested entity was not found. PRIVATE_ECHO" });
+		}, /history seed step 1\/1 with its own error banner: server error/i],
+		["unlisted-warning-banner", (peer: SeedPeer) => {
+			peer.text("\n⚠ Future upstream fault 503 service unavailable PRIVATE_ECHO\n");
+		}, /history seed step 1\/1 with its own error banner: server error/i],
+	] as const) {
+		const f = fixture();
+		try {
+			f.actions.push(peer => {
+				send(peer);
+				return { stopReason: "end_turn" };
+			});
+			await assert.rejects(f.turn(), error => {
+				const message = String(error);
+				assert.match(message, expected, label);
+				assert.doesNotMatch(message, /did not acknowledge with OK|Compact OMP history|PRIVATE_ECHO/, label);
+				return true;
+			});
+		} finally { await f.runtime.close(); }
+	}
+});
