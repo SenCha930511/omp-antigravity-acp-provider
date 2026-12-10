@@ -1,0 +1,137 @@
+// A deterministic ACP peer: real stdio framing and loopback MCP, no model.
+import { randomUUID } from "node:crypto";
+import { appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+
+const [log, script] = process.argv.slice(2);
+const { resume = true, standard = false, load = false, onResume = [] } = JSON.parse(script);
+const sessions = new Map();
+const availableModes = [{ id: "yolo", name: "Yolo" }, { id: "default", name: "Default" }];
+const availableModels = [{ modelId: "gemini-3.8-flash", name: "Flash" }, { modelId: "fixture-other", name: "Other" }];
+const write = frame => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...frame })}\n`);
+const respond = (id, result) => write({ id, result });
+const reject = (id, code, message) => write({ id, error: { code, message } });
+const update = (sessionId, update) => write({ method: "session/update", params: { sessionId, update } });
+const text = (sessionId, text) => update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+const state = session => ({
+  modes: { currentModeId: session.mode, availableModes },
+  models: { currentModelId: session.model, availableModels },
+});
+
+function attach(id, params) {
+  let session = sessions.get(id);
+  if (!session) sessions.set(id, session = { mode: "yolo", model: "gemini-3.8-flash" });
+  session.mcpServers = params.mcpServers;
+  return session;
+}
+
+async function readTool(session) {
+  const bridge = session.mcpServers.find(server => server.name === "pi-bridge");
+  if (!bridge) throw new Error("No MCP bridge on wire");
+  const transport = new StreamableHTTPClientTransport(new URL(bridge.url), {
+    requestInit: { headers: Object.fromEntries(bridge.headers.map(({ name, value }) => [name, value])) },
+  });
+  const client = new Client({ name: "controlled-acp-peer", version: "1" }, { capabilities: {} });
+  try {
+    await client.connect(transport);
+    const result = await client.callTool({ name: "omp_read", arguments: { path: "/fixture" } });
+    if (result.isError) throw new Error(JSON.stringify(result.content));
+    return result.content.map(block => block.text).join("\n");
+  } finally {
+    await client.close();
+  }
+}
+
+async function handle({ id, method, params = {} }) {
+  if (!method) return;
+  const sessionId = params.sessionId ?? (method === "session/new" ? randomUUID() : undefined);
+  const session = sessions.get(sessionId);
+  const { mcpServers, ...payload } = params;
+  const prompt = params.prompt?.filter(block => block.type === "text").map(block => block.text);
+  const seed = prompt?.at(-1)?.endsWith("Reply only with: OK") === true;
+  appendFileSync(log, `${JSON.stringify({ method, sessionId, ...payload, seed,
+    serverNames: mcpServers?.map(server => server.name), modeAtPrompt: method === "session/prompt" ? session?.mode : undefined,
+    modelAtPrompt: method === "session/prompt" ? session?.model : undefined })}\n`);
+  switch (method) {
+    case "initialize":
+      respond(id, {
+        protocolVersion: 1,
+        agentInfo: { name: "Antigravity ACP Server", version: "1.5.27" },
+        agentCapabilities: {
+          loadSession: load,
+          mcpCapabilities: { http: true },
+          promptCapabilities: { embeddedContext: true },
+          sessionCapabilities: { ...(resume && { resume: {} }), ...(standard && { systemPrompt: {} }) },
+          _meta: { antigravity: { systemPrompt: { append: true } } },
+        },
+        authMethods: [],
+      });
+      return;
+    case "session/new":
+      respond(id, { sessionId, ...state(attach(sessionId, params)) });
+      return;
+    case "session/resume": {
+      const action = onResume.shift();
+      if (!resume || action === "method-not-found") return reject(id, -32601, "Method not found");
+      if (action === "timeout") return;
+      if (action === "bad-frame") {
+        process.stdout.write('{"jsonrpc":"2.0","id":}\n');
+        return;
+      }
+      const resumed = attach(sessionId, params);
+      if (action === "unsupported-mode") {
+        resumed.mode = "default";
+        return respond(id, { ...state(resumed), modes: { currentModeId: "default", availableModes: [availableModes[1]] } });
+      }
+      if (action === "current_mode_update" || action === "config_option_update") {
+        resumed.mode = "default";
+        update(sessionId, action === "current_mode_update" ? { sessionUpdate: action, currentModeId: "default" } : {
+          sessionUpdate: action,
+          configOptions: [{ id: "mode", name: "Mode", category: "mode", type: "select", currentValue: "default",
+            options: availableModes.map(({ id, name }) => ({ value: id, name })) }],
+        });
+        return respond(id, {}); // Leave the notification as the confirmed state.
+      }
+      if (action === "model-drift") resumed.model = "fixture-other";
+      respond(id, state(resumed));
+      return;
+    }
+    case "session/load":
+      if (!load) return reject(id, -32601, "Method not found");
+      respond(id, state(attach(sessionId, params)));
+      return;
+    case "session/set_model":
+      session.model = params.modelId;
+      respond(id, {});
+      return;
+    case "session/set_mode":
+      session.mode = params.modeId;
+      respond(id, {});
+      return;
+    case "session/set_config_option":
+      if (params.configId !== "mode") throw new Error(`Unexpected config ${params.configId}`);
+      session.mode = params.value;
+      respond(id, { configOptions: [{ id: "mode", name: "Mode", category: "mode", type: "select", currentValue: session.mode,
+        options: availableModes.map(({ id, name }) => ({ value: id, name })) }] });
+      return;
+    case "session/prompt": {
+      const current = prompt.at(-1);
+      if (seed) text(sessionId, "OK");
+      else if (current.includes("PARK_ON_READ")) text(sessionId, `TOOL_REPLY:${await readTool(session)}`);
+      else if (!current.includes("EMPTY_OUTPUT_TURN")) text(sessionId, "WIRE_ANSWER");
+      respond(id, { stopReason: "end_turn" });
+      return;
+    }
+    case "session/cancel":
+      return;
+    default:
+      reject(id, -32601, `Unexpected method ${method}`);
+  }
+}
+
+createInterface({ input: process.stdin }).on("line", line => {
+  const request = JSON.parse(line);
+  void handle(request).catch(error => reject(request.id, -32603, error.message));
+});

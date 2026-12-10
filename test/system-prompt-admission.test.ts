@@ -1,0 +1,453 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { test, type TestContext } from "node:test";
+import { setImmediate as tick } from "node:timers/promises";
+import type { InitializeResponse, McpServer, PromptRequest, SessionNotification } from "@agentclientprotocol/sdk";
+import type { Message, ToolResultMessage } from "@earendil-works/pi-ai";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { Type } from "typebox";
+import { Diagnostics, instrumentRuntime } from "../extension/diagnostics.ts";
+import { AcpSessionStore } from "../extension/session-store.ts";
+import type { AntigravityAcpConnection, AntigravityConnectionOptions } from "../extension/runtime/acp/connection.ts";
+import type { PermissionMode } from "../extension/runtime/config.ts";
+import type { AntigravityModel } from "../extension/runtime/models.ts";
+import { AntigravityRuntime } from "../extension/runtime/runtime.ts";
+
+const oldPolicy = "POLICY_OLD";
+const newPolicy = "POLICY_NEW";
+const model: AntigravityModel = { id: "gemini-3.8-flash", name: "Offline Flash", api: "antigravity-acp-provider", provider: "antigravity-acp-provider",
+  contextWindow: 524288, maxTokens: 32000, reasoning: false, input: ["text"],
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
+const otherModel = { ...model, id: "fixture-other", name: "Offline other" };
+const user = (content: string): Message => ({ role: "user", content, timestamp: 1 });
+const read = { name: "read", description: "Read a fixture file", parameters: Type.Object({}) };
+const toolResult = (toolCallId: string, text: string): ToolResultMessage => ({
+  role: "toolResult", toolName: "read", toolCallId, isError: false, timestamp: 2, content: [{ type: "text", text }],
+});
+const historyA = () => [user("FIRST_QUESTION"), toolResult("older-read", "OLDER_TOOL_OUTPUT"), user("TURN_A")];
+function pruned(messages: Message[]): Message[] {
+  return messages.map(message => message.role === "toolResult" && message.toolCallId === "older-read"
+    ? { ...message, content: [{ type: "text", text: "[Pruned]" }], prunedAt: 3 }
+    : message);
+}
+
+const initialize: InitializeResponse = {
+  protocolVersion: 1,
+  agentInfo: { name: "Antigravity ACP Server", version: "1.5.3" },
+  agentCapabilities: {
+    sessionCapabilities: { resume: {} }, promptCapabilities: { embeddedContext: true }, mcpCapabilities: { http: true },
+    _meta: { antigravity: { systemPrompt: { append: true } } },
+  },
+};
+
+interface ServerSession {
+  id: string;
+  mode: PermissionMode;
+  modelId: string;
+  slot2: string;
+}
+
+// Substitute only the ACP server/transport. Runtime admission, the session
+// store (including atomic replacement), and the MCP tool bridge are real.
+async function fixture(t: TestContext) {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-system-prompt-admission-"));
+  const store = new AcpSessionStore(path.join(root, "sessions.json"));
+  const diagnostics = new Diagnostics(path.join(root, "diagnostics.json"), true);
+  const sessions = new Map<string, ServerSession>();
+  const created: string[] = [];
+  let connections = 0;
+  const resumed: { id: string; instructions: string }[] = [];
+  const prompts: { id: string; mode: PermissionMode; instructions: string }[] = [];
+  const modeRequests: PermissionMode[] = [];
+  const checkpoint = () => store.get("chat");
+  type Checkpoint = Parameters<AcpSessionStore["save"]>[0];
+  const save = store.save.bind(store);
+  const gates: (() => void)[] = [];
+  function gate() {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    gates.push(release.resolve);
+    return { entered: entered.promise, release: release.resolve, async hold() { entered.resolve(); await release.promise; } };
+  }
+  function blockSave(matches: (record: Checkpoint) => boolean, point: "before" | "after", failure?: Error) {
+    const barrier = gate();
+    let waiting = true;
+    t.mock.method(store, "save", async (record: Checkpoint) => {
+      if (!waiting || !matches(record)) return save(record);
+      waiting = false;
+      const retained = point === "after" ? await save(record) : undefined;
+      await barrier.hold();
+      if (failure) throw failure;
+      return point === "before" ? save(record) : retained;
+    });
+    return barrier;
+  }
+  const control: {
+    resume?: (state: ServerSession, notify: (update: SessionNotification["update"]) => void, signal?: AbortSignal) => Promise<void>;
+    mode?: (state: ServerSession, mode: PermissionMode) => Promise<void>;
+    model?: (state: ServerSession) => Promise<void>;
+    silentA?: boolean;
+    readOnPrompt?: boolean;
+  } = {};
+
+  function connection(options: AntigravityConnectionOptions) {
+    connections++;
+    const exit = Promise.withResolvers<{ code: number }>();
+    const transportAbort = new AbortController();
+    const clients = new Set<Client>();
+    let state: ServerSession;
+    let servers: McpServer[] = [];
+    let instructions = "";
+    const notify = (update: SessionNotification["update"]) => options.handlers?.onUpdate?.({ sessionId: state.id, update });
+    const sessionState = () => ({
+      modes: { currentModeId: state.mode, availableModes: [{ id: "yolo", name: "Yolo" }, { id: "default", name: "Default" }] },
+      models: { currentModelId: state.modelId, availableModels: [model, otherModel].map(m => ({ modelId: m.id, name: m.name })) },
+    });
+    const peer = {
+      process: { alive: true, exited: exit.promise },
+      get closing() { return !peer.process.alive; },
+      toolRouting: { channel: "system-append", nativeTools: "prefer" },
+      initialize: async () => initialize,
+      setOmpSystemInstructions(text: string) { instructions = text; },
+      setOmpDeferSystemPromptToResume() {}, // Slot 1 is covered by the wire suite.
+      getSessionState: sessionState,
+      async newSession(_cwd: string, _signal?: AbortSignal, mcp: McpServer[] = []) {
+        const id = `acp-${created.length + 1}`;
+        state = { id, mode: "yolo", modelId: model.id, slot2: "" };
+        sessions.set(id, state);
+        created.push(id);
+        servers = mcp;
+        return { sessionId: id, ...sessionState() };
+      },
+      async resumeSession(id: string, _cwd: string, mcp: McpServer[], signal?: AbortSignal) {
+        const previous = sessions.get(id);
+        assert.ok(previous, `ACP session ${id} must exist before resuming`);
+        state = previous;
+        servers = mcp;
+        state.slot2 = instructions;
+        resumed.push({ id, instructions });
+        await control.resume?.(state, notify, signal);
+        signal?.throwIfAborted();
+        transportAbort.signal.throwIfAborted();
+        return sessionState();
+      },
+      async setMode(_id: string, mode: PermissionMode) {
+        modeRequests.push(mode);
+        if (control.mode) await control.mode(state, mode);
+        else state.mode = mode;
+      },
+      async setModel(_id: string, nextModel: string) {
+        await control.model?.(state);
+        state.modelId = nextModel;
+      },
+      holdPromptWatchdog() { return () => {}; },
+      async prompt(request: PromptRequest) {
+        assert.equal(request.sessionId, state.id);
+        prompts.push({ id: state.id, mode: state.mode, instructions: state.slot2 });
+        const text = request.prompt.filter(block => block.type === "text").map(block => block.text).join("\n");
+        if (control.silentA && text.includes("TURN_A") && !text.includes("TURN_B")) {
+          return { stopReason: "end_turn" } as const;
+        }
+        let answer = text.endsWith("Reply only with: OK") ? "OK" : "ANSWER";
+        if (control.readOnPrompt && text.includes("TURN_B")) {
+          control.readOnPrompt = false;
+          const server = servers.find(candidate => candidate.name === "pi-bridge");
+          assert.ok(server && "url" in server && server.type === "http", "active turn must expose the HTTP tool bridge");
+          const headers = Object.fromEntries(server.headers.map(header => [header.name, header.value]));
+          const client = new Client({ name: "admission-fixture", version: "1" });
+          clients.add(client);
+          try {
+            await client.connect(new StreamableHTTPClientTransport(new URL(server.url), { requestInit: { headers } }));
+            const result = await client.callTool({ name: "omp_read", arguments: {} }, undefined, { signal: transportAbort.signal });
+            assert.notEqual(result.isError, true, JSON.stringify(result.content));
+            answer = JSON.stringify(result.content);
+          } finally {
+            clients.delete(client);
+            await client.close();
+          }
+        }
+        notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: answer } });
+        return { stopReason: "end_turn" } as const;
+      },
+      async close() {
+        if (!peer.process.alive) return;
+        peer.process.alive = false;
+        transportAbort.abort();
+        await Promise.allSettled([...clients].map(client => client.close()));
+        exit.resolve({ code: 0 });
+      },
+    };
+    return peer as unknown as AntigravityAcpConnection;
+  }
+
+  const runtimes: AntigravityRuntime[] = [];
+  function create() {
+    const runtime = new AntigravityRuntime(connection, "yolo", store);
+    runtimes.push(runtime);
+    instrumentRuntime(runtime, diagnostics);
+    return runtime;
+  }
+  const runtime = create();
+  // Exercise direct tool continuation, not the separate relay notice path.
+  const previousRelay = process.env.OMP_ACP_TOOL_RELAY_MS;
+  process.env.OMP_ACP_TOOL_RELAY_MS = "0";
+  t.after(() => {
+    if (previousRelay === undefined) delete process.env.OMP_ACP_TOOL_RELAY_MS;
+    else process.env.OMP_ACP_TOOL_RELAY_MS = previousRelay;
+  });
+  t.after(async () => {
+    for (const release of gates) release();
+    await Promise.all(runtimes.map(value => value.close()));
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  async function run(messages: Message[], options: { policy?: string; signal?: AbortSignal; switchModel?: boolean; tools?: boolean; on?: AntigravityRuntime } = {}) {
+    const stream = (options.on ?? runtime).stream(options.switchModel ? otherModel : model,
+      { messages, tools: options.tools ? [read] : [], systemPrompt: options.policy ?? oldPolicy },
+      { sessionId: "chat", signal: options.signal }).stream;
+    for await (const event of stream) {
+      if (event.type === "done") return event.message;
+      if (event.type === "error") throw new Error(event.error.errorMessage);
+    }
+    throw new Error("Prompt stream closed without an outcome");
+  }
+  async function firstTurn(options: Parameters<typeof run>[1] = {}) {
+    const messages = historyA();
+    const answer = await run(messages, options);
+    const clean = await checkpoint();
+    assert.ok(clean);
+    return { clean, next: [...messages, answer, user("TURN_B")] };
+  }
+  async function assertWarmRetry(next: Message[], id: string, on = runtime) {
+    const before = prompts.length;
+    const previousResumes = resumed.length;
+    const previousConnections = connections;
+    await run(next, { policy: newPolicy, on });
+    assert.deepEqual(created, [id], "recovery must not issue a second session/new or cold seed");
+    assert.equal(connections, previousConnections + 1, "recovery must use a fresh connection after dropping the mutated one");
+    assert.equal(resumed.length, previousResumes + 1);
+    assert.deepEqual(resumed.at(-1), { id, instructions: newPolicy });
+    assert.equal(prompts.length, before + 1, "warm retry sends only its final prompt, with no seed steps");
+    assert.equal(prompts.at(-1)?.id, id);
+    assert.equal((await checkpoint())?.acpSessionId, id);
+    assert.deepEqual(diagnostics.status().rebuilds.byReason, {});
+  }
+  return { runtime, create, checkpoint, control, created, resumed, prompts, modeRequests, blockSave, gate, run, firstTurn, assertWarmRetry,
+    get connections() { return connections; },
+  };
+}
+
+async function reached(entered: Promise<void>, turn: Promise<unknown>, boundary: string) {
+  // Fail on the turn's actual outcome if the requested window was never reached.
+  await Promise.race([entered, turn.then(() => assert.fail(`Turn completed without reaching ${boundary}`))]);
+}
+
+function runSteer(t: TestContext) {
+  const previous = process.env.OMP_ACP_STEER_MODE;
+  process.env.OMP_ACP_STEER_MODE = "steer";
+  t.after(() => {
+    if (previous === undefined) delete process.env.OMP_ACP_STEER_MODE;
+    else process.env.OMP_ACP_STEER_MODE = previous;
+  });
+}
+
+for (const point of ["before", "after"] as const) {
+  test(`a warm hot-replace failure ${point} atomic replacement ${point === "before" ? "keeps" : "clears"} the queued duplicate proof`, { timeout: 4000 }, async t => {
+    const f = await fixture(t);
+    // Silent A needs no assistant message in B's queued transcript, so B and
+    // A's duplicate can enter the queue before A finishes its terminal write.
+    f.control.silentA = true;
+    const messages = historyA();
+    // Keep A's queue open so that queued turns can consume its completed proof.
+    const completion = f.blockSave(record => !record.ompInFlight && !!record.expectedAssistantFingerprint, "after");
+    const owner = f.run(messages);
+    await reached(completion.entered, owner, "A's terminal write");
+    const clean = await f.checkpoint();
+    assert.ok(clean);
+    const id = clean.acpSessionId;
+    const next = [...messages, user("TURN_B")];
+    const write = f.blockSave(record => record.ompInFlight === true, point, new Error("Injected checkpoint write failure"));
+    const failed = f.run(next, { policy: newPolicy });
+    completion.release();
+    await owner;
+    await reached(write.entered, failed, "B's in-flight write");
+    assert.equal(f.connections, 1, "B must hot-replace on A's warm connection");
+    assert.deepEqual(f.resumed.at(-1), { id, instructions: newPolicy });
+    assert.equal(f.prompts.length, 1, "B must not send any prompt before its in-flight checkpoint is saved");
+    assert.equal((await f.checkpoint())?.ompInFlight, point === "after");
+    const exact = f.run(messages);
+    const rewritten = point === "before" ? f.run(pruned(messages)) : undefined;
+    await tick();
+    write.release();
+    await assert.rejects(failed, /Injected checkpoint write failure/);
+    if (rewritten) {
+      await Promise.all([assert.rejects(exact, /already processed/i), assert.rejects(rewritten, /already processed/i)]);
+      assert.equal(f.prompts.length, 1, "neither queued duplicate may send a prompt when A's proof survived");
+      assert.deepEqual(await f.checkpoint(), clean, "the pre-replace failure must preserve A's exact clean checkpoint");
+      await f.assertWarmRetry(next, id);
+    } else {
+      assert.equal((await exact).stopReason, "stop", "the dirty row cannot reject A using obsolete proof");
+      assert.equal(f.prompts.length, 2, "only the initial A and its admitted waiter may send a prompt");
+      assert.equal(f.created.length, 2, "the admitted waiter must cold-rebuild the dirty row");
+      assert.notEqual((await f.checkpoint())?.acpSessionId, id);
+      assert.equal((await f.checkpoint())?.ompInFlight, false);
+    }
+    assert.equal(clean.ompCheckpointVersion, 2);
+  });
+}
+
+test("retrying Turn B after its in-flight write replaced the clean row starts a fresh ACP session", { timeout: 4000 }, async t => {
+  const f = await fixture(t);
+  const { clean, next } = await f.firstTurn();
+  const write = f.blockSave(record => record.ompInFlight === true, "after", new Error("Injected post-replace failure"));
+  const failed = f.run(next, { policy: newPolicy });
+  await reached(write.entered, failed, "B's replaced in-flight row");
+  write.release();
+  await assert.rejects(failed, /Injected post-replace failure/);
+  const dirty = await f.checkpoint();
+  assert.equal(dirty?.acpSessionId, clean.acpSessionId);
+  assert.equal(dirty?.ompInFlight, true, "a reported write failure must not fabricate a clean row");
+  assert.equal(f.prompts.length, 1, "failed B must not send a prompt");
+
+  await f.run(next, { policy: newPolicy });
+  assert.equal(f.created.length, 2);
+  assert.notEqual(f.created[1], clean.acpSessionId);
+  const recovered = await f.checkpoint();
+  assert.equal(recovered?.acpSessionId, f.created[1]);
+  assert.equal(recovered?.ompInFlight, false);
+});
+
+test("a pruned duplicate queued behind hot replacement's blocked checkpoint does not interrupt its owner", { timeout: 4000 }, async t => {
+  runSteer(t);
+  const f = await fixture(t);
+  const { clean, next } = await f.firstTurn();
+  const write = f.blockSave(record => record.ompInFlight === true, "after");
+  const owner = f.run(next, { policy: newPolicy });
+  await reached(write.entered, owner, "B's in-flight write");
+  const duplicate = f.run(pruned(next), { policy: newPolicy });
+  let settled = false;
+  void duplicate.finally(() => { settled = true; }).catch(() => {});
+  try {
+    await tick();
+    assert.equal(settled, false, "the duplicate must wait until the owner completes, rather than enter active admission");
+  } finally {
+    write.release();
+    await Promise.allSettled([owner, duplicate]);
+  }
+  assert.equal((await owner).stopReason, "stop");
+  await assert.rejects(duplicate, /already processed/i);
+  assert.deepEqual(f.created, [clean.acpSessionId]);
+  assert.equal(f.prompts.length, 2, "there must be no second prompt for B");
+  assert.equal((await f.checkpoint())?.ompInFlight, false);
+});
+
+test("a pruned tool continuation resumes the already dispatched prompt under the replacement instructions", { timeout: 4000 }, async t => {
+  const f = await fixture(t);
+  const { clean, next } = await f.firstTurn({ tools: true });
+  f.control.readOnPrompt = true;
+  const partial = await f.run(next, { policy: newPolicy, tools: true });
+  assert.equal(partial.stopReason, "toolUse");
+  const call = partial.content.find(block => block.type === "toolCall");
+  assert.ok(call);
+  const answer = await f.run([...pruned(next), partial, toolResult(call.id, "DELIVERED_RESULT")], { policy: newPolicy, tools: true });
+  assert.equal(answer.stopReason, "stop");
+  assert.match(JSON.stringify(answer.content), /DELIVERED_RESULT/);
+  assert.deepEqual(f.created, [clean.acpSessionId]);
+  assert.deepEqual(f.prompts.at(-1), { id: clean.acpSessionId, mode: "yolo", instructions: newPolicy });
+  assert.equal(f.prompts.length, 2, "continuation must finish B's original ACP prompt");
+  assert.equal((await f.checkpoint())?.ompInFlight, false);
+});
+
+for (const failure of ["abort during resume", "setModel fails", "mode drifts before persistence", "shutdown during resume"] as const) {
+  test(`pre-dispatch failure preserves the previous clean checkpoint: ${failure}`, { timeout: 4000 }, async t => {
+    const f = await fixture(t);
+    const { clean, next } = await f.firstTurn();
+    const id = clean.acpSessionId;
+    const gate = f.gate();
+    const controller = new AbortController();
+    const switchingModel = failure === "setModel fails" || failure === "mode drifts before persistence";
+    if (switchingModel) {
+      f.control.model = async state => {
+        await gate.hold();
+        if (failure === "setModel fails") throw new Error("setModel rejected");
+        // A live state read before dispatch sees drift even without a notification.
+        state.mode = "default";
+      };
+    } else f.control.resume = () => gate.hold();
+
+    const turn = f.run(next, { policy: newPolicy, signal: controller.signal, switchModel: switchingModel });
+    const expectedError = failure === "setModel fails" ? /setModel rejected/i
+      : failure === "mode drifts before persistence" ? /permission mode/i : /abort|cancel|clos|dispos/i;
+    await reached(gate.entered, turn, failure);
+    assert.deepEqual(f.resumed.at(-1), { id, instructions: newPolicy });
+    if (failure === "abort during resume") controller.abort();
+    const shutdown = failure === "shutdown during resume" ? f.runtime.close() : undefined;
+    gate.release();
+    await assert.rejects(turn, expectedError);
+    await shutdown;
+    assert.equal(f.prompts.length, 1, "B must never send a late prompt");
+    assert.deepEqual(await f.checkpoint(), clean, "neither a cancelled checkpoint nor removal may replace clean A");
+    assert.equal(clean.ompCheckpointVersion, 2);
+    assert.equal((await f.runtime.snapshot()).bindings, 0, "the local connection may already have different instructions");
+    delete f.control.resume;
+    delete f.control.model;
+    await f.assertWarmRetry(next, id, shutdown ? f.create() : f.runtime);
+  });
+}
+
+test("mode drift notified during resume is corrected before its prompt without discarding the binding", { timeout: 4000 }, async t => {
+  const f = await fixture(t);
+  const { clean, next } = await f.firstTurn();
+  f.control.resume = async (state, notify) => {
+    state.mode = "default";
+    notify({ sessionUpdate: "current_mode_update", currentModeId: "default" });
+  };
+  assert.equal((await f.run(next, { policy: newPolicy })).stopReason, "stop");
+  assert.deepEqual(f.created, [clean.acpSessionId]);
+  assert.deepEqual(f.modeRequests, ["yolo"], "resume must explicitly restore the requested mode");
+  assert.deepEqual(f.prompts.at(-1), { id: clean.acpSessionId, mode: "yolo", instructions: newPolicy });
+  assert.equal(f.prompts.length, 2);
+});
+
+for (const outcome of ["confirms", "rejects", "does not confirm"] as const) {
+  test(`a hot-replaced turn waits for the stricter mode after its checkpoint when setMode ${outcome}`, { timeout: 4000 }, async t => {
+    const f = await fixture(t);
+    const { clean, next } = await f.firstTurn();
+    const write = f.blockSave(record => record.ompInFlight === true, "after");
+    const mode = f.gate();
+    f.control.mode = async (state, modeId) => {
+      await mode.hold();
+      if (outcome === "rejects") throw new Error("setMode rejected");
+      if (outcome === "confirms") state.mode = modeId;
+    };
+    const future = f.run(next, { policy: newPolicy });
+    const settled = future.then(answer => ({ answer }), error => ({ error }));
+    await reached(write.entered, future, "B's in-flight write");
+    const changed = f.runtime.setPermissionMode("default");
+    try {
+      await reached(mode.entered, changed, "the independent setMode request");
+      write.release();
+      await tick();
+      assert.equal(f.prompts.length, 1, "B must not infer while the stricter mode is unconfirmed");
+    } finally {
+      write.release();
+      mode.release();
+      await changed;
+      await settled;
+    }
+    const result = await settled;
+    if (outcome === "confirms") {
+      assert.ok("answer" in result, "the turn should succeed once the stricter mode is confirmed");
+      assert.deepEqual(f.prompts.at(-1), { id: clean.acpSessionId, mode: "default", instructions: newPolicy });
+      assert.equal(f.prompts.length, 2);
+      assert.equal((await f.checkpoint())?.ompInFlight, false);
+    } else {
+      assert.ok("error" in result);
+      assert.match(String(result.error), /before prompt|permission mode/i);
+      assert.equal(f.prompts.length, 1);
+      assert.equal(await f.checkpoint(), undefined, "the already-dirty checkpoint cannot be resumed after mode failure");
+    }
+  });
+}

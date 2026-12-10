@@ -103,7 +103,7 @@ export class AntigravityAcpConnection {
 			onCompatibilityNoise: () => this.process.recordCompatibilityNoise(),
 			onProtocolError: (error) => {
 				rejectProtocolFailure(error);
-				void this.process.close();
+				void this.close();
 			},
 			closeOnProtocolError: true,
 		});
@@ -372,6 +372,10 @@ export class AntigravityAcpConnection {
 			// lease release can finish without waiting for the hung RPC.
 			return false;
 		}
+	}
+
+	get closing(): boolean {
+		return this.closePromise !== undefined;
 	}
 
 	async close(): Promise<void> {

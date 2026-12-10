@@ -80,14 +80,29 @@ test("corrupt/failed registry writes preserve data, clean temporary files, and d
   assert.ok(await store.get("recovered"));
 }));
 
-test("unknown or malformed individual records cannot be silently dropped by a write", async () => fixture(async file => {
-  const original = JSON.stringify([record("valid"), { ...record("future"), ompCheckpointVersion: 2 }]);
+test("historic and replaceable checkpoint records read without migration", async () => fixture(async file => {
+  const records = [
+    record("unversioned"),
+    { ...record("original"), ompCheckpointVersion: 1 },
+    { ...record("replaceable"), ompCheckpointVersion: 2 },
+  ];
+  const original = JSON.stringify(records);
   await fs.writeFile(file, original);
-  const store = new AcpSessionStore(file);
-  await assert.rejects(store.get("valid"), /unsupported ACP session registry record/);
-  await assert.rejects(store.save(record("new")), /unsupported ACP session registry record/);
-  await assert.rejects(store.remove("valid"), /unsupported ACP session registry record/);
+  const store = new sourceStore.AcpSessionStore(file);
+  for (const row of records) assert.deepEqual(await store.get(row.piSessionId), row);
   assert.equal(await fs.readFile(file, "utf8"), original);
+}));
+
+test("unknown or malformed individual records cannot be silently dropped by a write", async () => fixture(async file => {
+  const store = new sourceStore.AcpSessionStore(file);
+  for (const version of [3, "2", null]) {
+    const original = JSON.stringify([record("valid"), { ...record("unknown"), ompCheckpointVersion: version }]);
+    await fs.writeFile(file, original);
+    await assert.rejects(store.get("valid"), /unsupported ACP session registry record/);
+    await assert.rejects(store.save(record("new")), /unsupported ACP session registry record/);
+    await assert.rejects(store.remove("valid"), /unsupported ACP session registry record/);
+    assert.equal(await fs.readFile(file, "utf8"), original);
+  }
 }));
 
 test("session ownership excludes another process until the owner releases it", async () => fixture(async file => {
