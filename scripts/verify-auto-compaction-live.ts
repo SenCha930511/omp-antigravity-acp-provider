@@ -19,7 +19,7 @@ try {
     "--config", path.join(root, "test/fixtures/auto-compaction-config.json"),
     "--model", "antigravity-acp-provider/gemini-3.8-flash", "--smol", "antigravity-acp-provider/gemini-3.8-flash",
     "--thinking", "low", "--api-key", "pi-antigravity-acp:managed-by-antigravity",
-    "--no-tools", "--no-skills", "--no-rules", "--no-title", "--no-session", "--no-prewalk", "--mode", "json",
+    "--tools", "", "--no-skills", "--no-rules", "--no-title", "--no-session", "--no-prewalk", "--mode", "json",
     "--system-prompt", "You are a diagnostic assistant. Answer briefly without tools.",
     "-p", "Remember the synthetic project identifier COMPACT_KEEP_73D2. Reply with that identifier only.",
   ], { cwd: temporary, env: { ...process.env, OMP_ACP_COMPACTION_PROBE_STATE: temporary, OMP_ACP_USAGE: "off" }, timeout: 180000, maxBuffer: 4 * 1024 * 1024 });
