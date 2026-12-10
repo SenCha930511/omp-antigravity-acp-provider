@@ -76,6 +76,8 @@ async function handle({ id, method, params = {} }) {
       const action = onResume.shift();
       if (!resume || action === "method-not-found") return reject(id, -32601, "Method not found");
       if (action === "timeout") return;
+      if (action === "process-exit") process.exit(17);
+      if (action === "eof") { process.stdout.end(); return; }
       if (action === "bad-frame") {
         process.stdout.write('{"jsonrpc":"2.0","id":}\n');
         return;

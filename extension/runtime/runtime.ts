@@ -189,6 +189,8 @@ interface Binding {
 	ompReplaceableSystemPrompt: boolean;
 	ompHotReplacingInstructions: boolean;
 	ompRestoredInstructionDelta: boolean;
+	/** Owner of main-turn cleanup, including a checkpoint write before the prompt is active. */
+	ompAdmissionCompletion?: Promise<void>;
 	mcpServers: readonly McpServer[];
 	needsReconstruction: boolean;
 	modelId: string;
@@ -572,11 +574,11 @@ export class AntigravityRuntime {
             binding.toolFingerprint = nextFp;
             binding.relayFingerprint = this.ompRelayConfig().fingerprint;
           }
-          private ompDeliveryDecision(binding: Binding, context: Context): DeliveryDecision | undefined {
+          private ompDeliveryDecision(binding: Binding, context: Context, prefixVerified = false): DeliveryDecision | undefined {
             if (binding.delivery.open().length === 0) return undefined;
             const absorbed = binding.pendingContextCount;
-            const prefixIntact = context.messages.length >= absorbed &&
-              this.ompMessagesFingerprint(context.messages.slice(0, absorbed)) === binding.pendingContextFingerprint;
+            const prefixIntact = prefixVerified || (context.messages.length >= absorbed &&
+              this.ompMessagesFingerprint(context.messages.slice(0, absorbed)) === binding.pendingContextFingerprint);
             const arriving = new Set<string>();
             for (const message of context.messages.slice(absorbed)) {
               if (message.role === "toolResult" && typeof message.toolCallId === "string") arriving.add(message.toolCallId);
@@ -1007,7 +1009,13 @@ export class AntigravityRuntime {
 	}
 
 	private async closeBindings(): Promise<void> {
- for (const request of this.quotaInFlights) request.controller.abort(); const closingTurns = [...this.resolvedBindings].flatMap(binding => binding.turnCompletion ? [binding.turnCompletion] : []);
+		for (const request of this.quotaInFlights) request.controller.abort();
+		// A main queue owns the lease before its prompt becomes active. Include
+		// queues whose binding has already been removed by a child exit.
+		const closingTurns = [...this.queues.values()];
+		for (const binding of this.resolvedBindings) {
+			if (binding.route.kind === "shadow" && binding.turnCompletion) closingTurns.push(binding.turnCompletion);
+		}
  const ephemeralBindings = [...this.resolvedBindings].filter(binding => !binding.piSessionId);
  await Promise.allSettled(ephemeralBindings.map(async binding => await this.discardBindingSession(binding)));
 		this.bindingEpoch += 1;
@@ -1101,7 +1109,9 @@ export class AntigravityRuntime {
 				signal,
 			);
 			this.assertEpoch(epoch);
-			if (!isConnectionUsable(binding.connection) || binding.ompInvalidated) return { status: "failed" };
+			if (!isConnectionUsable(binding.connection) || binding.ompInvalidated) {
+				throw new AntigravityAcpError("protocol", "ACP session closed during instruction replacement");
+			}
 			await this.modeChanges;
 			this.assertEpoch(epoch);
 			const resumedSession: AcpNewSessionResponse = { sessionId: binding.session.sessionId, ...resumed };
@@ -1115,7 +1125,10 @@ export class AntigravityRuntime {
 			binding.modelId = sessionModels(binding.connection.getSessionState(binding.session.sessionId))?.currentModelId ?? binding.modelId;
 			return { status: "replaced", session: resumedSession, rebased: rebase.matched };
 		} catch (error) {
-			if (this.disposed || signal?.aborted || isAbort(error) || epoch !== this.bindingEpoch) throw error;
+			// A closed transport cannot reject the resume definitively. Keep the
+			// clean checkpoint for a fresh connection rather than rebuilding here.
+			if (this.disposed || signal?.aborted || isAbort(error) || epoch !== this.bindingEpoch ||
+				binding.ompInvalidated || !isConnectionUsable(binding.connection)) throw error;
 			return { status: "failed" };
 		} finally {
 			binding.ompHotReplacingInstructions = false;
@@ -1415,7 +1428,7 @@ export class AntigravityRuntime {
 			const resolvedEvaluation = liveBinding && target === liveBinding && evaluation
 				? evaluation
 				: this.ompEvaluateCommittedPrefix(binding, context);
-			await this.runAdmittedMainTurn(binding, resolvedEvaluation, model, context, options, writer, epoch, acpModelId);
+			await this.runAdmittedMainTurn(binding, resolvedEvaluation, model, context, options, writer, epoch, acpModelId, queue);
 		} finally {
 			release();
 			if (this.queues.get(key) === queue) {
@@ -1428,6 +1441,7 @@ export class AntigravityRuntime {
 	private async runAdmittedMainTurn(
 		binding: Binding, evaluation: PrefixRebaseEvaluation, model: AntigravityModel, context: Context,
 		options: OmpStreamOptions, writer: PiEventWriter, epoch: number, acpModelId: string,
+		admissionCompletion: Promise<void>,
 	): Promise<void> {
 		const { key, route } = binding;
 		const persistent = Boolean(options.sessionId);
@@ -1441,8 +1455,9 @@ export class AntigravityRuntime {
 		let ompInFlightPersisted = false;
 		let slotMutatedBeforeDispatch = binding.ompRestoredInstructionDelta;
 		let pendingHotReplace: Extract<HotReplaceOutcome, { status: "replaced" }> | undefined;
+		let verifiedDeliveryPrefix: string | undefined;
 		binding.ompTerminalStopReason = undefined;
-		let completeTurn: (() => void) | undefined;
+		binding.ompAdmissionCompletion = admissionCompletion;
 		let onTurnAbort: (() => void) | undefined;
 		let deliveryBatch: DeliveryBatch | undefined;
 		let deliveryOwner: Binding | undefined;
@@ -1471,8 +1486,18 @@ export class AntigravityRuntime {
 			if (rebuild === "instructions-changed" && binding.ompReplaceableSystemPrompt && binding.route.kind === "main") {
 				const outcome = await this.ompTryHotReplaceInstructions(
 					binding, context, prefix, prefixFingerprint, setup, options.signal, epoch,
-					() => { slotMutatedBeforeDispatch = true; },
+					() => {
+						slotMutatedBeforeDispatch = true;
+						// The hot-replace precheck proved this prefix even if its
+						// normalized system message no longer hashes to the old value.
+						if (binding.pendingContextCount === prefix.length) verifiedDeliveryPrefix = prefixFingerprint;
+					},
 				);
+				this.assertEpoch(epoch);
+				if (options.signal?.aborted) throw abortError();
+				if (slotMutatedBeforeDispatch && (!isConnectionUsable(binding.connection) || binding.ompInvalidated)) {
+					throw new AntigravityAcpError("protocol", "ACP session closed during instruction replacement");
+				}
 				if (outcome.status === "replaced") {
 					pendingHotReplace = outcome;
 					binding.session = outcome.session;
@@ -1491,11 +1516,14 @@ export class AntigravityRuntime {
 				}
 				this.recordMainRebuild(binding, rebuild, context.messages.length, firstMismatch);
 				if (context.messages.length < binding.messageCount) this.retainedDelivery.delete(key);
+				if (verifiedDeliveryPrefix !== undefined) this.retainDelivery(binding, verifiedDeliveryPrefix);
 				previousPrefix = undefined;
+				verifiedDeliveryPrefix = undefined;
 				slotMutatedBeforeDispatch = false;
 				ompRetryResend = false;
 				await this.dropBinding(key, binding, true);
 				binding = await this.getBinding(key, route, model, acpModelId, writer, tools, setup, options);
+				binding.ompAdmissionCompletion = admissionCompletion;
 			}
 			const observer = persistent && !isCompactionSummaryRoutingId(route.routingId)
 				? options.ompSessionContinuity : undefined;
@@ -1537,7 +1565,7 @@ export class AntigravityRuntime {
 				? undefined
 				: ompToolGuidance(binding.initialize, routing?.nativeTools ?? "prefer", bridgeConfigured,
 					sessionKind, binding.bridge?.projectedToolNames ?? []);
-			const deliveryDecision = this.ompDeliveryDecision(binding, context);
+			const deliveryDecision = this.ompDeliveryDecision(binding, context, verifiedDeliveryPrefix !== undefined);
 			deliveryBatch = deliveryDecision?.batch;
 			deliveryOwner = binding;
 			if (options.signal?.aborted) throw abortError();
@@ -1550,13 +1578,11 @@ export class AntigravityRuntime {
 			);
 			await this.modeChanges;
 			this.assertEpoch(epoch);
-			if (binding.ompInvalidated || !isConnectionUsable(binding.connection)) {
-				if (!slotMutatedBeforeDispatch) await this.invalidateBinding(binding);
-				throw new AntigravityAcpError("protocol", "ACP session closed before prompt dispatch");
-			}
-			if (binding.mode !== this.permissionMode || this.confirmedMode(binding) !== this.permissionMode) {
-				if (!slotMutatedBeforeDispatch) await this.invalidateBinding(binding);
-				throw new AntigravityAcpError("protocol", "Permission mode changed before prompting; retry the turn");
+			try {
+				this.assertDispatchReady(binding);
+			} catch (error) {
+				if (!slotMutatedBeforeDispatch && !binding.ompDropPromise) await this.invalidateBinding(binding);
+				throw error;
 			}
 			if (options.signal?.aborted) throw abortError();
 			binding.ompInFlight = true;
@@ -1570,12 +1596,7 @@ export class AntigravityRuntime {
 				if (this.modeChanges === pending) break;
 			}
 			this.assertEpoch(epoch);
-			if (binding.ompInvalidated || !isConnectionUsable(binding.connection)) {
-				throw new AntigravityAcpError("protocol", "ACP session closed before prompt dispatch");
-			}
-			if (binding.mode !== this.permissionMode || this.confirmedMode(binding) !== this.permissionMode) {
-				throw new AntigravityAcpError("protocol", "Permission mode changed before prompting; retry the turn");
-			}
+			this.assertDispatchReady(binding);
 			if (options.signal?.aborted) throw abortError();
 
 			// Publish the admitted instructions, history and active turn together.
@@ -1599,9 +1620,7 @@ export class AntigravityRuntime {
 			binding.pendingConversationFingerprint = this.ompMessagesFingerprint(context.messages.filter(message => message.role !== 'system'));
 			this.ompCaptureHistory(binding, context.messages, true);
 			binding.relay.beginTurn();
-			binding.turnCompletion = new Promise<void>((resolve) => {
-				completeTurn = resolve;
-			});
+			binding.turnCompletion = admissionCompletion;
 			if (options.signal) {
 				const turnSignal = options.signal;
 				const promptBinding = binding;
@@ -1721,11 +1740,12 @@ export class AntigravityRuntime {
 			if (!ompDispatched) {
 				if (!ompInFlightPersisted) binding.ompInFlight = false;
 				if (slotMutatedBeforeDispatch && !ompInFlightPersisted && !binding.ompInvalidated) {
-					// Slot 2 may have changed; the last verified disk checkpoint did not.
-					// If save threw after replacement, its own reread revoked that proof.
+					// Preserve pending tool delivery independently of the store's
+					// catch-path decision about the previous checkpoint.
+					this.retainDelivery(binding, verifiedDeliveryPrefix);
 					await this.dropBinding(key, binding);
 				} else if (isAbort(error) || binding.abortRequested || ompInFlightPersisted || binding.ompInvalidated) {
-					this.retainDelivery(binding);
+					this.retainDelivery(binding, verifiedDeliveryPrefix);
 					if (!binding.ompDropPromise) await this.invalidateBinding(binding);
 				}
 			} else if (isAbort(error) || binding.abortRequested) {
@@ -1768,7 +1788,6 @@ export class AntigravityRuntime {
 			throw error;
 		} finally {
 			if (onTurnAbort) options.signal?.removeEventListener("abort", onTurnAbort);
-			completeTurn?.();
 			if (ompDispatched) binding.relay.endTurn();
 			if (deliveryBatch && deliveryOwner) deliveryOwner.delivery.abandon(deliveryBatch);
 			binding.turnCompletion = undefined;
@@ -1785,6 +1804,7 @@ export class AntigravityRuntime {
 					await this.dropBinding(key, binding);
 				}
 			}
+			binding.ompAdmissionCompletion = undefined;
 		}
 	}
 
@@ -2404,14 +2424,14 @@ export class AntigravityRuntime {
 			this.resolvedBindings.add(createdBinding);
 			this.retainedDelivery.delete(key);
 			void connection.process.exited.then(() => {
-            const completion = createdBinding.turnCompletion;
-            const retiring = createdBinding.ompDropPromise;
+				const completion = createdBinding.ompAdmissionCompletion ?? createdBinding.turnCompletion;
+				const retiring = createdBinding.ompDropPromise;
 				if (!this.disposed && !retiring && this.resolvedBindings.has(createdBinding)) {
 					this.clearServerManagedContext(createdBinding);
 				}
-            void Promise.resolve(retiring ?? completion).then(() => createdBinding.ompReleaseLease?.()).catch(() => {});
+				void Promise.resolve(retiring ?? completion).then(() => createdBinding.ompReleaseLease?.()).catch(() => {});
 				cancelPermission(createdBinding);
-				cancelPiTools(createdBinding, "Antigravity process exited before Pi returned the tool result");
+				cancelPiTools(createdBinding, "Antigravity process exited before Pi returned the tool result", !completion);
 				this.resolvedBindings.delete(createdBinding);
 				void bridge?.close().catch(() => undefined);
 				void relayBridge?.close().catch(() => undefined);
@@ -2634,12 +2654,12 @@ export class AntigravityRuntime {
 		if (typeof this.sessionStore?.removeIfMatches === "function") await this.sessionStore.removeIfMatches(piSessionId, acpSessionId);
 		else await this.sessionStore?.remove(piSessionId);
 	}
-	private retainDelivery(binding: Binding): void {
+	private retainDelivery(binding: Binding, contextFingerprint = binding.pendingContextFingerprint): void {
 		const entries = binding.delivery.settledOpen();
 		if (entries.length > 0) this.retainedDelivery.set(binding.key, {
 			entries,
 			contextCount: binding.pendingContextCount,
-			contextFingerprint: binding.pendingContextFingerprint,
+			contextFingerprint,
 		});
 	}
 
@@ -2689,6 +2709,15 @@ export class AntigravityRuntime {
         }
         private confirmedMode(binding: Binding): string | undefined {
 		return sessionModes(binding.connection.getSessionState(binding.session.sessionId))?.currentModeId;
+	}
+
+	private assertDispatchReady(binding: Binding): void {
+		if (binding.ompInvalidated || !isConnectionUsable(binding.connection)) {
+			throw new AntigravityAcpError("protocol", "ACP session closed before prompt dispatch");
+		}
+		if (binding.mode !== this.permissionMode || this.confirmedMode(binding) !== this.permissionMode) {
+			throw new AntigravityAcpError("protocol", "Permission mode changed before prompting; retry the turn");
+		}
 	}
 
 	private async noteContinuationInstructions(binding: Binding, context: Context): Promise<void> {

@@ -35,7 +35,7 @@ const result = (toolCallId: string, text: string) => ({
   content: [{ type: "text" as const, text }],
 });
 
-type ResumeAction = "ok" | "method-not-found" | "timeout" | "bad-frame" | "unsupported-mode" |
+type ResumeAction = "ok" | "method-not-found" | "timeout" | "process-exit" | "eof" | "bad-frame" | "unsupported-mode" |
   "current_mode_update" | "config_option_update" | "model-drift";
 interface PeerScript { resume?: boolean; standard?: boolean; load?: boolean; onResume?: ResumeAction[] }
 interface Rpc extends SessionRpcRequest {
@@ -300,6 +300,47 @@ test("cross-process v2 restore preserves the prior disk row on a pre-replace fai
   assert.ok(saved.ompInstructionsFingerprint);
   assert.notEqual(saved.ompInstructionsFingerprint, old.ompInstructionsFingerprint);
 });
+
+for (const [failure, expectedError] of [
+  ["timeout", /session\/resume timed out/],
+  ["process-exit", /process exited with code 17|ACP connection closed/i],
+  ["eof", /ACP connection closed/i],
+] as const) {
+  test(`warm resume ${failure}: preserves the prior checkpoint and lets the next attempt resume the same id`, async t => {
+    const f = await fixture(t);
+    const runtime = f.start({ onResume: ["ok", failure] });
+    const question = user("FIRST_TURN");
+    const answer = completed(await turn(runtime, [question]));
+    const old = await f.checkpoint();
+    assert.equal(old.ompCheckpointVersion, 2);
+    assert.equal(old.ompInFlight, false);
+    const original = await fs.readFile(f.store.file);
+    const wire = f.wires[0];
+    const offset = wire.requests().length;
+    const next = [question, answer, user("RETRY_AFTER_TRANSPORT_LOSS")];
+
+    const failed = await turn(runtime, next, NEW);
+    const attempted = wire.requests().slice(offset);
+    assert.deepEqual(attempted.map(({ method, sessionId }) => [method, sessionId]), [["session/resume", old.acpSessionId]]);
+    assert.ok(append(attempted[0])?.includes(NEW));
+    assert.deepEqual(f.wires.slice(1).flatMap(connection => connection.requests().map(entry => entry.method)), [],
+      "pre-dispatch transport loss must not issue session/new or prompt through a replacement connection");
+    assert.match(failureMessage(failed) ?? "", expectedError);
+    assert.deepEqual(await fs.readFile(f.store.file), original, "the failed turn must leave the completed v2 row intact");
+
+    completed(await turn(runtime, next, NEW));
+    assert.equal(f.wires.length, 2, "retry must open one fresh ACP transport");
+    const [replacement] = assertWarmDelta(f.wires[1], 1, old.acpSessionId, "RETRY_AFTER_TRANSPORT_LOSS");
+    assert.ok(append(replacement)?.includes(NEW));
+    const saved = await f.checkpoint();
+    assert.equal(saved.acpSessionId, old.acpSessionId);
+    assert.equal(saved.ompCheckpointVersion, 2);
+    assert.equal(saved.ompInFlight, false);
+    assert.ok(saved.ompInstructionsFingerprint);
+    assert.notEqual(saved.ompInstructionsFingerprint, old.ompInstructionsFingerprint);
+    assert.equal(f.diagnostics.status().rebuilds.count, 0);
+  });
+}
 
 for (const origin of ["initial resume rejected", "server did not advertise resume"] as const) {
   test(`${origin}: a later resume-capable process retires v1 exactly once and installs fresh v2`, async t => {

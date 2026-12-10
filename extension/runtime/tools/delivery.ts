@@ -181,8 +181,16 @@ export class RelayDelivery {
   settledOpen(): DeliveryEntry[] {
     const entries: DeliveryEntry[] = [];
     for (const obligation of this.obligations.values()) {
-      if (obligation.state === "delivered" || obligation.result === undefined) continue;
-      entries.push({ callId: obligation.callId, toolName: obligation.toolName, result: obligation.result });
+      if (obligation.state === "delivered") continue;
+      let result = obligation.result;
+      if (!result) {
+        // A pre-dispatch failure can replace the binding before decide()
+        // has claimed a completed tool result for the next prompt.
+        const outcome = this.relay.inspect(obligation.callId);
+        if (outcome.kind !== "settled") continue;
+        result = outcome.result;
+      }
+      entries.push({ callId: obligation.callId, toolName: obligation.toolName, result });
     }
     return entries;
   }

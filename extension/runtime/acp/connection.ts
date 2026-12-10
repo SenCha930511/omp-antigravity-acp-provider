@@ -145,6 +145,12 @@ export class AntigravityAcpConnection {
 			}),
 			stream,
 		);
+		// EOF can reject a pending RPC before the OS reports child exit.
+		// Mark the transport unusable before callers can treat that rejection
+		// as a recoverable server error.
+		this.connection.signal.addEventListener("abort", () => {
+			if (!this.closing && this.process.alive) void this.close().catch(() => undefined);
+		}, { once: true });
 		this.initialized = this.withDeadline(
 			this.connection.initialize({
 				protocolVersion: PROTOCOL_VERSION,

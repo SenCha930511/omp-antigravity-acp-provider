@@ -15,6 +15,8 @@ import type { AntigravityAcpConnection, AntigravityConnectionOptions } from "../
 import type { PermissionMode } from "../extension/runtime/config.ts";
 import type { AntigravityModel } from "../extension/runtime/models.ts";
 import { AntigravityRuntime } from "../extension/runtime/runtime.ts";
+import type { RelayDelivery } from "../extension/runtime/tools/delivery.ts";
+import type { ToolRelay } from "../extension/runtime/tools/relay.ts";
 
 const oldPolicy = "POLICY_OLD";
 const newPolicy = "POLICY_NEW";
@@ -52,15 +54,16 @@ interface ServerSession {
 
 // Substitute only the ACP server/transport. Runtime admission, the session
 // store (including atomic replacement), and the MCP tool bridge are real.
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, { relay = false } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-system-prompt-admission-"));
   const store = new AcpSessionStore(path.join(root, "sessions.json"));
   const diagnostics = new Diagnostics(path.join(root, "diagnostics.json"), true);
   const sessions = new Map<string, ServerSession>();
   const created: string[] = [];
-  let connections = 0;
+  const transports: { exited: Promise<{ code: number }>; close(): Promise<void> }[] = [];
   const resumed: { id: string; instructions: string }[] = [];
   const prompts: { id: string; mode: PermissionMode; instructions: string }[] = [];
+  const requests: PromptRequest[] = [];
   const modeRequests: PermissionMode[] = [];
   const checkpoint = () => store.get("chat");
   type Checkpoint = Parameters<AcpSessionStore["save"]>[0];
@@ -94,7 +97,6 @@ async function fixture(t: TestContext) {
   } = {};
 
   function connection(options: AntigravityConnectionOptions) {
-    connections++;
     const exit = Promise.withResolvers<{ code: number }>();
     const transportAbort = new AbortController();
     const clients = new Set<Client>();
@@ -145,6 +147,7 @@ async function fixture(t: TestContext) {
       },
       holdPromptWatchdog() { return () => {}; },
       async prompt(request: PromptRequest) {
+        requests.push(request);
         assert.equal(request.sessionId, state.id);
         prompts.push({ id: state.id, mode: state.mode, instructions: state.slot2 });
         const text = request.prompt.filter(block => block.type === "text").map(block => block.text).join("\n");
@@ -180,6 +183,7 @@ async function fixture(t: TestContext) {
         exit.resolve({ code: 0 });
       },
     };
+    transports.push({ exited: exit.promise, close: peer.close });
     return peer as unknown as AntigravityAcpConnection;
   }
 
@@ -191,9 +195,9 @@ async function fixture(t: TestContext) {
     return runtime;
   }
   const runtime = create();
-  // Exercise direct tool continuation, not the separate relay notice path.
+  // Most cases exercise direct tool continuation, not the relay notice path.
   const previousRelay = process.env.OMP_ACP_TOOL_RELAY_MS;
-  process.env.OMP_ACP_TOOL_RELAY_MS = "0";
+  process.env.OMP_ACP_TOOL_RELAY_MS = relay ? "5000" : "0";
   t.after(() => {
     if (previousRelay === undefined) delete process.env.OMP_ACP_TOOL_RELAY_MS;
     else process.env.OMP_ACP_TOOL_RELAY_MS = previousRelay;
@@ -223,10 +227,10 @@ async function fixture(t: TestContext) {
   async function assertWarmRetry(next: Message[], id: string, on = runtime) {
     const before = prompts.length;
     const previousResumes = resumed.length;
-    const previousConnections = connections;
+    const previousConnections = transports.length;
     await run(next, { policy: newPolicy, on });
     assert.deepEqual(created, [id], "recovery must not issue a second session/new or cold seed");
-    assert.equal(connections, previousConnections + 1, "recovery must use a fresh connection after dropping the mutated one");
+    assert.equal(transports.length, previousConnections + 1, "recovery must use a fresh connection after dropping the mutated one");
     assert.equal(resumed.length, previousResumes + 1);
     assert.deepEqual(resumed.at(-1), { id, instructions: newPolicy });
     assert.equal(prompts.length, before + 1, "warm retry sends only its final prompt, with no seed steps");
@@ -234,8 +238,8 @@ async function fixture(t: TestContext) {
     assert.equal((await checkpoint())?.acpSessionId, id);
     assert.deepEqual(diagnostics.status().rebuilds.byReason, {});
   }
-  return { runtime, create, checkpoint, control, created, resumed, prompts, modeRequests, blockSave, gate, run, firstTurn, assertWarmRetry,
-    get connections() { return connections; },
+  return { runtime, create, store, checkpoint, control, created, resumed, prompts, requests, transports, modeRequests, blockSave, gate, run, firstTurn, assertWarmRetry,
+    get connections() { return transports.length; },
   };
 }
 
@@ -449,5 +453,117 @@ for (const outcome of ["confirms", "rejects", "does not confirm"] as const) {
       assert.equal(f.prompts.length, 1);
       assert.equal(await f.checkpoint(), undefined, "the already-dirty checkpoint cannot be resumed after mode failure");
     }
+  });
+}
+
+for (const cause of ["process exit", "runtime shutdown"] as const) {
+  test(`a second owner stays locked out during a blocked checkpoint and ${cause}`, { timeout: 4000 }, async t => {
+    const f = await fixture(t);
+    const initialAcquire = f.store.acquireSessionLease.bind(f.store);
+    const released = Promise.withResolvers<void>();
+    let unlocking: Promise<void> | undefined;
+    t.mock.method(f.store, "acquireSessionLease", async (id: string, compromised: () => void) => {
+      const release = await initialAcquire(id, compromised);
+      return () => {
+        unlocking = release();
+        void unlocking.then(released.resolve, released.reject);
+        return unlocking;
+      };
+    });
+    const { clean, next } = await f.firstTurn();
+    const rename = fs.rename.bind(fs);
+    const checkpoint = f.gate();
+    t.mock.method(fs, "rename", async (from: string, to: string) => {
+      if (to === f.store.file) await checkpoint.hold();
+      return rename(from, to);
+    });
+    const retirement = f.gate();
+    const remove = f.store.removeIfMatches.bind(f.store);
+    t.mock.method(f.store, "removeIfMatches", async (id: string, acpId: string) => {
+      await retirement.hold();
+      return remove(id, acpId);
+    });
+    const pending = f.run(next, { policy: newPolicy });
+    await reached(checkpoint.entered, pending, "the real in-flight registry rename");
+    const shutdown = cause === "runtime shutdown" ? f.runtime.close() : f.transports[0].close();
+    const secondStore = new AcpSessionStore(f.store.file);
+    async function tryCompetingLease() {
+      const release = await secondStore.acquireSessionLease("chat", () => {});
+      await release();
+    }
+    try {
+      await f.transports[0].exited;
+      await tick();
+      // If the first owner started an early unlock in response to exit, let
+      // that actual filesystem unlock finish before testing the competing lock.
+      await unlocking;
+      await assert.rejects(tryCompetingLease, /already open in another ACP runtime/);
+      checkpoint.release();
+      await Promise.race([
+        retirement.entered,
+        released.promise.then(() => assert.fail("the first owner unlocked before retiring its dirty row")),
+      ]);
+      await assert.rejects(tryCompetingLease, /already open in another ACP runtime/);
+    } finally {
+      checkpoint.release();
+      retirement.release();
+      await Promise.allSettled([pending, shutdown]);
+    }
+    await assert.rejects(pending, /clos|dispos/i);
+    await released.promise;
+    assert.equal(f.prompts.length, 1, "the exiting owner must not send a late prompt");
+    assert.equal(await f.checkpoint(), undefined, "cleanup must retire the in-flight registry row before release");
+
+    const secondRuntime = f.create();
+    assert.equal((await f.run(next, { policy: newPolicy, on: secondRuntime })).stopReason, "stop");
+    const secondCheckpoint = await f.checkpoint();
+    assert.notEqual(secondCheckpoint?.acpSessionId, clean.acpSessionId);
+    assert.equal(secondCheckpoint?.ompInFlight, false);
+  });
+}
+
+for (const failure of ["none", "write", "model"] as const) {
+  const scenario = failure === "none" ? "a policy-only hot replacement"
+    : failure === "write" ? "a retry after the in-flight write fails"
+    : "a retry after setModel fails before the delivery decision";
+  test(`${scenario} delivers a settled relay result exactly once`, { timeout: 4000 }, async t => {
+    const f = await fixture(t, { relay: true });
+    const { clean, next } = await f.firstTurn();
+    // Use the existing runtime-delivery setup seam for a relay result already
+    // settled by OMP but never fetched by ACP. Exercise delivery through stream().
+    const internals = f.runtime as unknown as { resolvedBindings: Set<{ relay: ToolRelay; delivery: RelayDelivery }> };
+    const [warm] = internals.resolvedBindings;
+    assert.ok(warm);
+    const invocation = { id: "relay-one", name: "read", arguments: { path: "/fixture" } };
+    const resultText = "SETTLED_RELAY_RESULT";
+    await warm.relay.call(invocation, async () => ({ content: [{ type: "text", text: resultText }] }));
+    warm.delivery.observe(invocation, invocation.id);
+
+    const options = { policy: newPolicy, switchModel: failure === "model" };
+    if (failure === "write") {
+      const save = f.blockSave(record => record.ompInFlight === true, "before", new Error("Injected pre-replace failure"));
+      const failed = f.run(next, options);
+      await reached(save.entered, failed, "the in-flight checkpoint");
+      save.release();
+      await assert.rejects(failed, /Injected pre-replace failure/);
+    } else if (failure === "model") {
+      f.control.model = async () => { throw new Error("Injected setModel failure"); };
+      await assert.rejects(f.run(next, options), /Injected setModel failure/);
+      delete f.control.model;
+    }
+    if (failure !== "none") {
+      assert.deepEqual(f.resumed.at(-1), { id: clean.acpSessionId, instructions: newPolicy });
+      assert.equal(f.requests.length, 1, "failed B must not send a prompt or consume the relay result");
+      assert.deepEqual(await f.checkpoint(), clean);
+    }
+
+    const answer = await f.run(next, options);
+    assert.deepEqual(f.created, [clean.acpSessionId], "B should reuse the same ACP session");
+    assert.equal(f.requests.length, 2, "B must send only one prompt");
+    const payload = JSON.stringify(f.requests[1].prompt);
+    assert.match(payload, /<tool_result[ >]/);
+    assert.equal(payload.split(resultText).length - 1, 1, "B's prompt must carry exactly one copy of the result");
+    await f.run([...next, answer, user("NEXT_AFTER_B")], options);
+    assert.ok(!JSON.stringify(f.requests.at(-1)?.prompt).includes(resultText), "the following turn must not replay the result again");
   });
 }
