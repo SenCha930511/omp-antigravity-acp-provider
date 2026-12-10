@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { loadAdapterConfig, loadRuntimeSourcePreference, readOmpApprovalMode, resolveAdapterPermissionMode, saveAdapterPermissionMode, updateAdapterConfig } from "../extension/adapter-config.ts";
+import { loadAdapterConfig, loadRuntimeSourcePreference, parseSharedDaemonIdleMs, readOmpApprovalMode, resolveAdapterPermissionMode, resolveSharedDaemonEnabled, saveAdapterPermissionMode, updateAdapterConfig } from "../extension/adapter-config.ts";
 import { registerOmpAdapter } from "../extension/index.ts";
 import { keychain, secretService, type OmpCommandContext } from "../extension/auth-sync.ts";
 import { loadConfig, resolveDefaultPiConfigPath, resolveLegacyGeminiConfigPath, savePermissionMode } from "../extension/runtime/config.ts";
@@ -158,4 +158,40 @@ test("adapter startup preserves permissions from either legacy config location",
     }
   }
   fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("sharedDaemon defaults to false, validates booleans, and honors env overrides", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "omp-shared-daemon-config-"));
+  const file = path.join(directory, "config.json");
+  try {
+    assert.equal(loadAdapterConfig(file).sharedDaemon, false);
+    updateAdapterConfig(file, { sharedDaemon: true });
+    assert.equal(loadAdapterConfig(file).sharedDaemon, true);
+    // Preserved across unrelated updates.
+    saveAdapterPermissionMode("yolo", file);
+    assert.equal(loadAdapterConfig(file).sharedDaemon, true);
+    // Rejects invalid types without overwriting disk state.
+    assert.throws(() => updateAdapterConfig(file, { sharedDaemon: "yes" } as never), /sharedDaemon must be boolean/);
+    assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).sharedDaemon, true);
+
+    // Env precedence and fail-closed typo handling.
+    assert.equal(resolveSharedDaemonEnabled(false, {}), false);
+    assert.equal(resolveSharedDaemonEnabled(true, {}), true);
+    assert.equal(resolveSharedDaemonEnabled(false, { OMP_ACP_SHARED_DAEMON: "1" }), true);
+    assert.equal(resolveSharedDaemonEnabled(false, { OMP_ACP_SHARED_DAEMON: "true" }), true);
+    assert.equal(resolveSharedDaemonEnabled(true, { OMP_ACP_SHARED_DAEMON: "off" }), false);
+    assert.equal(resolveSharedDaemonEnabled(true, { OMP_ACP_SHARED_DAEMON: "0" }), false);
+    assert.equal(resolveSharedDaemonEnabled(true, { OMP_ACP_SHARED_DAEMON: "bogus" }), false);
+    assert.equal(resolveSharedDaemonEnabled(true, { OMP_ACP_SHARED_DAEMON: "" }), true);
+
+    assert.equal(parseSharedDaemonIdleMs({}), 900_000);
+    assert.equal(parseSharedDaemonIdleMs({ OMP_ACP_SHARED_DAEMON_IDLE_MS: "" }), 900_000);
+    assert.equal(parseSharedDaemonIdleMs({ OMP_ACP_SHARED_DAEMON_IDLE_MS: "0" }), 0);
+    assert.equal(parseSharedDaemonIdleMs({ OMP_ACP_SHARED_DAEMON_IDLE_MS: "1500" }), 1500);
+    assert.throws(() => parseSharedDaemonIdleMs({ OMP_ACP_SHARED_DAEMON_IDLE_MS: "500" }), /OMP_ACP_SHARED_DAEMON_IDLE_MS/);
+    assert.throws(() => parseSharedDaemonIdleMs({ OMP_ACP_SHARED_DAEMON_IDLE_MS: "-1" }), /OMP_ACP_SHARED_DAEMON_IDLE_MS/);
+    assert.throws(() => parseSharedDaemonIdleMs({ OMP_ACP_SHARED_DAEMON_IDLE_MS: "nope" }), /OMP_ACP_SHARED_DAEMON_IDLE_MS/);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
 });

@@ -66,10 +66,25 @@ const zipResult = await build({
   logLevel: "info",
 });
 
+const sharedDaemonResult = await build({
+  entryPoints: [path.join(runtime, "acp/shared-daemon-entry.ts")],
+  bundle: true,
+  metafile: true,
+  platform: "node",
+  format: "esm",
+  target: "node22",
+  outfile: path.join(assets, "src/acp/shared-daemon.mjs"),
+  logLevel: "info",
+});
+
 // The npm tarball ships a bundle. Include the full notices of packages whose
 // code is bundled, in addition to their individually installed npm licenses.
 const packages = new Map();
-for (const input of [...Object.keys(result.metafile.inputs), ...Object.keys(zipResult.metafile.inputs)]) {
+for (const input of [
+  ...Object.keys(result.metafile.inputs),
+  ...Object.keys(zipResult.metafile.inputs),
+  ...Object.keys(sharedDaemonResult.metafile.inputs),
+]) {
   if (!input.includes("node_modules")) continue;
   let directory = path.dirname(path.resolve(root, input));
   while (directory !== path.dirname(directory)) {

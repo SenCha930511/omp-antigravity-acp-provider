@@ -408,7 +408,7 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
     const routed = await this.sessionMeta({ cwd, mcpServers, ...(meta === undefined ? {} : { _meta: meta }) });
     const session = await this.retryStartupAuthRace(signal, () => super.newSession(cwd, signal, mcpServers, routed));
     if (this.cleanup) {
-      try { this.cleanupLeases.set(session.sessionId, await this.cleanup.acquire(session.sessionId, true, this.process.pid!)); }
+      try { this.cleanupLeases.set(session.sessionId, await this.cleanup.acquire(session.sessionId, true, this.process.leasePid ?? this.process.pid!)); }
       catch { this.pendingOwned.add(session.sessionId); console.warn("[ACP cleanup] Registration deferred; preserving session files and retrying."); }
     }
     this.usageBaselines.set(session.sessionId, { input: 0, completion: 0, thinking: 0, cached: 0, total: 0 });
@@ -421,7 +421,7 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
   private async protectSession(id: string) {
     if (this.cleanup && !this.cleanupLeases.has(id)) {
       // Lease before the resume/load RPC, including while the server replays.
-      this.cleanupLeases.set(id, await this.cleanup.acquire(id, false, this.process.pid!, 5000));
+      this.cleanupLeases.set(id, await this.cleanup.acquire(id, false, this.process.leasePid ?? this.process.pid!, 5000));
     }
   }
   override async resumeSession(
@@ -550,7 +550,7 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
   }
   private async retryOwnershipOnce() {
     for (const id of this.pendingOwned ?? []) {
-      try { this.cleanupLeases.set(id, await this.cleanup!.acquire(id, true, this.process.pid!)); this.pendingOwned.delete(id); }
+      try { this.cleanupLeases.set(id, await this.cleanup!.acquire(id, true, this.process.leasePid ?? this.process.pid!)); this.pendingOwned.delete(id); }
       catch { /* Unknown data stays protected if durable registration is unavailable. */ }
     }
   }

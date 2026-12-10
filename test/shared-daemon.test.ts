@@ -1,0 +1,506 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+
+import { OmpAuthCoordinator, keychain, secretService, type OmpCommandContext } from "../extension/auth-sync.ts";
+import { TierConnection } from "../extension/tier-connection.ts";
+import { AcpMuxServer } from "../extension/runtime/acp/shared-daemon-mux.ts";
+import {
+	inspectSharedDaemons,
+	SharedDaemonTransport,
+	stopSharedDaemons,
+} from "../extension/runtime/acp/shared-daemon-client.ts";
+import {
+	BoundedLineSplitter,
+	computeSharedDaemonKey,
+	isPidAlive,
+	resolveDaemonMetadataPath,
+	timingSafeTokenEqual,
+} from "../extension/runtime/acp/shared-daemon-protocol.ts";
+
+const BUILT_DAEMON = path.resolve("extension/assets/src/acp/shared-daemon.mjs");
+const FAKE_AGY = path.resolve("scripts/fake-agy.mjs");
+const BUILT = fs.existsSync(BUILT_DAEMON);
+
+interface FakePeer {
+	sent: Array<Record<string, unknown>>;
+	closed: boolean;
+	send(line: string): boolean;
+	close(): void;
+}
+
+function makePeer(): FakePeer {
+	const peer: FakePeer = {
+		sent: [],
+		closed: false,
+		send(line: string) {
+			if (peer.closed) return false;
+			peer.sent.push(JSON.parse(line) as Record<string, unknown>);
+			return true;
+		},
+		close() {
+			peer.closed = true;
+		},
+	};
+	return peer;
+}
+
+function makeTempDir(prefix: string): string {
+	return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function readJsonLines(file: string): Array<Record<string, unknown>> {
+	if (!fs.existsSync(file)) return [];
+	return fs.readFileSync(file, "utf8")
+		.split(/\r?\n/u)
+		.map((line) => line.trim())
+		.filter(Boolean)
+		.map((line) => JSON.parse(line) as Record<string, unknown>);
+}
+
+async function waitUntil(predicate: () => boolean | Promise<boolean>, timeoutMs = 5_000, intervalMs = 40): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (await predicate()) return;
+		await new Promise((resolve) => setTimeout(resolve, intervalMs));
+	}
+	assert.fail(`Condition not met within ${timeoutMs}ms`);
+}
+
+test("AcpMuxServer coalesces concurrent and late initialize requests without caching errors", () => {
+	const upstream: Array<Record<string, unknown>> = [];
+	const mux = new AcpMuxServer({
+		writeUpstream: (line) => {
+			upstream.push(JSON.parse(line) as Record<string, unknown>);
+			return true;
+		},
+	});
+	const peerA = makePeer();
+	const peerB = makePeer();
+	const idA = mux.attachClient(peerA);
+	const idB = mux.attachClient(peerB);
+
+	// First attempt fails: must not cache the failure.
+	mux.handleClientLine(idA, JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1 } }));
+	mux.handleClientLine(idB, JSON.stringify({ jsonrpc: "2.0", id: "init-b", method: "initialize", params: { protocolVersion: 1 } }));
+	assert.equal(upstream.length, 1);
+	const failUpId = upstream[0]!.id;
+	mux.handleUpstreamLine(JSON.stringify({ jsonrpc: "2.0", id: failUpId, error: { code: -32000, message: "booting" } }));
+	assert.equal(peerA.sent[0]!.id, 1);
+	assert.deepEqual(peerA.sent[0]!.error, { code: -32000, message: "booting" });
+	assert.equal(peerB.sent[0]!.id, "init-b");
+	assert.deepEqual(peerB.sent[0]!.error, { code: -32000, message: "booting" });
+	assert.equal(mux.stats().initialized, false);
+
+	// Retry succeeds: coalesced and cached for a third late client.
+	mux.handleClientLine(idA, JSON.stringify({ jsonrpc: "2.0", id: 2, method: "initialize", params: { protocolVersion: 1 } }));
+	mux.handleClientLine(idB, JSON.stringify({ jsonrpc: "2.0", id: "init-b-2", method: "initialize", params: { protocolVersion: 1 } }));
+	assert.equal(upstream.length, 2);
+	mux.handleUpstreamLine(JSON.stringify({ jsonrpc: "2.0", id: upstream[1]!.id, result: { protocolVersion: 1, agentInfo: { name: "agy" } } }));
+	assert.deepEqual(peerA.sent[1], { jsonrpc: "2.0", id: 2, result: { protocolVersion: 1, agentInfo: { name: "agy" } } });
+	assert.deepEqual(peerB.sent[1], { jsonrpc: "2.0", id: "init-b-2", result: { protocolVersion: 1, agentInfo: { name: "agy" } } });
+	assert.equal(mux.stats().initialized, true);
+
+	const peerC = makePeer();
+	const idC = mux.attachClient(peerC);
+	mux.handleClientLine(idC, JSON.stringify({ jsonrpc: "2.0", id: 99, method: "initialize", params: { protocolVersion: 1 } }));
+	assert.equal(upstream.length, 2, "cached initialize must not hit upstream again");
+	assert.deepEqual(peerC.sent[0], { jsonrpc: "2.0", id: 99, result: { protocolVersion: 1, agentInfo: { name: "agy" } } });
+	mux.shutdown();
+});
+
+test("AcpMuxServer isolates updates, permissions, session/load pre-binding, and cross-client mutations", () => {
+	const upstream: Array<Record<string, unknown>> = [];
+	const mux = new AcpMuxServer({
+		writeUpstream: (line) => {
+			upstream.push(JSON.parse(line) as Record<string, unknown>);
+			return true;
+		},
+	});
+	const peerA = makePeer();
+	const peerB = makePeer();
+	const idA = mux.attachClient(peerA);
+	const idB = mux.attachClient(peerB);
+
+	// Both create sessions with the same local JSON-RPC id (1).
+	mux.handleClientLine(idA, JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/a" } }));
+	mux.handleClientLine(idB, JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/b" } }));
+	assert.equal(upstream.length, 2);
+	assert.notEqual(upstream[0]!.id, upstream[1]!.id);
+	mux.handleUpstreamLine(JSON.stringify({ jsonrpc: "2.0", id: upstream[0]!.id, result: { sessionId: "sess-a" } }));
+	mux.handleUpstreamLine(JSON.stringify({ jsonrpc: "2.0", id: upstream[1]!.id, result: { sessionId: "sess-b" } }));
+
+	// Session updates never cross client boundaries.
+	mux.handleUpstreamLine(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-a", update: { text: "for-a" } } }));
+	mux.handleUpstreamLine(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-b", update: { text: "for-b" } } }));
+	assert.equal(peerA.sent.filter((m) => m.method === "session/update").length, 1);
+	assert.equal((peerA.sent[1]!.params as { sessionId: string }).sessionId, "sess-a");
+	assert.equal(peerB.sent.filter((m) => m.method === "session/update").length, 1);
+	assert.equal((peerB.sent[1]!.params as { sessionId: string }).sessionId, "sess-b");
+
+	// Cross-client prompt and cancel targeting another client's session are blocked.
+	const beforeCount = upstream.length;
+	mux.handleClientLine(idB, JSON.stringify({ jsonrpc: "2.0", id: 7, method: "session/prompt", params: { sessionId: "sess-a", prompt: [] } }));
+	mux.handleClientLine(idB, JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "sess-a" } }));
+	assert.equal(upstream.length, beforeCount, "cross-client prompt and cancel must not reach upstream");
+	assert.equal((peerB.sent.at(-1)!.error as { code: number }).code, -32001);
+
+	// Server-initiated permission request routes only to owning client with remapped ID.
+	mux.handleUpstreamLine(JSON.stringify({
+		jsonrpc: "2.0",
+		id: "srv-perm-42",
+		method: "session/request_permission",
+		params: { sessionId: "sess-a", options: [] },
+	}));
+	const permReq = peerA.sent.at(-1)!;
+	assert.equal(permReq.method, "session/request_permission");
+	assert.equal(peerB.sent.filter((m) => m.method === "session/request_permission").length, 0);
+	mux.handleClientLine(idA, JSON.stringify({ jsonrpc: "2.0", id: permReq.id, result: { outcome: { outcome: "selected", optionId: "allow_once" } } }));
+	assert.deepEqual(upstream.at(-1), {
+		jsonrpc: "2.0",
+		id: "srv-perm-42",
+		result: { outcome: { outcome: "selected", optionId: "allow_once" } },
+	});
+
+	// session/load pre-binds so replayed updates before the response reach the caller, and error rolls back.
+	mux.handleClientLine(idB, JSON.stringify({ jsonrpc: "2.0", id: 20, method: "session/load", params: { sessionId: "sess-replay" } }));
+	const loadUpId = upstream.at(-1)!.id;
+	mux.handleUpstreamLine(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-replay", update: { replay: 1 } } }));
+	assert.equal((peerB.sent.at(-1)!.params as { sessionId: string }).sessionId, "sess-replay");
+	mux.handleUpstreamLine(JSON.stringify({ jsonrpc: "2.0", id: loadUpId, error: { code: -32602, message: "not found" } }));
+	// After failed load, ownership is rolled back so subsequent updates are dropped.
+	const bCountAfterErr = peerB.sent.length;
+	mux.handleUpstreamLine(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-replay", update: { replay: 2 } } }));
+	assert.equal(peerB.sent.length, bCountAfterErr);
+	mux.shutdown();
+});
+
+test("AcpMuxServer disconnect cancels active prompts, closes owned sessions, and cancels orphan requests", () => {
+	const upstream: Array<Record<string, unknown>> = [];
+	const mux = new AcpMuxServer({
+		writeUpstream: (line) => {
+			upstream.push(JSON.parse(line) as Record<string, unknown>);
+			return true;
+		},
+	});
+	const peerA = makePeer();
+	const peerB = makePeer();
+	const idA = mux.attachClient(peerA);
+	const idB = mux.attachClient(peerB);
+
+	mux.handleClientLine(idA, JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/a" } }));
+	mux.handleUpstreamLine(JSON.stringify({ jsonrpc: "2.0", id: upstream.at(-1)!.id, result: { sessionId: "sess-a" } }));
+	mux.handleClientLine(idB, JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/b" } }));
+	mux.handleUpstreamLine(JSON.stringify({ jsonrpc: "2.0", id: upstream.at(-1)!.id, result: { sessionId: "sess-b" } }));
+
+	// Client A starts a prompt, receives a pending permission request, and also has an in-flight session/new.
+	mux.handleClientLine(idA, JSON.stringify({ jsonrpc: "2.0", id: 2, method: "session/prompt", params: { sessionId: "sess-a", prompt: [] } }));
+	mux.handleUpstreamLine(JSON.stringify({
+		jsonrpc: "2.0",
+		id: "perm-orphan",
+		method: "session/request_permission",
+		params: { sessionId: "sess-a" },
+	}));
+	mux.handleClientLine(idA, JSON.stringify({ jsonrpc: "2.0", id: 3, method: "session/new", params: { cwd: "/a2" } }));
+	const inflightNewId = upstream.at(-1)!.id;
+
+	const beforeDisconnect = upstream.length;
+	mux.disconnectClient(idA);
+	const emitted = upstream.slice(beforeDisconnect);
+
+	assert.ok(emitted.some((m) => m.id === "perm-orphan" && (m.result as { outcome?: { outcome?: string } })?.outcome?.outcome === "cancelled"));
+	assert.ok(emitted.some((m) => m.method === "session/cancel" && (m.params as { sessionId?: string })?.sessionId === "sess-a"));
+	assert.ok(emitted.some((m) => m.method === "session/close" && (m.params as { sessionId?: string })?.sessionId === "sess-a"));
+
+	// Late response for Client A's in-flight session/new immediately sends detached session/close.
+	const beforeLateNew = upstream.length;
+	mux.handleUpstreamLine(JSON.stringify({ jsonrpc: "2.0", id: inflightNewId, result: { sessionId: "sess-late-orphan" } }));
+	assert.ok(upstream.slice(beforeLateNew).some((m) => m.method === "session/close" && (m.params as { sessionId?: string })?.sessionId === "sess-late-orphan"));
+
+	// Late response for a disconnected client's pre-bound session/load must not close a session reacquired by Peer B.
+	const peerC = makePeer();
+	const idC = mux.attachClient(peerC);
+	mux.handleClientLine(idC, JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/load", params: { sessionId: "sess-reacquire" } }));
+	const cLoadId = upstream.at(-1)!.id;
+	mux.disconnectClient(idC);
+	mux.handleClientLine(idB, JSON.stringify({ jsonrpc: "2.0", id: 9, method: "session/load", params: { sessionId: "sess-reacquire" } }));
+	const bLoadId = upstream.at(-1)!.id;
+	const beforeStaleLoadReply = upstream.length;
+	mux.handleUpstreamLine(JSON.stringify({ jsonrpc: "2.0", id: cLoadId, result: {} }));
+	assert.equal(upstream.slice(beforeStaleLoadReply).length, 0, "stale load reply must not close a reacquired session");
+	mux.handleUpstreamLine(JSON.stringify({ jsonrpc: "2.0", id: bLoadId, result: {} }));
+
+	// Peer B remains untouched and owns both sess-b and sess-reacquire.
+	assert.equal(peerB.closed, false);
+	assert.equal(mux.stats().clients, 1);
+	assert.equal(mux.stats().sessions, 2);
+	mux.shutdown();
+});
+
+test("isolation key separates security-sensitive environments and never exposes secrets", () => {
+	const base = {
+		stateDir: "/tmp/state-a",
+		command: "/usr/bin/agy",
+		args: ["acp"],
+		env: {
+			GEMINI_HOME: "/tmp/home-a",
+			GEMINI_API_KEY: "AIza-super-secret-token",
+			HTTPS_PROXY: "http://user:pass@proxy.local:8080",
+		} as NodeJS.ProcessEnv,
+	};
+	const keyBase = computeSharedDaemonKey(base);
+	assert.equal(keyBase.length, 24);
+	assert.doesNotMatch(keyBase, /AIza|pass/);
+	assert.equal(keyBase, computeSharedDaemonKey({ ...base, env: { ...base.env } }));
+	assert.notEqual(keyBase, computeSharedDaemonKey({ ...base, stateDir: "/tmp/state-b" }));
+	assert.notEqual(keyBase, computeSharedDaemonKey({ ...base, args: ["acp", "--other"] }));
+	assert.notEqual(keyBase, computeSharedDaemonKey({ ...base, env: { ...base.env, OMP_ACP_DANGEROUSLY_SKIP_PERMISSIONS: "1" } }));
+	assert.notEqual(keyBase, computeSharedDaemonKey({ ...base, env: { ...base.env, GEMINI_HOME: "/tmp/home-b" } }));
+	assert.notEqual(keyBase, computeSharedDaemonKey({ ...base, env: { ...base.env, GEMINI_API_KEY: "AIza-different" } }));
+	assert.notEqual(keyBase, computeSharedDaemonKey({ ...base, env: { ...base.env, AGY_ACP_FORCE_FILE_STORAGE: "1" } }));
+	assert.notEqual(keyBase, computeSharedDaemonKey({ ...base, env: { ...base.env, HTTPS_PROXY: "http://proxy2.local:8080" } }));
+	assert.notEqual(keyBase, computeSharedDaemonKey({ ...base, env: { ...base.env, SSL_CERT_FILE: "/etc/ssl/custom.pem" } }));
+
+	assert.equal(timingSafeTokenEqual("abc", "abc"), true);
+	assert.equal(timingSafeTokenEqual("abc", "abd"), false);
+	assert.equal(timingSafeTokenEqual("abc", "abcd"), false);
+	assert.equal(timingSafeTokenEqual("", ""), false);
+
+	// BoundedLineSplitter preserves pipelined frames and enforces max length.
+	const lines: string[] = [];
+	let oversized = false;
+	const splitter = new BoundedLineSplitter(32, (line) => lines.push(line), () => { oversized = true; });
+	splitter.push(Buffer.from('{"a":1}\r\n{"b":2}\n{"c":'));
+	splitter.push(Buffer.from("3}\n"));
+	assert.deepEqual(lines, ['{"a":1}', '{"b":2}', '{"c":3}']);
+	assert.equal(oversized, false);
+	splitter.push(Buffer.from("x".repeat(40)));
+	assert.equal(oversized, true);
+});
+
+test("shared daemon multiplexes concurrent TierConnections over one fake-agy process with session isolation", { skip: !BUILT }, async (t) => {
+	const stateDir = makeTempDir("omp-shared-wire-");
+	const logFile = path.join(stateDir, "fake-agy.log");
+
+	const updatesA: string[] = [];
+	const updatesB: string[] = [];
+	const sharedDaemon = {
+		stateDir,
+		idleTimeoutMs: 60_000,
+		daemonEntryPath: BUILT_DAEMON,
+		fallbackToDirect: false,
+	};
+	const env = { ...process.env, FAKE_AGY_LOG: logFile };
+
+	const clientA = new TierConnection({
+		cwd: process.cwd(),
+		entryPath: FAKE_AGY,
+		env,
+		sharedDaemon,
+		handlers: {
+			onUpdate: (notification) => {
+				if (notification.update.sessionUpdate === "agent_message_chunk" && notification.update.content.type === "text") {
+					updatesA.push(`${notification.sessionId}:${notification.update.content.text}`);
+				}
+			},
+		},
+	});
+	const clientB = new TierConnection({
+		cwd: process.cwd(),
+		entryPath: FAKE_AGY,
+		env,
+		sharedDaemon,
+		handlers: {
+			onUpdate: (notification) => {
+				if (notification.update.sessionUpdate === "agent_message_chunk" && notification.update.content.type === "text") {
+					updatesB.push(`${notification.sessionId}:${notification.update.content.text}`);
+				}
+			},
+		},
+	});
+	t.after(async () => {
+		await clientA.close().catch(() => undefined);
+		await clientB.close().catch(() => undefined);
+		await stopSharedDaemons(stateDir).catch(() => undefined);
+		fs.rmSync(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+	});
+
+	// Concurrent initialization shares one daemon and one upstream process.
+	await Promise.all([clientA.initialize(), clientB.initialize()]);
+	assert.equal(clientA.process.shared, true);
+	assert.equal(clientB.process.shared, true);
+	assert.ok(clientA.process.pid && clientA.process.pid > 0);
+	assert.equal(clientA.process.pid, clientB.process.pid, "both clients must share the same daemon PID");
+
+	const [sessionA, sessionB] = await Promise.all([
+		clientA.newSession(stateDir),
+		clientB.newSession(stateDir),
+	]);
+	assert.notEqual(sessionA.sessionId, sessionB.sessionId);
+
+	// Concurrent prompts stream strictly to their owning client (clientA also
+	// exercises TierConnection's automatic max_tokens continuation loop).
+	const [respA, respB] = await Promise.all([
+		clientA.prompt({ sessionId: sessionA.sessionId, prompt: [{ type: "text", text: "MAX_TOKENS_TEST" }] }),
+		clientB.prompt({ sessionId: sessionB.sessionId, prompt: [{ type: "text", text: "hello" }] }),
+	]);
+	assert.equal(respA.stopReason, "end_turn");
+	assert.equal(respB.stopReason, "end_turn");
+	assert.deepEqual(updatesA, [`${sessionA.sessionId}:PARTIAL`, `${sessionA.sessionId}:CONTINUED`]);
+	assert.deepEqual(updatesB, [`${sessionB.sessionId}:FAKE_OK`]);
+	const statuses = await inspectSharedDaemons(stateDir);
+	assert.equal(statuses.length, 1);
+	assert.equal(statuses[0]!.pid, clientA.process.pid);
+	assert.equal(statuses[0]!.clients, 2);
+	assert.equal(statuses[0]!.sessions, 2);
+	assert.equal(statuses[0]!.initialized, true);
+
+	// Verify only ONE fake-agy process started and initialize ran once.
+	const events = readJsonLines(logFile);
+	assert.equal(events.filter((e) => e.event === "start").length, 1, "only one upstream process may be spawned");
+	assert.equal(events.filter((e) => e.event === "method" && e.name === "initialize").length, 1, "initialize must be coalesced");
+
+	// Closing clientA keeps clientB alive on the same daemon.
+	await clientA.close();
+	assert.equal(clientA.process.alive, false);
+	assert.equal(clientB.process.alive, true);
+	await waitUntil(async () => {
+		const live = await inspectSharedDaemons(stateDir);
+		return live.length === 1 && live[0]!.clients === 1 && live[0]!.sessions === 1;
+	});
+
+	const respB2 = await clientB.prompt({
+		sessionId: sessionB.sessionId,
+		prompt: [{ type: "text", text: "Continue exactly where your previous output stopped" }],
+	});
+	assert.equal(respB2.stopReason, "end_turn");
+	assert.deepEqual(updatesB, [`${sessionB.sessionId}:FAKE_OK`, `${sessionB.sessionId}:CONTINUED`]);
+
+	const daemonPid = clientB.process.pid!;
+	const upstreamPid = (clientB.process as SharedDaemonTransport).upstreamPid;
+	const stopped = await stopSharedDaemons(stateDir);
+	assert.equal(stopped, 1);
+	assert.equal(isPidAlive(daemonPid), false);
+	if (upstreamPid) assert.equal(isPidAlive(upstreamPid), false);
+	assert.deepEqual(await inspectSharedDaemons(stateDir), []);
+});
+
+test("shared daemon isolates distinct permission auto-approval modes into separate daemons", { skip: !BUILT }, async (t) => {
+	const stateDir = makeTempDir("omp-shared-iso-");
+	const sharedDaemon = { stateDir, idleTimeoutMs: 60_000, daemonEntryPath: BUILT_DAEMON, fallbackToDirect: false };
+	const envDefault = { ...process.env };
+	delete envDefault.OMP_ACP_DANGEROUSLY_SKIP_PERMISSIONS;
+	const envYolo = { ...envDefault, OMP_ACP_DANGEROUSLY_SKIP_PERMISSIONS: "1" };
+
+	const clientDefault = new TierConnection({ cwd: process.cwd(), entryPath: FAKE_AGY, env: envDefault, sharedDaemon });
+	const clientYolo = new TierConnection({ cwd: process.cwd(), entryPath: FAKE_AGY, env: envYolo, sharedDaemon });
+	t.after(async () => {
+		await clientDefault.close().catch(() => undefined);
+		await clientYolo.close().catch(() => undefined);
+		await stopSharedDaemons(stateDir).catch(() => undefined);
+		fs.rmSync(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+	});
+
+	await Promise.all([clientDefault.initialize(), clientYolo.initialize()]);
+	assert.notEqual(clientDefault.process.pid, clientYolo.process.pid, "yolo and default clients must never share a daemon");
+	const statuses = await inspectSharedDaemons(stateDir);
+	assert.equal(statuses.length, 2);
+});
+
+test("shared daemon exits automatically after idle timeout when all clients disconnect", { skip: !BUILT }, async (t) => {
+	const stateDir = makeTempDir("omp-shared-idle-");
+	const client = new TierConnection({
+		cwd: process.cwd(),
+		entryPath: FAKE_AGY,
+		sharedDaemon: { stateDir, idleTimeoutMs: 1_000, daemonEntryPath: BUILT_DAEMON, fallbackToDirect: false },
+	});
+	t.after(async () => {
+		await client.close().catch(() => undefined);
+		await stopSharedDaemons(stateDir).catch(() => undefined);
+		fs.rmSync(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+	});
+	await client.initialize();
+	const daemonPid = client.process.pid!;
+	const upstreamPid = (client.process as SharedDaemonTransport).upstreamPid;
+	const liveBefore = await inspectSharedDaemons(stateDir);
+	assert.equal(liveBefore.length, 1);
+	const metaPath = resolveDaemonMetadataPath(stateDir, liveBefore[0]!.key);
+	assert.equal(fs.existsSync(metaPath), true);
+
+	await client.close();
+	await waitUntil(() => !isPidAlive(daemonPid) && (!upstreamPid || !isPidAlive(upstreamPid)), 5_000);
+	await waitUntil(() => !fs.existsSync(metaPath), 2_000);
+});
+
+test("SharedDaemonTransport falls back to direct AntigravityProcess when daemon cannot start", async (t) => {
+	const stateDir = makeTempDir("omp-shared-fallback-");
+	const client = new TierConnection({
+		cwd: process.cwd(),
+		entryPath: FAKE_AGY,
+		sharedDaemon: {
+			stateDir,
+			idleTimeoutMs: 60_000,
+			daemonEntryPath: path.join(stateDir, "does-not-exist.mjs"),
+			fallbackToDirect: true,
+		},
+	});
+	t.after(async () => {
+		await client.close().catch(() => undefined);
+		fs.rmSync(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+	});
+
+	await client.initialize();
+	assert.equal(client.process.shared, false);
+	const session = await client.newSession(stateDir);
+	const resp = await client.prompt({ sessionId: session.sessionId, prompt: [{ type: "text", text: "hello" }] });
+	assert.equal(resp.stopReason, "end_turn");
+});
+
+test("OmpAuthCoordinator stops shared daemons and confirms upstream exit before clearing credentials", { skip: !BUILT }, async (t) => {
+	const stateDir = makeTempDir("omp-shared-logout-");
+	const prevKeychain = keychain.applicable;
+	const prevSecret = secretService.applicable;
+	keychain.applicable = false;
+	secretService.applicable = false;
+	t.after(async () => {
+		keychain.applicable = prevKeychain;
+		secretService.applicable = prevSecret;
+		await stopSharedDaemons(stateDir).catch(() => undefined);
+		fs.rmSync(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+	});
+
+	const client = new TierConnection({
+		cwd: process.cwd(),
+		entryPath: FAKE_AGY,
+		sharedDaemon: { stateDir, idleTimeoutMs: 60_000, daemonEntryPath: BUILT_DAEMON, fallbackToDirect: false },
+	});
+	await client.initialize();
+	const daemonPid = client.process.pid!;
+	const upstreamPid = (client.process as SharedDaemonTransport).upstreamPid;
+	assert.equal(isPidAlive(daemonPid), true);
+
+	let daemonAliveAtClear: boolean | undefined;
+	let upstreamAliveAtClear: boolean | undefined;
+	const coordinator = new OmpAuthCoordinator({
+		connections: new Set([client]),
+		stateDir,
+		isPoolBusy: () => false,
+		logoutAllRuntimes: async () => {},
+		clearSessions: async () => {},
+		closeAllRuntimes: async () => { await client.close(); },
+		stopSharedDaemons: async () => { await stopSharedDaemons(stateDir); },
+		clearCredentials: () => {
+			daemonAliveAtClear = isPidAlive(daemonPid);
+			upstreamAliveAtClear = upstreamPid ? isPidAlive(upstreamPid) : false;
+		},
+		onSyncProvider: () => {},
+	});
+	const ctx = { ui: { notify: () => {} } } as OmpCommandContext;
+	await coordinator.performCommandLogout(ctx);
+
+	assert.equal(daemonAliveAtClear, false, "shared daemon must have exited before credentials are cleared");
+	assert.equal(upstreamAliveAtClear, false, "upstream ACP server must have exited before credentials are cleared");
+	assert.deepEqual(await inspectSharedDaemons(stateDir), []);
+});

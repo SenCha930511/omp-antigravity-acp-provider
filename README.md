@@ -172,17 +172,27 @@ Create or edit `~/.omp/agent/antigravity-acp-provider/config.json`:
   "nativeTools": "disabled",
   "debugToolUpdates": false,
   "usageMode": "off",
-  "diagnostics": false
+  "diagnostics": false,
+  "sharedDaemon": false
 }
 ```
 
-`permissions` accepts `default`, `auto_edit`, `yolo`, or `follow`. `runtimeSource` accepts `auto`, `cli`, or `managed`. `nativeTools` accepts `prefer`, `disabled`, or `search`. `usageMode` accepts `auto` or `off`. `debugToolUpdates` and `diagnostics` are config-only booleans. Missing fields use these defaults: `permissions: "follow"`, `runtimeSource: "auto"`, `nativeTools: "disabled"`, `debugToolUpdates: false`, `usageMode: "off"`, and `diagnostics: false`. `follow` reads OMP's effective approval mode at plugin startup: OMP CLI `--approval-mode` and `--auto-approve` take precedence, then the project `.omp` override, then the active agent config. It maps `yolo` to `yolo`, `write` to `auto_edit`, and both ask modes to `default`. Restart OMP after changing OMP's approval mode so the ACP process is recreated with the matching auto-approval policy. Slash commands write the command-backed fields and keep the legacy setting files in sync. Context budgets remain in `context.json`; cleanup policy remains in `cleanup.json`.
+`permissions` accepts `default`, `auto_edit`, `yolo`, or `follow`. `runtimeSource` accepts `auto`, `cli`, or `managed`. `nativeTools` accepts `prefer`, `disabled`, or `search`. `usageMode` accepts `auto` or `off`. `debugToolUpdates`, `diagnostics`, and `sharedDaemon` are config-only booleans. Missing fields use these defaults: `permissions: "follow"`, `runtimeSource: "auto"`, `nativeTools: "disabled"`, `debugToolUpdates: false`, `usageMode: "off"`, `diagnostics: false`, and `sharedDaemon: false`. `follow` reads OMP's effective approval mode at plugin startup: OMP CLI `--approval-mode` and `--auto-approve` take precedence, then the project `.omp` override, then the active agent config. It maps `yolo` to `yolo`, `write` to `auto_edit`, and both ask modes to `default`. Restart OMP after changing OMP's approval mode so the ACP process is recreated with the matching auto-approval policy. Slash commands write the command-backed fields and keep the legacy setting files in sync. Context budgets remain in `context.json`; cleanup policy remains in `cleanup.json`.
 
 - `auto` uses the CLI first and falls back to the managed runtime. If no usable CLI exists, it downloads the managed runtime.
 - `cli` requires a usable `agy` CLI. If the CLI is missing or unusable, the first ACP use fails and nothing is downloaded.
 - `managed` requires the managed runtime. If it is missing, the first ACP use fails and nothing is downloaded.
 
 A pinned source never falls back to the other channel and never downloads it. An explicit non-wrapper `AGY_ACP_BIN` still wins over this setting. If `PI_CODING_AGENT_DIR` is set, use its actual path for `config.json`. Other `runtimeSource` values fail provider startup.
+
+### Shared ACP daemon (opt-in)
+
+By default, each OMP process spawns its own supervised ACP server process. When running many concurrent OMP sessions, set `"sharedDaemon": true` in `config.json` (or `OMP_ACP_SHARED_DAEMON=1`) to multiplex compatible clients onto one detached background ACP daemon instead of duplicating the upstream server per process.
+
+- **Transport and auth.** POSIX hosts use a `0600` Unix domain socket; Windows uses loopback TCP (`127.0.0.1`) with a per-daemon 256-bit random token checked in constant time on connect. Both transports authenticate the handshake before forwarding JSON-RPC frames.
+- **Isolation.** Daemons are keyed by state directory, resolved launch command/args, permission auto-approval flag (`OMP_ACP_DANGEROUSLY_SKIP_PERMISSIONS`), credential environment (`GEMINI_HOME`, hashed `GEMINI_API_KEY`, `AGY_ACP_FORCE_FILE_STORAGE`), proxy settings, and TLS roots. Incompatible processes never share a daemon, and `session/update` notifications and `session/request_permission` prompts route strictly to the owning client.
+- **Lifecycle and logout.** Closing one OMP session disconnects only its socket, cancels its active prompts, and closes its owned ACP sessions without affecting peer clients. When no clients remain, the daemon shuts down after `OMP_ACP_SHARED_DAEMON_IDLE_MS` (default `900000`, `0` disables idle exit). Explicit logout and fresh `/login` stop any live daemon for the state directory and confirm its upstream process has exited before removing credentials. If starting or connecting to the daemon fails, the client falls back to a direct supervised process.
+- **Status.** `/antigravity-acp status` reports active shared daemon PID, client count, and session count when enabled.
 
 Session storage follows the server's own `--app_data_dir`. The generated wrapper pins `antigravity-acp` — the managed runtime's own default — so CLI-launched ACP sessions land in `~/.gemini/antigravity-acp/`, where `/antigravity-acp cleanup` and session ownership tracking operate. Personal `agy` CLI chats stay in `~/.gemini/antigravity-cli/` and are never read or deleted by the adapter. `GEMINI_HOME` relocates the adapter's ACP tree and the token-sync source; the personal `agy` CLI store remains under `~/.gemini` and its token is never copied into an isolated tree. A logout marker blocks later CLI-token sync until a fresh sign-in.
 
