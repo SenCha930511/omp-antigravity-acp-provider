@@ -174,6 +174,9 @@ export class AntigravityProcess {
 			applyDefaultTlsEnvironment(applyAcpProxyEnvironment(options.env ?? process.env)),
 			options.credentialStorage ?? {},
 		);
+		if (env.AGY_CLI_DISABLE_AUTO_UPDATE === undefined) {
+			env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
+		}
 		const child = spawn(command, args, {
 			cwd: path.resolve(options.cwd),
 			env,

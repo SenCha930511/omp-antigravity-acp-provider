@@ -16,6 +16,7 @@ import {
   quotaSourceForPlan,
   resolveAcpPermissionProfile,
   resolveLaunchSpawn,
+  resolveLaunchTarget,
   resolveManagedAcpCommand,
   resolveRuntimeLaunchPlan,
   type LaunchOptions,
@@ -382,16 +383,72 @@ for (const script of ["exit 1", "echo prerelease"]) {
   assert.equal(explicit.AGY_ACP_BIN, "/opt/custom-quota-bin");
 }
 
-// The agy.exe stub is a POSIX sh script, so the win32 path can only be simulated off-Windows.
+// Native Windows agy.exe launches directly without generating agy-acp-cli.cmd
+// or wrapping through cmd.exe. The agy.exe stub is a POSIX sh script, so the
+// win32 path is simulated off-Windows.
 if (process.platform !== "win32") {
   removeAgy();
-  stubAgyExe("echo 9.9.9");
+  const probeEnvFile = path.join(work, "probe-env");
+  const cliExe = stubAgyExe(`printf '%s\\n' "\${AGY_CLI_DISABLE_AUTO_UPDATE:-}" > '${probeEnvFile}'\necho 9.9.9`);
   setManagedVersion("1.4.5");
   const env = freshEnv();
   const stateDir = freshStateDir();
   const plan = await planFor(stateDir, { env, platform: "win32" });
   assert.equal(plan.source, "cli");
   assert.equal(plan.cliVersion, "9.9.9");
+  assert.equal(fs.readFileSync(probeEnvFile, "utf8").trim(), "true", "CLI version probe disables agy auto-updater by default");
+  assert.deepEqual(plan.target, {
+    kind: "direct",
+    value: { command: cliExe, args: ["acp", "--app_data_dir=antigravity-acp"] },
+  });
+  assert.equal(fs.existsSync(wrapperPath(stateDir, "win32")), false, "native agy.exe must not write agy-acp-cli.cmd");
+  assert.equal(env.AGY_ACP_BIN, undefined);
+  assert.deepEqual(resolveLaunchTarget(plan), { command: cliExe, args: ["acp", "--app_data_dir=antigravity-acp"] });
+  assert.deepEqual(resolveLaunchTarget(plan, { autoApproveProcess: true }), {
+    command: cliExe,
+    args: ["acp", "--app_data_dir=antigravity-acp", "--dangerously-skip-permissions"],
+  });
+  // Direct native .exe spawns without cmd.exe indirection on Windows.
+  assert.deepEqual(resolveLaunchSpawn(plan, "win32"), {
+    command: cliExe,
+    args: ["acp", "--app_data_dir=antigravity-acp"],
+  });
+  assert.deepEqual(resolveLaunchSpawn(plan, "win32", { autoApproveProcess: true }), {
+    command: cliExe,
+    args: ["acp", "--app_data_dir=antigravity-acp", "--dangerously-skip-permissions"],
+  });
+  const repeated = await planFor(stateDir, { env, platform: "win32" });
+  assert.equal(repeated.source, "cli");
+  assert.deepEqual(repeated.target, plan.target);
+  assert.equal(env.AGY_ACP_BIN, undefined);
+
+  // An explicit caller AGY_CLI_DISABLE_AUTO_UPDATE value is preserved during probing.
+  const explicitStateDir = freshStateDir();
+  await planFor(explicitStateDir, { env: { ...env, AGY_CLI_DISABLE_AUTO_UPDATE: "false" }, platform: "win32" });
+  assert.equal(fs.readFileSync(probeEnvFile, "utf8").trim(), "false");
+
+  // A stale AGY_ACP_BIN pointing to an older agy-acp-cli.cmd (any casing) is
+  // still recognized as this adapter's wrapper and upgrades to direct agy.exe.
+  const mixedCaseWrapper = wrapperPath(stateDir, "win32").replace(/agy-acp-cli\.cmd$/u, "AGY-ACP-CLI.CMD");
+  const recovered = await planFor(stateDir, { env: { ...env, AGY_ACP_BIN: mixedCaseWrapper }, platform: "win32" });
+  assert.equal(recovered.source, "cli", "wrapper identity must be case-insensitive on Windows");
+  assert.equal(recovered.cliPath, cliExe);
+  assert.deepEqual(recovered.target, plan.target);
+}
+
+// Windows PATH discovery must find npm-style .cmd shims, not only a POSIX
+// shim or a native .exe. Batch shims keep the verified .cmd wrapper so
+// cmd.exe never splits `--app_data_dir=antigravity-acp`.
+{
+  removeAgy();
+  const cli = stubAgyCmd("1.5.8");
+  setManagedVersion("1.4.5");
+  const env = freshEnv();
+  const stateDir = freshStateDir();
+  const plan = await planFor(stateDir, { env, platform: "win32" });
+  assert.equal(plan.source, "cli", "agy.cmd on PATH must be eligible on Windows");
+  assert.equal(plan.cliPath, cli);
+  assert.equal(plan.cliVersion, "1.5.8");
   const wrapper = wrapperPath(stateDir, "win32");
   assert.deepEqual(plan.target, { kind: "wrapper", path: wrapper, sha256: sha256(wrapper) });
   assert.equal(env.AGY_ACP_BIN, undefined);
@@ -405,47 +462,24 @@ if (process.platform !== "win32") {
   assert.doesNotMatch(script, /antigravity-oauth-token/);
   assert.doesNotMatch(script, /copy \/y/);
   assert.doesNotMatch(script, /USERPROFILE/);
-  // Windows cannot spawn a .cmd file directly, so the wrapper goes through the
-  // command processor; the plan still names the exact wrapper path.
   const winSpawn = resolveLaunchSpawn(plan, "win32");
   assert.equal(winSpawn.command, process.env.ComSpec ?? "cmd.exe");
   assert.deepEqual(winSpawn.args, ["/d", "/s", "/e:on", "/v:off", "/c", `call "${wrapper}"`]);
-  // Off Windows the same plan still names the exact wrapper and spawns it directly.
   assert.deepEqual(resolveLaunchSpawn(plan, "linux"), { command: wrapper, args: [] });
-  const repeated = await planFor(stateDir, { env, platform: "win32" });
-  assert.equal(repeated.source, "cli");
-  assert.deepEqual(repeated.target, plan.target);
-  assert.equal(env.AGY_ACP_BIN, undefined);
+
+  // Batch wrapper paths with parentheses must not break batch syntax.
   const parenBin = path.join(work, "Program Files (x86)", "bin");
-  stubAgyExe("echo 9.9.9", parenBin);
-  setManagedVersion("1.4.5");
-  const parenEnv = { PATH: `${parenBin}${path.delimiter}/usr/bin:/bin` };
+  stubAgyCmd("1.5.8", parenBin);
   const parenStateDir = freshStateDir();
-  const parenPlan = await planFor(parenStateDir, { env: parenEnv, platform: "win32" });
+  const parenPlan = await planFor(parenStateDir, { env: { PATH: `${parenBin}${path.delimiter}/usr/bin:/bin` }, platform: "win32" });
   assert.equal(parenPlan.source, "cli");
   const parenScript = fs.readFileSync(wrapperPath(parenStateDir, "win32"), "utf8");
   assert.match(parenScript, /Program Files \(x86\)/);
   assert.doesNotMatch(parenScript, /if defined[^\r\n]*\(/);
-}
-
-// Windows PATH discovery must find npm-style .cmd shims, not only a POSIX
-// shim or a native .exe. Probing is the local fixture, never the real CLI.
-{
-  removeAgy();
-  const cli = stubAgyCmd("1.5.8");
-  setManagedVersion("1.4.5");
-  const env = freshEnv();
-  const stateDir = freshStateDir();
-  const plan = await planFor(stateDir, { env, platform: "win32" });
-  assert.equal(plan.source, "cli", "agy.cmd on PATH must be eligible on Windows");
-  assert.equal(plan.cliPath, cli);
-  assert.equal(plan.cliVersion, "1.5.8");
-  assert.equal(plan.target?.kind === "wrapper" ? plan.target.path : undefined, wrapperPath(stateDir, "win32"));
-  assert.equal(env.AGY_ACP_BIN, undefined);
 
   // An identical wrapper path with different casing is still this adapter's
   // stale wrapper on Windows, not an external override that pins stale state.
-  const mixedCaseWrapper = wrapperPath(stateDir, "win32").replace(/agy-acp-cli\.cmd$/u, "AGY-ACP-CLI.CMD");
+  const mixedCaseWrapper = wrapper.replace(/agy-acp-cli\.cmd$/u, "AGY-ACP-CLI.CMD");
   const mixedCaseEnv = { ...env, AGY_ACP_BIN: mixedCaseWrapper };
   const recovered = await planFor(stateDir, { env: mixedCaseEnv, platform: "win32" });
   assert.equal(recovered.source, "cli", "wrapper identity must be case-insensitive on Windows");

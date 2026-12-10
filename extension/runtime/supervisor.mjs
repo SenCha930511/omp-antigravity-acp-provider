@@ -20,7 +20,7 @@ const agentArgs = genericCommand ? forwardedArgs : [entryOrCommand, ...forwarded
 const parentPid = process.ppid;
 const windowsBatch = process.platform === "win32" && /\.(?:cmd|bat)$/iu.test(agentCommand);
 const agent = windowsBatch
-	? spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", `call "${agentCommand}"`, ...agentArgs], {
+	? spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/e:on", "/v:off", "/c", `call "${agentCommand}"`, ...agentArgs], {
 		stdio: ["pipe", "pipe", "pipe"],
 		windowsHide: true,
 		windowsVerbatimArguments: true,
