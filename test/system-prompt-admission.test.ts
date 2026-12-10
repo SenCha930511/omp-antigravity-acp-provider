@@ -534,8 +534,12 @@ for (const failure of ["none", "write", "model"] as const) {
     const internals = f.runtime as unknown as { resolvedBindings: Set<{ relay: ToolRelay; delivery: RelayDelivery }> };
     const [warm] = internals.resolvedBindings;
     assert.ok(warm);
-    const invocation = { id: "relay-one", name: "read", arguments: { path: "/fixture" } };
-    const resultText = "SETTLED_RELAY_RESULT";
+    // After another tool continuation advances the OMP checkpoint, a
+    // result can already be in that prefix even though ACP got only a notice.
+    // A warm retry won't replay the prefix, so it still owes the envelope.
+    const inCommittedPrefix = failure === "write";
+    const invocation = { id: inCommittedPrefix ? "older-read" : "relay-one", name: "read", arguments: { path: "/fixture" } };
+    const resultText = inCommittedPrefix ? "OLDER_TOOL_OUTPUT" : "SETTLED_RELAY_RESULT";
     await warm.relay.call(invocation, async () => ({ content: [{ type: "text", text: resultText }] }));
     warm.delivery.observe(invocation, invocation.id);
 

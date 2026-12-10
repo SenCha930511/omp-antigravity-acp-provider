@@ -574,20 +574,25 @@ export class AntigravityRuntime {
             binding.toolFingerprint = nextFp;
             binding.relayFingerprint = this.ompRelayConfig().fingerprint;
           }
-          private ompDeliveryDecision(binding: Binding, context: Context, prefixVerified = false): DeliveryDecision | undefined {
+          private ompDeliveryDecision(binding: Binding, context: Context, unseenStart: number, prefixVerified = false): DeliveryDecision | undefined {
             if (binding.delivery.open().length === 0) return undefined;
             const absorbed = binding.pendingContextCount;
             const prefixIntact = prefixVerified || (context.messages.length >= absorbed &&
               this.ompMessagesFingerprint(context.messages.slice(0, absorbed)) === binding.pendingContextFingerprint);
             const arriving = new Set<string>();
-            for (const message of context.messages.slice(absorbed)) {
+            let newUserRequest = false;
+            // Only results in the outgoing history can replace a relay envelope.
+            // The restored connection has no pending turn, but ACP still has the committed prefix.
+            for (let i = unseenStart; i < context.messages.length; i++) {
+              const message = context.messages[i]!;
+              if (message.role === "user") newUserRequest = true;
               if (message.role === "toolResult" && typeof message.toolCallId === "string") arriving.add(message.toolCallId);
             }
             return binding.delivery.decide({
               promptLive: binding.turnCompletion !== undefined,
               reusable: !binding.needsReconstruction && !binding.ompCompactionInvalidated && !binding.abortRequested,
               prefixIntact,
-              newUserRequest: context.messages.findLastIndex(message => message.role === "user") >= absorbed,
+              newUserRequest,
               arriving,
               images: binding.initialize.agentCapabilities?.promptCapabilities?.image === true,
             });
@@ -1565,7 +1570,7 @@ export class AntigravityRuntime {
 				? undefined
 				: ompToolGuidance(binding.initialize, routing?.nativeTools ?? "prefer", bridgeConfigured,
 					sessionKind, binding.bridge?.projectedToolNames ?? []);
-			const deliveryDecision = this.ompDeliveryDecision(binding, context, verifiedDeliveryPrefix !== undefined);
+			const deliveryDecision = this.ompDeliveryDecision(binding, context, unseenStart, verifiedDeliveryPrefix !== undefined);
 			deliveryBatch = deliveryDecision?.batch;
 			deliveryOwner = binding;
 			if (options.signal?.aborted) throw abortError();
