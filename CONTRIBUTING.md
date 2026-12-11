@@ -6,7 +6,7 @@ Install these prerequisites.
 
 - Node.js 22.19.0 or newer. CI uses Node.js 22.19.0 and npm 11.21.2.
 - Bun 1.4.4.
-- OMP 18.20.0 available as `omp` on `PATH`. The package is `@oh-my-pi/pi-coding-agent`.
+- OMP 19.4.11 available as `omp` on `PATH`. The package is `@oh-my-pi/pi-coding-agent`.
 The pinned Node and Bun versions live in `.github/actions/setup-toolchain/action.yml`. The npm pin lives in `.github/actions/setup-npm/action.yml`. The OMP pin and its lockfile live in `.github/omp-tools/`.
 
 Install exact dependencies and run the default verification suite.
