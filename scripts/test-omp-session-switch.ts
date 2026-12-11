@@ -26,7 +26,7 @@ await fs.writeFile(config, JSON.stringify({ compaction: { enabled: false, keepRe
   reserveTokens: 2048, thresholdTokens: 25000, thresholdPercent: -1, methodOrder: ["soft"],
   asyncEnabled: false, autoContinue: false }, memory: { enabled: false } }));
 const args = ["--no-extensions", "-e", path.join(root, "test/fixtures/session-switch-extension.ts"),
-  "--model", "antigravity-acp-provider/gemini-3.8-flash", "--smol", "antigravity-acp-provider/gemini-3.8-flash", "--thinking", "off", "--no-tools", "--no-skills",
+  "--model", "antigravity-acp-provider/gemini-3.8-flash", "--smol", "antigravity-acp-provider/gemini-3.8-flash", "--thinking", "off", "--tools", "", "--no-skills",
   "--no-rules", "--no-context-files", "--no-title", "--no-lsp", "--config", config, "--system-prompt", "OFFLINE_FIXTURE"];
 const env = { ...process.env, HOME: temporary, GEMINI_API_KEY: "offline-fixture", XDG_STATE_HOME: path.join(temporary, "state"), PI_CODING_AGENT_DIR: path.join(temporary, "agent"), GEMINI_HOME: path.join(temporary, "gemini"),
     AGY_ACP_BIN: process.execPath, OMP_ACP_SESSION_TEST_STATE: state,
@@ -131,17 +131,37 @@ try {
   await fs.mkdir(path.join(state, "cleanup-sessions-0.json.lock"), { recursive: true });
   async function assertFreshSourceTransition(request: string): Promise<void> {
     const beforeFresh = (await command("get_state")).data;
-    const previousAcp = prompts(await trace()).at(-1).id;
+    const beforeTrace = await trace();
+    const previousAcp = prompts(beforeTrace).at(-1).id;
+    const previousProviderSessionId = beforeTrace.filter(entry => entry.kind === "stream").at(-1)?.sessionId;
+    assert.equal(typeof previousProviderSessionId, "string");
+    assert.ok(previousProviderSessionId.length > 0, "pre-/fresh stream must carry a provider routing sessionId");
     await prompt("/fresh");
     const fresh = (await command("get_state")).data;
     assert.equal(fresh.sessionFile, beforeFresh.sessionFile);
-    assert.notEqual(fresh.sessionId, beforeFresh.sessionId);
-    assert.ok((await trace()).some(entry => entry.kind === "close" && entry.id === previousAcp),
-      "OMP /fresh must close the adapter's previous provider session too");
+    let closedPreviousAcp = false;
+    for (let i = 0; i < 200; i++) {
+      if ((await trace()).slice(beforeTrace.length).some(entry => entry.kind === "close" && entry.id === previousAcp)) {
+        closedPreviousAcp = true;
+        break;
+      }
+      await delay(10);
+    }
+    assert.ok(closedPreviousAcp, "OMP /fresh must close the adapter's previous provider session too");
     await prompt(request);
-    const postFreshAcp = prompts(await trace()).at(-1).id;
+    const afterFreshTrace = (await trace()).slice(beforeTrace.length);
+    const postFreshStream = afterFreshTrace.findLast(
+      entry => entry.kind === "stream" && JSON.stringify(entry.messages).includes(request),
+    );
+    const postFreshProviderSessionId = postFreshStream?.sessionId;
+    assert.equal(typeof postFreshProviderSessionId, "string");
+    assert.ok(postFreshProviderSessionId.length > 0, "post-/fresh stream must carry a provider routing sessionId");
+    assert.notEqual(postFreshProviderSessionId, previousProviderSessionId,
+      "OMP /fresh must rotate the provider routing sessionId");
+    const postFreshPrompt = prompts(afterFreshTrace).at(-1);
+    const postFreshAcp = postFreshPrompt.id;
     assert.notEqual(postFreshAcp, previousAcp);
-    assert.match(current(prompts(await trace()).at(-1)), new RegExp(request));
+    assert.match(current(postFreshPrompt), new RegExp(request));
     let postFreshSourceTracked = false;
     let postRecord: unknown, prevRecord: unknown;
     for (let i = 0; i < 200; i++) {
