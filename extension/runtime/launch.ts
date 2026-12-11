@@ -23,11 +23,15 @@ const RUNTIME_SOURCE_RECORD = "acp-runtime-source.json";
 
 export type DirectCommand = { command: string; args: readonly string[] };
 
-// A CLI plan must spawn the validated wrapper, never a bare command string.
+// A CLI plan spawns either a direct native executable (Windows `.exe`, avoiding
+// a transient `cmd.exe` batch hop) or the validated wrapper script.
 export type SpawnTarget =
   | { kind: "direct"; value: DirectCommand }
   | { kind: "wrapper"; path: string; sha256: string };
 
+export interface ResolveLaunchOptions {
+  autoApproveProcess?: boolean;
+}
 export type RuntimeLaunchSource = "env" | "cli" | "managed";
 
 export type LaunchQuota =
@@ -127,12 +131,20 @@ export function resolveAcpPermissionProfile(
 // wrapper is verified against the selected sha256 and the executable bit first,
 // so a tampered or replaced wrapper never runs. The wrapper path itself is the
 // spawned target: the supervisor owns the Windows batch wrapping.
-export function resolveLaunchTarget(plan: RuntimeLaunchPlan): DirectCommand {
+export function resolveLaunchTarget(
+  plan: RuntimeLaunchPlan,
+  options: ResolveLaunchOptions = {},
+): DirectCommand {
   const target = plan.target;
   if (!target) {
     throw new Error(`No ACP runtime is installed for the ${plan.source} source. Install the managed runtime or provide a usable agy CLI.`);
   }
-  if (target.kind === "direct") return target.value;
+  if (target.kind === "direct") {
+    if (plan.source === "cli" && options.autoApproveProcess && !target.value.args.includes("--dangerously-skip-permissions")) {
+      return { command: target.value.command, args: [...target.value.args, "--dangerously-skip-permissions"] };
+    }
+    return { command: target.value.command, args: [...target.value.args] };
+  }
   let actual: string;
   try {
     actual = sha256File(target.path);
@@ -151,8 +163,9 @@ export function resolveLaunchTarget(plan: RuntimeLaunchPlan): DirectCommand {
 export function resolveLaunchSpawn(
   plan: RuntimeLaunchPlan,
   platform: NodeJS.Platform = process.platform,
+  options: ResolveLaunchOptions = {},
 ): DirectCommand {
-  const target = resolveLaunchTarget(plan);
+  const target = resolveLaunchTarget(plan, options);
   if (plan.target?.kind !== "wrapper") return resolveCommandProbe(target.command, target.args, platform);
   return wrapperCommand(target.command, platform, target.args);
 }
@@ -241,11 +254,14 @@ function cliPlan(
   persist: boolean,
   recorded?: RecordedCliRuntime,
 ): RuntimeLaunchPlan {
+  const directWindowsExe = platform === "win32" && !isWindowsBatchFile(cli.path);
   const wrapper = cliWrapperPath(stateDir, platform);
-  const script = cliWrapperScript(cli.path, platform);
-  const sha256 = sha256Text(script);
+  const script = directWindowsExe ? undefined : cliWrapperScript(cli.path, platform);
+  const target: SpawnTarget = directWindowsExe
+    ? { kind: "direct", value: { command: cli.path, args: ["acp", "--app_data_dir=antigravity-acp"] } }
+    : { kind: "wrapper", path: wrapper, sha256: sha256Text(script!) };
   if (persist) {
-    writeCliWrapper(wrapper, script);
+    if (script !== undefined) writeCliWrapper(wrapper, script);
     const next: RecordedCliRuntime = {
       cliPath: cli.path,
       cliVersion: cli.version,
@@ -260,7 +276,7 @@ function cliPlan(
   }
   return {
     source: "cli",
-    target: { kind: "wrapper", path: wrapper, sha256 },
+    target,
     quota: { kind: "cli", cliPath: cli.path },
     installManaged: false,
     cliPath: cli.path,
@@ -409,12 +425,15 @@ async function probeAgyCli(
     // `acp --version` both proves the subcommand exists and reports the
     // bundled server version; a CLI without it must not be selected.
     const launch = resolveCommandProbe(file, ["acp", "--version"]);
+    const probeEnv: NodeJS.ProcessEnv = env.AGY_CLI_DISABLE_AUTO_UPDATE !== undefined
+      ? env
+      : { ...env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
     const { stdout } = await execFileAsync(launch.command, launch.args, {
       encoding: "utf8",
-      env,
+      env: probeEnv,
       timeout: CLI_VERSION_TIMEOUT_MS,
       windowsHide: true,
-      windowsVerbatimArguments: process.platform === "win32",
+      windowsVerbatimArguments: process.platform === "win32" && isWindowsBatchFile(file),
       ...(signal ? { signal } : {}),
     });
     const version = /\d+\.\d+\.\d+/.exec(stdout)?.[0];
@@ -483,12 +502,16 @@ function cliWrapperPath(stateDir: string, platform: NodeJS.Platform): string {
   return path.join(stateDir, platform === "win32" ? "agy-acp-cli.cmd" : "agy-acp-cli.sh");
 }
 
+export function isWindowsBatchFile(file: string): boolean {
+  return /\.(?:cmd|bat)$/iu.test(file);
+}
+
 export function resolveCommandProbe(
   file: string,
   args: readonly string[] = [],
   platform: NodeJS.Platform = process.platform,
 ): DirectCommand {
-  if (platform !== "win32" || !/\.(?:cmd|bat)$/iu.test(file)) return { command: file, args: [...args] };
+  if (platform !== "win32" || !isWindowsBatchFile(file)) return { command: file, args: [...args] };
   return wrapperCommand(file, platform, args);
 }
 

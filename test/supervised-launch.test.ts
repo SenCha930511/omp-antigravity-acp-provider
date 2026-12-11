@@ -167,6 +167,36 @@ test("the direct spawn form keeps the Windows command-processor wrapper", () => 
   assert.deepEqual(winSpawn.args, ["/d", "/s", "/e:on", "/v:off", "/c", `call "${wrapper}"`]);
 });
 
+test("direct Windows CLI plans pass args through the supervisor without a cmd.exe wrapper", () => {
+  const plan: RuntimeLaunchPlan = {
+    source: "cli",
+    target: { kind: "direct", value: { command: "C:\\Program Files\\agy\\agy.exe", args: ["acp", "--app_data_dir=antigravity-acp"] } },
+    quota: { kind: "cli", cliPath: "C:\\Program Files\\agy\\agy.exe" },
+    installManaged: false,
+    cliPath: "C:\\Program Files\\agy\\agy.exe",
+    cliVersion: "1.5.28",
+  };
+  assert.deepEqual(resolveLaunchTarget(plan), {
+    command: "C:\\Program Files\\agy\\agy.exe",
+    args: ["acp", "--app_data_dir=antigravity-acp"],
+  });
+  assert.deepEqual(resolveLaunchTarget(plan, { autoApproveProcess: true }), {
+    command: "C:\\Program Files\\agy\\agy.exe",
+    args: ["acp", "--app_data_dir=antigravity-acp", "--dangerously-skip-permissions"],
+  });
+  assert.deepEqual(resolveLaunchSpawn(plan, "win32", { autoApproveProcess: true }), {
+    command: "C:\\Program Files\\agy\\agy.exe",
+    args: ["acp", "--app_data_dir=antigravity-acp", "--dangerously-skip-permissions"],
+  });
+  const supervised = resolveProcessSpawn({ cwd, launch: resolveLaunchTarget(plan, { autoApproveProcess: true }) });
+  assert.deepEqual(supervised.args.slice(2), [
+    "C:\\Program Files\\agy\\agy.exe",
+    "acp",
+    "--app_data_dir=antigravity-acp",
+    "--dangerously-skip-permissions",
+  ]);
+});
+
 test("a plan without a spawn target fails closed", () => {
   const pending: RuntimeLaunchPlan = { source: "managed", quota: { kind: "none" }, installManaged: true };
   assert.throws(() => resolveLaunchTarget(pending), /No ACP runtime is installed/);

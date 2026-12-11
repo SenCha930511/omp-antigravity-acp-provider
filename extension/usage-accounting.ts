@@ -1,9 +1,16 @@
-import { execFile, spawn } from "node:child_process";
-import { promisify } from "node:util";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { AcpFailure } from "./acp-errors.ts";
-import { resolveCommandProbe } from "./runtime/launch.ts";
+import { isWindowsBatchFile, resolveCommandProbe } from "./runtime/launch.ts";
 
-const execFileAsync = promisify(execFile);
+const CLI_QUOTA_WORKDIR = path.join(os.tmpdir(), "omp-antigravity-acp-quota");
+
+function quotaWorkingDirectory(): string {
+  try { fs.mkdirSync(CLI_QUOTA_WORKDIR, { recursive: true, mode: 0o700 }); } catch { /* Best effort; spawn reports an unusable cwd. */ }
+  return CLI_QUOTA_WORKDIR;
+}
 
 export interface SessionUsage {
   input: number; completion: number; thinking: number; cached?: number; total: number;
@@ -165,40 +172,70 @@ function parseCliResetTime(value: string): string | undefined {
 
 export async function fetchCliQuota(cliPath: string, signal?: AbortSignal): Promise<AntigravityQuotaSnapshot> {
   const launch = resolveCommandProbe(cliPath, ["--app_data_dir=antigravity-acp", "-p", "/usage"]);
-  if (process.platform === "win32") {
-    const { stdout } = await execFileAsync(launch.command, launch.args, {
-      encoding: "utf8",
-      timeout: 30_000,
-      maxBuffer: 1024 * 1024,
-      windowsHide: true,
-      windowsVerbatimArguments: true,
-      ...(signal ? { signal } : {}),
-    });
-    return parseCliUsageQuota(stdout);
-  }
-  return parseCliUsageQuota(await runWithoutTerminal(launch.command, launch.args, 30_000, 1024 * 1024, signal));
+  const env: NodeJS.ProcessEnv = process.env.AGY_CLI_DISABLE_AUTO_UPDATE !== undefined
+    ? process.env
+    : { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
+  return parseCliUsageQuota(await runWithoutTerminal(launch.command, launch.args, {
+    cwd: quotaWorkingDirectory(),
+    env,
+    timeoutMs: 30_000,
+    maxBuffer: 1024 * 1024,
+    windowsVerbatimArguments: process.platform === "win32" && isWindowsBatchFile(cliPath),
+    signal,
+  }));
 }
 
-// The usage probe runs in the background of an interactive OMP session. When its agy profile has no login,
-// `-p /usage` opens /dev/tty and waits for a pasted authorization code, reading the user's keystrokes and the
-// terminal's replies meant for OMP. A detached child starts a new session without a controlling terminal, so
-// that open fails. Bun 1.4's execFile ignores `detached` (Node's honors it); spawn honors it in both.
-function runWithoutTerminal(command: string, args: readonly string[], timeoutMs: number, maxBuffer: number, signal?: AbortSignal): Promise<string> {
+interface QuotaProcessOptions {
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  timeoutMs: number;
+  maxBuffer: number;
+  windowsVerbatimArguments: boolean;
+  signal?: AbortSignal;
+}
+
+// The usage probe runs in the background of an interactive OMP session. On POSIX,
+// when its agy profile has no login, `-p /usage` opens /dev/tty and waits for a
+// pasted authorization code, reading the user's keystrokes meant for OMP; a
+// detached child starts a new session without a controlling terminal, so that
+// open fails (Bun 1.4's execFile ignores `detached`; spawn honors it in both).
+// On Windows, `detached: true` sets DETACHED_PROCESS which cancels
+// CREATE_NO_WINDOW and flashes a visible console window, so Windows keeps
+// `detached: false` with `stdio: ["ignore", "pipe", "pipe"]` and `windowsHide: true`.
+function runWithoutTerminal(command: string, args: readonly string[], options: QuotaProcessOptions): Promise<string> {
+  const { cwd, env, timeoutMs, maxBuffer, windowsVerbatimArguments, signal } = options;
   const { promise, resolve, reject } = Promise.withResolvers<string>();
   if (signal?.aborted) {
     reject(signal.reason instanceof Error ? signal.reason : new Error("aborted"));
     return promise;
   }
-  const child = spawn(command, args, { detached: true, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+  const child = spawn(command, args, {
+    cwd,
+    env,
+    detached: process.platform !== "win32",
+    shell: false,
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
+    windowsVerbatimArguments,
+  });
   let stdout = "";
   let stderr = "";
   let failure: Error | undefined;
   let killTimer: NodeJS.Timeout | undefined;
   const signalGroup = (name: NodeJS.Signals) => {
     try {
+      if (process.platform === "win32" && child.pid) {
+        const taskkillArgs = ["/PID", String(child.pid), "/T"];
+        if (name === "SIGKILL") taskkillArgs.push("/F");
+        const killer = spawn("taskkill", taskkillArgs, { stdio: "ignore", windowsHide: true });
+        killer.once("error", () => {
+          try { child.kill(name); } catch { /* The process tree is already gone. */ }
+        });
+        return;
+      }
       process.kill(-child.pid!, name);
     } catch {
-      child.kill(name);
+      try { child.kill(name); } catch { /* The process is already gone. */ }
     }
   };
   const stop = (error: Error) => {
