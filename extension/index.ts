@@ -343,6 +343,10 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     return readiness;
   }
 
+  async function authRuntimeSource() {
+    return (selectedLaunchPlan ?? await inspectRuntimeLaunchPlan(stateDir)).source;
+  }
+
   // Inference and model discovery must not let the ACP server open an
   // interactive Google consent flow at session/new. A missing local login is a
   // user action, not a reason to leave the submitted message pending. An
@@ -351,7 +355,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
   // managed marker is an OMP placeholder, never a substitute credential.
   async function requireAcpAuth(apiKey?: string): Promise<void> {
     if (usableApiKey(apiKey)) return;
-    if (await authReady({ allowKeychain: selectedLaunchPlan?.source !== "managed" })) return;
+    if (await authReady(authRuntimeSource)) return;
     throw new Error("Antigravity ACP is not signed in. Run /login (or /antigravity-acp login) before sending a message.");
   }
 
@@ -508,7 +512,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     const stale = () => controller.signal.aborted || generation !== warmupGeneration;
     try {
       // A missing login is a user action; warmup must not surface it.
-      if (!(await authReady())) return;
+      if (!(await authReady(authRuntimeSource))) return;
       if (stale()) return;
       // Serialized behind the same preparation every request uses, so warmup
       // never duplicates a discovery or install already in flight.
@@ -817,7 +821,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     }
     // Quota keeps the local-login credential route: OMP's usage provider has no
     // credential parameter, so an OMP-stored API key is not forwarded here.
-    if (!(await authReady())) return undefined;
+    if (!(await authReady(() => plan.source))) return undefined;
     // The short-lived ACP session uses the exact verified launch record from the
     // same plan as inference, never a direct fixture-style command.
     const launch = resolveLaunchTarget(plan);
@@ -845,6 +849,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     connections,
     catalog: catalogStore,
     prepareRuntime,
+    authRuntimeSource,
     getContextSettings: () => contextSettings,
     // A standby carries the policy it was warmed under; any policy or
     // permission change evicts it so the next turn negotiates fresh state.
