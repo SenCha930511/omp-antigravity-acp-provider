@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.1 — 2026-12-11
+
+- Stop transient Windows console windows during background quota polling, login probes, and ACP startup. Native `agy.exe` now launches without the `agy-acp-cli.cmd` → `cmd.exe` hop, `cmdkey` probes and Windows quota children run with `windowsHide`, the CLI auto-updater is disabled by default with `AGY_CLI_DISABLE_AUTO_UPDATE=true`, and the quota probe no longer uses `detached` on Windows, which had cancelled `CREATE_NO_WINDOW`. Fixed in [#70](https://github.com/SenCha930511/omp-antigravity-acp-provider/pull/70), reported in [#68](https://github.com/SenCha930511/omp-antigravity-acp-provider/issues/68).
+- Classify `agy 1.5.27` terminal `⚠` banners instead of leaking them as assistant output or failing hidden history seed steps as non-`OK`. Quota banners, gRPC `NOT_FOUND`/server errors, and `unknown model key` now map to the real failure; compact Go reset durations such as `83h59m20s` become ISO reset times; a poisoned session replays once on a fresh process. Fixed in [#67](https://github.com/SenCha930511/omp-antigravity-acp-provider/pull/67).
+- Refresh development dependencies (`@earendil-works/pi-ai` 1.8.0, `typebox` 1.4.8), the pinned GitHub Actions toolchain, and the OMP CI test pin.
+
 ## 0.4.0 — 2026-12-09
 
 - Keep OMP's local compaction summaries separate from the active ACP conversation. Warm ACP sessions can use fresh server-reported occupancy to guide automatic compaction, even when the saved OMP transcript is larger. An old occupancy measurement is not reused after tool or permission results.
