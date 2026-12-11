@@ -41,8 +41,17 @@ export const KEYCHAIN_SERVICE = "gemini";
 // whichever entry the active channel wrote.
 export const KEYCHAIN_ACCOUNTS = ["antigravity-acp", "antigravity"] as const;
 
-export function runCmdKey(args: string[], bin = "cmdkey"): Promise<string> {
-  return execFileAsync(bin, args, { timeout: 3000 }).then(result => String(result.stdout));
+export interface CmdKeyExecOptions {
+  timeout: number;
+  windowsHide: boolean;
+}
+
+export function runCmdKey(
+  args: string[],
+  bin = "cmdkey",
+  exec: (file: string, args: readonly string[], options: CmdKeyExecOptions) => Promise<{ stdout: string | Buffer }> = execFileAsync,
+): Promise<string> {
+  return exec(bin, args, { timeout: 3000, windowsHide: true }).then(result => String(result.stdout));
 }
 
 export function createKeychain(
