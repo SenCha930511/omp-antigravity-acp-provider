@@ -402,9 +402,33 @@ test("status holds a runtime lease for its snapshot", async () => {
   assert.ok(lines.slice(1).every(line => line.startsWith("  ")), "status fields form one indented list");
   assert.match(fixture.notices[0]!, /Permission:\s+requested default → wire yolo/);
   assert.match(fixture.notices[0]!, /Active sessions:\s+0/);
-  assert.doesNotMatch(fixture.notices[0]!, /Processes|omittedTools|\{|\}/);
+  assert.doesNotMatch(fixture.notices[0]!, /Processes|omittedTools|Shared daemon|\{|\}/);
   assert.equal(acquired, 1);
   assert.equal(released, 1);
+  fs.rmSync(fixture.state, { recursive: true, force: true });
+});
+
+test("status reports shared daemon metrics when enabled or active", async () => {
+  const fixture = makeHandler();
+  fixture.deps.isSharedDaemonEnabled = () => true;
+  fixture.deps.inspectSharedDaemons = async () => [{
+    version: 1,
+    key: "0123456789abcdef01234567",
+    pid: 4321,
+    upstreamPid: 4322,
+    clients: 2,
+    sessions: 3,
+    initialized: true,
+    uptimeSec: 42,
+    transport: "tcp",
+    commandLabel: "agy.exe",
+  }];
+  await fixture.handler("status", fixture.ctx);
+  assert.match(fixture.notices[0]!, /Shared daemon:\s+on · pid 4321 \(2 clients, 3 sessions\)/);
+
+  fixture.deps.inspectSharedDaemons = async () => [];
+  await fixture.handler("status", fixture.ctx);
+  assert.match(fixture.notices[1]!, /Shared daemon:\s+on · idle \(no daemon running\)/);
   fs.rmSync(fixture.state, { recursive: true, force: true });
 });
 

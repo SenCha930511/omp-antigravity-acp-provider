@@ -328,6 +328,8 @@ export interface AuthCoordinatorDeps {
   /** Remove local token files after the coordinator's marker guard. */
   clearCredentials: () => void;
   closeAllRuntimes: () => Promise<void>;
+  /** Stop any shared ACP daemon for this stateDir before deleting credentials. */
+  stopSharedDaemons?: () => Promise<void>;
   onSyncProvider: () => void;
   /** Drop account-scoped catalog state after login/logout. */
   onCatalogInvalidate?: () => void;
@@ -589,8 +591,11 @@ export class OmpAuthCoordinator implements CommandAuthCoordinator {
     if ([...this.deps.connections].some(connection => connection.process.alive)) {
       throw new Error("Antigravity ACP is still running; credentials were not removed. Close it and retry logout.");
     }
-    // The caller may clear file credentials here: every owned process is now
-    // known to be gone, and a failure still prevents the platform-store delete.
+    await this.deps.stopSharedDaemons?.();
+    if (!shouldContinue()) return { keychainRemoved: undefined, keyringRemoved: undefined };
+    // The caller may clear file credentials here: every owned process and
+    // shared daemon is now known to be gone, and a failure still prevents the
+    // platform-store delete.
     await options.beforeRemove?.();
     if (!shouldContinue()) return { keychainRemoved: undefined, keyringRemoved: undefined };
     const keychainRemoved = await removeStoreDurably(keychain, shouldContinue);

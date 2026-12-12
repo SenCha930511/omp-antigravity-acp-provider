@@ -414,7 +414,7 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
     const routed = await this.sessionMeta({ cwd, mcpServers, ...(meta === undefined ? {} : { _meta: meta }) }, !this.ompDeferSystemPromptToResume);
     const session = await this.retryStartupAuthRace(signal, () => super.newSession(cwd, signal, mcpServers, routed));
     if (this.cleanup) {
-      try { this.cleanupLeases.set(session.sessionId, await this.cleanup.acquire(session.sessionId, true, this.process.pid!)); }
+      try { this.cleanupLeases.set(session.sessionId, await this.cleanup.acquire(session.sessionId, true, this.process.leasePid ?? this.process.pid!)); }
       catch { this.pendingOwned.add(session.sessionId); console.warn("[ACP cleanup] Registration deferred; preserving session files and retrying."); }
     }
     this.usageBaselines.set(session.sessionId, { input: 0, completion: 0, thinking: 0, cached: 0, total: 0 });
@@ -429,7 +429,7 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
     // Lease before replay; a deferred new-session registration still owns the files.
     const owned = this.pendingOwned.has(id);
     try {
-      this.cleanupLeases.set(id, await this.cleanup.acquire(id, owned, this.process.pid!, 5000));
+      this.cleanupLeases.set(id, await this.cleanup.acquire(id, owned, this.process.leasePid ?? this.process.pid!, 5000));
       if (owned) this.pendingOwned.delete(id);
     } catch (error) {
       // An owned session can continue with registration still deferred. An
@@ -563,7 +563,7 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
   }
   private async retryOwnershipOnce() {
     for (const id of this.pendingOwned ?? []) {
-      try { this.cleanupLeases.set(id, await this.cleanup!.acquire(id, true, this.process.pid!)); this.pendingOwned.delete(id); }
+      try { this.cleanupLeases.set(id, await this.cleanup!.acquire(id, true, this.process.leasePid ?? this.process.pid!)); this.pendingOwned.delete(id); }
       catch { /* Unknown data stays protected if durable registration is unavailable. */ }
     }
   }

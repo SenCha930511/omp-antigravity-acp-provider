@@ -13,6 +13,10 @@ const STDERR_LIMIT = 16 * 1024;
 const KILL_GRACE_MS = 1_500;
 let nextGeneration = 1;
 
+export function allocateProcessGeneration(): number {
+	return nextGeneration++;
+}
+
 export interface AntigravityProcessOptions {
 	cwd: string;
 	/** Direct Node entry for fixtures; spawned through the supervisor. */
@@ -41,6 +45,21 @@ export interface ProcessExit {
 	stderrTail: string;
 }
 
+export interface AntigravityTransport {
+	readonly generation: number;
+	readonly input: ReadableStream<Uint8Array>;
+	readonly output: WritableStream<Uint8Array>;
+	readonly exited: Promise<ProcessExit>;
+	readonly pid: number | undefined;
+	readonly leasePid?: number | undefined;
+	readonly shared?: boolean;
+	readonly stderrTail: string;
+	readonly ignoredStdoutNoiseLines: number;
+	readonly alive: boolean;
+	recordCompatibilityNoise(): void;
+	close(): Promise<void>;
+}
+
 export function resolveSupervisorEntry(): string {
 	return runtimeAssetPath("src/acp/supervisor.mjs");
 }
@@ -66,6 +85,11 @@ export function resolveProcessSpawn(options: AntigravityProcessOptions): Resolve
 			? { command: nodeBinary, args: [options.entryPath, ...(options.args ?? [])] }
 			: resolveAntigravityAcpLaunch();
 	return { command: nodeBinary, args: [resolveSupervisorEntry(), "--command", launch.command, ...launch.args] };
+}
+
+export function resolveAntigravityAcpLaunchCommand(): { command: string; args: string[] } {
+	const launch = resolveAntigravityAcpLaunch();
+	return { command: launch.command, args: [...launch.args] };
 }
 
 export function resolveAntigravityAcpEntry(): string {
@@ -152,8 +176,8 @@ export function applyDefaultTlsEnvironment(
 	return env;
 }
 
-export class AntigravityProcess {
-	readonly generation = nextGeneration++;
+export class AntigravityProcess implements AntigravityTransport {
+	readonly generation = allocateProcessGeneration();
 	readonly child: ChildProcessWithoutNullStreams;
 	readonly input: ReadableStream<Uint8Array>;
 	readonly output: WritableStream<Uint8Array>;

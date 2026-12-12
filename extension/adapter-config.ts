@@ -18,6 +18,7 @@ export interface AdapterConfig {
   debugToolUpdates: boolean;
   usageMode: AdapterUsageMode;
   diagnostics: boolean;
+  sharedDaemon: boolean;
 }
 
 export interface AdapterConfigSeed {
@@ -25,6 +26,7 @@ export interface AdapterConfigSeed {
   debugToolUpdates?: boolean;
   usageMode?: AdapterUsageMode;
   diagnostics?: boolean;
+  sharedDaemon?: boolean;
 }
 
 const DEFAULTS: AdapterConfig = {
@@ -35,6 +37,7 @@ const DEFAULTS: AdapterConfig = {
   debugToolUpdates: false,
   usageMode: "off",
   diagnostics: false,
+  sharedDaemon: false,
 };
 
 function seeded(seed: AdapterConfigSeed): AdapterConfig {
@@ -44,6 +47,7 @@ function seeded(seed: AdapterConfigSeed): AdapterConfig {
     debugToolUpdates: seed.debugToolUpdates ?? DEFAULTS.debugToolUpdates,
     usageMode: seed.usageMode ?? DEFAULTS.usageMode,
     diagnostics: seed.diagnostics ?? DEFAULTS.diagnostics,
+    sharedDaemon: seed.sharedDaemon ?? DEFAULTS.sharedDaemon,
   };
 }
 
@@ -76,6 +80,9 @@ function parseAdapterConfig(parsed: unknown, seed: AdapterConfigSeed): AdapterCo
   if (record.diagnostics !== undefined && typeof record.diagnostics !== "boolean") {
     throw new Error("diagnostics must be boolean");
   }
+  if (record.sharedDaemon !== undefined && typeof record.sharedDaemon !== "boolean") {
+    throw new Error("sharedDaemon must be boolean");
+  }
   return {
     permissions: record.permissions === "default" || record.permissions === "auto_edit"
       || record.permissions === "yolo" || record.permissions === "follow"
@@ -87,6 +94,7 @@ function parseAdapterConfig(parsed: unknown, seed: AdapterConfigSeed): AdapterCo
     debugToolUpdates: record.debugToolUpdates ?? seed.debugToolUpdates ?? DEFAULTS.debugToolUpdates,
     usageMode: record.usageMode ?? seed.usageMode ?? DEFAULTS.usageMode,
     diagnostics: record.diagnostics ?? seed.diagnostics ?? DEFAULTS.diagnostics,
+    sharedDaemon: record.sharedDaemon ?? seed.sharedDaemon ?? DEFAULTS.sharedDaemon,
   };
 }
 
@@ -109,6 +117,7 @@ export function updateAdapterConfig(file: string, patch: Partial<AdapterConfig>)
     debugToolUpdates: config.debugToolUpdates,
     usageMode: config.usageMode,
     diagnostics: config.diagnostics,
+    sharedDaemon: config.sharedDaemon,
   });
   return config;
 }
@@ -119,6 +128,26 @@ export function saveAdapterPermissionMode(mode: AdapterPermissionMode, file: str
 
 export function loadRuntimeSourcePreference(stateDir: string): RuntimeSourcePreference {
   return loadAdapterConfig(path.join(stateDir, "config.json")).runtimeSource;
+}
+
+// Opt-in shared ACP daemon: an explicit environment flag overrides config.json;
+// unrecognized values fail closed to false so a typo never enables sharing.
+export function resolveSharedDaemonEnabled(configured: boolean, env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env.OMP_ACP_SHARED_DAEMON?.trim().toLowerCase();
+  if (raw === undefined || raw === "") return configured;
+  if (raw === "1" || raw === "true" || raw === "on" || raw === "yes") return true;
+  if (raw === "0" || raw === "false" || raw === "off" || raw === "no") return false;
+  return false;
+}
+
+export function parseSharedDaemonIdleMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.OMP_ACP_SHARED_DAEMON_IDLE_MS;
+  if (raw === undefined || raw.trim() === "") return 900_000;
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 0 || value > 2_147_483_647 || (value > 0 && value < 1000)) {
+    throw new Error("OMP_ACP_SHARED_DAEMON_IDLE_MS must be 0 (disabled) or an integer between 1000 and 2147483647");
+  }
+  return value;
 }
 
 const OMP_APPROVAL_MODES = new Set<OmpApprovalMode>(["always-ask", "always-ask-cached", "write", "yolo"]);
