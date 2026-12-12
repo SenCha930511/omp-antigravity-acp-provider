@@ -10,6 +10,7 @@ import { fetchCliQuota, type AntigravityQuotaSnapshot } from "./usage-accounting
 import { createQuotaUsageProvider } from "./quota-usage.ts";
 import { ensureLoopbackBypass } from "./proxy-env.ts";
 import {
+  type DirectCommand,
   inspectRuntimeLaunchPlan,
   quotaSourceForPlan,
   resolveAcpPermissionProfile,
@@ -141,6 +142,14 @@ interface WarmupSignature {
 // Discovery and install can outlive a shutdown request; the standby task stops
 // at its next generation check, so teardown only waits this long.
 const WARMUP_STOP_TIMEOUT_MS = 1_000;
+// A managed cold discovery unpacks the whole PyInstaller runtime. The cache
+// already names every selectable model, so a fresh one skips the startup spawn.
+const STARTUP_REFRESH_MAX_CACHE_AGE_MS = 24 * 60 * 60_000;
+// OMP abandons a background usage request after 10 s, but a managed quota
+// probe needs its full startup. Serve its result for this long instead of
+// cold-spawning the runtime on every 5-minute usage tick.
+const MANAGED_QUOTA_CACHE_TTL_MS = 15 * 60_000;
+const MANAGED_QUOTA_RETRY_MS = 15 * 60_000;
 
 // Auto-approval is a permission-mode decision, not a fallback: a headless host
 // cannot prompt, so only a mode that already trusts the agent may answer here.
@@ -690,6 +699,8 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
   // Logout, policy changes and a full shutdown all land here: a standby must
   // never outlive the pool it would serve.
   async function closePool() {
+    managedQuotaProbe?.controller.abort();
+    await managedQuotaProbe?.promise.catch(() => undefined);
     lifecycle.clearAllServerManagedMarks();
     await stopWarmup();
     await lifecycle.closeAll();
@@ -776,6 +787,11 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     // generation first so an older refresh cannot publish after this point.
     startupGeneration++;
     startupRefresh = undefined;
+    // Quota is account-scoped too: an in-flight probe or a cached snapshot
+    // from the previous account must not answer for the new one.
+    managedQuotaProbe?.controller.abort();
+    managedQuota = undefined;
+    managedQuotaFailedAt = 0;
     catalogStore.invalidate();
     try {
       initialModels = catalogStore.loadInitialOrCached(contextSettings);
@@ -800,6 +816,41 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       && (catalogStore.upstreamModels.has(id) || catalogStore.currentModels.some(candidate => candidate.id === id));
   };
 
+  let managedQuota: { snapshot: AntigravityQuotaSnapshot; at: number } | undefined;
+  let managedQuotaFailedAt = 0;
+  let managedQuotaProbe: { promise: Promise<void>; controller: AbortController } | undefined;
+
+  // The probe runs on its own signal. OMP's 10-second usage deadline must stop
+  // the caller from waiting, not kill the managed runtime mid-unpack, or every
+  // poll would repeat the same cold start and timeout.
+  async function refreshManagedQuota(launch: DirectCommand, signal: AbortSignal): Promise<void> {
+    let runtime: AntigravityRuntime | undefined;
+    try {
+      runtime = new AntigravityRuntime(
+        options => spawnConnection({ ...options, launch, ompCleanup: cleanup }),
+        currentPermissionProfile().wireMode,
+      );
+      managedQuota = { snapshot: await runtime.quota(undefined, signal), at: Date.now() };
+    } catch {
+      if (!signal.aborted) managedQuotaFailedAt = Date.now();
+    } finally {
+      await runtime?.close().catch(() => undefined);
+    }
+  }
+
+  function waitForManagedQuota(
+    probe: Promise<void>,
+    signal: AbortSignal | undefined,
+  ): Promise<AntigravityQuotaSnapshot | undefined> {
+    if (!signal) return probe.then(() => managedQuota?.snapshot);
+    if (signal.aborted) return Promise.resolve(managedQuota?.snapshot);
+    const { promise, resolve } = Promise.withResolvers<AntigravityQuotaSnapshot | undefined>();
+    const settle = () => resolve(managedQuota?.snapshot);
+    signal.addEventListener("abort", settle, { once: true });
+    void probe.then(settle);
+    return promise.finally(() => signal.removeEventListener("abort", settle));
+  }
+
   async function loadQuotaSnapshot(signal?: AbortSignal): Promise<AntigravityQuotaSnapshot | undefined> {
     // Derive quota from the plan that inference will spawn. Before the plan
     // exists, inspect the same order without writing a wrapper or a record.
@@ -818,18 +869,20 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     // Quota keeps the local-login credential route: OMP's usage provider has no
     // credential parameter, so an OMP-stored API key is not forwarded here.
     if (!(await authReady())) return undefined;
-    // The short-lived ACP session uses the exact verified launch record from the
-    // same plan as inference, never a direct fixture-style command.
-    const launch = resolveLaunchTarget(plan);
-    const runtime = new AntigravityRuntime(
-      options => spawnConnection({ ...options, launch, ompCleanup: cleanup }),
-      currentPermissionProfile().wireMode,
-    );
-    try {
-      return await runtime.quota(undefined, signal);
-    } finally {
-      await runtime.close();
+    if (managedQuota && Date.now() - managedQuota.at < MANAGED_QUOTA_CACHE_TTL_MS) return managedQuota.snapshot;
+    if (!managedQuotaProbe && Date.now() - managedQuotaFailedAt >= MANAGED_QUOTA_RETRY_MS) {
+      // The short-lived ACP session uses the exact verified launch record from
+      // the same plan as inference, never a direct fixture-style command.
+      const controller = new AbortController();
+      const probe = { promise: refreshManagedQuota(resolveLaunchTarget(plan), controller.signal), controller };
+      managedQuotaProbe = probe;
+      void probe.promise.finally(() => {
+        if (managedQuotaProbe === probe) managedQuotaProbe = undefined;
+      });
     }
+    const probe = managedQuotaProbe;
+    if (!probe) return managedQuota?.snapshot;
+    return await waitForManagedQuota(probe.promise, signal);
   }
   const quotaUsageProvider = createQuotaUsageProvider({
     loadSnapshot: loadQuotaSnapshot,
@@ -1039,6 +1092,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
   let startupGeneration = 0;
   function refreshModelsOnStartup() {
     if (startupRefresh) return startupRefresh;
+    if (catalogStore.cachedCatalogIsFresh(STARTUP_REFRESH_MAX_CACHE_AGE_MS)) return Promise.resolve();
     const generation = startupGeneration;
     // Best effort: a missing login or ACP startup failure must not break the
     // session. Clear the memoized attempt on failure so the next session start

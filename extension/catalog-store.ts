@@ -111,12 +111,28 @@ export class CatalogStore {
   }
 
   readCachedCatalog(): AdvertisedModel[] {
-    if (this.cacheQuarantined) return [];
+    return readModels(this.readCacheFile()?.models);
+  }
+
+  /** True when a successful discovery wrote the cache within maxAgeMs. */
+  cachedCatalogIsFresh(maxAgeMs: number): boolean {
+    const cache = this.readCacheFile();
+    return cache !== undefined && Array.isArray(cache.models) && cache.models.length > 0
+      && cache.discoveredAt !== undefined && Date.now() - cache.discoveredAt < maxAgeMs;
+  }
+
+  private readCacheFile(): { models: unknown; discoveredAt?: number } | undefined {
+    if (this.cacheQuarantined) return undefined;
     try {
-      const cache = JSON.parse(fs.readFileSync(this.cachePath, "utf8")) as { schemaVersion?: unknown; models?: unknown };
-      if (cache.schemaVersion !== 1 && cache.schemaVersion !== 2) return [];
-      return readModels(cache.models);
-    } catch { return []; }
+      const cache = JSON.parse(fs.readFileSync(this.cachePath, "utf8")) as {
+        schemaVersion?: unknown;
+        models?: unknown;
+        discoveredAt?: unknown;
+      };
+      if (cache.schemaVersion !== 1 && cache.schemaVersion !== 2) return undefined;
+      const discoveredAt = typeof cache.discoveredAt === "string" ? Date.parse(cache.discoveredAt) : Number.NaN;
+      return { models: cache.models, ...(Number.isFinite(discoveredAt) ? { discoveredAt } : {}) };
+    } catch { return undefined; }
   }
 
   loadInitialOrCached(settings: ContextSettings): ConfiguredCatalogModel[] {

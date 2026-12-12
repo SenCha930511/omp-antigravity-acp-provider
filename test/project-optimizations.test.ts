@@ -154,6 +154,27 @@ test("model discovery is single-flight, shares failure and retries on next refre
   } finally { await fs.rm(state, { recursive: true, force: true }); }
 });
 
+test("startup refresh treats only a recent non-empty discovery cache as fresh", async () => {
+  const state = await fs.mkdtemp(path.join(os.tmpdir(), "omp-catalog-freshness-"));
+  try {
+    const file = path.join(state, "models.json");
+    const store = new CatalogStore(file, {} as any, async () => {}, () => []);
+    assert.equal(store.cachedCatalogIsFresh(60_000), false, "a missing cache is not fresh");
+    await fs.writeFile(file, JSON.stringify({
+      schemaVersion: 2,
+      discoveredAt: new Date().toISOString(),
+      models: [{ modelId: "custom", name: "Custom" }],
+    }));
+    assert.equal(store.cachedCatalogIsFresh(60_000), true);
+    await fs.writeFile(file, JSON.stringify({ schemaVersion: 2, discoveredAt: new Date().toISOString(), models: [] }));
+    assert.equal(store.cachedCatalogIsFresh(60_000), false, "an empty discovery is not fresh");
+    await fs.writeFile(file, JSON.stringify({ schemaVersion: 2, models: [{ modelId: "custom", name: "Custom" }] }));
+    assert.equal(store.cachedCatalogIsFresh(60_000), false, "an undated cache is not fresh");
+    store.invalidate();
+    assert.equal(store.cachedCatalogIsFresh(60_000), false, "an invalidated account cache is never fresh");
+  } finally { await fs.rm(state, { recursive: true, force: true }); }
+});
+
 test("catalog discovery skips a model that rejects selection", async () => {
   const state = await fs.mkdtemp(path.join(os.tmpdir(), "omp-discovery-skip-"));
   try {
