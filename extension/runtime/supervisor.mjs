@@ -36,6 +36,11 @@ const agent = windowsBatch
 		env: process.env,
 	});
 
+// PyInstaller's onefile bootloader removes its %TEMP%\_MEI* directory only
+// after a clean exit, and NTFS cleanup of a large runtime takes seconds. On
+// Windows the graceful path is stdin EOF, so the forced kill waits longer.
+const AGENT_GRACE_MS = process.platform === "win32" ? 10_000 : 750;
+
 let shuttingDown = false;
 let hardKillTimer;
 
@@ -93,7 +98,7 @@ function shutdown(_reason, exitCode) {
 	signalAgent("SIGTERM");
 	hardKillTimer = setTimeout(() => {
 		void signalAgent("SIGKILL").finally(() => process.exit(exitCode));
-	}, 750);
+	}, AGENT_GRACE_MS);
 	// This timer must remain referenced: the watchdog owns killing the detached
 	// agent process group before it is allowed to exit.
 }
