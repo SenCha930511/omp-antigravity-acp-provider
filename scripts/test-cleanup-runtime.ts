@@ -357,7 +357,7 @@ try {
   (cleanup as any).acquireRetry = { now: Date.now, sleep: () => sleepGate };
   fs.mkdirSync(registryFile + ".lock");
   const gatedTier: any = Object.assign(Object.create(TierConnection.prototype), {
-    process: { alive: true, pid: process.pid }, cleanupLeases: new Map(), cleanup,
+    process: { alive: true, pid: process.pid }, cleanupLeases: new Map(), pendingOwned: new Set(), cleanup,
   });
   let dispatched = false;
   parent.resumeSession = async () => { dispatched = true; return {}; };

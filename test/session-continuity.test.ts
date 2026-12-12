@@ -754,12 +754,12 @@ test("health drift while queued takes precedence over a changed history when reb
   } finally { await f.close(); }
 });
 
-test("legacy mappings without a durable dispatch marker are rebuilt once", async () => {
+for (const version of [undefined, 2]) test(`legacy routing rebuilds an incompatible v${version ?? "unknown"} checkpoint once`, async () => {
   const f = fixture();
   try {
     const r = f.create(), first = user("FIRST"), answer = f.reply(await f.run(r, [first]));
-    delete f.saved.get("chat").ompCheckpointVersion;
-    delete f.saved.get("chat").ompInFlight;
+    f.saved.get("chat").ompCheckpointVersion = version;
+    if (version === undefined) delete f.saved.get("chat").ompInFlight;
     await r.close(); await f.run(f.create(), [first, answer, user("NEXT")]);
     assert.deepEqual(f.connections.at(-1).resumed, []);
     assert.equal(f.saved.get("chat").ompCheckpointVersion, 1);

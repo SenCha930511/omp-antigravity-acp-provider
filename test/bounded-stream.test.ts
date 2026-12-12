@@ -24,6 +24,37 @@ test("invalid frame limits fail before spawning an ACP process", async () => {
   }
 });
 
+for (const failure of ["oversized frame", "deadline"] as const) {
+  test(`resume ${failure} marks the transport closing before child exit`, { skip: process.platform === "win32" }, async t => {
+    const connection = new AntigravityAcpConnection({
+      cwd: process.cwd(), command: process.execPath,
+      args: ["-e", `
+        process.on("SIGTERM", () => {});
+        require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+          const { id, method, params } = JSON.parse(line);
+          if (method === "initialize") {
+            console.log(JSON.stringify({ jsonrpc: "2.0", id, result: { protocolVersion: params.protocolVersion } }));
+          } else if (method === "session/resume" && process.argv[1] === "oversized frame") {
+            console.log("x".repeat(2048));
+          }
+        });
+      `, failure],
+      maxFrameBytes: 1024,
+      operationTimeoutMs: failure === "deadline" ? 80 : 3_000,
+    });
+    t.after(async () => {
+      connection.process.child.kill("SIGKILL");
+      await connection.close();
+    });
+    await connection.initialize();
+    assert.equal(connection.closing, false, "a healthy transport is available for session RPCs");
+    await assert.rejects(connection.resumeSession("saved", process.cwd()),
+      failure === "deadline" ? /session\/resume timed out/ : /ACP frame exceeds/);
+    assert.equal(connection.process.alive, true, "the child has not exited yet");
+    assert.equal(connection.closing, true, "failed transport must already be unavailable for fallback RPCs");
+  });
+}
+
 test("the NDJSON reader does not drain the child stream ahead of the consumer", async () => {
   const encoder = new TextEncoder();
   let pulls = 0;

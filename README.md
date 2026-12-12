@@ -226,6 +226,8 @@ Managed quota discovery waits up to 20 seconds for the official `/usage` adverti
 
 ### History continuity and seed safety
 
+On servers that support Antigravity's system-instruction append channel and session resume, a persistent main conversation can adopt edited instructions (for example, changes to `AGENTS.md`) without replaying its history. The adapter installs the new instructions before the next idle turn, including after an OMP restart. A parked tool or permission call finishes under its original instructions. The first turn after upgrading may rebuild an older saved session once; a changed conversation boundary still requires a rebuild.
+
 When OMP removes the **oldest** image blocks to meet its image budget, the adapter recognizes the proven one-way eviction and can retain the warm ACP session. Checkpoints retain bounded positions and digests, not image bytes. Text edits, image substitutions, changed tool identities and unsupported message shapes force a clean rebuild instead of preserving a mismatched history.
 
 When OMP prunes an old tool result, the main session and a warm `/btw` session can also keep running without replay. The adapter requires a valid prune marker and the same tool call ID, name, and error status. The rest of the accepted prefix must still match, except that the main session can also accept proven oldest-image eviction and system updates that leave instructions unchanged. These checkpoints are in memory only. If OMP prunes a result while the adapter is stopped or the checkpoint is no longer available, the adapter rebuilds rather than guessing.

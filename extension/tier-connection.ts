@@ -120,6 +120,7 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
   private ownershipRetry?: Promise<void>;
   private cleanupLeases = new Map<string, string>();
   toolRouting: { nativeTools: NativeToolMode; channel: "pending" | "system-append" | "legacy-prompt" } | undefined;
+  private ompDeferSystemPromptToResume = false;
   private ompSystemInstructions = "";
   private ompSessionKind: SessionRoutingKind = "main";
   private ompProjectedToolNames: readonly string[] = [];
@@ -264,6 +265,10 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
     this.ompSystemInstructions = text;
   }
 
+  setOmpDeferSystemPromptToResume(defer: boolean): void {
+    this.ompDeferSystemPromptToResume = defer;
+  }
+
   // A shadow binding routes an ephemeral side turn; every ordinary caller keeps
   // the main session guidance.
   setOmpSessionKind(kind: SessionRoutingKind): void {
@@ -361,11 +366,12 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
 
   // Session routing is computed per call from the same pure builder the tests
   // exercise, then handed to the base method as the official `_meta` argument.
-  protected async sessionMeta(request: SessionRpcRequest): Promise<SessionMeta | undefined> {
+  protected async sessionMeta(request: SessionRpcRequest, includeSystemPrompt = true): Promise<SessionMeta | undefined> {
     const routing = this.toolRouting;
     if (!routing) return request._meta;
     const routed = sessionRoutingRequest(request, await this.initialize(), routing.nativeTools,
-      this.ompSystemInstructions, this.ompSessionKind, this.ompProjectedToolNames.length > 0, this.ompProjectedToolNames);
+      this.ompSystemInstructions, this.ompSessionKind, this.ompProjectedToolNames.length > 0, this.ompProjectedToolNames,
+      { includeSystemPrompt });
     routing.channel = routed === request ? "legacy-prompt" : "system-append";
     return routed._meta;
   }
@@ -405,7 +411,7 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
     mcpServers: McpServer[] = [],
     meta?: SessionMeta,
   ): Promise<AcpNewSessionResponse> {
-    const routed = await this.sessionMeta({ cwd, mcpServers, ...(meta === undefined ? {} : { _meta: meta }) });
+    const routed = await this.sessionMeta({ cwd, mcpServers, ...(meta === undefined ? {} : { _meta: meta }) }, !this.ompDeferSystemPromptToResume);
     const session = await this.retryStartupAuthRace(signal, () => super.newSession(cwd, signal, mcpServers, routed));
     if (this.cleanup) {
       try { this.cleanupLeases.set(session.sessionId, await this.cleanup.acquire(session.sessionId, true, this.process.leasePid ?? this.process.pid!)); }
@@ -419,9 +425,16 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
   }
 
   private async protectSession(id: string) {
-    if (this.cleanup && !this.cleanupLeases.has(id)) {
-      // Lease before the resume/load RPC, including while the server replays.
-      this.cleanupLeases.set(id, await this.cleanup.acquire(id, false, this.process.leasePid ?? this.process.pid!, 5000));
+    if (!this.cleanup || this.cleanupLeases.has(id)) return;
+    // Lease before replay; a deferred new-session registration still owns the files.
+    const owned = this.pendingOwned.has(id);
+    try {
+      this.cleanupLeases.set(id, await this.cleanup.acquire(id, owned, this.process.leasePid ?? this.process.pid!, 5000));
+      if (owned) this.pendingOwned.delete(id);
+    } catch (error) {
+      // An owned session can continue with registration still deferred. An
+      // existing session needs a lease to exclude cleanup by another process.
+      if (!owned) throw error;
     }
   }
   override async resumeSession(
@@ -432,7 +445,7 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
     meta?: SessionMeta,
   ): Promise<SessionState> {
     await this.protectSession(sessionId);
-    const routed = await this.sessionMeta({ sessionId, cwd, mcpServers, ...(meta === undefined ? {} : { _meta: meta }) });
+    const routed = await this.sessionMeta({ sessionId, cwd, mcpServers, ...(meta === undefined ? {} : { _meta: meta }) }, true);
     const session = await this.retryStartupAuthRace(signal, () => super.resumeSession(sessionId, cwd, mcpServers, signal, routed));
     if ("availableCommands" in session && Array.isArray(session.availableCommands)) {
       this.updateUsageCommands(sessionId, session.availableCommands);
@@ -447,7 +460,7 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
     meta?: SessionMeta,
   ): Promise<SessionState> {
     await this.protectSession(sessionId);
-    const routed = await this.sessionMeta({ sessionId, cwd, mcpServers, ...(meta === undefined ? {} : { _meta: meta }) });
+    const routed = await this.sessionMeta({ sessionId, cwd, mcpServers, ...(meta === undefined ? {} : { _meta: meta }) }, true);
     const session = await this.retryStartupAuthRace(signal, () => super.loadSession(sessionId, cwd, mcpServers, signal, routed));
     if ("availableCommands" in session && Array.isArray(session.availableCommands)) {
       this.updateUsageCommands(sessionId, session.availableCommands);
