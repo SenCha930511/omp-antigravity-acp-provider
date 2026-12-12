@@ -10,6 +10,7 @@ import { once } from "node:events";
 import { SessionCleanup, saveCleanupPolicy } from "../extension/session-cleanup.ts";
 import { AcpSessionStore } from "../extension/session-store.ts";
 import { findSources, sourceId } from "../extension/omp-session-source.ts";
+import { TierConnection } from "../extension/tier-connection.ts";
 
 // Session cleanup exercises POSIX process and file-lock semantics. Windows coverage lives in the marketplace and packed-tarball jobs.
 const testPosix = process.platform === "win32" ? test.skip : test;
@@ -123,6 +124,51 @@ testPosix("conservative cleanup waits for successful replacement AND old process
   assert.equal(fs.existsSync(path.join(f.acp, "brain", old)), false);
   assert.ok(f.exists(next));
   assert.deepEqual(fs.readdirSync(path.join(f.acp, "conversations")).sort(), [".db", ".db-journal", ".db-shm", ".db-wal", ".meta"].map(s => next + s).sort());
+});
+
+testPosix("immediate resume retries deferred new-session ownership without downgrading the cleanup lease", async t => {
+  const f = fixture(t), id = f.session();
+  const acquire = f.cleaner.acquire.bind(f.cleaner);
+  const ownership: boolean[] = [];
+  t.mock.method(f.cleaner, "acquire", async (...args: Parameters<SessionCleanup["acquire"]>) => {
+    ownership.push(args[1]);
+    if (args[1] && ownership.length <= 2) throw new Error("Cleanup ledger temporarily unavailable");
+    return acquire(...args);
+  });
+  const connection = new TierConnection({
+    cwd: f.root, command: process.execPath, ompCleanup: f.cleaner,
+    args: ["-e", `
+      const { createInterface } = require("node:readline");
+      createInterface({ input: process.stdin }).on("line", line => {
+        const { id, method, params } = JSON.parse(line);
+        const sessionId = process.argv[1];
+        const result = method === "initialize" ? { protocolVersion: params.protocolVersion }
+          : method === "session/new" ? { sessionId }
+          : method === "session/resume" && params.sessionId === sessionId
+            ? { availableCommands: [{ name: "resumed", description: "resumed" }] } : null;
+        console.log(JSON.stringify(result === null
+          ? { jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } }
+          : { jsonrpc: "2.0", id, result }));
+      });
+    `, id],
+  });
+  try {
+    assert.equal((await connection.newSession(f.root)).sessionId, id);
+    const resumed = await connection.resumeSession(id, f.root);
+    assert.equal(resumed.availableCommands?.[0]?.name, "resumed", "the RPC still succeeds while registration is deferred");
+    assert.deepEqual(ownership, [true, true], "both registration attempts must preserve ownership");
+
+    await connection.resumeSession(id, f.root);
+    await connection.resumeSession(id, f.root);
+    assert.deepEqual(ownership, [true, true, true], "a successful acquisition clears the deferred registration");
+    f.living.add(connection.process.pid!);
+    await f.cleaner.collect();
+    assert.equal(f.cleaner.status().owned, 1, "the durable ledger recognizes the resumed session as adapter-owned");
+    assert.equal(f.cleaner.status().active, 1, "the resumed session has a live lease");
+  } finally {
+    await connection.close();
+    await f.cleaner.stop();
+  }
 });
 
 testPosix("off defers even confirmed superseded data; switching back retries", async t => {
