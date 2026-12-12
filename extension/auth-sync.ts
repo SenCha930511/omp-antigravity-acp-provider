@@ -7,9 +7,12 @@ import { randomUUID } from "node:crypto";
 import {
   clearAntigravityLogoutMarker,
   inspectAntigravityAuth,
+  isAntigravityLoggedOut,
   resolveAntigravityAcpDirectory,
 } from "./runtime.mjs";
 import type { AntigravityAuthHealth } from "./runtime/acp/antigravity.ts";
+import { FORCE_FILE_STORAGE_ENV, KEYCHAIN_ACCOUNT } from "./runtime/acp/credential-storage.ts";
+import type { RuntimeLaunchSource } from "./runtime/launch.ts";
 import { createSecretService, runSecretTool } from "./secret-service.ts";
 import type { TierConnection } from "./tier-connection.ts";
 import { redactSensitiveText } from "./redact.ts";
@@ -39,7 +42,7 @@ export const KEYCHAIN_SERVICE = "gemini";
 // The managed runtime stores the token under `antigravity-acp`; the agy CLI
 // stores it under `antigravity`. Both are local logins, and logout must clear
 // whichever entry the active channel wrote.
-export const KEYCHAIN_ACCOUNTS = ["antigravity-acp", "antigravity"] as const;
+export const KEYCHAIN_ACCOUNTS = [KEYCHAIN_ACCOUNT, "antigravity"] as const;
 
 export interface CmdKeyExecOptions {
   timeout: number;
@@ -71,7 +74,10 @@ export function createKeychain(
   };
   const argsFor = (command: "find-generic-password" | "delete-generic-password", account: string): string[] =>
     [command, "-s", KEYCHAIN_SERVICE, "-a", account];
-  const present = async (): Promise<boolean | undefined> => {
+  const macEntryPresent = (account: string) =>
+    check(argsFor("find-generic-password", account), "Unable to inspect the Antigravity keychain entry");
+  const present = async (macAccount?: typeof KEYCHAIN_ACCOUNTS[number]): Promise<boolean | undefined> => {
+    if (macAccount !== undefined) return macEntryPresent(macAccount);
     if (platform === "win32") {
       for (const account of KEYCHAIN_ACCOUNTS) {
         const target = `target=${KEYCHAIN_SERVICE}:${account}`;
@@ -92,7 +98,7 @@ export function createKeychain(
     }
     if (platform !== "darwin") return undefined;
     for (const account of KEYCHAIN_ACCOUNTS) {
-      if (await check(argsFor("find-generic-password", account), "Unable to inspect the Antigravity keychain entry")) return true;
+      if (await macEntryPresent(account)) return true;
     }
     return false;
   };
@@ -247,11 +253,14 @@ export async function inspectAcpAuth(directory?: string, env: NodeJS.ProcessEnv 
   return { ...health, status: "oauth-refreshable", authType: health.authType ?? "oauth-personal", keyring: true };
 }
 
-export async function authReady(options: { allowKeychain?: boolean } = {}): Promise<boolean> {
+export async function authReady(getSource?: () => RuntimeLaunchSource | Promise<RuntimeLaunchSource>): Promise<boolean> {
   const health = await inspectAcpAuth();
   if (health.status === "api-key-env" || health.status === "oauth-refreshable") return true;
-  if (options.allowKeychain === false) return false;
-  return (await keychain.present()) === true;
+  if (await getSource?.() !== "managed") return (await keychain.present()) === true;
+  if (health.authType !== "oauth-personal" || isAntigravityLoggedOut()) return false;
+  // The registry server accepts these values case-insensitively for its file backend.
+  if (/^(?:1|true|yes)$/i.test(process.env[FORCE_FILE_STORAGE_ENV] ?? "")) return false;
+  return (await keychain.present(KEYCHAIN_ACCOUNT)) === true;
 }
 
 interface OmpCredentialStore {

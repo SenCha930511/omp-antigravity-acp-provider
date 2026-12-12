@@ -4,13 +4,16 @@ import path from "node:path";
 import { Readable, Writable } from "node:stream";
 
 import { resolveAntigravityAcpLaunch } from "./acp/antigravity.ts";
-import { AntigravityAcpError, redactTail } from "./acp/errors.ts";
+import { redactTail } from "./acp/errors.ts";
 import { applyAcpProxyEnvironment } from "./acp/proxy.ts";
 import { applyCredentialStorageEnvironment, type CredentialStorageOptions } from "./acp/credential-storage.ts";
 import { runtimeAssetPath } from "./asset.ts";
 const STDERR_LIMIT = 16 * 1024;
 // Longer than supervisor.mjs's 750 ms agent-tree escalation window.
 const KILL_GRACE_MS = 1_500;
+// Covers supervisor.mjs's Windows agent grace plus the onefile bootloader's
+// %TEMP% cleanup. Windows taskkill without /F cannot signal a console child.
+const WINDOWS_KILL_GRACE_MS = 15_000;
 let nextGeneration = 1;
 
 export function allocateProcessGeneration(): number {
@@ -254,27 +257,38 @@ export class AntigravityProcess implements AntigravityTransport {
 
 	private async closeOnce(): Promise<void> {
 		if (!this.alive) return;
-		// Do not end stdin independently of the Web WritableStream adapter. An
-		// in-flight SDK write may otherwise reach Node after stdin.end() and raise
-		// ERR_STREAM_WRITE_AFTER_END as an uncaught stream error. Terminating the
-		// owned process tree closes all three stdio streams together.
+		// ACP ends a session when stdin closes, and PyInstaller's onefile
+		// bootloader removes its %TEMP%\_MEI* directory only after that clean
+		// exit. Windows taskkill without /F cannot deliver a close to a
+		// windowless console child, so the EOF is the graceful signal there.
+		this.endInput();
 		this.signal("SIGTERM");
+		const graceMs = process.platform === "win32" ? WINDOWS_KILL_GRACE_MS : KILL_GRACE_MS;
 		const exited = await Promise.race([
 			this.exited.then(() => true),
-			delay(KILL_GRACE_MS).then(() => false),
+			delay(graceMs).then(() => false),
 		]);
 		if (!exited && this.alive) {
 			this.signal("SIGKILL");
-			const killed = await Promise.race([
+			await Promise.race([
 				this.exited.then(() => true),
 				delay(KILL_GRACE_MS).then(() => false),
 			]);
-			if (!killed && this.alive) {
-				throw new AntigravityAcpError(
-					"process_exit",
-					"Antigravity ACP did not exit after SIGKILL; its process tree may still be running",
-				);
-			}
+		}
+	}
+
+	// End the ACP input through the Web adapter, not the raw pipe. The adapter
+	// enters its closing state first, so a later SDK write is rejected there
+	// instead of reaching Node after stdin.end().
+	private endInput(): void {
+		if (!this.alive) return;
+		try {
+			const writer = this.output.getWriter();
+			void writer.close().catch(() => undefined).finally(() => writer.releaseLock());
+		} catch {
+			// A concurrent ACP frame holds the lock for the length of one write.
+			const timer = setTimeout(() => this.endInput(), 25);
+			timer.unref?.();
 		}
 	}
 

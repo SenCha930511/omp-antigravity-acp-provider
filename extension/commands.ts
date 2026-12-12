@@ -13,6 +13,7 @@ import type { AssistantMessageEvent, Context, TranscriptContext } from "@earendi
 import type { PermissionMode } from "./runtime/config.ts";
 import type { AntigravityModel } from "./runtime/models.ts";
 import type { OmpStreamOptions } from "./runtime/runtime.ts";
+import type { RuntimeLaunchSource } from "./runtime/launch.ts";
 import type { SharedDaemonStatus } from "./runtime/acp/shared-daemon-protocol.ts";
 
 export interface RuntimeSnapshotProcess {
@@ -78,6 +79,7 @@ export interface CommandControllerDeps {
   auth: CommandAuthCoordinator;
   catalog: CatalogStore;
   prepareRuntime: () => Promise<void>;
+  authRuntimeSource?: () => Promise<RuntimeLaunchSource>;
   getContextSettings: () => ContextSettings;
   setContextSettings: (next: ContextSettings) => void;
   getToolPolicy: () => ToolPolicy;
@@ -614,7 +616,7 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
       const thinking = [...deps.connections].map(connection => connection.confirmedThinking).filter((value): value is { model: string; effort: string } => Boolean(value));
       const stopped = snapshot.processes.filter(process => process.alive === false).length;
       const ignoredNoise = snapshot.processes.reduce((total, process) => total + (process.ignoredStdoutNoiseLines ?? 0), 0);
-      const ready = await authReady();
+      const ready = await authReady(deps.authRuntimeSource);
       const login = ready ? "ready" : `not ready · ${(await inspectAcpAuth()).status}`;
       const sharedEnabled = deps.isSharedDaemonEnabled?.() === true;
       const sharedDaemons = deps.inspectSharedDaemons ? await deps.inspectSharedDaemons().catch(() => []) : [];
