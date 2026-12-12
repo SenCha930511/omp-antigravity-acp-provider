@@ -6,13 +6,16 @@ import path from "node:path";
 import { applyCredentialStorageEnvironment } from "./credential-storage.ts";
 import { redactTail } from "./errors.ts";
 import { applyAcpProxyEnvironment } from "./proxy.ts";
+import { processOwnership, signalProcessTree } from "./shared-daemon-process.ts";
 import {
 	BoundedLineSplitter,
 	computeSharedDaemonKey,
 	DEFAULT_SHARED_DAEMON_IDLE_MS,
 	isPidAlive,
 	MAX_DAEMON_FRAME_BYTES,
+	MAX_DAEMON_HANDSHAKE_BYTES,
 	parseSharedDaemonMetadata,
+	removeDaemonSocket,
 	resolveDaemonDir,
 	resolveDaemonErrorPath,
 	resolveDaemonLockPath,
@@ -57,7 +60,6 @@ interface ConnectedSocket {
 	daemonPid: number;
 	upstreamPid?: number;
 	initialLines: string[];
-	splitter: BoundedLineSplitter;
 	attachLineHandler: (onLine: (line: string) => void, onOversized: () => void) => void;
 }
 
@@ -92,11 +94,10 @@ function readStartupError(file: string): string {
 	}
 }
 
-function removeStaleMetadata(file: string, meta?: SharedDaemonMetadata): void {
-	try { fs.rmSync(file, { force: true }); } catch { /* Ignore cleanup failure. */ }
-	if (meta?.transport === "unix" && meta.socketPath) {
-		try { fs.rmSync(meta.socketPath, { force: true }); } catch { /* Ignore cleanup failure. */ }
-	}
+// Only under the per-key lock, after both original processes are gone.
+function removeStaleMetadata(file: string, meta: SharedDaemonMetadata): void {
+	if (meta.socketPath) removeDaemonSocket(meta.socketPath);
+	fs.rmSync(file, { force: true });
 }
 
 function openRawSocket(meta: SharedDaemonMetadata): net.Socket {
@@ -142,8 +143,9 @@ function connectAndAuthenticate(
 		signal?.addEventListener("abort", onAbort, { once: true });
 
 		const splitter = new BoundedLineSplitter(
-			MAX_DAEMON_FRAME_BYTES,
+			MAX_DAEMON_HANDSHAKE_BYTES,
 			(line) => {
+				if (socket.destroyed) return;
 				if (!authed) {
 					let resp: Record<string, unknown>;
 					try {
@@ -162,6 +164,7 @@ function connectAndAuthenticate(
 						return;
 					}
 					authed = true;
+					splitter.maxLineBytes = MAX_DAEMON_FRAME_BYTES;
 					settled = true;
 					cleanupPending();
 					const daemonPid = typeof resp.pid === "number" && Number.isSafeInteger(resp.pid) ? resp.pid : meta.pid;
@@ -173,7 +176,6 @@ function connectAndAuthenticate(
 						daemonPid,
 						...(upstreamPid === undefined ? {} : { upstreamPid }),
 						initialLines,
-						splitter,
 						attachLineHandler: (onLine, onOversized) => {
 							lineHandler = onLine;
 							oversizedHandler = onOversized;
@@ -227,7 +229,7 @@ function sendControlCommand(
 		timer.unref?.();
 
 		const splitter = new BoundedLineSplitter(
-			1024 * 1024,
+			MAX_DAEMON_HANDSHAKE_BYTES,
 			(line) => {
 				try {
 					const parsed: unknown = JSON.parse(line);
@@ -339,28 +341,33 @@ async function ensureDaemonConnected(
 			const connected = await connectAndAuthenticate(existing, signal);
 			return { connected, key };
 		} catch {
-			// Fall through to the locked spawn/recovery path.
+			signal.throwIfAborted();
+			// A peer could have started a replacement. Re-read under the lock.
 		}
 	}
 
 	const releaseLock = await acquireDaemonLock(lockPath, signal);
 	try {
-		// Re-check under the lock: a peer may have started the daemon while we waited.
+		signal.throwIfAborted();
 		const current = readMetadata(metadataPath);
-		if (current && current.key === key && isPidAlive(current.pid)) {
-			try {
-				const connected = await connectAndAuthenticate(current, signal);
-				return { connected, key };
-			} catch {
-				// Unreachable daemon; treat as stale if dead, otherwise let spawn recover.
-				if (isPidAlive(current.pid)) {
-					await forceStopPidTree(current.pid);
-					if (current.upstreamPid) await forceStopPidTree(current.upstreamPid);
+		if (current) {
+			if (current.key !== key) throw new Error("Shared ACP daemon metadata key mismatch");
+			if (isPidAlive(current.pid)) {
+				try {
+					const connected = await connectAndAuthenticate(current, signal);
+					return { connected, key };
+				} catch (error) {
+					// An attach failure says nothing about other clients. Only an
+					// exited or replaced process proves the record is stale.
+					signal.throwIfAborted();
+					if (await processOwnership(current.pid, current.daemonStartId) !== "gone") throw error;
 				}
 			}
+			signal.throwIfAborted();
+			await forceStopPidTree(current.upstreamPid, current.upstreamStartId, signal);
+			signal.throwIfAborted();
+			removeStaleMetadata(metadataPath, current);
 		}
-
-		removeStaleMetadata(metadataPath, current);
 		try { fs.rmSync(errorPath, { force: true }); } catch { /* Ignore missing file. */ }
 
 		const daemonEntry = daemonOptions.daemonEntryPath ?? resolveSharedDaemonEntry();
@@ -412,6 +419,7 @@ async function ensureDaemonConnected(
 					const connected = await connectAndAuthenticate(fresh, signal);
 					return { connected, key };
 				} catch {
+					signal.throwIfAborted();
 					// Daemon may still be finishing bind/chmod; retry until deadline.
 				}
 			}
@@ -438,38 +446,22 @@ async function waitForPidExit(pid: number | undefined, timeoutMs: number): Promi
 	return !isPidAlive(pid);
 }
 
-function forceStopPidTree(pid: number): Promise<void> {
-	return new Promise((resolve) => {
-		if (!isPidAlive(pid)) {
-			resolve();
-			return;
-		}
-		if (process.platform === "win32") {
-			const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
-			let done = false;
-			const finish = () => {
-				if (done) return;
-				done = true;
-				resolve();
-			};
-			killer.once("error", () => {
-				try { process.kill(pid, "SIGKILL"); } catch { /* Already exited. */ }
-				finish();
-			});
-			killer.once("exit", finish);
-			const timer = setTimeout(finish, 1_000);
-			timer.unref?.();
-			return;
-		}
-		try { process.kill(pid, "SIGKILL"); } catch { /* Already exited. */ }
-		resolve();
-	});
+async function forceStopPidTree(pid: number | undefined, startId: string | undefined, signal?: AbortSignal): Promise<boolean> {
+	if (!pid) return false;
+	const ownership = await processOwnership(pid, startId);
+	signal?.throwIfAborted();
+	if (ownership === "gone") return false;
+	if (ownership === "unknown") {
+		throw new Error("Cannot verify shared ACP process identity; refusing to force-stop it. Close it and retry.");
+	}
+	await signalProcessTree(pid, "SIGKILL");
+	if (!await waitForPidExit(pid, FORCE_KILL_WAIT_MS) && await processOwnership(pid, startId) !== "gone") {
+		throw new Error("Shared Antigravity ACP process is still running; credentials were not removed. Close it and retry logout.");
+	}
+	return true;
 }
 
-/**
- * Inspect all live shared ACP daemons under `stateDir` without starting one.
- * Stale metadata files whose PIDs are gone are pruned opportunistically.
- */
+/** Read-only: even a dead daemon's record may still own a live upstream. */
 export async function inspectSharedDaemons(stateDir: string): Promise<SharedDaemonStatus[]> {
 	const dir = resolveDaemonDir(stateDir);
 	let entries: string[];
@@ -482,18 +474,14 @@ export async function inspectSharedDaemons(stateDir: string): Promise<SharedDaem
 	for (const name of entries) {
 		const file = path.join(dir, name);
 		const meta = readMetadata(file);
-		if (!meta) continue;
-		if (!isPidAlive(meta.pid)) {
-			removeStaleMetadata(file, meta);
-			continue;
-		}
+		if (!meta || !isPidAlive(meta.pid)) continue;
 		try {
 			const resp = await sendControlCommand(meta, "status");
 			if (resp.ok === true && resp.status && typeof resp.status === "object") {
 				statuses.push(resp.status as SharedDaemonStatus);
 			}
 		} catch {
-			if (!isPidAlive(meta.pid)) removeStaleMetadata(file, meta);
+			// An unavailable endpoint is not evidence of exit.
 		}
 	}
 	return statuses;
@@ -515,36 +503,32 @@ export async function stopSharedDaemons(stateDir: string): Promise<number> {
 	}
 	let stopped = 0;
 	for (const name of entries) {
+		const key = name.slice(0, -".json".length);
+		if (!/^[a-f0-9]{16,64}$/u.test(key)) continue;
 		const file = path.join(dir, name);
-		const meta = readMetadata(file);
-		if (!meta) continue;
-		let upstreamPid = meta.upstreamPid;
-		const wasAlive = isPidAlive(meta.pid) || isPidAlive(upstreamPid);
-		if (isPidAlive(meta.pid)) {
-			try {
-				const resp = await sendControlCommand(meta, "stop");
-				if (typeof resp.upstreamPid === "number" && Number.isSafeInteger(resp.upstreamPid)) {
-					upstreamPid = resp.upstreamPid;
+		const releaseLock = await acquireDaemonLock(resolveDaemonLockPath(stateDir, key));
+		try {
+			const meta = readMetadata(file);
+			if (!meta || meta.key !== key) continue;
+			const daemonAlive = await processOwnership(meta.pid, meta.daemonStartId) !== "gone";
+			if (daemonAlive) {
+				// Never take a kill target from a control reply. Only the recorded
+				// PID/start-ID pairs can authorize escalation, checked again below.
+				const reply = await sendControlCommand(meta, "stop").catch(() => undefined);
+				if (reply?.ok === true) {
+					await Promise.all([
+						waitForPidExit(meta.pid, STOP_WAIT_MS),
+						waitForPidExit(meta.upstreamPid, STOP_WAIT_MS),
+					]);
 				}
-			} catch {
-				// Fall through to PID verification and forced escalation if needed.
+				await forceStopPidTree(meta.pid, meta.daemonStartId);
 			}
+			const stoppedUpstream = await forceStopPidTree(meta.upstreamPid, meta.upstreamStartId);
+			removeStaleMetadata(file, meta);
+			if (daemonAlive || stoppedUpstream) stopped += 1;
+		} finally {
+			releaseLock();
 		}
-		const daemonGone = await waitForPidExit(meta.pid, STOP_WAIT_MS);
-		const upstreamGone = await waitForPidExit(upstreamPid, STOP_WAIT_MS);
-		if (!daemonGone) {
-			await forceStopPidTree(meta.pid);
-		}
-		if (!upstreamGone && upstreamPid) {
-			await forceStopPidTree(upstreamPid);
-		}
-		const finalDaemonGone = daemonGone || await waitForPidExit(meta.pid, FORCE_KILL_WAIT_MS);
-		const finalUpstreamGone = upstreamGone || await waitForPidExit(upstreamPid, FORCE_KILL_WAIT_MS);
-		if (!finalDaemonGone || !finalUpstreamGone) {
-			throw new Error("Shared Antigravity ACP daemon is still running; credentials were not removed. Close it and retry logout.");
-		}
-		removeStaleMetadata(file, meta);
-		if (wasAlive) stopped += 1;
 	}
 	return stopped;
 }

@@ -8,11 +8,16 @@ import path from "node:path";
 
 import { redactTail } from "./errors.ts";
 import { AcpMuxServer } from "./shared-daemon-mux.ts";
+import { processStartId, signalProcessTree } from "./shared-daemon-process.ts";
 import {
 	BoundedLineSplitter,
 	DEFAULT_SHARED_DAEMON_IDLE_MS,
+	isPidAlive,
 	MAX_CLIENT_BACKPRESSURE_BYTES,
 	MAX_DAEMON_FRAME_BYTES,
+	MAX_DAEMON_HANDSHAKE_BYTES,
+	MAX_PENDING_HANDSHAKES,
+	removeDaemonSocket,
 	resolveDaemonDir,
 	resolveDaemonErrorPath,
 	resolveDaemonMetadataPath,
@@ -109,37 +114,6 @@ function spawnUpstreamAgent(
 	});
 }
 
-function signalProcessTree(agent: ChildProcessWithoutNullStreams, signal: NodeJS.Signals): Promise<void> {
-	return new Promise((resolve) => {
-		let settled = false;
-		const finish = () => {
-			if (settled) return;
-			settled = true;
-			resolve();
-		};
-		try {
-			if (process.platform === "win32" && agent.pid) {
-				const args = ["/PID", String(agent.pid), "/T"];
-				if (signal === "SIGKILL") args.push("/F");
-				const killer = spawn("taskkill", args, { stdio: "ignore", windowsHide: true });
-				killer.once("error", () => {
-					try { agent.kill(signal); } catch { /* Process tree already exited. */ }
-					finish();
-				});
-				killer.once("exit", finish);
-				const timer = setTimeout(finish, 500);
-				timer.unref();
-				return;
-			}
-			if (agent.pid) process.kill(-agent.pid, signal);
-			else agent.kill(signal);
-		} catch {
-			// ESRCH means the process tree is already gone.
-		}
-		finish();
-	});
-}
-
 function writeMetadataAtomic(file: string, metadata: SharedDaemonMetadata): void {
 	const dir = path.dirname(file);
 	fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -180,13 +154,12 @@ async function main(): Promise<void> {
 	const daemonDir = resolveDaemonDir(parsed.stateDir);
 	const metadataPath = resolveDaemonMetadataPath(parsed.stateDir, parsed.key);
 	const errorPath = resolveDaemonErrorPath(parsed.stateDir, parsed.key);
-	const useUnix = process.platform !== "win32";
-	const socketPath = useUnix ? resolveDaemonSocketPath(parsed.stateDir, parsed.key) : undefined;
 	const token = randomBytes(32).toString("hex");
 	const commandLabel = path.basename(parsed.command);
 
 	fs.mkdirSync(daemonDir, { recursive: true, mode: 0o700 });
 	try { fs.rmSync(errorPath, { force: true }); } catch { /* Ignore missing file. */ }
+	const socketPath = resolveDaemonSocketPath(parsed.stateDir, parsed.key);
 
 	let stderr = "";
 	let ready = false;
@@ -202,7 +175,86 @@ async function main(): Promise<void> {
 		stderr = (stderr + chunk).slice(-STDERR_LIMIT);
 	});
 
-	const mux = new AcpMuxServer({
+	let mux: AcpMuxServer;
+
+	const signalAgent = async (signal: "SIGTERM" | "SIGKILL"): Promise<void> => {
+		if (!agent.pid) return;
+		// The ChildProcess owns a live child. After reaping it, only sweep a
+		// leaderless POSIX group; never pass a recycled PID to taskkill.
+		if (upstreamExited && (process.platform === "win32" || isPidAlive(agent.pid))) return;
+		await signalProcessTree(agent.pid, signal);
+	};
+
+	const finish = async (exitCode: number): Promise<void> => {
+		// Keep the ownership record recoverable if the daemon dies mid-shutdown.
+		await signalAgent("SIGKILL");
+		try {
+			const raw = JSON.parse(fs.readFileSync(metadataPath, "utf8")) as { pid?: unknown; token?: unknown };
+			if (raw.pid === process.pid && raw.token === token) {
+				fs.rmSync(metadataPath, { force: true });
+			}
+		} catch {
+			// Metadata already replaced or removed.
+		}
+		if (socketPath && path.dirname(socketPath) !== daemonDir) removeDaemonSocket(socketPath);
+		process.exit(exitCode);
+	};
+
+	const shutdown = (exitCode: number): void => {
+		if (shuttingDown) return;
+		shuttingDown = true;
+		process.exitCode = exitCode;
+		try { server?.close(); } catch { /* Already closed. */ }
+		mux?.shutdown();
+		if (upstreamExited) {
+			void finish(exitCode);
+			return;
+		}
+		try { agent.stdin.end(); } catch { /* Already ended. */ }
+		void signalAgent("SIGTERM");
+		// Only the child's exit confirms shutdown and releases its record.
+		hardKillTimer = setTimeout(() => void signalAgent("SIGKILL"), SHUTDOWN_GRACE_MS);
+	};
+
+	agent.once("error", (error) => {
+		upstreamExited = true;
+		const detail = `spawn failed: ${error.message}${stderr ? `\n${stderr}` : ""}`;
+		if (!ready) writeStartupError(errorPath, detail);
+		shutdown(1);
+	});
+
+	agent.once("exit", (code, signal) => {
+		upstreamExited = true;
+		if (hardKillTimer) {
+			clearTimeout(hardKillTimer);
+			hardKillTimer = undefined;
+		}
+		const exitCode = code ?? (signal ? 1 : 0);
+		if (!ready && !shuttingDown) {
+			const status = signal ? `signal ${signal}` : `code ${String(code)}`;
+			writeStartupError(errorPath, `Upstream ACP server exited during startup with ${status}${stderr ? `: ${stderr}` : ""}`);
+		}
+		if (shuttingDown) void finish(exitCode);
+		else shutdown(exitCode);
+	});
+
+	process.once("SIGTERM", () => shutdown(0));
+	process.once("SIGINT", () => shutdown(0));
+	process.once("SIGHUP", () => shutdown(0));
+
+	// Install exit/error handlers before probing. Don't spend the daemon's
+	// idle timeout on OS queries (in particular, starting Windows PowerShell).
+	const upstreamPid = agent.pid;
+	if (!upstreamPid) return; // The spawn error handler reports the failure.
+	const [daemonStartId, upstreamStartId] = await Promise.all([processStartId(process.pid), processStartId(upstreamPid)]);
+	if (shuttingDown || upstreamExited) return;
+	if (!daemonStartId || !upstreamStartId) {
+		writeStartupError(errorPath, "Unable to establish shared daemon and upstream process identities");
+		shutdown(1);
+		return;
+	}
+
+	mux = new AcpMuxServer({
 		idleTimeoutMs: parsed.idleMs,
 		writeUpstream: (line) => {
 			if (shuttingDown || upstreamExited || agent.stdin.destroyed || !agent.stdin.writable) return false;
@@ -227,76 +279,13 @@ async function main(): Promise<void> {
 	agent.stdout.on("data", (chunk: Buffer) => upstreamSplitter.push(chunk));
 	agent.stdout.on("end", () => upstreamSplitter.flush());
 
-	const cleanupFiles = (): void => {
-		try {
-			const raw = JSON.parse(fs.readFileSync(metadataPath, "utf8")) as { pid?: unknown; token?: unknown };
-			if (raw.pid === process.pid && raw.token === token) {
-				fs.rmSync(metadataPath, { force: true });
-			}
-		} catch {
-			// Metadata already replaced or removed.
-		}
-		if (socketPath) {
-			try { fs.rmSync(socketPath, { force: true }); } catch { /* Already removed. */ }
-		}
-	};
-
-	const shutdown = (exitCode: number): void => {
-		if (shuttingDown) return;
-		shuttingDown = true;
-		process.exitCode = exitCode;
-		cleanupFiles();
-		try { server?.close(); } catch { /* Already closed. */ }
-		mux.shutdown();
-		if (upstreamExited) {
-			void signalProcessTree(agent, "SIGKILL").finally(() => process.exit(exitCode));
-			return;
-		}
-		try { agent.stdin.end(); } catch { /* Already ended. */ }
-		void signalProcessTree(agent, "SIGTERM");
-		hardKillTimer = setTimeout(() => {
-			void signalProcessTree(agent, "SIGKILL").finally(() => process.exit(exitCode));
-		}, SHUTDOWN_GRACE_MS);
-	};
-
-	agent.once("error", (error) => {
-		upstreamExited = true;
-		const detail = `spawn failed: ${error.message}${stderr ? `\n${stderr}` : ""}`;
-		if (!ready) writeStartupError(errorPath, detail);
-		shutdown(1);
-	});
-
-	agent.once("exit", (code, signal) => {
-		upstreamExited = true;
-		if (hardKillTimer) {
-			clearTimeout(hardKillTimer);
-			hardKillTimer = undefined;
-		}
-		const exitCode = code ?? (signal ? 1 : 0);
-		if (!ready && !shuttingDown) {
-			const status = signal ? `signal ${signal}` : `code ${String(code)}`;
-			writeStartupError(errorPath, `Upstream ACP server exited during startup with ${status}${stderr ? `: ${stderr}` : ""}`);
-		}
-		cleanupFiles();
-		try { server?.close(); } catch { /* Already closed. */ }
-		mux.shutdown();
-		void signalProcessTree(agent, "SIGKILL").finally(() => process.exit(exitCode));
-	});
-
-	process.once("SIGTERM", () => shutdown(0));
-	process.once("SIGINT", () => shutdown(0));
-	process.once("SIGHUP", () => shutdown(0));
-
-	if (socketPath) {
-		fs.mkdirSync(path.dirname(socketPath), { recursive: true, mode: 0o700 });
-		try { fs.rmSync(socketPath, { force: true }); } catch { /* Ignore missing stale socket. */ }
-	}
-
+	const pendingHandshakes = new Set<net.Socket>();
 	server = net.createServer((socket) => {
-		if (shuttingDown) {
+		if (shuttingDown || pendingHandshakes.size >= MAX_PENDING_HANDSHAKES) {
 			socket.destroy();
 			return;
 		}
+		pendingHandshakes.add(socket);
 		socket.setNoDelay?.(true);
 
 		let authenticated = false;
@@ -306,8 +295,12 @@ async function main(): Promise<void> {
 		}, HANDSHAKE_TIMEOUT_MS);
 		handshakeTimer.unref();
 
-		const disconnect = () => {
+		const releaseHandshake = () => {
 			clearTimeout(handshakeTimer);
+			pendingHandshakes.delete(socket);
+		};
+		const disconnect = () => {
+			releaseHandshake();
 			if (clientId !== -1) {
 				const id = clientId;
 				clientId = -1;
@@ -316,11 +309,10 @@ async function main(): Promise<void> {
 		};
 
 		const splitter = new BoundedLineSplitter(
-			MAX_DAEMON_FRAME_BYTES,
+			MAX_DAEMON_HANDSHAKE_BYTES,
 			(line) => {
-				if (shuttingDown) return;
+				if (shuttingDown || !socket.writable) return;
 				if (!authenticated) {
-					clearTimeout(handshakeTimer);
 					let hello: Record<string, unknown>;
 					try {
 						const parsedHello: unknown = JSON.parse(line);
@@ -349,7 +341,7 @@ async function main(): Promise<void> {
 							sessions: stats.sessions,
 							initialized: stats.initialized,
 							uptimeSec: stats.uptimeSec,
-							transport: useUnix ? "unix" : "tcp",
+							transport: socketPath ? "unix" : "tcp",
 							commandLabel,
 						};
 						socket.end(`${JSON.stringify({ ok: true, status })}\n`);
@@ -372,6 +364,10 @@ async function main(): Promise<void> {
 					}
 
 					authenticated = true;
+					releaseHandshake();
+					// Change the limit in place: the first ACP request can already
+					// follow the hello in this very same socket read.
+					splitter.maxLineBytes = MAX_DAEMON_FRAME_BYTES;
 					clientId = mux.attachClient({
 						send: (outboundLine) => {
 							if (socket.destroyed || !socket.writable) return false;
@@ -432,20 +428,21 @@ async function main(): Promise<void> {
 		if (socketPath) {
 			try { fs.chmodSync(socketPath, 0o600); } catch { /* Best effort on platforms ignoring socket chmod. */ }
 		}
+		const common = {
+			version: SHARED_DAEMON_PROTOCOL_VERSION,
+			key: parsed.key,
+			pid: process.pid,
+			daemonStartId,
+			upstreamPid,
+			upstreamStartId,
+			token,
+			startedAt: new Date().toISOString(),
+			idleTimeoutMs: parsed.idleMs,
+			commandLabel,
+		};
 		let metadata: SharedDaemonMetadata;
-		if (useUnix && socketPath) {
-			metadata = {
-				version: SHARED_DAEMON_PROTOCOL_VERSION,
-				key: parsed.key,
-				pid: process.pid,
-				...(agent.pid === undefined ? {} : { upstreamPid: agent.pid }),
-				transport: "unix",
-				socketPath,
-				token,
-				startedAt: new Date().toISOString(),
-				idleTimeoutMs: parsed.idleMs,
-				commandLabel,
-			};
+		if (socketPath) {
+			metadata = { ...common, transport: "unix", socketPath };
 		} else {
 			const address = server!.address();
 			if (!address || typeof address === "string") {
@@ -453,19 +450,7 @@ async function main(): Promise<void> {
 				shutdown(1);
 				return;
 			}
-			metadata = {
-				version: SHARED_DAEMON_PROTOCOL_VERSION,
-				key: parsed.key,
-				pid: process.pid,
-				...(agent.pid === undefined ? {} : { upstreamPid: agent.pid }),
-				transport: "tcp",
-				host: "127.0.0.1",
-				port: address.port,
-				token,
-				startedAt: new Date().toISOString(),
-				idleTimeoutMs: parsed.idleMs,
-				commandLabel,
-			};
+			metadata = { ...common, transport: "tcp", host: "127.0.0.1", port: address.port };
 		}
 		try {
 			writeMetadataAtomic(metadataPath, metadata);

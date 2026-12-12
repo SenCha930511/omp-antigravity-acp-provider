@@ -1,4 +1,5 @@
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -6,6 +7,8 @@ import { runtimeAssetPath } from "../asset.ts";
 
 export const SHARED_DAEMON_PROTOCOL_VERSION = 1;
 export const DEFAULT_SHARED_DAEMON_IDLE_MS = 900_000;
+export const MAX_DAEMON_HANDSHAKE_BYTES = 4 * 1024;
+export const MAX_PENDING_HANDSHAKES = 32;
 export const MAX_DAEMON_FRAME_BYTES = 64 * 1024 * 1024;
 export const MAX_CLIENT_BACKPRESSURE_BYTES = 16 * 1024 * 1024;
 
@@ -28,7 +31,10 @@ export interface SharedDaemonMetadata {
 	version: number;
 	key: string;
 	pid: number;
+	// Older records can still be stopped cooperatively, never by PID alone.
+	daemonStartId?: string;
 	upstreamPid?: number;
+	upstreamStartId?: string;
 	transport: "unix" | "tcp";
 	socketPath?: string;
 	host?: "127.0.0.1";
@@ -79,13 +85,29 @@ export function resolveDaemonErrorPath(stateDir: string, key: string): string {
 	return path.join(resolveDaemonDir(stateDir), `${key}.err`);
 }
 
-export function resolveDaemonSocketPath(stateDir: string, key: string): string {
+export function resolveDaemonSocketPath(stateDir: string, key: string): string | undefined {
+	if (process.platform === "win32") return undefined; // Authenticated loopback TCP.
 	const preferred = path.join(resolveDaemonDir(stateDir), `${key}.sock`);
-	if (Buffer.byteLength(preferred, "utf8") <= MAX_UNIX_SOCKET_PATH_BYTES) {
-		return preferred;
+	if (Buffer.byteLength(preferred) <= MAX_UNIX_SOCKET_PATH_BYTES) return preferred;
+
+	// mkdtemp atomically creates a fresh 0700 directory, never trusting a
+	// pre-existing path in a shared temp directory. TMPDIR can itself be long.
+	const prefix = `omp-acp-${process.geteuid!()}-`;
+	const name = `${randomBytes(8).toString("hex")}.sock`;
+	const temp = path.resolve(os.tmpdir());
+	const base = Buffer.byteLength(path.join(temp, `${prefix}XXXXXX`, name)) <= MAX_UNIX_SOCKET_PATH_BYTES ? temp : "/tmp";
+	return path.join(fs.mkdtempSync(path.join(base, prefix)), name);
+}
+
+export function removeDaemonSocket(socketPath: string): void {
+	if (process.platform === "win32") return;
+	try {
+		if (fs.lstatSync(socketPath).isSocket()) fs.unlinkSync(socketPath);
+	} catch { /* The listener normally unlinks its own socket. */ }
+	const dir = path.dirname(socketPath);
+	if (path.basename(dir).startsWith(`omp-acp-${process.geteuid!()}-`) && /^[a-f0-9]{16}\.sock$/u.test(path.basename(socketPath))) {
+		try { fs.rmdirSync(dir); } catch { /* Only remove an empty private directory. */ }
 	}
-	const uid = typeof process.getuid === "function" ? String(process.getuid()) : "u";
-	return path.join(os.tmpdir(), `omp-acp-${uid}-${key}.sock`);
 }
 
 function sha256Hex(value: string): string {
@@ -143,45 +165,33 @@ export function parseSharedDaemonMetadata(raw: unknown): SharedDaemonMetadata | 
 	const rec = raw as Record<string, unknown>;
 	if (rec.version !== SHARED_DAEMON_PROTOCOL_VERSION) return undefined;
 	if (typeof rec.key !== "string" || !/^[a-f0-9]{16,64}$/u.test(rec.key)) return undefined;
-	if (typeof rec.pid !== "number" || !Number.isSafeInteger(rec.pid) || rec.pid <= 0) return undefined;
-	if (rec.upstreamPid !== undefined && (typeof rec.upstreamPid !== "number" || !Number.isSafeInteger(rec.upstreamPid) || rec.upstreamPid <= 0)) {
+	if (typeof rec.pid !== "number" || !Number.isSafeInteger(rec.pid) || rec.pid <= 1 || rec.pid > 0x7fff_ffff) return undefined;
+	if (rec.upstreamPid !== undefined && (typeof rec.upstreamPid !== "number" || !Number.isSafeInteger(rec.upstreamPid) || rec.upstreamPid <= 1 || rec.upstreamPid > 0x7fff_ffff)) {
 		return undefined;
 	}
 	if (typeof rec.token !== "string" || rec.token.length < 32) return undefined;
 	if (typeof rec.startedAt !== "string" || !rec.startedAt) return undefined;
 	if (typeof rec.idleTimeoutMs !== "number" || !Number.isSafeInteger(rec.idleTimeoutMs) || rec.idleTimeoutMs < 0) return undefined;
-	const commandLabel = typeof rec.commandLabel === "string" && rec.commandLabel ? rec.commandLabel : "acp";
+	const common = {
+		version: rec.version,
+		key: rec.key,
+		pid: rec.pid,
+		daemonStartId: typeof rec.daemonStartId === "string" ? rec.daemonStartId : undefined,
+		upstreamPid: rec.upstreamPid,
+		upstreamStartId: typeof rec.upstreamStartId === "string" ? rec.upstreamStartId : undefined,
+		token: rec.token,
+		startedAt: rec.startedAt,
+		idleTimeoutMs: rec.idleTimeoutMs,
+		commandLabel: typeof rec.commandLabel === "string" && rec.commandLabel ? rec.commandLabel : "acp",
+	};
 	if (rec.transport === "unix") {
 		if (typeof rec.socketPath !== "string" || !rec.socketPath) return undefined;
-		return {
-			version: rec.version,
-			key: rec.key,
-			pid: rec.pid,
-			...(rec.upstreamPid === undefined ? {} : { upstreamPid: rec.upstreamPid }),
-			transport: "unix",
-			socketPath: rec.socketPath,
-			token: rec.token,
-			startedAt: rec.startedAt,
-			idleTimeoutMs: rec.idleTimeoutMs,
-			commandLabel,
-		};
+		return { ...common, transport: "unix", socketPath: rec.socketPath };
 	}
 	if (rec.transport === "tcp") {
 		if (rec.host !== "127.0.0.1") return undefined;
 		if (typeof rec.port !== "number" || !Number.isInteger(rec.port) || rec.port < 1 || rec.port > 65535) return undefined;
-		return {
-			version: rec.version,
-			key: rec.key,
-			pid: rec.pid,
-			...(rec.upstreamPid === undefined ? {} : { upstreamPid: rec.upstreamPid }),
-			transport: "tcp",
-			host: "127.0.0.1",
-			port: rec.port,
-			token: rec.token,
-			startedAt: rec.startedAt,
-			idleTimeoutMs: rec.idleTimeoutMs,
-			commandLabel,
-		};
+		return { ...common, transport: "tcp", host: "127.0.0.1", port: rec.port };
 	}
 	return undefined;
 }
@@ -195,7 +205,7 @@ export class BoundedLineSplitter {
 	private chunks: Buffer[] = [];
 	private bufferedBytes = 0;
 	private failed = false;
-	private readonly maxLineBytes: number;
+	maxLineBytes: number;
 	private readonly onLine: (line: string) => void;
 	private readonly onOversized: () => void;
 

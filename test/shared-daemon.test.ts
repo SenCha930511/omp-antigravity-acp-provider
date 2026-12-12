@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 
 import { OmpAuthCoordinator, keychain, secretService, type OmpCommandContext } from "../extension/auth-sync.ts";
 import { TierConnection } from "../extension/tier-connection.ts";
@@ -16,8 +19,12 @@ import {
 	BoundedLineSplitter,
 	computeSharedDaemonKey,
 	isPidAlive,
+	MAX_DAEMON_HANDSHAKE_BYTES,
+	MAX_PENDING_HANDSHAKES,
+	resolveDaemonLockPath,
 	resolveDaemonMetadataPath,
 	timingSafeTokenEqual,
+	type SharedDaemonMetadata,
 } from "../extension/runtime/acp/shared-daemon-protocol.ts";
 
 const BUILT_DAEMON = path.resolve("extension/assets/src/acp/shared-daemon.mjs");
@@ -278,6 +285,206 @@ test("isolation key separates security-sensitive environments and never exposes 
 	assert.equal(oversized, false);
 	splitter.push(Buffer.from("x".repeat(40)));
 	assert.equal(oversized, true);
+});
+
+async function daemonFixture(t: TestContext, mode: "wire" | "tree" | "long" = "wire") {
+	const stateDir = makeTempDir(`omp-daemon-${mode === "long" ? "s".repeat(80) : mode}-`);
+	const descendantFile = path.join(stateDir, "descendant");
+	// Unlike fake-agy, this agent and its child deliberately outlive stdin EOF.
+	// The timers are exit backstops for real subprocesses, not sleeps in the test.
+	const tree = `
+		const child = require("node:child_process").spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"],
+			{ stdio: "ignore", windowsHide: true });
+		require("node:fs").writeFileSync(process.argv[1], String(child.pid));
+		setTimeout(() => {}, 60000);
+	`;
+	const options = {
+		cwd: process.cwd(),
+		...(mode === "tree" ? { command: process.execPath, args: ["-e", tree, descendantFile] } : { entryPath: FAKE_AGY }),
+		...(mode === "long" && process.platform !== "win32" ? { env: { ...process.env, TMPDIR: stateDir } } : {}),
+	};
+	const clients: SharedDaemonTransport[] = [];
+	const connect = () => {
+		const client = new SharedDaemonTransport(options, { stateDir, daemonEntryPath: BUILT_DAEMON, fallbackToDirect: false });
+		clients.push(client);
+		return client;
+	};
+	t.after(async () => {
+		for (const client of clients) await client.close();
+		await stopSharedDaemons(stateDir);
+		fs.rmSync(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+	});
+	const attach = async () => {
+		const client = connect();
+		await waitUntil(() => Boolean(client.pid) || !client.alive, 12_000);
+		assert.ok(client.pid, client.stderrTail);
+		return client;
+	};
+	const peer = await attach();
+	const [status] = await inspectSharedDaemons(stateDir);
+	assert.equal(status?.pid, peer.pid);
+	const file = resolveDaemonMetadataPath(stateDir, status!.key);
+	const read = () => JSON.parse(fs.readFileSync(file, "utf8")) as SharedDaemonMetadata;
+	const write = (record: SharedDaemonMetadata) => fs.writeFileSync(file, JSON.stringify(record), { mode: 0o600 });
+	return { stateDir, peer, connect, attach, file, read, write, meta: read(), descendantFile };
+}
+
+test("aborting or timing out during locked attach leaves the existing peer and its daemon intact", { skip: !BUILT }, async (t) => {
+	const { stateDir, peer, connect, meta, read, write } = await daemonFixture(t);
+	const lock = resolveDaemonLockPath(stateDir, meta.key);
+	let attempts = 0;
+	const stalled = net.createServer((socket) => {
+		socket.on("error", () => socket.destroy());
+		socket.once("data", () => {
+			// Fail the lock-free attempt, then hold the locked handshake open.
+			if (++attempts % 2 === 1) socket.destroy();
+		});
+	});
+	stalled.listen(0, "127.0.0.1");
+	await once(stalled, "listening");
+	const address = stalled.address() as net.AddressInfo;
+	try {
+		write({ ...meta, transport: "tcp", host: "127.0.0.1", port: address.port });
+		const cancelled = connect();
+		await waitUntil(() => attempts === 2);
+		assert.ok(fs.existsSync(lock));
+		await cancelled.close();
+		await waitUntil(() => !fs.existsSync(lock));
+		assert.equal(read().token, meta.token);
+		assert.ok(isPidAlive(meta.pid) && isPidAlive(meta.upstreamPid));
+
+		// Exercise the real socket deadline while the other process serves a peer.
+		const delayed = connect();
+		await waitUntil(() => !delayed.alive || Boolean(delayed.pid), 10_000);
+		assert.match(delayed.stderrTail, /timed out connecting/i);
+		assert.equal(read().token, meta.token);
+	} finally {
+		stalled.close();
+		write(meta);
+	}
+	assert.ok(peer.alive && isPidAlive(meta.upstreamPid));
+	const [live] = await inspectSharedDaemons(stateDir);
+	assert.equal(live?.pid, meta.pid);
+	assert.equal(live?.clients, 1);
+});
+
+test("recovery and logout never signal reused PIDs or escalate without a start identity", { skip: !BUILT }, async (t) => {
+	const { stateDir, meta, file, write, attach } = await daemonFixture(t);
+	await stopSharedDaemons(stateDir);
+	const unrelated = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], {
+		detached: true, stdio: "ignore", windowsHide: true,
+	});
+	t.after(() => { unrelated.kill("SIGKILL"); });
+	await once(unrelated, "spawn");
+	const stale = {
+		...meta, pid: unrelated.pid!, upstreamPid: unrelated.pid!,
+		daemonStartId: `previous-${meta.daemonStartId}`, upstreamStartId: `previous-${meta.upstreamStartId}`,
+	};
+	write({ ...stale, daemonStartId: undefined, upstreamStartId: undefined });
+	await assert.rejects(stopSharedDaemons(stateDir), /cannot verify.*identity/i);
+	assert.ok(fs.existsSync(file) && isPidAlive(unrelated.pid));
+
+	write(stale);
+	assert.equal(await stopSharedDaemons(stateDir), 0);
+	assert.ok(!fs.existsSync(file) && isPidAlive(unrelated.pid));
+	write(stale);
+	const next = await attach();
+	assert.notEqual(next.pid, unrelated.pid);
+	assert.ok(isPidAlive(unrelated.pid));
+});
+
+for (const operation of ["recovery", "logout"] as const) {
+	test(`${operation} reaps the detached upstream and its descendant on forced cleanup`, { skip: !BUILT }, async (t) => {
+		const { stateDir, meta, file, write, attach, descendantFile } = await daemonFixture(t, "tree");
+		await waitUntil(() => fs.existsSync(descendantFile) && Number(fs.readFileSync(descendantFile, "utf8")) > 0);
+		const descendant = Number(fs.readFileSync(descendantFile, "utf8"));
+		assert.ok(isPidAlive(descendant));
+		if (operation === "recovery") {
+			process.kill(meta.pid, "SIGKILL");
+			await waitUntil(() => !isPidAlive(meta.pid));
+			assert.ok(isPidAlive(meta.upstreamPid));
+			assert.deepEqual(await inspectSharedDaemons(stateDir), []);
+			assert.ok(fs.existsSync(file), "status must not discard the orphan's ownership record");
+			const next = await attach();
+			assert.notEqual(next.upstreamPid, meta.upstreamPid);
+		} else {
+			// Reject the cooperative stop, forcing verified tree escalation.
+			write({ ...meta, token: `${meta.token}x` });
+			assert.equal(await stopSharedDaemons(stateDir), 1);
+			assert.equal(fs.existsSync(file), false);
+		}
+		assert.equal(isPidAlive(meta.pid), false);
+		await waitUntil(() => !isPidAlive(meta.upstreamPid) && !isPidAlive(descendant));
+	});
+}
+
+function openSocket(t: TestContext, meta: SharedDaemonMetadata): net.Socket {
+	const socket = meta.socketPath ? net.createConnection(meta.socketPath) : net.createConnection(meta.port!, meta.host);
+	socket.on("error", (error: NodeJS.ErrnoException) => {
+		if (error.code !== "ECONNRESET") throw error;
+	});
+	t.after(() => { socket.destroy(); });
+	return socket;
+}
+
+test("pre-auth frames are bounded without losing a large pipelined ACP request after authentication", { skip: !BUILT }, async (t) => {
+	const { meta } = await daemonFixture(t);
+	const oversized = openSocket(t, meta);
+	oversized.write("x".repeat(MAX_DAEMON_HANDSHAKE_BYTES));
+	oversized.write("x"); // No newline: reject before the five-second handshake timer.
+	await waitUntil(() => oversized.destroyed, 2_000);
+
+	const socket = openSocket(t, meta);
+	let reply = "";
+	socket.setEncoding("utf8").on("data", (chunk) => { reply += chunk; });
+	const hello = { muxAuth: meta.token, version: meta.version };
+	const request = { jsonrpc: "2.0", id: 42, method: "initialize", params: { protocolVersion: 1, padding: "x".repeat(8192) } };
+	socket.write(`${JSON.stringify(hello)}\n${JSON.stringify(request)}\n`);
+	await waitUntil(() => reply.split("\n").length >= 3 || socket.destroyed);
+	const [auth, response] = reply.trim().split("\n").map((line) => JSON.parse(line));
+	assert.equal(auth.muxAuth, true);
+	assert.equal(response.id, 42);
+	assert.equal(response.result.protocolVersion, 1);
+});
+
+test("pending handshakes are capped and release capacity without displacing authenticated peers", { skip: !BUILT }, async (t) => {
+	const { stateDir, meta } = await daemonFixture(t);
+	const pending = Array.from({ length: MAX_PENDING_HANDSHAKES }, () => openSocket(t, meta));
+	try {
+		await Promise.all(pending.map((socket) => once(socket, "connect")));
+		const overflow = openSocket(t, meta);
+		await waitUntil(() => overflow.destroyed, 2_000);
+		assert.ok(pending.every((socket) => !socket.destroyed));
+		pending[0]!.destroy();
+		await waitUntil(async () => (await inspectSharedDaemons(stateDir))[0]?.clients === 1, 2_000);
+	} finally {
+		for (const socket of pending) socket.destroy();
+	}
+});
+
+test("long paths use a private random short socket on POSIX and loopback only on Windows", { skip: !BUILT }, async (t) => {
+	const { stateDir, meta, attach, read } = await daemonFixture(t, "long");
+	if (process.platform === "win32") {
+		assert.equal(meta.transport, "tcp");
+		assert.equal(meta.host, "127.0.0.1");
+		assert.equal(meta.socketPath, undefined);
+		return;
+	}
+	assert.equal(meta.transport, "unix");
+	const socket = meta.socketPath!;
+	const dir = path.dirname(socket);
+	const stat = fs.lstatSync(dir);
+	assert.ok(stat.isDirectory() && stat.uid === process.geteuid!());
+	assert.equal(stat.mode & 0o777, 0o700);
+	assert.ok(Buffer.byteLength(socket) <= 96);
+	assert.equal(fs.statSync(socket).mode & 0o777, 0o600);
+	assert.ok(!socket.includes(meta.key));
+	await stopSharedDaemons(stateDir);
+	assert.equal(fs.existsSync(dir), false);
+	await attach();
+	const replacement = read().socketPath!;
+	assert.notEqual(path.basename(replacement), path.basename(socket));
+	assert.notEqual(path.dirname(replacement), dir);
 });
 
 test("shared daemon multiplexes concurrent TierConnections over one fake-agy process with session isolation", { skip: !BUILT }, async (t) => {
