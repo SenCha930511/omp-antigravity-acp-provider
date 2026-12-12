@@ -68,6 +68,7 @@ import {
 	MANAGED_AUTH_MARKER,
 	PERMISSION_RESULT_KIND,
 	PERMISSION_TOOL_NAME,
+	sharedDaemonCredentialFingerprint,
 	usableApiKey,
 } from "./constants.ts";
 export { MANAGED_AUTH_MARKER, PERMISSION_RESULT_KIND, PERMISSION_TOOL_NAME, usableApiKey } from "./constants.ts";
@@ -2768,11 +2769,6 @@ export class AntigravityRuntime {
 	private assertActive(): void {
 		if (this.disposed) throw new AntigravityAcpError("process_exit", "Antigravity ACP runtime is closed");
 	}
-}
-
-function sharedDaemonCredentialFingerprint(apiKey: string | undefined): string {
-	const key = usableApiKey(apiKey);
-	return key ? `key:${createHash("sha256").update(key).digest("hex")}` : "managed";
 }
 
 export async function authenticateForCredential(

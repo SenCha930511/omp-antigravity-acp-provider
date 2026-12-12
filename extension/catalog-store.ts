@@ -4,7 +4,7 @@ import { resolveContextOptions, type ContextSettings, type ResolvedContextOption
 import { EFFORTS, projectCatalog, readModels, type AdvertisedModel, type PublicCatalogModel } from "./model-catalog.ts";
 import { officialApiCost } from "./pricing.ts";
 import { advertisedRecord, choices, selector } from "./selectors.ts";
-import { TierConnection, authenticateForCredential, usableApiKey } from "./runtime.mjs";
+import { TierConnection, authenticateForCredential, sharedDaemonCredentialFingerprint, usableApiKey } from "./runtime.mjs";
 import type { SessionCleanup } from "./session-cleanup.ts";
 
 export interface ConfiguredCatalogModel extends PublicCatalogModel {
@@ -177,7 +177,11 @@ export class CatalogStore {
   private async discoverOnce(apiKey?: string): Promise<AdvertisedModel[]> {
     await this.requireAuth(apiKey);
     await this.prepareRuntime();
-    const connection = this.createConnection({ cwd: process.cwd(), ompCleanup: this.cleanup });
+    const connection = this.createConnection({
+      cwd: process.cwd(),
+      ompCleanup: this.cleanup,
+      sharedDaemonCredential: sharedDaemonCredentialFingerprint(apiKey),
+    });
     let discoveredSession: string | undefined;
     try {
       const initialize = await connection.initialize();
