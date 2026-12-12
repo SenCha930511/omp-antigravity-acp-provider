@@ -338,13 +338,53 @@ test("authReady accepts a CLI-only keychain login", async () => {
     await withTempGeminiHome(async () => {
       assert.equal(await authReady(), true);
       assert.equal(lookedUpCli, true, "authReady must consult the CLI keychain account");
-      assert.equal(await authReady({ allowKeychain: false }), false,
+      lookedUpCli = false;
+      const directory = path.join(process.env.GEMINI_HOME!, "antigravity-acp");
+      await fs.mkdir(directory);
+      await fs.writeFile(path.join(directory, "settings.json"), JSON.stringify({ auth: { type: "oauth-personal" } }));
+      assert.equal(await authReady(() => "managed"), false,
         "the managed channel must not trust a CLI-only keychain login");
+      assert.equal(lookedUpCli, false, "the managed channel must not query the CLI account");
     });
   } finally {
     keychain.present = originalPresent;
     if (savedApiKey === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = savedApiKey;
+  }
+});
+
+test("managed OAuth accepts its own macOS keychain item without reading its secret", async t => {
+  const originalForce = process.env.AGY_ACP_FORCE_FILE_STORAGE;
+  const originalKey = process.env.GEMINI_API_KEY;
+  delete process.env.AGY_ACP_FORCE_FILE_STORAGE;
+  delete process.env.GEMINI_API_KEY;
+  const queries: string[][] = [];
+  t.mock.method(keychain, "present", createKeychain(async args => { queries.push(args); }, "darwin").present);
+  try {
+    await withTempGeminiHome(async () => {
+      const directory = path.join(process.env.GEMINI_HOME!, "antigravity-acp");
+      await fs.mkdir(directory);
+      const settings = path.join(directory, "settings.json");
+      const managed = () => "managed" as const;
+      assert.equal(await authReady(managed), false, "a different profile's item does not select OAuth in this profile");
+      await fs.writeFile(settings, JSON.stringify({ auth: { type: "oauth-personal" } }));
+      assert.equal(await authReady(managed), true);
+      assert.deepEqual(queries, [["find-generic-password", "-s", "gemini", "-a", "antigravity-acp"]]);
+      for (const flag of ["1", "TRUE", "yes"]) {
+        process.env.AGY_ACP_FORCE_FILE_STORAGE = flag;
+        assert.equal(await authReady(managed), false, `file backend selected with ${flag}`);
+      }
+      delete process.env.AGY_ACP_FORCE_FILE_STORAGE;
+      await fs.writeFile(settings, JSON.stringify({ auth: { type: "gemini-api-key" } }));
+      assert.equal(await authReady(managed), false);
+      await fs.writeFile(settings, JSON.stringify({ auth: { type: "oauth-personal" } }));
+      await fs.writeFile(path.join(directory, "logged-out"), "{}");
+      assert.equal(await authReady(managed), false);
+      assert.equal(queries.length, 1);
+    });
+  } finally {
+    if (originalForce === undefined) delete process.env.AGY_ACP_FORCE_FILE_STORAGE; else process.env.AGY_ACP_FORCE_FILE_STORAGE = originalForce;
+    if (originalKey === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = originalKey;
   }
 });
 
