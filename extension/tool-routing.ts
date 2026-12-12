@@ -75,12 +75,17 @@ export interface InitializeMetadata {
   agentInfo?: { name?: string | null; version?: string | null; title?: string | null; _meta?: Record<string, unknown> | null } | null;
   authMethods?: ReadonlyArray<{ id?: string | null; name?: string | null; description?: string | null; _meta?: Record<string, unknown> | null }> | null;
   agentCapabilities?: {
-    loadSession?: boolean;
+    loadSession?: boolean | null;
     mcpCapabilities?: {
       http?: boolean | null;
       sse?: boolean | null;
       acp?: boolean | null;
       _meta?: Record<string, unknown> | null;
+      [key: string]: unknown;
+    } | null;
+    sessionCapabilities?: {
+      resume?: unknown;
+      systemPrompt?: unknown;
       [key: string]: unknown;
     } | null;
     promptCapabilities?: {
@@ -109,6 +114,11 @@ export interface SessionRpcRequest {
     [key: string]: unknown;
   };
   [key: string]: unknown;
+}
+
+export interface SessionRoutingOptions {
+  /** Omit the system append, stripping any inherited append while retaining tool routing. Defaults to true. */
+  readonly includeSystemPrompt?: boolean;
 }
 
 function isOfficialAgentAtLeast(initialize: InitializeMetadata | undefined, minor: number, patch: number): boolean {
@@ -364,6 +374,17 @@ export function normalizeInitializeResponse(initialize: InitializeMetadata): Ini
   };
 }
 
+export function supportsStandardSystemPrompt(initialize: InitializeMetadata | undefined): boolean {
+  const systemPrompt = initialize?.agentCapabilities?.sessionCapabilities?.systemPrompt;
+  return systemPrompt !== undefined && systemPrompt !== null;
+}
+
+export function supportsReplaceableSystemPrompt(initialize: InitializeMetadata | undefined): boolean {
+  return supportsSessionRouting(initialize) &&
+    !supportsStandardSystemPrompt(initialize) &&
+    Boolean(initialize?.agentCapabilities?.sessionCapabilities?.resume);
+}
+
 export function sessionRoutingRequest<T extends SessionRpcRequest>(
   request: T,
   initialize: InitializeMetadata | undefined,
@@ -372,6 +393,7 @@ export function sessionRoutingRequest<T extends SessionRpcRequest>(
   sessionKind: SessionRoutingKind = "main",
   hasOmpTools?: boolean,
   projectedToolNames: readonly string[] = [],
+  options?: SessionRoutingOptions,
 ): T {
   if (!supportsSessionRouting(initialize)) {
     if (mode === "disabled") {
@@ -382,7 +404,7 @@ export function sessionRoutingRequest<T extends SessionRpcRequest>(
     }
     return request;
   }
-  const previous = request._meta?.antigravity ?? {};
+  const { systemPrompt: _inheritedSystemPrompt, ...previous } = request._meta?.antigravity ?? {};
   // Compose the current route without replaying inherited append content.
   const eager = new Set(Array.isArray(previous.eagerMcpServers) ? previous.eagerMcpServers : []);
   const bridgeConfigured = request.mcpServers?.some(server => server.name === "pi-bridge") === true;
@@ -391,9 +413,12 @@ export function sessionRoutingRequest<T extends SessionRpcRequest>(
   // or advertised as omp_ tools.
   if (hasOmpTools === false) eager.delete("pi-bridge");
   else if (bridgeConfigured) eager.add("pi-bridge");
+  const includeSystemPrompt = options?.includeSystemPrompt !== false;
   return { ...request, _meta: { ...request._meta, antigravity: {
     ...previous,
-    systemPrompt: { append: sessionSystemAppend(initialize, mode, instructions, bridgeConfigured, sessionKind, hasOmpTools, projectedToolNames) },
+    ...(includeSystemPrompt
+      ? { systemPrompt: { append: sessionSystemAppend(initialize, mode, instructions, bridgeConfigured, sessionKind, hasOmpTools, projectedToolNames) } }
+      : {}),
     eagerMcpServers: [...eager],
     ...(mode === "disabled" ? { enabledTools: [] }
       : mode === "search" ? { enabledTools: [...NATIVE_SEARCH_TOOLS], disabledTools: [] }

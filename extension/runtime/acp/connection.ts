@@ -103,7 +103,7 @@ export class AntigravityAcpConnection {
 			onCompatibilityNoise: () => this.process.recordCompatibilityNoise(),
 			onProtocolError: (error) => {
 				rejectProtocolFailure(error);
-				void this.process.close();
+				void this.close();
 			},
 			closeOnProtocolError: true,
 		});
@@ -145,6 +145,12 @@ export class AntigravityAcpConnection {
 			}),
 			stream,
 		);
+		// EOF can reject a pending RPC before the OS reports child exit.
+		// Mark the transport unusable before callers can treat that rejection
+		// as a recoverable server error.
+		this.connection.signal.addEventListener("abort", () => {
+			if (!this.closing && this.process.alive) void this.close().catch(() => undefined);
+		}, { once: true });
 		this.initialized = this.withDeadline(
 			this.connection.initialize({
 				protocolVersion: PROTOCOL_VERSION,
@@ -372,6 +378,10 @@ export class AntigravityAcpConnection {
 			// lease release can finish without waiting for the hung RPC.
 			return false;
 		}
+	}
+
+	get closing(): boolean {
+		return this.closePromise !== undefined;
 	}
 
 	async close(): Promise<void> {

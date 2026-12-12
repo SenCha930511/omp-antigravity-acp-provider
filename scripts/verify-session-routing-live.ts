@@ -6,9 +6,11 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 if (!process.argv.includes("--live")) throw new Error("Pass --live explicitly; consumes quota and creates ACP sessions.");
+// A diagnostic can target another built checkout.
 const root = process.env.OMP_ACP_DIAGNOSTIC_ROOT ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const { TierConnection, AntigravityRuntime, AcpSessionStore, Type } = await import(pathToFileURL(path.join(root, "extension/runtime.mjs")).href);
 const { projectCatalog, selectRuntimeModel } = await import(pathToFileURL(path.join(root, "extension/model-catalog.ts")).href);
+const { supportsReplaceableSystemPrompt } = await import(pathToFileURL(path.join(root, "extension/tool-routing.ts")).href);
 const cache = JSON.parse(await fs.readFile(path.join(os.homedir(), ".omp/agent/antigravity-acp-provider/models-cache.json"), "utf8"));
 const models = projectCatalog(cache.models);
 const tools = [
@@ -18,7 +20,18 @@ const tools = [
 ];
 const temporary = await fs.mkdtemp(path.join(os.tmpdir(), "omp-routing-live-"));
 let runtime: any;
-let report: any;
+interface SessionReport {
+  method: string;
+  mode: string;
+  sessionId?: string;
+  systemPromptPresent: boolean;
+  systemAppend: boolean;
+  taskMapping: boolean;
+  eager?: string[];
+  enabledTools?: string[];
+  disabledTools?: string[];
+}
+let report: { firstMode: string; restoredMode: string; sessions: SessionReport[]; serverTools: string[]; ompCalls: string[] };
 function createRuntime(mode: string, mapping: string) {
   return new AntigravityRuntime((options: any) => {
     const handlers = options.handlers;
@@ -29,14 +42,21 @@ function createRuntime(mode: string, mapping: string) {
       },
       onPermission: async () => ({ outcome: { outcome: "cancelled" } }),
     } });
+    const initialize = connection.initialize.bind(connection);
+    connection.initialize = async (signal?: AbortSignal) => {
+      const response = await initialize(signal);
+      assert.ok(supportsReplaceableSystemPrompt(response), "This diagnostic requires official ACP with private append and replaceable session/resume");
+      return response;
+    };
     const transport = connection.connection.connection;
     const send = transport.sendRequest.bind(transport);
     transport.sendRequest = (method: string, params: any, ...rest: any[]) => {
       if (["session/new", "session/load", "session/resume"].includes(method)) {
         const meta = params._meta?.antigravity;
         const append = meta?.systemPrompt?.append ?? "";
-        report.sessions.push({ method, mode, systemAppend: append.includes("Diagnostic only."),
-          taskMapping: append.includes("maps to omp_task"),
+        report.sessions.push({ method, mode, sessionId: params.sessionId,
+          systemPromptPresent: meta !== undefined && Object.hasOwn(meta, "systemPrompt"),
+          systemAppend: append.includes("Diagnostic only."), taskMapping: append.includes("maps to omp_task"),
           eager: meta?.eagerMcpServers, enabledTools: meta?.enabledTools, disabledTools: meta?.disabledTools });
       }
       return send(method, params, ...rest);
@@ -91,11 +111,17 @@ try {
     runtime = createRuntime(report.restoredMode, mapping);
     messages.push({ role: "user", content: "Read probe://fixture again using the supplied tool, confirm it contains AFTER, then reply RESTORED_TURN_OK. Do not edit it or run commands.", timestamp: Date.now() });
     await turn(selectRuntimeModel(models.find((m: any) => m.id === "gemini-3.8-flash"), "medium"), messages, sessionId, fixture, "RESTORED_TURN_OK");
-    assert.ok(report.sessions.some((s: any) => ["session/load", "session/resume"].includes(s.method)), "No live restoration RPC observed");
+    assert.deepEqual(report.sessions.map(s => [s.method, s.mode]), [
+      ["session/new", firstMode], ["session/resume", firstMode], ["session/resume", report.restoredMode],
+    ], "Expected empty creation, immediate Slot 2 installation, and cross-process resume");
+    assert.ok(report.sessions[1].sessionId, "No ACP session ID in initial resume");
+    assert.equal(report.sessions[2].sessionId, report.sessions[1].sessionId, "Cross-process resume changed the ACP session ID");
     for (const session of report.sessions) {
-      assert.equal(session.systemAppend, true);
-      assert.equal(session.taskMapping, true);
-      assert.ok(session.eager.includes("pi-bridge"));
+      const expectsSystemAppend = session.method === "session/resume";
+      assert.equal(session.systemPromptPresent, expectsSystemAppend);
+      assert.equal(session.systemAppend, expectsSystemAppend);
+      assert.equal(session.taskMapping, expectsSystemAppend);
+      assert.ok(session.eager?.includes("pi-bridge"));
       if (session.mode === "disabled") assert.deepEqual(session.enabledTools, []);
       else { assert.equal(session.enabledTools, undefined); assert.deepEqual(session.disabledTools, []); }
     }

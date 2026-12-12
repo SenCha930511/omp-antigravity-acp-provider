@@ -18,7 +18,7 @@ interface SavedSessionRecord {
   ompInstructionsFingerprint?: string;
   ompConversationFingerprint?: string;
   ompCancelledCheckpoint?: boolean; ompCancelledHadOutput?: boolean;
-  ompCheckpointVersion?: 1; ompInFlight?: boolean; ompExpectedAssistantHasOutput?: boolean;
+  ompCheckpointVersion?: 1 | 2; ompInFlight?: boolean; ompExpectedAssistantHasOutput?: boolean;
 }
 export interface SessionStoreCleanupSink {
   noteStoreRetired(key: string, id: string): void;
@@ -247,7 +247,7 @@ export class AcpSessionStore {
       (Reflect.get(record, "expectedAssistantFingerprint") === undefined || typeof Reflect.get(record, "expectedAssistantFingerprint") === "string") &&
       ["ompExpectedAssistantNormalized", "ompInstructionsFingerprint", "ompConversationFingerprint"].every(key =>
         Reflect.get(record, key) === undefined || typeof Reflect.get(record, key) === "string") &&
-      (Reflect.get(record, "ompCheckpointVersion") === undefined || Reflect.get(record, "ompCheckpointVersion") === 1) &&
+      (Reflect.get(record, "ompCheckpointVersion") === undefined || Reflect.get(record, "ompCheckpointVersion") === 1 || Reflect.get(record, "ompCheckpointVersion") === 2) &&
       ["ompInFlight", "ompExpectedAssistantHasOutput", "ompCancelledCheckpoint", "ompCancelledHadOutput"].every(key =>
         Reflect.get(record, key) === undefined || typeof Reflect.get(record, key) === "boolean");
     if (!parsed.every(valid)) throw new Error("Invalid or unsupported ACP session registry record; refusing to overwrite it");
