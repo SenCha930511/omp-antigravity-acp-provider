@@ -63,6 +63,8 @@ export interface SharedDaemonKeyInput {
 	command: string;
 	args: readonly string[];
 	env: NodeJS.ProcessEnv;
+	/** Effective request credential identity, never the secret itself. */
+	credential?: string;
 }
 
 export function resolveSharedDaemonEntry(): string {
@@ -130,8 +132,11 @@ export function computeSharedDaemonKey(input: SharedDaemonKeyInput): string {
 		args: input.args,
 		autoApprove: env.OMP_ACP_DANGEROUSLY_SKIP_PERMISSIONS ?? "",
 		geminiHome: env.GEMINI_HOME ?? "",
+		home: env.HOME?.trim() || env.USERPROFILE?.trim() || "",
+		credential: input.credential ?? "managed",
 		apiKeyHash: env.GEMINI_API_KEY ? sha256Hex(env.GEMINI_API_KEY) : "",
 		forceFileStorage: env.AGY_ACP_FORCE_FILE_STORAGE ?? "",
+		agyCliDisableAutoUpdate: env.AGY_CLI_DISABLE_AUTO_UPDATE ?? "",
 		proxyHash: sha256Hex(proxySnapshot),
 		sslCertFile: env.SSL_CERT_FILE ?? "",
 		nodeExtraCaCerts: env.NODE_EXTRA_CA_CERTS ?? "",

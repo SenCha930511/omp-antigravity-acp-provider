@@ -146,6 +146,7 @@ interface WarmupSignature {
   nativeTools: NativeToolMode;
   debugToolUpdates: boolean;
   usageMode: "auto" | "off";
+  credential: string;
 }
 
 // Discovery and install can outlive a shutdown request; the standby task stops
@@ -417,6 +418,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       nativeTools: toolPolicy.nativeTools,
       debugToolUpdates: toolPolicy.debugToolUpdates,
       usageMode: contextSettings.defaults.usageMode ?? DEFAULT_USAGE_MODE,
+      credential: options.sharedDaemonCredential ?? "managed",
     } as const;
     const sharedDaemonEnabled = resolveSharedDaemonEnabled(adapterConfig.sharedDaemon, env);
     const sharedDaemon = options.sharedDaemon
@@ -494,7 +496,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     return closing;
   }
 
-  const warmupKeyOf = (signature: Omit<WarmupSignature, "target">): string =>
+  const warmupKeyOf = (signature: Omit<WarmupSignature, "target" | "credential">): string =>
     [signature.cwd, signature.autoApprove ? "1" : "0", signature.nativeTools,
       signature.debugToolUpdates ? "1" : "0", signature.usageMode].join("\u0000");
 
@@ -512,7 +514,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
   function sameWarmupSignature(left: WarmupSignature, right: WarmupSignature): boolean {
     return left.cwd === right.cwd && left.target === right.target && left.autoApprove === right.autoApprove
       && left.nativeTools === right.nativeTools && left.debugToolUpdates === right.debugToolUpdates
-      && left.usageMode === right.usageMode;
+      && left.usageMode === right.usageMode && left.credential === right.credential;
   }
 
   // Drop any ready or in-flight standby. The in-flight task sees the generation

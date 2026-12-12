@@ -367,7 +367,7 @@ export class AcpMuxServer {
 				}
 			}
 			if (pending.method === "session/close" && !hasError && pending.reqSessionId) {
-				if (!client || this.sessionOwner.get(pending.reqSessionId) === client) {
+				if (client && this.sessionOwner.get(pending.reqSessionId) === client) {
 					this.sessionOwner.delete(pending.reqSessionId);
 				}
 			}

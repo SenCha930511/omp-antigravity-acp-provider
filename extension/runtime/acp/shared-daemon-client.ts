@@ -322,6 +322,9 @@ async function ensureDaemonConnected(
 		applyDefaultTlsEnvironment(applyAcpProxyEnvironment(options.env ?? process.env)),
 		options.credentialStorage ?? {},
 	);
+	if (env.AGY_CLI_DISABLE_AUTO_UPDATE === undefined) {
+		env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
+	}
 	const nodeBinary = resolveNodeBinary(env.NODE, env);
 	const upstream = resolveUpstreamCommand(options, nodeBinary);
 	const key = computeSharedDaemonKey({
@@ -329,6 +332,7 @@ async function ensureDaemonConnected(
 		command: upstream.command,
 		args: upstream.args,
 		env,
+		credential: options.sharedDaemonCredential,
 	});
 	const metadataPath = resolveDaemonMetadataPath(daemonOptions.stateDir, key);
 	const lockPath = resolveDaemonLockPath(daemonOptions.stateDir, key);

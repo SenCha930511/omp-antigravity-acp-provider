@@ -246,6 +246,40 @@ test("AcpMuxServer disconnect cancels active prompts, closes owned sessions, and
 	mux.shutdown();
 });
 
+test("AcpMuxServer stale detached close does not clear a session reacquired by another client", () => {
+	const upstream: Array<Record<string, unknown>> = [];
+	const mux = new AcpMuxServer({
+		writeUpstream: (line) => {
+			upstream.push(JSON.parse(line) as Record<string, unknown>);
+			return true;
+		},
+	});
+	const peerA = makePeer();
+	const peerB = makePeer();
+	const idA = mux.attachClient(peerA);
+	const idB = mux.attachClient(peerB);
+
+	// A creates a session, then disconnects. The mux sends a detached close.
+	mux.handleClientLine(idA, JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/a" } }));
+	mux.handleUpstreamLine(JSON.stringify({ jsonrpc: "2.0", id: upstream.at(-1)!.id, result: { sessionId: "sess-reacquire" } }));
+	mux.disconnectClient(idA);
+	const closeId = upstream.at(-1)!.id;
+
+	// B pre-binds the same session before the detached close response arrives.
+	mux.handleClientLine(idB, JSON.stringify({ jsonrpc: "2.0", id: 2, method: "session/load", params: { sessionId: "sess-reacquire" } }));
+	const loadId = upstream.at(-1)!.id;
+	mux.handleUpstreamLine(JSON.stringify({ jsonrpc: "2.0", id: closeId, result: {} }));
+
+	// The stale close response must not delete B's ownership.
+	const beforeUpdate = peerB.sent.length;
+	mux.handleUpstreamLine(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-reacquire", update: { replay: 1 } } }));
+	assert.equal(peerB.sent.length, beforeUpdate + 1, "reacquired session must still route to its new owner");
+	assert.equal((peerB.sent.at(-1)!.params as { sessionId: string }).sessionId, "sess-reacquire");
+
+	mux.handleUpstreamLine(JSON.stringify({ jsonrpc: "2.0", id: loadId, result: {} }));
+	mux.shutdown();
+});
+
 test("isolation key separates security-sensitive environments and never exposes secrets", () => {
 	const base = {
 		stateDir: "/tmp/state-a",
@@ -265,6 +299,18 @@ test("isolation key separates security-sensitive environments and never exposes 
 	assert.notEqual(keyBase, computeSharedDaemonKey({ ...base, args: ["acp", "--other"] }));
 	assert.notEqual(keyBase, computeSharedDaemonKey({ ...base, env: { ...base.env, OMP_ACP_DANGEROUSLY_SKIP_PERMISSIONS: "1" } }));
 	assert.notEqual(keyBase, computeSharedDaemonKey({ ...base, env: { ...base.env, GEMINI_HOME: "/tmp/home-b" } }));
+	assert.notEqual(keyBase, computeSharedDaemonKey({ ...base, env: { ...base.env, HOME: "/tmp/user-b" } }));
+	assert.notEqual(keyBase, computeSharedDaemonKey({ ...base, env: { ...base.env, USERPROFILE: "C:\\Users\\b" } }));
+	assert.notEqual(keyBase, computeSharedDaemonKey({ ...base, env: { ...base.env, AGY_CLI_DISABLE_AUTO_UPDATE: "false" } }));
+	assert.notEqual(keyBase, computeSharedDaemonKey({ ...base, credential: "key:aaa" }));
+	assert.notEqual(
+		computeSharedDaemonKey({ ...base, credential: "key:aaa" }),
+		computeSharedDaemonKey({ ...base, credential: "key:bbb" }),
+	);
+	assert.equal(
+		computeSharedDaemonKey({ ...base, credential: undefined }),
+		computeSharedDaemonKey({ ...base, credential: "managed" }),
+	);
 	assert.notEqual(keyBase, computeSharedDaemonKey({ ...base, env: { ...base.env, GEMINI_API_KEY: "AIza-different" } }));
 	assert.notEqual(keyBase, computeSharedDaemonKey({ ...base, env: { ...base.env, AGY_ACP_FORCE_FILE_STORAGE: "1" } }));
 	assert.notEqual(keyBase, computeSharedDaemonKey({ ...base, env: { ...base.env, HTTPS_PROXY: "http://proxy2.local:8080" } }));
@@ -614,6 +660,45 @@ test("shared daemon isolates distinct permission auto-approval modes into separa
 	assert.notEqual(clientDefault.process.pid, clientYolo.process.pid, "yolo and default clients must never share a daemon");
 	const statuses = await inspectSharedDaemons(stateDir);
 	assert.equal(statuses.length, 2);
+});
+
+test("shared daemon isolates request credentials into separate daemons", { skip: !BUILT }, async (t) => {
+	const stateDir = makeTempDir("omp-shared-cred-");
+	const sharedDaemon = { stateDir, idleTimeoutMs: 60_000, daemonEntryPath: BUILT_DAEMON, fallbackToDirect: false };
+	const clientA = new TierConnection({ cwd: process.cwd(), entryPath: FAKE_AGY, env: process.env, sharedDaemon, sharedDaemonCredential: "key:aaa" });
+	const clientB = new TierConnection({ cwd: process.cwd(), entryPath: FAKE_AGY, env: process.env, sharedDaemon, sharedDaemonCredential: "key:bbb" });
+	t.after(async () => {
+		await clientA.close().catch(() => undefined);
+		await clientB.close().catch(() => undefined);
+		await stopSharedDaemons(stateDir).catch(() => undefined);
+		fs.rmSync(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+	});
+
+	await Promise.all([clientA.initialize(), clientB.initialize()]);
+	assert.notEqual(clientA.process.pid, clientB.process.pid, "different credentials must never share a daemon");
+	assert.equal((await inspectSharedDaemons(stateDir)).length, 2);
+});
+
+test("shared daemon applies the auto-update default before keying", { skip: !BUILT }, async (t) => {
+	const stateDir = makeTempDir("omp-shared-update-");
+	const sharedDaemon = { stateDir, idleTimeoutMs: 60_000, daemonEntryPath: BUILT_DAEMON, fallbackToDirect: false };
+	const envDefault = { ...process.env };
+	delete envDefault.AGY_CLI_DISABLE_AUTO_UPDATE;
+	const clientDefault = new TierConnection({ cwd: process.cwd(), entryPath: FAKE_AGY, env: envDefault, sharedDaemon });
+	const clientTrue = new TierConnection({ cwd: process.cwd(), entryPath: FAKE_AGY, env: { ...envDefault, AGY_CLI_DISABLE_AUTO_UPDATE: "true" }, sharedDaemon });
+	const clientFalse = new TierConnection({ cwd: process.cwd(), entryPath: FAKE_AGY, env: { ...envDefault, AGY_CLI_DISABLE_AUTO_UPDATE: "false" }, sharedDaemon });
+	t.after(async () => {
+		await clientDefault.close().catch(() => undefined);
+		await clientTrue.close().catch(() => undefined);
+		await clientFalse.close().catch(() => undefined);
+		await stopSharedDaemons(stateDir).catch(() => undefined);
+		fs.rmSync(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+	});
+
+	await Promise.all([clientDefault.initialize(), clientTrue.initialize(), clientFalse.initialize()]);
+	assert.equal(clientDefault.process.pid, clientTrue.process.pid, "unset and explicit true must share the default");
+	assert.notEqual(clientDefault.process.pid, clientFalse.process.pid, "explicit false must not share the default daemon");
+	assert.equal((await inspectSharedDaemons(stateDir)).length, 2);
 });
 
 test("shared daemon exits automatically after idle timeout when all clients disconnect", { skip: !BUILT }, async (t) => {

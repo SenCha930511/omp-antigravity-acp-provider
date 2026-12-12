@@ -32,6 +32,8 @@ export interface AntigravityProcessOptions {
 	 * wrappers and Node resolution stay owned by this module. */
 	launch?: AntigravityLaunchCommand;
 	env?: NodeJS.ProcessEnv;
+	/** Effective request credential for shared-daemon isolation (never the secret). */
+	sharedDaemonCredential?: string;
 	/** Overrides the credential-storage resolution seams (keychain probe and
 	 * token path) in tests; production callers leave this unset. */
 	credentialStorage?: Omit<CredentialStorageOptions, "env">;
