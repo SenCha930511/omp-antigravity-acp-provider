@@ -257,7 +257,10 @@ async function startAdapter(context: TestContext, config: {
   keychain.present = async () => false;
   secretService.present = async () => false;
 
-  if (config.isolateHome) setEnv("HOME", home);
+  if (config.isolateHome) {
+    setEnv("HOME", home);
+    if (process.platform === "win32") setEnv("USERPROFILE", home);
+  }
   setEnv("AGY_ACP_BIN", cli);
   setEnv("GEMINI_HOME", geminiHome);
   setEnv("GEMINI_API_KEY", "offline-fixture");
@@ -431,6 +434,41 @@ test("no warmup when no local login is ready", async t => {
     handle.hooks.get("model_select")?.({ provider: "antigravity-acp-provider" }, {});
     await settle(t);
     assert.equal(handle.created.length, 0, "an unauthenticated adapter must not spawn");
+  } finally {
+    await handle.restore();
+  }
+});
+
+test("managed catalog and turns use the same keychain account before and after startup", async t => {
+  const handle = await startAdapter(t, {
+    isolateHome: true,
+    seedCache: false,
+    configJson: { runtimeSource: "managed" },
+    env: { AGY_ACP_BIN: undefined, GEMINI_API_KEY: undefined, AGY_ACP_FORCE_FILE_STORAGE: undefined },
+  });
+  try {
+    const runtimeDir = path.join(os.homedir(), ".local", "opt", "agy-acp", "current");
+    await fs.mkdir(runtimeDir, { recursive: true });
+    // Only target resolution sees this file. FakeConnection owns the transport.
+    await fs.writeFile(path.join(runtimeDir, "agy_acp_server.exe"), "", { mode: 0o700 });
+    const profile = path.join(process.env.GEMINI_HOME!, "antigravity-acp");
+    await fs.mkdir(profile, { recursive: true });
+    await fs.writeFile(path.join(profile, "settings.json"), JSON.stringify({ auth: { type: "oauth-personal" } }));
+
+    let managedItem = false;
+    keychain.present = async macAccount => macAccount === "antigravity-acp" ? managedItem : true;
+    const command = handle.commands.get("antigravity-acp")!;
+    const notices: string[] = [];
+    const ctx = { ui: { notify: (text: string) => { notices.push(text); } } };
+    await assert.rejects(command.handler("refresh", ctx), /not signed in/);
+    assert.equal(handle.created.length, 0, "a CLI-only login must not open a managed session on cold start");
+
+    managedItem = true;
+    await command.handler("refresh", ctx);
+    await command.handler("refresh", ctx);
+    assert.ok(notices.at(-1)?.includes(MODEL_ID));
+    const events = await streamOnce(handle);
+    assert.ok(events.some(event => event.type === "text_delta"), "the following turn must reach the authenticated agent");
   } finally {
     await handle.restore();
   }
