@@ -69,7 +69,7 @@ try {
   const assets = files.filter(file => file.startsWith(assetRoot))
     .map(file => file.slice(assetRoot.length))
     .sort();
-  assert.deepEqual(assets, ["runtime-manifest.json", "src/acp/supervisor.mjs", "zip-archive.mjs"],
+  assert.deepEqual(assets, ["runtime-manifest.json", "src/acp/shared-daemon.mjs", "src/acp/supervisor.mjs", "zip-archive.mjs"],
     `packed extension/assets must be exact: ${JSON.stringify(assets)}`);
   console.log(`Packed ${path.basename(tarballPath)}: ${packedSize} bytes`);
 
@@ -89,6 +89,7 @@ try {
   const unexpected = files.filter(file => !file.startsWith(assetRoot)
     && !/^(?:extension\/|licenses\/|package\.json$|README\.md$|AGENT_INSTALL\.md$|CHANGELOG\.md$|LICENSE$|THIRD_PARTY_NOTICES\.md$|THIRD_PARTY_LICENSES\.txt$)/.test(file));
   assert.deepEqual(unexpected, [], `unexpected packed paths: ${JSON.stringify(unexpected)}`);
+  await access(path.join(installed, "extension/assets/src/acp/shared-daemon.mjs"));
   await access(path.join(installed, "extension/assets/src/acp/supervisor.mjs"));
   await access(path.join(installed, "extension/assets/runtime-manifest.json"));
   await access(path.join(installed, "extension/assets/zip-archive.mjs"));
@@ -98,6 +99,7 @@ try {
   unpackedSize ??= await measureUnpackedSize(installed);
   assert.ok(unpackedSize < 8 * 1024 * 1024, "Standalone adapter must stay below the tested 8 MiB package budget");
   await execute(process.execPath, [path.join(installed, "extension/assets/src/acp/supervisor.mjs"), "--command", process.execPath, "-e", "process.exit(0)"], { timeout: 10_000 });
+  await execute(process.execPath, [path.join(installed, "extension/assets/src/acp/shared-daemon.mjs"), "--version"], { timeout: 10_000 });
   console.log(`Standalone install: ${unpackedSize} unpacked bytes, no production dependencies`);
   if (process.platform !== "win32") console.log("Allocated installation KiB:", (await execute("du", ["-sk", installed])).stdout.trim().split(/\s+/)[0]);
   console.log("Clean production install and portable runtime assets: PASS");

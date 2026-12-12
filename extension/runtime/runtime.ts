@@ -68,6 +68,7 @@ import {
 	MANAGED_AUTH_MARKER,
 	PERMISSION_RESULT_KIND,
 	PERMISSION_TOOL_NAME,
+	sharedDaemonCredentialFingerprint,
 	usableApiKey,
 } from "./constants.ts";
 export { MANAGED_AUTH_MARKER, PERMISSION_RESULT_KIND, PERMISSION_TOOL_NAME, usableApiKey } from "./constants.ts";
@@ -707,7 +708,10 @@ export class AntigravityRuntime {
 		if (this.ensureAgent) await ensureAntigravityAcpReady();
 		if (signal?.aborted) throw abortError();
 		this.assertEpoch(epoch);
-		const connection = this.createConnection({ cwd: process.cwd() });
+		const connection = this.createConnection({
+			cwd: process.cwd(),
+			sharedDaemonCredential: sharedDaemonCredentialFingerprint(apiKey),
+		});
 		try {
 			const initialize = await connection.initialize(signal);
 			this.assertEpoch(epoch);
@@ -773,6 +777,7 @@ export class AntigravityRuntime {
 		const quotaOptions = { cwd: quotaCwd, ompPurpose: "quota" as const };
 		const connection = this.createConnection({
 			...quotaOptions,
+			sharedDaemonCredential: sharedDaemonCredentialFingerprint(apiKey),
 			promptIdleTimeoutMs: 30_000,
 			handlers: {
 				onUpdate: ({ sessionId: id, update }) => {
@@ -901,7 +906,10 @@ export class AntigravityRuntime {
 		const epoch = this.bindingEpoch;
 		if (this.ensureAgent) await ensureAntigravityAcpReady(onProgress);
 		this.assertEpoch(epoch);
-		const connection = this.createConnection({ cwd: process.cwd() });
+		const connection = this.createConnection({
+			cwd: process.cwd(),
+			sharedDaemonCredential: sharedDaemonCredentialFingerprint(apiKey),
+		});
 		try {
 			const initialize = await connection.initialize(signal);
 			this.assertEpoch(epoch);
@@ -2196,6 +2204,7 @@ export class AntigravityRuntime {
 		let releaseLease: (() => Promise<void>) | undefined;
 		const connection = this.createConnection({
 			cwd,
+			sharedDaemonCredential: sharedDaemonCredentialFingerprint(apiKey),
 			handlers: {
 				onUpdate: (notification) => this.consumeUpdate(binding, notification),
 				onActivity: id => { if (binding && binding.session.sessionId === id) binding.ompSeedGuard?.noteActivity(); },

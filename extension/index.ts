@@ -18,7 +18,14 @@ import {
   resolveRuntimeLaunchPlan,
   type RuntimeLaunchPlan,
 } from "./runtime/launch.ts";
-import { loadAdapterConfig, resolveAdapterPermissionMode, type AdapterPermissionMode, type EffectivePermissionMode } from "./adapter-config.ts";
+import {
+  loadAdapterConfig,
+  parseSharedDaemonIdleMs,
+  resolveAdapterPermissionMode,
+  resolveSharedDaemonEnabled,
+  type AdapterPermissionMode,
+  type EffectivePermissionMode,
+} from "./adapter-config.ts";
 import { SessionRuntimePool } from "./runtime-pool.ts";
 import { isCompactionSummaryRoutingId, ownerRoutingId, resolveSessionRoute } from "./runtime/routing.ts";
 import { createStructuredFingerprintMemo } from "./runtime/binding.ts";
@@ -59,12 +66,14 @@ import {
   clearAntigravityCredentials,
   createAntigravityProvider,
   isAntigravityLoggedOut,
+  inspectSharedDaemons,
   loadConfig,
   planToolProjection,
   prepareManagedRuntime,
   registerSessionStoreMutationObserver,
   resolveAntigravityAcpDirectory,
   resolveAntigravityCliTokenPath,
+  stopSharedDaemons,
   usableApiKey,
   type OmpStreamOptions,
 } from "./runtime.mjs";
@@ -137,6 +146,7 @@ interface WarmupSignature {
   nativeTools: NativeToolMode;
   debugToolUpdates: boolean;
   usageMode: "auto" | "off";
+  credential: string;
 }
 
 // Discovery and install can outlive a shutdown request; the standby task stops
@@ -375,6 +385,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
   }
   const maxIdleEntries = envNumber("OMP_ACP_MAX_IDLE_RUNTIMES", 1);
   if (!Number.isSafeInteger(maxIdleEntries) || maxIdleEntries < 0) throw new Error("OMP_ACP_MAX_IDLE_RUNTIMES must be a nonnegative integer (0 disables the cap)");
+  const sharedDaemonIdleMs = parseSharedDaemonIdleMs();
   const toolProjectionMemo = createStructuredFingerprintMemo();
   let toolRevision = 0;
 
@@ -407,8 +418,13 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       nativeTools: toolPolicy.nativeTools,
       debugToolUpdates: toolPolicy.debugToolUpdates,
       usageMode: contextSettings.defaults.usageMode ?? DEFAULT_USAGE_MODE,
+      credential: options.sharedDaemonCredential ?? "managed",
     } as const;
-    // `command`/`entryPath` stay fixture-only direct spawns. An explicit
+    const sharedDaemonEnabled = resolveSharedDaemonEnabled(adapterConfig.sharedDaemon, env);
+    const sharedDaemon = options.sharedDaemon
+      ?? (sharedDaemonEnabled && options.command === undefined && options.entryPath === undefined
+        ? { stateDir, idleTimeoutMs: sharedDaemonIdleMs }
+        : undefined);
     // `launch` record comes from an inspected plan (quota) and is already the
     // verified target; inference never supplies it and still resolves and
     // verifies the selected plan below.
@@ -418,7 +434,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
         : options.command !== undefined
           ? `command:${options.command}\u0000${(options.args ?? []).join("\u0000")}`
           : `entry:${options.entryPath}`;
-      return { options: { ...options, env }, signature: { ...identity, target } };
+      return { options: { ...options, ...(sharedDaemon ? { sharedDaemon } : {}), env }, signature: { ...identity, target } };
     }
     // The plan owns the spawn target, so the runtime never has to resolve a
     // runtime from shared environment state.
@@ -428,7 +444,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     // process tree, Windows batch wrappers and node resolution stay owned.
     const launch = resolveLaunchTarget(plan, { autoApproveProcess: profile.autoApproveProcess });
     return {
-      options: { ...options, launch, env },
+      options: { ...options, launch, ...(sharedDaemon ? { sharedDaemon } : {}), env },
       signature: { ...identity, target: `launch:${launch.command}\u0000${launch.args.join("\u0000")}` },
     };
   }
@@ -480,7 +496,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     return closing;
   }
 
-  const warmupKeyOf = (signature: Omit<WarmupSignature, "target">): string =>
+  const warmupKeyOf = (signature: Omit<WarmupSignature, "target" | "credential">): string =>
     [signature.cwd, signature.autoApprove ? "1" : "0", signature.nativeTools,
       signature.debugToolUpdates ? "1" : "0", signature.usageMode].join("\u0000");
 
@@ -498,7 +514,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
   function sameWarmupSignature(left: WarmupSignature, right: WarmupSignature): boolean {
     return left.cwd === right.cwd && left.target === right.target && left.autoApprove === right.autoApprove
       && left.nativeTools === right.nativeTools && left.debugToolUpdates === right.debugToolUpdates
-      && left.usageMode === right.usageMode;
+      && left.usageMode === right.usageMode && left.credential === right.credential;
   }
 
   // Drop any ready or in-flight standby. The in-flight task sees the generation
@@ -733,6 +749,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     clearSessions: () => sessionStore.clear(),
     clearCredentials: clearAntigravityCredentials,
     closeAllRuntimes: closePool,
+    stopSharedDaemons: async () => { await stopSharedDaemons(stateDir); },
     onSyncProvider: () => { for (const host of activeHosts) host.syncProviderRegistration(); },
     onCatalogInvalidate: () => invalidateCatalog(),
   });
@@ -922,6 +939,8 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     getPermissionPreference: () => permissionPreference,
     getAllRuntimes: () => runtimes.values(),
     closeAllRuntimes: closePool,
+    isSharedDaemonEnabled: () => resolveSharedDaemonEnabled(adapterConfig.sharedDaemon),
+    inspectSharedDaemons: () => inspectSharedDaemons(stateDir),
     onModelsUpdated: models => {
       initialModels = models;
       registerAllHostProviders();

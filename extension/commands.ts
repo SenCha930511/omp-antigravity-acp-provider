@@ -14,6 +14,7 @@ import type { PermissionMode } from "./runtime/config.ts";
 import type { AntigravityModel } from "./runtime/models.ts";
 import type { OmpStreamOptions } from "./runtime/runtime.ts";
 import type { RuntimeLaunchSource } from "./runtime/launch.ts";
+import type { SharedDaemonStatus } from "./runtime/acp/shared-daemon-protocol.ts";
 
 export interface RuntimeSnapshotProcess {
   mcpHttp: boolean;
@@ -92,6 +93,8 @@ export interface CommandControllerDeps {
   getPermissionPreference?: () => string;
   getAllRuntimes: () => RuntimeBundleView[];
   closeAllRuntimes: () => Promise<void>;
+  isSharedDaemonEnabled?: () => boolean;
+  inspectSharedDaemons?: () => Promise<SharedDaemonStatus[]>;
   onModelsUpdated: (models: ConfiguredCatalogModel[]) => void;
 }
 
@@ -615,9 +618,16 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
       const ignoredNoise = snapshot.processes.reduce((total, process) => total + (process.ignoredStdoutNoiseLines ?? 0), 0);
       const ready = await authReady(deps.authRuntimeSource);
       const login = ready ? "ready" : `not ready · ${(await inspectAcpAuth()).status}`;
+      const sharedEnabled = deps.isSharedDaemonEnabled?.() === true;
+      const sharedDaemons = deps.inspectSharedDaemons ? await deps.inspectSharedDaemons().catch(() => []) : [];
+      const sharedSummary = sharedDaemons.length > 0
+        ? `${sharedEnabled ? "on" : "active"} · ${sharedDaemons.map(daemon =>
+          `pid ${daemon.pid} (${daemon.clients} client${daemon.clients === 1 ? "" : "s"}, ${daemon.sessions} session${daemon.sessions === 1 ? "" : "s"})`).join(", ")}`
+        : sharedEnabled ? "on · idle (no daemon running)" : undefined;
       ctx.ui.notify(section("Antigravity ACP (OMP adapter)", [
         ["Login", login],
         ["Runtime", versions.join(", ") || undefined],
+        ["Shared daemon", sharedSummary],
         ["Native channel", channels.join(", ") || undefined],
         ["Permission", requestedDisplay === wireLabel ? requestedDisplay : `requested ${requestedDisplay} → wire ${wireLabel}`],
         ["Native tools", policy.nativeTools],

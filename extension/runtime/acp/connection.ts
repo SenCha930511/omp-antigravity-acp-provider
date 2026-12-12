@@ -18,7 +18,8 @@ import {
 import { PACKAGE_VERSION } from "../constants.ts";
 import { boundedNdjsonStream, DEFAULT_MAX_FRAME_BYTES, validateMaxFrameBytes } from "./bounded-stream.ts";
 import { abortError, AntigravityAcpError, redact } from "./errors.ts";
-import { AntigravityProcess, type AntigravityProcessOptions } from "../process.ts";
+import { AntigravityProcess, type AntigravityProcessOptions, type AntigravityTransport } from "../process.ts";
+import { SharedDaemonTransport, type SharedDaemonClientOptions } from "./shared-daemon-client.ts";
 import { PromptWatchdog } from "./prompt-watchdog.ts";
 import {
 	decodeSessionState,
@@ -53,10 +54,11 @@ export interface AntigravityConnectionOptions extends AntigravityProcessOptions 
 	/** No inbound progress while a tool/permission is outstanding (default 60 minutes). */
 	promptWorkIdleTimeoutMs?: number;
 	maxFrameBytes?: number;
+	sharedDaemon?: SharedDaemonClientOptions;
 }
 
 export class AntigravityAcpConnection {
-	readonly process: AntigravityProcess;
+	readonly process: AntigravityTransport;
 	readonly initialized: Promise<InitializeResponse>;
 	private readonly connection: ClientSideConnection;
 	private readonly operationTimeoutMs: number;
@@ -79,7 +81,9 @@ export class AntigravityAcpConnection {
 		// Validate before spawning a process, including programmatic timeout overrides.
 		new PromptWatchdog(this.promptIdleTimeoutMs, this.promptWorkIdleTimeoutMs, () => undefined).dispose();
 		validateMaxFrameBytes(options.maxFrameBytes ?? DEFAULT_MAX_FRAME_BYTES);
-		this.process = new AntigravityProcess(options);
+		this.process = options.sharedDaemon
+			? new SharedDaemonTransport(options, options.sharedDaemon)
+			: new AntigravityProcess(options);
 		let rejectProtocolFailure!: (error: Error) => void;
 		this.protocolFailure = new Promise<never>((_resolve, reject) => {
 			rejectProtocolFailure = reject;

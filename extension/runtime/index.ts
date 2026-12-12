@@ -5,7 +5,7 @@
 export { createAntigravityProvider } from "./provider.ts";
 export { AntigravityRuntime, PERMISSION_TOOL_NAME, PERMISSION_RESULT_KIND, authenticateForCredential } from "./runtime.ts";
 export type { OmpSessionContinuity, OmpStreamOptions } from "./runtime.ts";
-export { MANAGED_AUTH_MARKER, usableApiKey } from "./constants.ts";
+export { MANAGED_AUTH_MARKER, sharedDaemonCredentialFingerprint, usableApiKey } from "./constants.ts";
 export { loadConfig, savePermissionMode } from "./config.ts";
 export {
   inspectAntigravityAuth,
@@ -25,6 +25,9 @@ export { PiEventWriter } from "./stream/pi-events.ts";
 export { usageFromPrompt } from "../usage.ts";
 export { TierConnection } from "../tier-connection.ts";
 export { SessionCleanup } from "../session-cleanup.ts";
+export { inspectSharedDaemons, stopSharedDaemons, type SharedDaemonClientOptions } from "./acp/shared-daemon-client.ts";
+export type { SharedDaemonStatus } from "./acp/shared-daemon-protocol.ts";
+export type { AntigravityTransport } from "./process.ts";
 export { Type } from "typebox";
 // Adapter config edits need the same cross-process lock the bundled stores
 // use, and a bare package import cannot be resolved from the load-time graph.

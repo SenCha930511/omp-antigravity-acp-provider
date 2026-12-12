@@ -76,3 +76,13 @@ test("built bundle lazy-loads the zip archive chunk", { skip: !built }, async ()
   const archive = await import(pathToFileURL(chunk).href);
   assert.equal(typeof archive.Open?.file, "function");
 });
+
+test("built shared daemon is self-contained and preserves Windows batch wrapping", { skip: !built }, () => {
+  const daemon = path.resolve("extension/assets/src/acp/shared-daemon.mjs");
+  assert.equal(fs.existsSync(daemon), true);
+  const text = fs.readFileSync(daemon, "utf8");
+  assert.ok(text.includes("windowsVerbatimArguments: true"));
+  const imports = [...text.matchAll(/^\s*import\s+[^"']*from\s+["']([^"']+)["']/gm)].map(m => m[1]);
+  assert.ok(imports.length > 0, "expected built-in node imports");
+  assert.ok(imports.every(spec => spec?.startsWith("node:")), `shared daemon must only import node: built-ins, got ${JSON.stringify(imports)}`);
+});

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import packageJson from "../../package.json" with { type: "json" };
 
 export const PACKAGE_VERSION = packageJson.version;
@@ -12,6 +13,13 @@ export const MANAGED_AUTH_MARKER = "pi-antigravity-acp:managed-by-antigravity";
 export function usableApiKey(apiKey: string | undefined): string | undefined {
   const trimmed = apiKey?.trim();
   return trimmed && trimmed !== MANAGED_AUTH_MARKER ? trimmed : undefined;
+}
+// Shared daemons must never mix request credentials: a daemon keyed for one
+// API key (or the managed local login) never accepts another. The secret is
+// hashed, never stored.
+export function sharedDaemonCredentialFingerprint(apiKey: string | undefined): string {
+  const key = usableApiKey(apiKey);
+  return key ? `key:${createHash("sha256").update(key).digest("hex")}` : "managed";
 }
 export const PERMISSION_TOOL_NAME = "antigravity_acp_permission";
 export const PERMISSION_RESULT_KIND = "pi-antigravity-acp-permission-v1";

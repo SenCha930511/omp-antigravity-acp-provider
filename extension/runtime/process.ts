@@ -16,6 +16,10 @@ const KILL_GRACE_MS = 1_500;
 const WINDOWS_KILL_GRACE_MS = 15_000;
 let nextGeneration = 1;
 
+export function allocateProcessGeneration(): number {
+	return nextGeneration++;
+}
+
 export interface AntigravityProcessOptions {
 	cwd: string;
 	/** Direct Node entry for fixtures; spawned through the supervisor. */
@@ -28,6 +32,8 @@ export interface AntigravityProcessOptions {
 	 * wrappers and Node resolution stay owned by this module. */
 	launch?: AntigravityLaunchCommand;
 	env?: NodeJS.ProcessEnv;
+	/** Effective request credential for shared-daemon isolation (never the secret). */
+	sharedDaemonCredential?: string;
 	/** Overrides the credential-storage resolution seams (keychain probe and
 	 * token path) in tests; production callers leave this unset. */
 	credentialStorage?: Omit<CredentialStorageOptions, "env">;
@@ -42,6 +48,21 @@ export interface ProcessExit {
 	code: number | null;
 	signal: NodeJS.Signals | null;
 	stderrTail: string;
+}
+
+export interface AntigravityTransport {
+	readonly generation: number;
+	readonly input: ReadableStream<Uint8Array>;
+	readonly output: WritableStream<Uint8Array>;
+	readonly exited: Promise<ProcessExit>;
+	readonly pid: number | undefined;
+	readonly leasePid?: number | undefined;
+	readonly shared?: boolean;
+	readonly stderrTail: string;
+	readonly ignoredStdoutNoiseLines: number;
+	readonly alive: boolean;
+	recordCompatibilityNoise(): void;
+	close(): Promise<void>;
 }
 
 export function resolveSupervisorEntry(): string {
@@ -69,6 +90,11 @@ export function resolveProcessSpawn(options: AntigravityProcessOptions): Resolve
 			? { command: nodeBinary, args: [options.entryPath, ...(options.args ?? [])] }
 			: resolveAntigravityAcpLaunch();
 	return { command: nodeBinary, args: [resolveSupervisorEntry(), "--command", launch.command, ...launch.args] };
+}
+
+export function resolveAntigravityAcpLaunchCommand(): { command: string; args: string[] } {
+	const launch = resolveAntigravityAcpLaunch();
+	return { command: launch.command, args: [...launch.args] };
 }
 
 export function resolveAntigravityAcpEntry(): string {
@@ -155,8 +181,8 @@ export function applyDefaultTlsEnvironment(
 	return env;
 }
 
-export class AntigravityProcess {
-	readonly generation = nextGeneration++;
+export class AntigravityProcess implements AntigravityTransport {
+	readonly generation = allocateProcessGeneration();
 	readonly child: ChildProcessWithoutNullStreams;
 	readonly input: ReadableStream<Uint8Array>;
 	readonly output: WritableStream<Uint8Array>;
