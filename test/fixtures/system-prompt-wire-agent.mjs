@@ -77,7 +77,16 @@ async function handle({ id, method, params = {} }) {
       if (!resume || action === "method-not-found") return reject(id, -32601, "Method not found");
       if (action === "timeout") return;
       if (action === "process-exit") process.exit(17);
-      if (action === "eof") { process.stdout.end(); return; }
+      if (action === "eof") {
+        // On POSIX, process.stdout.end() half-closes the socketpair so the
+        // parent observes EOF while this peer stays alive. Windows named pipes
+        // do not support half-close via uv_shutdown(), so signal the harness
+        // over stderr on Windows to close the readable stdout stream while the
+        // peer process is still running.
+        if (process.platform === "win32") process.stderr.write("WIRE_AGENT_EOF\n");
+        else process.stdout.end();
+        return;
+      }
       if (action === "bad-frame") {
         process.stdout.write('{"jsonrpc":"2.0","id":}\n');
         return;

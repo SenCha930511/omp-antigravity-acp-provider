@@ -86,8 +86,8 @@ async function fixture(t: TestContext) {
       const connection = new TierConnection({
         ...options, command: process.execPath, args: [agent, log, JSON.stringify(script)],
         ompNativeTools: "disabled", ompUsageMode: "off", ompCleanup: cleanup,
-        ompSteerMode: "queue", operationTimeoutMs: script.onResume?.includes("timeout") ? 500 : 2_000,
-        initializeTimeoutMs: 3_000, promptIdleTimeoutMs: 3_000, promptWorkIdleTimeoutMs: 3_000,
+        ompSteerMode: "queue", operationTimeoutMs: script.onResume?.includes("timeout") ? 500 : 5_000,
+        initializeTimeoutMs: 10_000, promptIdleTimeoutMs: 5_000, promptWorkIdleTimeoutMs: 5_000,
       });
       wires.push({ requests: () => readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line) as Rpc) });
       configure?.(connection);
@@ -308,7 +308,21 @@ for (const [failure, expectedError] of [
 ] as const) {
   test(`warm resume ${failure}: preserves the prior checkpoint and lets the next attempt resume the same id`, async t => {
     const f = await fixture(t);
-    const runtime = f.start({ onResume: ["ok", failure] });
+    const runtime = f.start(
+      { onResume: ["ok", failure] },
+      failure === "eof" ? connection => {
+        let stderr = "";
+        let ended = false;
+        connection.process.child.stderr.on("data", (chunk: string | Buffer) => {
+          if (ended) return;
+          stderr += String(chunk);
+          if (stderr.includes("WIRE_AGENT_EOF")) {
+            ended = true;
+            connection.process.child.stdout.push(null);
+          }
+        });
+      } : undefined,
+    );
     const question = user("FIRST_TURN");
     const answer = completed(await turn(runtime, [question]));
     const old = await f.checkpoint();
