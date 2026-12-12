@@ -40,6 +40,31 @@ test("CLI quota runs the selected CLI's print-mode /usage without an ACP connect
   }
 });
 
+test("CLI quota disables agy auto-update by default and runs in the isolated quota temp dir", { skip: process.platform === "win32" }, async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "omp-cli-quota-env-"));
+  const cli = path.join(directory, "agy");
+  const recordFile = path.join(directory, "record");
+  fs.writeFileSync(cli, `#!/bin/sh\nprintf '%s\\n%s\\n' "\${AGY_CLI_DISABLE_AUTO_UPDATE:-}" "$(pwd)" > '${recordFile}'\nprintf 'Gemini Models\\tWeekly Limit Remaining\\t40%%\\n'\n`);
+  fs.chmodSync(cli, 0o755);
+  const previous = process.env.AGY_CLI_DISABLE_AUTO_UPDATE;
+  delete process.env.AGY_CLI_DISABLE_AUTO_UPDATE;
+  try {
+    await fetchCliQuota(cli);
+    const [disableUpdate, probeCwd] = fs.readFileSync(recordFile, "utf8").trim().split("\n");
+    assert.equal(disableUpdate, "true");
+    assert.equal(fs.realpathSync(probeCwd!), fs.realpathSync(path.join(os.tmpdir(), "omp-antigravity-acp-quota")));
+
+    process.env.AGY_CLI_DISABLE_AUTO_UPDATE = "false";
+    await fetchCliQuota(cli);
+    const [preserved] = fs.readFileSync(recordFile, "utf8").trim().split("\n");
+    assert.equal(preserved, "false", "explicit AGY_CLI_DISABLE_AUTO_UPDATE must be preserved");
+  } finally {
+    if (previous === undefined) delete process.env.AGY_CLI_DISABLE_AUTO_UPDATE;
+    else process.env.AGY_CLI_DISABLE_AUTO_UPDATE = previous;
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("CLI quota probe runs in its own session, away from OMP's terminal", { skip: process.platform === "win32" }, async () => {
   // An agy profile without a login makes `-p /usage` read a pasted code from
   // /dev/tty, which steals keystrokes from the interactive OMP session. A

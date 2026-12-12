@@ -15,6 +15,7 @@ import {
   inspectAcpAuth,
   keychain,
   logoutFollow,
+  runCmdKey,
   runSecurity,
   secretService,
   type FreshGoogleLoginAttempt,
@@ -235,6 +236,24 @@ test("authReady accepts a Windows CLI-only Credential Manager login", async () =
     if (savedApiKey === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = savedApiKey;
   }
+});
+
+test("runCmdKey hides the Windows console window on Credential Manager probes", async () => {
+  let captured: { file: string; args: readonly string[]; options: { timeout: number; windowsHide: boolean } } | undefined;
+  const stdout = await runCmdKey(
+    ["/list:LegacyGeneric:target=gemini:antigravity"],
+    "cmdkey",
+    async (file, args, options) => {
+      captured = { file, args, options };
+      return { stdout: "* NONE *\r\n" };
+    },
+  );
+  assert.equal(stdout, "* NONE *\r\n");
+  assert.deepEqual(captured, {
+    file: "cmdkey",
+    args: ["/list:LegacyGeneric:target=gemini:antigravity"],
+    options: { timeout: 3000, windowsHide: true },
+  });
 });
 
 test("a Windows Credential Manager query that stores nothing is not a login", async () => {

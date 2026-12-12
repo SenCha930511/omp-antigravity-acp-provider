@@ -35,7 +35,7 @@ function removeConversation(sessionId: string | undefined) {
 
 async function probe(plan: RuntimeLaunchPlan, fixture: ProbeCase) {
   const profile = resolveAcpPermissionProfile(plan, fixture.requested);
-  const launch = resolveLaunchTarget(plan);
+  const launch = resolveLaunchTarget(plan, { autoApproveProcess: profile.autoApproveProcess });
   let acpSessionId: string | undefined;
   let promptAttempts = 0;
   const runtime = new AntigravityRuntime(options => {

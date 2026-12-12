@@ -427,7 +427,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     if (!plan) throw new Error("ACP runtime launch plan is not ready; prepare the runtime before spawning ACP.");
     // The verified plan target is spawned through the owned supervisor, so the
     // process tree, Windows batch wrappers and node resolution stay owned.
-    const launch = resolveLaunchTarget(plan);
+    const launch = resolveLaunchTarget(plan, { autoApproveProcess: profile.autoApproveProcess });
     return {
       options: { ...options, launch, ...(sharedDaemon ? { sharedDaemon } : {}), env },
       signature: { ...identity, target: `launch:${launch.command}\u0000${launch.args.join("\u0000")}` },
