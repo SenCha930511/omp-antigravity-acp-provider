@@ -59,6 +59,7 @@ import {
 	type AntigravityAuthHealth,
 } from "./acp/antigravity.ts";
 import { AntigravityAcpConnection, type AntigravityConnectionOptions } from "./acp/connection.ts";
+import { AccountStore } from "../account-store.ts";
 import { abortError, AntigravityAcpError, errorMessage } from "./acp/errors.ts";
 import { parseUsageQuota, quotaExhaustion, type AntigravityQuotaSnapshot } from "../usage-accounting.ts";
 import { AcpSessionStore } from "../session-store.ts";
@@ -128,6 +129,7 @@ export interface OmpStreamOptions extends Omit<SimpleStreamOptions, "reasoning">
 	parentSessionId?: string;
 	/** OMP prompt cache key; carried through unchanged. */
 	promptCacheKey?: string;
+	accountId?: string;
 	/** Lifecycle operations for this request's owning provider state. */
 	ompSessionContinuity?: OmpSessionContinuity;
 }
@@ -635,6 +637,64 @@ export class AntigravityRuntime {
 	private modeChanges = Promise.resolve();
 
 	private readonly connectionFactory: AntigravityConnectionFactory;
+	private accountStore: AccountStore | undefined;
+	private currentAccountId: string | undefined;
+
+	setAccountStore(store: AccountStore | undefined): void { this.accountStore = store; }
+
+	getAccountStore(): AccountStore | undefined { return this.accountStore; }
+
+	anyAccountReady(): boolean {
+		if (!this.accountStore) return false;
+		if (this.accountStore.legacyHealth().status === "oauth-refreshable") return true;
+		return this.accountStore.list().some(a => this.accountStore!.healthOf(a.id).status === "oauth-refreshable");
+	}
+
+	setCurrentAccount(accountId: string | undefined): void { this.currentAccountId = accountId; }
+
+	currentAccount(): string | undefined { return this.currentAccountId; }
+
+	private selectAccountForRequest(explicit?: string, tried?: ReadonlySet<string>): string | undefined {
+		if (explicit && !(tried?.has(explicit)) && !(this.accountStore?.isCoolingDown(explicit))) return explicit;
+		if (this.currentAccountId && !(tried?.has(this.currentAccountId)) && this.accountStore && !this.accountStore.isCoolingDown(this.currentAccountId)) return this.currentAccountId;
+		const excluded = tried ? [...tried] : [];
+		const next = this.accountStore?.selectAccount(excluded);
+		if (next) return next;
+		if (this.accountStore && this.accountStore.list().length > 0) {
+			throw new AntigravityAcpError("quota", "Antigravity quota exhausted on every account");
+		}
+		return this.currentAccountId;
+	}
+
+	private tryRotateAccount(options: OmpStreamOptions, tried: Set<string>): boolean {
+		if (!this.accountStore) return false;
+		const current = options.accountId;
+		if (!current) return false;
+		this.accountStore.markQuotaExhausted(current);
+		tried.add(current);
+		const next = this.accountStore.selectAccount([...tried]);
+		if (!next) return false;
+		options.accountId = next;
+		this.accountStore.markUsed(next);
+		return true;
+	}
+
+	private noteQuotaExhausted(options: OmpStreamOptions): void {
+		const current = options.accountId;
+		if (!this.accountStore || !current || this.accountStore.isCoolingDown(current)) return;
+		try { this.accountStore.markQuotaExhausted(current); } catch { /* a registry write failure must not mask the quota error */ }
+	}
+
+	private hasRotationCandidate(options: OmpStreamOptions): boolean {
+		if (!this.accountStore || this.accountStore.list().length < 2) return false;
+		const current = options.accountId ?? this.currentAccountId;
+		return this.accountStore.selectAccount(current ? [current] : []) !== undefined;
+	}
+
+	private accountGeminiHomeFor(accountId: string | undefined): string | undefined {
+		if (!accountId || !this.accountStore) return undefined;
+		return accountId === "primary" ? this.accountStore.primaryHome() : this.accountStore.homeOf(accountId);
+	}
 	private readonly ensureAgent: boolean;
 	private readonly sessionStore: AcpSessionStore | undefined;
 	private readonly metrics = new RuntimeMetrics();
@@ -679,18 +739,37 @@ export class AntigravityRuntime {
 			};
 			// The fingerprint hint depends on the routed instruction channel, so
 			// each run path sets it once the binding's routing is known.
-			const route = resolveSessionRoute(options.sessionId, options.parentSessionId);
+			const rotationTried = new Set<string>();
+			const rotationHint = options.accountId ?? this.currentAccountId;
+			const requestedAccountId = this.selectAccountForRequest(rotationHint, rotationTried);
+			const requestOptions: OmpStreamOptions = { ...options, accountId: requestedAccountId };
+		const route = resolveSessionRoute(options.sessionId, options.parentSessionId);
 			const dispatch = route.kind === "shadow"
-				? this.runShadow(route, model, resolvedContext, options, writer)
-				: this.runQueued(model, resolvedContext, options, writer);
+				? this.runShadow(route, model, resolvedContext, requestOptions, writer)
+				: this.runQueued(model, resolvedContext, requestOptions, writer);
+			const replayAcrossAccounts = async (firstError: unknown): Promise<void> => {
+				let error: unknown = firstError;
+				const bound = (this.accountStore?.list().length ?? 1) + 1;
+				for (let attempt = 0; attempt < bound; attempt++) {
+					const cause = error instanceof AcpAuthReplay ? error.original : error;
+					if (isQuotaFailure(cause)) {
+						if (writer.message.content.length > 0 || !this.tryRotateAccount(requestOptions, rotationTried)) throw cause;
+					} else if (!(error instanceof AcpAuthReplay)) {
+						throw error;
+					}
+					try {
+						if (route.kind === "shadow") await this.runShadow(route, model, resolvedContext, requestOptions, writer);
+						else await this.runQueued(model, resolvedContext, requestOptions, writer);
+						return;
+					} catch (next) {
+						error = next;
+					}
+				}
+				throw new AntigravityAcpError("quota", "Antigravity quota exhausted on every account");
+			};
 			void dispatch.catch((error: unknown) => {
-				if (error instanceof AcpAuthReplay) {
-					const replay = route.kind === "shadow"
-						? this.runShadow(route, model, resolvedContext, options, writer)
-						: this.runQueued(model, resolvedContext, options, writer);
-					void replay.catch((retryError: unknown) => {
-						writer.fail(retryError, options.signal?.aborted === true || isAbort(retryError));
-					});
+				if (error instanceof AcpAuthReplay || isQuotaFailure(error)) {
+					void replayAcrossAccounts(error).catch((replayError: unknown) => writer.fail(replayError, options.signal?.aborted === true || isAbort(replayError)));
 					return;
 				}
 				writer.fail(error, options.signal?.aborted === true || isAbort(error));
@@ -701,7 +780,7 @@ export class AntigravityRuntime {
 		return writer;
 	}
 
-	async discoverModels(apiKey: string | undefined, signal?: AbortSignal): Promise<AcpModelInfo[]> {
+	async discoverModels(apiKey: string | undefined, signal?: AbortSignal, accountId?: string, tried?: ReadonlySet<string>): Promise<AcpModelInfo[]> {
 		this.assertActive();
 		const epoch = this.bindingEpoch;
 		if (signal?.aborted) throw abortError();
@@ -710,6 +789,7 @@ export class AntigravityRuntime {
 		this.assertEpoch(epoch);
 		const connection = this.createConnection({
 			cwd: process.cwd(),
+			accountGeminiHome: this.accountGeminiHomeFor(this.selectAccountForRequest(accountId, tried)),
 			sharedDaemonCredential: sharedDaemonCredentialFingerprint(apiKey),
 		});
 		try {
@@ -834,6 +914,8 @@ export class AntigravityRuntime {
 		signal?: AbortSignal,
 		onProgress?: (message: string) => void,
 		manualInteraction?: ManualGoogleLoginInteraction,
+		accountId?: string,
+		tried?: ReadonlySet<string>,
 	): Promise<void> {
 		this.assertActive();
 		const epoch = this.bindingEpoch;
@@ -841,9 +923,12 @@ export class AntigravityRuntime {
 		this.assertEpoch(epoch);
 		const useManualOAuth = manualInteraction !== undefined && shouldUseHeadlessOAuth();
 		const relay = useManualOAuth ? new HeadlessOAuthRelay() : undefined;
+		const geminiHome = this.accountGeminiHomeFor(this.selectAccountForRequest(accountId, tried));
+		const loginEnv = relay ? { ...process.env, ...relay.env, ...(geminiHome ? { GEMINI_HOME: geminiHome } : {}) } : (geminiHome ? { ...process.env, GEMINI_HOME: geminiHome } : undefined);
 		const connection = this.createConnection({
 			cwd: process.cwd(),
-			...(relay ? { env: relay.env } : {}),
+			...(geminiHome ? { accountGeminiHome: geminiHome } : {}),
+			...(loginEnv ? { env: loginEnv } : {}),
 		});
 		try {
 			const initialize = await connection.initialize(signal);
@@ -901,6 +986,8 @@ export class AntigravityRuntime {
 		apiKey: string,
 		signal?: AbortSignal,
 		onProgress?: (message: string) => void,
+		accountId?: string,
+		tried?: ReadonlySet<string>,
 	): Promise<void> {
 		this.assertActive();
 		const epoch = this.bindingEpoch;
@@ -908,6 +995,7 @@ export class AntigravityRuntime {
 		this.assertEpoch(epoch);
 		const connection = this.createConnection({
 			cwd: process.cwd(),
+			accountGeminiHome: this.accountGeminiHomeFor(this.selectAccountForRequest(accountId, tried)),
 			sharedDaemonCredential: sharedDaemonCredentialFingerprint(apiKey),
 		});
 		try {
@@ -1748,7 +1836,8 @@ export class AntigravityRuntime {
 			const replayWriter = binding.writer ?? writer;
 			const authReplay = ompDispatched && !binding.ompInvalidated && !binding.abortRequested && !isAbort(error) &&
 				replayWriter === writer && replayWriter.message.content.length === 0 &&
-				!this.authReplayedWriters.has(writer) && isProcessReplayFailure(error);
+				(isQuotaFailure(error) ? this.hasRotationCandidate(options) : (!this.authReplayedWriters.has(writer) && isProcessReplayFailure(error)));
+			if (isQuotaFailure(error)) this.noteQuotaExhausted(options);
 			if (!authReplay) binding.writer?.fail(error, isAbort(error));
 			if (!ompDispatched) {
 				if (!ompInFlightPersisted) binding.ompInFlight = false;
@@ -1791,7 +1880,7 @@ export class AntigravityRuntime {
 				this.retainDelivery(binding);
 				await this.invalidateBinding(binding);
 				this.authReplayedWriters.add(writer);
-				throw new AcpAuthReplay();
+				throw new AcpAuthReplay(error);
 			} else if (ompDispatched && !binding.ompInvalidated) {
 				// The prompt may have reached the server before a quota refusal.
 				// Never keep the pre-dispatch checkpoint as a resumable boundary:
@@ -1996,7 +2085,8 @@ export class AntigravityRuntime {
 			const replayWriter = binding.writer ?? writer;
 			const authReplay = !binding.ompInvalidated && !binding.abortRequested && !isAbort(error) &&
 				replayWriter === writer && replayWriter.message.content.length === 0 &&
-				!this.authReplayedWriters.has(writer) && isProcessReplayFailure(error);
+				(isQuotaFailure(error) ? this.hasRotationCandidate(options) : (!this.authReplayedWriters.has(writer) && isProcessReplayFailure(error)));
+			if (isQuotaFailure(error)) this.noteQuotaExhausted(options);
 			if (!authReplay) binding.writer?.fail(error, isAbort(error));
 			if (authReplay) {
 				// A side turn has no checkpoint worth keeping: drop the expired
@@ -2005,7 +2095,7 @@ export class AntigravityRuntime {
 				binding.writer = undefined;
 				await this.invalidateBinding(binding).catch(() => undefined);
 				this.authReplayedWriters.add(writer);
-				throw new AcpAuthReplay();
+				throw new AcpAuthReplay(error);
 			}
 			binding.shadow = {
 				kind: "uncertain",
@@ -2190,7 +2280,7 @@ export class AntigravityRuntime {
 		writer: PiEventWriter,
 		tools: NonNullable<Context["tools"]>,
 		instructions: BindingInstructions,
-		{ apiKey, signal, ompSessionContinuity }: OmpStreamOptions,
+		{ apiKey, signal, ompSessionContinuity, accountId: requestedAccountId }: OmpStreamOptions,
 	): Promise<Binding> {
 		const cwd = process.cwd();
 		let binding: Binding | undefined;
@@ -2204,6 +2294,7 @@ export class AntigravityRuntime {
 		let releaseLease: (() => Promise<void>) | undefined;
 		const connection = this.createConnection({
 			cwd,
+			accountGeminiHome: this.accountGeminiHomeFor(requestedAccountId),
 			sharedDaemonCredential: sharedDaemonCredentialFingerprint(apiKey),
 			handlers: {
 				onUpdate: (notification) => this.consumeUpdate(binding, notification),
@@ -3137,9 +3228,15 @@ async function raceAuthentication<T>(
 // once on a fresh process, and the rebuild reseeds history from OMP, so an
 // idle hour costs one seamless retry instead of a sign-in error.
 class AcpAuthReplay extends Error {
-	constructor() {
+	constructor(readonly original?: unknown) {
 		super("Antigravity auth expired mid-session; replaying once on a fresh process");
 	}
+}
+
+function isQuotaFailure(error: unknown): boolean {
+	if (error instanceof AntigravityAcpError && error.code === "quota") return true;
+	const classified = classifyAcpFailure(error);
+	return classified instanceof AcpFailure && classified.code === "quota";
 }
 
 function isProcessReplayFailure(error: unknown): boolean {

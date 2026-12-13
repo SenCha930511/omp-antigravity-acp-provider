@@ -358,7 +358,7 @@ type CommandLogoutResult = {
 
 export interface CommandAuthCoordinator {
   watchOmpCredentials(ctx: OmpCommandContext | undefined): void;
-  beginFreshGoogleLogin(): Promise<FreshGoogleLoginAttempt>;
+  beginFreshGoogleLogin(accountId?: string, tried?: ReadonlySet<string>): Promise<FreshGoogleLoginAttempt>;
   noteLoginSucceeded(attempt: FreshGoogleLoginAttempt): void;
   cancelFreshGoogleLogin(attempt: FreshGoogleLoginAttempt): void;
   performCommandLogout(ctx: OmpCommandContext): Promise<CommandLogoutResult>;
@@ -536,7 +536,7 @@ export class OmpAuthCoordinator implements CommandAuthCoordinator {
   forHost(hostKey: object): CommandAuthCoordinator {
     return {
       watchOmpCredentials: ctx => this.watchOmpCredentials(ctx, hostKey),
-      beginFreshGoogleLogin: () => this.beginFreshGoogleLogin(),
+      beginFreshGoogleLogin: (accountId, tried) => this.beginFreshGoogleLogin(accountId, tried),
       noteLoginSucceeded: attempt => this.noteLoginSucceeded(attempt),
       cancelFreshGoogleLogin: attempt => this.cancelFreshGoogleLogin(attempt),
       performCommandLogout: ctx => this.performCommandLogout(ctx),
@@ -659,7 +659,10 @@ export class OmpAuthCoordinator implements CommandAuthCoordinator {
     this.deps.onSyncProvider();
   }
 
-  async beginFreshGoogleLogin(): Promise<FreshGoogleLoginAttempt> {
+  async beginFreshGoogleLogin(accountId?: string, tried?: ReadonlySet<string>): Promise<FreshGoogleLoginAttempt> {
+    if (accountId && tried?.has(accountId)) {
+      throw new Error("Antigravity account " + accountId + " was already tried in this login");
+    }
     await this.awaitFollowedLogout();
     if (this.deps.isPoolBusy()) {
       throw new Error("Wait for active Antigravity requests to finish before logging in.");

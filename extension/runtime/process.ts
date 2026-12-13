@@ -34,6 +34,7 @@ export interface AntigravityProcessOptions {
 	env?: NodeJS.ProcessEnv;
 	/** Effective request credential for shared-daemon isolation (never the secret). */
 	sharedDaemonCredential?: string;
+	accountGeminiHome?: string;
 	/** Overrides the credential-storage resolution seams (keychain probe and
 	 * token path) in tests; production callers leave this unset. */
 	credentialStorage?: Omit<CredentialStorageOptions, "env">;
@@ -199,10 +200,18 @@ export class AntigravityProcess implements AntigravityTransport {
 			resolveExit = resolve;
 		});
 
-		const env = applyCredentialStorageEnvironment(
+		const baseEnv = applyCredentialStorageEnvironment(
 			applyDefaultTlsEnvironment(applyAcpProxyEnvironment(options.env ?? process.env)),
 			options.credentialStorage ?? {},
 		);
+		const env: NodeJS.ProcessEnv = options.accountGeminiHome
+			? {
+					...baseEnv,
+					GEMINI_HOME: options.accountGeminiHome,
+					AGY_ACP_FORCE_FILE_STORAGE: "1",
+					SSH_CONNECTION: baseEnv.SSH_CONNECTION || "127.0.0.1 0 127.0.0.1 0",
+				}
+			: baseEnv;
 		if (env.AGY_CLI_DISABLE_AUTO_UPDATE === undefined) {
 			env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
 		}

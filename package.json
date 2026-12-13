@@ -42,6 +42,7 @@
     "test:marketplace": "node scripts/test-marketplace.mjs",
     "test:commands": "node scripts/build.mjs && bun scripts/test-tool-command.ts",
     "test:auth": "node scripts/build.mjs && bun scripts/test-auth-command.ts",
+    "test:accounts": "bun run build && bun scripts/test-account-store.ts && bun scripts/test-account-commands.ts && bun scripts/test-account-rotation.ts",
     "test:cleanup": "node scripts/build.mjs && node scripts/test-cleanup-runtime.ts",
     "test:continuity": "node scripts/build.mjs && node scripts/test-request-continuity.ts && node scripts/test-graceful-cancellation.ts",
     "test:omp-compaction": "bun scripts/test-omp-compaction.ts",
