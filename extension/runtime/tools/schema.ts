@@ -19,10 +19,11 @@ type Projection = { schema: Record<string, unknown> } | { reason: SchemaOmission
 
 /** Project only representable constraints. Failure omits one whole tool, never
  * silently widens its advertised input schema or prevents other tools loading. */
-export function projectToolSchema(value: unknown): Projection {
+export function projectToolSchema(value: unknown, toolName?: string): Projection {
 	try {
 		const projected = sanitizeSchema(value, 0, {
 			work: MAX_SCHEMA_WORK, chars: SCHEMA_LIMIT, ancestors: new WeakSet(),
+			yieldConditions: toolName === "yield",
 		});
 		if ("reason" in projected) return projected;
 		if (projected.schema.type !== "object") return { reason: "not_object" };
@@ -41,6 +42,7 @@ interface ProjectionBudget {
 	work: number;
 	chars: number;
 	readonly ancestors: WeakSet<object>;
+	readonly yieldConditions: boolean;
 }
 class SchemaBudgetExceeded extends Error {}
 function spend(budget: ProjectionBudget, work: number, chars = 0): void {
@@ -275,7 +277,7 @@ function toRE2Pattern(original: string): string | undefined {
 
 // Bridge-style hint: appended in parentheses after an existing description,
 // standing alone when there was none. Re-projecting a hinted node is a no-op.
-function appendPatternHint(node: Record<string, unknown>, hint: string, budget: ProjectionBudget): void {
+function appendSchemaHint(node: Record<string, unknown>, hint: string, budget: ProjectionBudget): void {
 	const description = node.description;
 	if (typeof description === "string" && description.trim() && !description.includes(hint)) {
 		node.description = `${description} (${hint})`;
@@ -307,6 +309,7 @@ function sanitizeNode(value: object, depth: number, budget: ProjectionBudget): P
 	const output: Record<string, unknown> = {};
 	let typeUnion: string[] | undefined;
 	let patternHint: string | undefined;
+	let conditions: Record<string, unknown> | undefined;
 	for (const [key, candidate] of entries) {
 		if (key.startsWith("~")) {
 			if (!HIDDEN_KEYS.has(key)) return { reason: "unsupported_keyword" };
@@ -335,6 +338,14 @@ function sanitizeNode(value: object, depth: number, budget: ProjectionBudget): P
 				spend(budget, 0, key.length + 3 + scalarChars(rewritten));
 				output.pattern = rewritten;
 			}
+			continue;
+		}
+		// OMP puts agent-specific output rules inside yield.data. Keep them as
+		// model hints only on the wire; tools/call validates the original schema.
+		if (budget.yieldConditions && (key === "if" || key === "then" || key === "else" || key === "contains")) {
+			const branch = sanitizeSchema(candidate, depth + 1, budget);
+			if ("reason" in branch) return branch;
+			(conditions ??= {})[key] = branch.schema;
 			continue;
 		}
 		if (key === "properties") {
@@ -440,7 +451,8 @@ function sanitizeNode(value: object, depth: number, budget: ProjectionBudget): P
 		spend(budget, 0, 9 + scalarChars(output.const as null | string | number | boolean));
 		output.enum = [output.const];
 	}
-	if (patternHint !== undefined) appendPatternHint(output, patternHint, budget);
+	if (patternHint !== undefined) appendSchemaHint(output, patternHint, budget);
+	if (conditions) appendSchemaHint(output, `Required condition: ${JSON.stringify(conditions)}`, budget);
 	// Never infer a type: beside const/enum/combinators that could contradict
 	// a valid typeless schema. Empty nested schemas legitimately allow anything.
 	return { schema: output };
