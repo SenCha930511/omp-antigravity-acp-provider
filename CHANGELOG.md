@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Fail a turn when Antigravity returns its plain-text context-overflow notice as an ordinary reply. The turn reports a compacting `context` error, the uncertain ACP session is retired, and OMP can compact instead of treating the notice as an answer or appending the same request again. Adapted from upstream #132.
+- Check for managed runtime updates in the background at most once per day, so a working managed runtime never waits on the network before a turn. Local executable-permission repair stays inline, a damaged payload is repaired by the background check, and `/antigravity-acp update` still forces an immediate check. Adapted from upstream #146.
+- Project every bridgeable OMP tool instead of stopping at 64, and raise the loopback MCP connection cap for parallel tool calls. Adapted from upstream #100.
+
 ## 0.4.2 — 2026-12-14
 
 - Add an opt-in shared ACP daemon so concurrent OMP processes multiplex over one Antigravity ACP server instead of spawning an `agy` + `language_server` tree per session. Enable it with `"sharedDaemon": true` in `config.json` or `OMP_ACP_SHARED_DAEMON=1`, and tune idle shutdown with `OMP_ACP_SHARED_DAEMON_IDLE_MS` (default 900000, `0` disables). Daemons are isolated by state directory, upstream command, credential fingerprint, home directory, proxy and TLS settings; local clients authenticate with a per-daemon token over a 0600 Unix socket or loopback TCP, `/antigravity-acp status` reports daemon PID, client and session counts, and logout stops active daemons before clearing credentials. Fixed in [#69](https://github.com/SenCha930511/omp-antigravity-acp-provider/pull/69).
