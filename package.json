@@ -63,6 +63,7 @@
     "test:managed": "bun scripts/test-managed-runtime.ts",
     "test:close-session": "node scripts/build.mjs && bun scripts/test-close-session.mjs",
     "probe:agy": "node scripts/probe-agy-limits.ts",
+    "probe:acp-versions": "node scripts/probe-acp-versions.mjs",
     "test:wire": "node scripts/build.mjs && node scripts/test-wire-acp.ts",
     "test:wire-tools": "node scripts/build.mjs && node scripts/test-wire-tools.ts",
     "test:wire-relay": "node scripts/build.mjs && node scripts/test-wire-relay.ts",
