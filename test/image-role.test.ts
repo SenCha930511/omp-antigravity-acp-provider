@@ -188,6 +188,22 @@ test("generates and edits through isolated ACP, using only scoped one-shot image
   await assert.rejects(fs.stat(path.join(f.state, "sessions.json")), { code: "ENOENT" });
 });
 
+test("only newly created artifacts count, even when the filesystem clock lags", async t => {
+  const f = await fixture(t);
+  const directory = path.join(f.root, "antigravity-acp", "brain", "fixture-image-session");
+  await fs.mkdir(directory, { recursive: true });
+  await fs.writeFile(path.join(directory, "old.png"), Buffer.from(png, "base64"));
+  f.setRun(async () => "end_turn");
+  await assert.rejects(f.invoke({ prompt: "no output" }), /no safe image/i);
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now + 1000);
+  f.setRun(async () => {
+    await fs.writeFile(path.join(directory, "new.png"), Buffer.from(png, "base64"));
+    return "end_turn";
+  });
+  assert.equal((await f.invoke({ prompt: "new output" })).images[0].data, png);
+});
+
 test("rejects malformed input, unsupported runtime, out-of-scope and invalid output, and cancellation", async t => {
   const f = await fixture(t);
   await assert.rejects(f.invoke({ prompt: "  " }), /prompt/i);

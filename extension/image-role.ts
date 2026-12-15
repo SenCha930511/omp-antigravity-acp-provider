@@ -99,10 +99,10 @@ function matchesImagePermission(request: RequestPermissionRequest, args: ImageAr
     Object.hasOwn(rawInput, key) && JSON.stringify(Reflect.get(rawInput, key)) === JSON.stringify(Reflect.get(args, key)));
 }
 
-async function readImage(file: string, remaining: number, startedAt: number): Promise<{ bytes: Buffer; mimeType: string } | undefined> {
+async function readImage(file: string, remaining: number): Promise<{ bytes: Buffer; mimeType: string } | undefined> {
   try {
     const before = await fs.lstat(file);
-    if (!before.isFile() || before.nlink !== 1 || before.ctimeMs < startedAt || before.size === 0 || before.size > remaining) return;
+    if (!before.isFile() || before.nlink !== 1 || before.size === 0 || before.size > remaining) return;
     const handle = await fs.open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
     try {
       const stat = await handle.stat();
@@ -119,34 +119,42 @@ async function readImage(file: string, remaining: number, startedAt: number): Pr
   } catch { /* Unreadable files and unsafe file types are not image output. */ }
 }
 
-async function collectImages(dirs: readonly string[], count: number, startedAt: number, signal: AbortSignal): Promise<Image[]> {
-  const images: Image[] = [];
-  let remaining = MAX_IMAGE_BYTES;
-  for (const directory of dirs) {
-    // No assistant text, resource URI, or tool metadata is treated as a path.
-    // Every candidate must be a direct child of a canonical per-turn root.
-    if (await fs.realpath(directory).catch(() => undefined) !== directory) continue;
-    const dir = await fs.opendir(directory).catch(() => undefined);
-    if (!dir) continue;
-    const names = [];
-    let entries = 0;
-    for await (const entry of dir) {
-      if (++entries > 128) break;
-      if (entry.isFile() && /\.(?:png|jpe?g|webp)$/i.test(entry.name)) names.push(entry.name);
-    }
-    for (const name of names.sort()) {
-      signal.throwIfAborted();
-      const file = path.join(directory, name);
-      if (await fs.realpath(file).catch(() => undefined) !== file) continue;
-      const image = await readImage(file, remaining, startedAt);
-      if (!image) continue;
-      const data = image.bytes.toString("base64");
-      if (images.some(existing => existing.data === data)) continue;
-      images.push({ data, mimeType: image.mimeType });
-      remaining -= image.bytes.length;
-      if (images.length >= count) return images;
+async function imageFiles(roots: readonly string[]): Promise<string[]> {
+  const files: string[] = [];
+  for (const directory of roots) {
+    // Never use assistant text or tool metadata as a path. A session's
+    // artifact directory may not exist until the first image is written.
+    try {
+      if (await fs.realpath(directory) !== directory) continue;
+      const dir = await fs.opendir(directory);
+      let entries = 0;
+      for await (const entry of dir) {
+        if (++entries > 128) throw new Error("Too many image workspace entries.");
+        if (entry.isFile() && /\.(?:png|jpe?g|webp)$/i.test(entry.name)) files.push(path.join(directory, entry.name));
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
   }
+  return files.sort();
+}
+
+async function collectImages(roots: readonly string[], count: number, existing: Set<string>, signal: AbortSignal): Promise<Image[]> {
+  const images: Image[] = [];
+  let remaining = MAX_IMAGE_BYTES;
+  for (const file of await imageFiles(roots)) {
+    signal.throwIfAborted();
+    if (existing.has(file)) continue;
+    if (await fs.realpath(file).catch(() => undefined) !== file) continue;
+    const image = await readImage(file, remaining);
+    if (!image) continue;
+    const data = image.bytes.toString("base64");
+    if (images.some(existing => existing.data === data)) continue;
+    images.push({ data, mimeType: image.mimeType });
+    remaining -= image.bytes.length;
+    if (images.length >= count) return images;
+  }
+
   return images;
 }
 
@@ -229,7 +237,6 @@ export async function generateAcpImage(request: ImageRequest, options: ImageOpti
       throw new Error("Antigravity image generation requires an official ACP runtime with native tool filtering (1.4.1+).");
     }
     await authenticateForCredential(connection, initialize, apiKey, signal);
-    const startedAt = Date.now();
     const session = await connection.newSession(cwd, signal, [], { antigravity: { enabledTools: [IMAGE_TOOL] } });
     if (!/^[a-z\d_-]{1,128}$/i.test(session.sessionId)) throw new Error("Antigravity returned an invalid image session ID.");
     sessionId = session.sessionId;
@@ -241,6 +248,12 @@ export async function generateAcpImage(request: ImageRequest, options: ImageOpti
     if (sessionModes(connection.getSessionState(sessionId))?.currentModeId !== "default") {
       throw new Error("Antigravity did not confirm the default image session permission mode; refusing to prompt.");
     }
+    // Canonicalize the user's configured home (which may have an alias
+    // such as /var on macOS), not the ACP data or artifact directories.
+    const home = await fs.realpath(path.dirname(acp.acpDir)).catch(() => undefined);
+    const roots = home ? [path.join(home, path.basename(acp.acpDir), "brain", sessionId), cwd] : [cwd];
+    // Filesystem timestamps can lag Date.now() even for a fresh write.
+    const existing = new Set(await imageFiles(roots));
     prompting = true;
     const result = await connection.promptWithoutUsageDeltas({ sessionId, prompt: [{ type: "text",
       text: `Call \`${IMAGE_TOOL}\` ${count === 1 ? "exactly once" : `${count} times, one image per call`}, with these arguments unchanged. Call no other tool and ask no questions.\n\n${JSON.stringify(args)}`,
@@ -249,11 +262,7 @@ export async function generateAcpImage(request: ImageRequest, options: ImageOpti
     if (result.stopReason === "cancelled") throw new DOMException("Antigravity image generation was cancelled.", "AbortError");
     let images: Image[] = [];
     if (result.stopReason === "end_turn") {
-      // Canonicalize the user's configured home (which may have an alias
-      // such as /var on macOS), not the ACP data or artifact directories.
-      const home = await fs.realpath(path.dirname(acp.acpDir)).catch(() => undefined);
-      const roots = home ? [path.join(home, path.basename(acp.acpDir), "brain", sessionId), cwd] : [cwd];
-      images = await collectImages(roots, count, startedAt, signal);
+      images = await collectImages(roots, count, existing, signal);
     }
     signal.throwIfAborted();
     if (!images.length) {
