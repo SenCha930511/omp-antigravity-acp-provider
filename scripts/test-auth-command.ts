@@ -146,7 +146,7 @@ try {
   SessionRuntimePool.prototype.values = function () { return [{ isBusy: () => true }]; } as any;
   await assert.rejects(command.handler("login", context), /Wait for active Antigravity requests/);
   SessionRuntimePool.prototype.values = originalPoolValues;
-  await assert.rejects(command.handler("login extra", context), /Usage:/);
+  await assert.rejects(command.handler("login extra more", context), /Usage:/); // login [account-id] is valid; extra words are not
 
   // logout with active work must refuse rather than tear down live sessions.
   SessionRuntimePool.prototype.values = function () { return [{ isBusy: () => true }]; } as any;

@@ -252,3 +252,37 @@ function expandHome(file: string, home = os.homedir()): string {
 		? path.join(home, file.slice(2))
 		: file;
 }
+
+export function resolveAntigravityAccountsRoot(stateDir: string): string {
+	return path.join(stateDir, "accounts");
+}
+
+export function resolveAntigravityAccountGeminiHome(stateDir: string, accountId: string): string {
+	return path.join(resolveAntigravityAccountsRoot(stateDir), accountId);
+}
+
+export function accountEmailFromTokenJson(raw: string): string | undefined {
+	try {
+		const parsed = JSON.parse(raw) as { id_token?: unknown; id_token_email?: unknown } | null;
+		if (!parsed || typeof parsed !== "object") return undefined;
+		if (typeof parsed.id_token === "string" && parsed.id_token.includes(".")) {
+			const claims = JSON.parse(
+				Buffer.from(parsed.id_token.split(".")[1]!, "base64url").toString("utf8"),
+			) as { email?: unknown };
+			if (typeof claims.email === "string" && claims.email.includes("@")) return claims.email;
+		}
+		if (typeof parsed.id_token_email === "string" && parsed.id_token_email.includes("@")) return parsed.id_token_email;
+	} catch { /* no usable identity */ }
+	return undefined;
+}
+
+export function inspectAccountEmail(geminiHome: string): string | undefined {
+	const acpDir = path.join(geminiHome, "antigravity-acp");
+	for (const name of ["acp_token.json", "antigravity-oauth-token"]) {
+		try {
+			const email = accountEmailFromTokenJson(fs.readFileSync(path.join(acpDir, name), "utf8"));
+			if (email) return email;
+		} catch { /* token file absent */ }
+	}
+	return undefined;
+}

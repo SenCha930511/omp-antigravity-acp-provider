@@ -27,6 +27,7 @@ import {
   type EffectivePermissionMode,
 } from "./adapter-config.ts";
 import { SessionRuntimePool } from "./runtime-pool.ts";
+import { AccountStore } from "./account-store.ts";
 import { isCompactionSummaryRoutingId, ownerRoutingId, resolveSessionRoute } from "./runtime/routing.ts";
 import { createStructuredFingerprintMemo } from "./runtime/binding.ts";
 import { Diagnostics, instrumentRuntime } from "./diagnostics.ts";
@@ -372,12 +373,15 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
   // OMP-stored API key is not guessed at here: the ACP server's advertised
   // api-key method validates the actual secret during session setup. The
   // managed marker is an OMP placeholder, never a substitute credential.
+  const accountStore = new AccountStore(stateDir);
   async function requireAcpAuth(apiKey?: string): Promise<void> {
     if (usableApiKey(apiKey)) return;
     if (await authReady(authRuntimeSource)) return;
+    if (accountStore.list().some(a => accountStore.healthOf(a.id).status === "oauth-refreshable")) return;
     throw new Error("Antigravity ACP is not signed in. Run /login (or /antigravity-acp login) before sending a message.");
   }
 
+  let currentAccountId: string | undefined;
   const connections = new Set<TierConnection>();
   const idleTimeoutMs = envNumber("OMP_ACP_IDLE_TIMEOUT_MS", 900_000);
   if (!Number.isSafeInteger(idleTimeoutMs) || idleTimeoutMs < 0 || idleTimeoutMs > 2_147_483_647 || (idleTimeoutMs > 0 && idleTimeoutMs < 1000)) {
@@ -421,10 +425,10 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       credential: options.sharedDaemonCredential ?? "managed",
     } as const;
     const sharedDaemonEnabled = resolveSharedDaemonEnabled(adapterConfig.sharedDaemon, env);
-    const sharedDaemon = options.sharedDaemon
+    const sharedDaemon = options.accountGeminiHome ? undefined : (options.sharedDaemon
       ?? (sharedDaemonEnabled && options.command === undefined && options.entryPath === undefined
         ? { stateDir, idleTimeoutMs: sharedDaemonIdleMs }
-        : undefined);
+        : undefined));
     // `launch` record comes from an inspected plan (quota) and is already the
     // verified target; inference never supplies it and still resolves and
     // verifies the selected plan below.
@@ -699,6 +703,8 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       return connection;
     }, currentPermissionProfile().wireMode, sessionStore);
     instrumentRuntime(runtime, diagnostics);
+    runtime.setAccountStore(accountStore);
+    runtime.setCurrentAccount(currentAccountId);
     return {
       runtime,
       provider: createAntigravityProvider(runtime).provider,
@@ -747,7 +753,19 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       await sessionStore.clear();
     },
     clearSessions: () => sessionStore.clear(),
-    clearCredentials: clearAntigravityCredentials,
+    clearCredentials: () => {
+      for (const a of accountStore.list()) clearAntigravityCredentials(accountStore.homeOf(a.id) + "/antigravity-acp");
+      clearAntigravityCredentials();
+      try {
+        for (const name of fs.readdirSync(accountStore.accountsRoot)) {
+          if (accountStore.list().some(a => a.id === name)) continue;
+          fs.rmSync(path.join(accountStore.accountsRoot, name), { recursive: true, force: true });
+        }
+      } catch {}
+      for (const a of accountStore.list()) accountStore.remove(a.id);
+      currentAccountId = undefined;
+      for (const b of runtimes.values()) b.runtime.setCurrentAccount(undefined);
+    },
     closeAllRuntimes: closePool,
     stopSharedDaemons: async () => { await stopSharedDaemons(stateDir); },
     onSyncProvider: () => { for (const host of activeHosts) host.syncProviderRegistration(); },
@@ -941,6 +959,9 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     closeAllRuntimes: closePool,
     isSharedDaemonEnabled: () => resolveSharedDaemonEnabled(adapterConfig.sharedDaemon),
     inspectSharedDaemons: () => inspectSharedDaemons(stateDir),
+    accountStore,
+    setCurrentAccount: id => { currentAccountId = id; for (const b of runtimes.values()) b.runtime.setCurrentAccount(id); },
+    getCurrentAccount: () => currentAccountId,
     onModelsUpdated: models => {
       initialModels = models;
       registerAllHostProviders();
@@ -1034,7 +1055,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
             lifecycle.attach(ticket, lease.value);
             await runtime.setPermissionMode(currentPermissionProfile().wireMode);
             const stream = provider.streamSimple(selectRuntimeModel(original, options?.reasoning), routedContext, {
-              ...options, sessionId: routingId, ompSessionContinuity: lifecycle.continuity(ticket),
+              ...options, sessionId: routingId, accountId: currentAccountId, ompSessionContinuity: lifecycle.continuity(ticket),
             });
             for await (const event of stream) {
               const message = "message" in event ? event.message : "partial" in event ? event.partial : undefined;
