@@ -25,6 +25,7 @@ This plugin registers the OMP provider and API name `antigravity-acp-provider`. 
 - Per-model thinking levels, exposed only when the server confirms them. The offline catalog includes Gemini 4 Hydrogen through `xhigh` and known partner models; the first inference after an empty cache attempts real server discovery.
 - OMP tools through an authenticated loopback MCP bridge, exposed to ACP as `omp_*` names.
 - ACP-native tools are disabled by default for strict OMP-only sessions; `/antigravity-acp native-tools prefer` restores them, and `native-tools search` keeps only native web search.
+- Native Antigravity searches through OMP's `@web` role, independent of the active chat model.
 - Standby ACP initialization coordinated with discovery, plus warm session reuse and guarded oldest-image history continuity.
 - `/login` plus `/antigravity-acp` account, usage and cleanup commands.
 - API-equivalent cost estimates from a model-ID rate table, not subscription billing. Native response usage takes precedence, with a read-only SQLite fallback for completed model steps when no supplemental usage query runs.
@@ -285,6 +286,14 @@ OMP's built-in `omp usage`, interactive `/usage`, and the statusline `usage` seg
 Context `KEY` is one of `contextWindow`, `maxTokens`, `inputTokenBudget`, `reserveTokens`, `maxTransferBytes`, `maxImageBytes` or `maxColdSeedSteps`.
 
 The OMP input autocompletes this command. Type `/antigravity-acp ` to list the subcommands, and keep typing to filter them. Fixed values such as `permissions` modes and `context set` targets (default plus the cached model IDs) complete the same way.
+
+## OMP web search role
+
+In OMP 19.4.11 or newer, open `/model` → **Roles**, select **Web Search** (`@web`), and choose **Antigravity Web Search** (`antigravity-acp-provider/google`). This selects the provider used by `web_search`; it does not switch your chat model. You can also set `modelRoles.web` to `antigravity-acp-provider/google` in OMP's settings.
+
+Sign in to Antigravity first and use official ACP 1.4.1 or newer with system-append support. Each search runs native `search_web` in a fresh ACP session, with no project working directory or OMP tools attached. It does not change the `native-tools` setting for chat. The adapter sends the query, requested source limit and any domain, date, language and file-type directives to ACP, and reports the queries observed from the tool. The separate OMP recency option is not supported because ACP does not expose a hard recency parameter. Search fails when ACP cannot complete a permitted native call or return matching source URLs; it does not return a model-only answer.
+
+OMP treats the `google` catalog entry as a keyless search engine for routing, even though the ACP hook needs Antigravity credentials. Leave OMP's `providers.webKeyless` setting enabled for role-based routing. OMP may try other entries in your configured `@web` fallback chain after a search failure.
 
 ## Steering and queued messages
 

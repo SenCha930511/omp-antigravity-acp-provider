@@ -32,7 +32,7 @@ export interface HostBinding {
 export interface AdapterEngine {
   readonly activeHosts: Set<HostBinding>;
   disposed: boolean;
-  evict(): void;
+  evict(): Promise<void>;
   readonly lifecycle: OmpSessionLifecycle;
   readonly runtimes: Pick<SessionRuntimePool<RuntimeBundleView>, "closeIdle" | "trim" | "values">;
   readonly cleanup: SessionCleanup;
@@ -71,7 +71,7 @@ async function shutdownHost(engine: AdapterEngine, host: HostBinding, ctx: OmpCo
   const failures: unknown[] = [];
   if (last && !id) {
     // No new host can join a pool that is already committed to a full drain.
-    engine.evict();
+    await engine.evict();
     host.observedSessionIds.clear();
     try { await engine.closePool(); } catch (error) { failures.push(error); }
   } else {
@@ -99,7 +99,7 @@ async function shutdownHost(engine: AdapterEngine, host: HostBinding, ctx: OmpCo
   // A host may have attached during any of the awaits above. Make the scoped
   // eviction decision against live state, before yielding to cleanup.stop().
   if (activeHosts.size === 0 && !runtimes.values().length) {
-    engine.evict();
+    await engine.evict();
     try { await cleanup.stop(); } catch (error) { failures.push(error); }
   }
   if (failures.length) throw failures[0];

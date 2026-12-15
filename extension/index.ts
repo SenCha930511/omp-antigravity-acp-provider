@@ -53,6 +53,7 @@ import { CatalogStore, type ConfiguredCatalogModel } from "./catalog-store.ts";
 import type { CommandControllerDeps, ToolAuditSummary } from "./commands.ts";
 import { formatCompactionNotice } from "./acp-compaction.ts";
 import { classifyAcpFailure } from "./acp-errors.ts";
+import { runWebSearch, WEB_SEARCH_MODEL, type WebSearchParams } from "./web-search.ts";
 import {
   AcpSessionStore,
   AntigravityRuntime,
@@ -275,7 +276,7 @@ export async function registerOmpAdapter(pi: OmpHostApi, stateDir: string,
   }
   try { attachHostBinding(engine, pi); }
   catch (error) {
-    if (!engine.activeHosts.size) engine.evict();
+    if (!engine.activeHosts.size) await engine.evict();
     throw error;
   }
 }
@@ -378,6 +379,20 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     throw new Error("Antigravity ACP is not signed in. Run /login (or /antigravity-acp login) before sending a message.");
   }
 
+  const roleTurns = new Map<AbortController, Promise<unknown>>();
+
+  async function closeRoleTurns() {
+    for (const controller of roleTurns.keys()) controller.abort();
+    await Promise.allSettled(roleTurns.values());
+  }
+
+  const roleModels: { id: string; kind: string; api: string }[] = [];
+  function withRoleModels(models: readonly ConfiguredCatalogModel[]) {
+    // Role IDs belong to OMP, not the server's chat model selector. Give
+    // each registration its own copy because hosts can mutate the rows.
+    return [...models.filter(model => !roleModels.some(role => role.id === model.id)), ...structuredClone(roleModels)];
+  }
+
   const connections = new Set<TierConnection>();
   const idleTimeoutMs = envNumber("OMP_ACP_IDLE_TIMEOUT_MS", 900_000);
   if (!Number.isSafeInteger(idleTimeoutMs) || idleTimeoutMs < 0 || idleTimeoutMs > 2_147_483_647 || (idleTimeoutMs > 0 && idleTimeoutMs < 1000)) {
@@ -404,8 +419,8 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     signature: WarmupSignature;
   }
 
-  function prepareSpawn(options: ConstructorParameters<typeof TierConnection>[0]): PreparedSpawn {
-    const profile = currentPermissionProfile();
+  function prepareSpawn(options: ConstructorParameters<typeof TierConnection>[0], isolated = false): PreparedSpawn {
+    const profile = isolated ? resolveAcpPermissionProfile(selectedLaunchPlan, "default") : currentPermissionProfile();
     const env = ensureLoopbackBypass({
       ...process.env,
       ...options.env,
@@ -420,7 +435,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       usageMode: contextSettings.defaults.usageMode ?? DEFAULT_USAGE_MODE,
       credential: options.sharedDaemonCredential ?? "managed",
     } as const;
-    const sharedDaemonEnabled = resolveSharedDaemonEnabled(adapterConfig.sharedDaemon, env);
+    const sharedDaemonEnabled = !isolated && resolveSharedDaemonEnabled(adapterConfig.sharedDaemon, env);
     const sharedDaemon = options.sharedDaemon
       ?? (sharedDaemonEnabled && options.command === undefined && options.entryPath === undefined
         ? { stateDir, idleTimeoutMs: sharedDaemonIdleMs }
@@ -451,8 +466,8 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
 
   // Discovery, quota and fixture callers spawn directly; only the inference
   // path below may consume a warmed standby.
-  function spawnConnection(options: ConstructorParameters<typeof TierConnection>[0]): TierConnection {
-    const connection = createConnection(prepareSpawn(options).options);
+  function spawnConnection(options: ConstructorParameters<typeof TierConnection>[0], isolated = false): TierConnection {
+    const connection = createConnection(prepareSpawn(options, isolated).options);
     if (connection.process?.exited) {
       connections.add(connection);
       void connection.process.exited.finally(() => {
@@ -719,6 +734,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
   // Logout, policy changes and a full shutdown all land here: a standby must
   // never outlive the pool it would serve.
   async function closePool() {
+    await closeRoleTurns();
     managedQuotaProbe?.controller.abort();
     await managedQuotaProbe?.promise.catch(() => undefined);
     lifecycle.clearAllServerManagedMarks();
@@ -736,7 +752,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
   const auth = new OmpAuthCoordinator({
     connections,
     stateDir,
-    isPoolBusy: () => runtimes.values().some(bundle => bundle.isBusy()),
+    isPoolBusy: () => roleTurns.size > 0 || runtimes.values().some(bundle => bundle.isBusy()),
     logoutAllRuntimes: async () => {
       lifecycle.clearAllServerManagedMarks();
       // A runtime must not clear shared state while another runtime is still
@@ -947,16 +963,28 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     },
   };
 
+  roleModels.push(WEB_SEARCH_MODEL);
+
   // Each registration gets a fresh config snapshot but the same stream and
   // oauth identities, even if a host wraps/mutates the config it receives.
   const provider = {
     api: "antigravity-acp-provider",
     baseUrl: "acp://antigravity",
+    async webSearch(params: WebSearchParams) {
+      if (engine.disposed) throw new Error("Antigravity ACP adapter is closed.");
+      const controller = new AbortController();
+      const pending = runWebSearch(params, {
+        requireAuth: requireAcpAuth, prepareRuntime, signal: controller.signal,
+        connect: cwd => spawnConnection({ cwd, ompNativeTools: "search", ompDebugToolUpdates: true, ompCleanup: cleanup }, true),
+      });
+      roleTurns.set(controller, pending);
+      return pending.finally(() => { roleTurns.delete(controller); });
+    },
     usage: quotaUsageProvider,
     async fetchDynamicModels() {
       // OMP may call this during startup, even for another provider.
       // Network discovery is reserved for explicit refresh or first ACP use.
-      return catalogStore.getDynamicModels(contextSettings);
+      return withRoleModels(catalogStore.getDynamicModels(contextSettings));
     },
     streamSimple(
       model: { id: string },
@@ -1139,13 +1167,14 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     activeHosts, disposed: false, lifecycle, runtimes, routing, cleanup, sessionStore, auth,
     commandDeps, permissionTool, notifyAcpCompactions, isAntigravitySelection, refreshModelsOnStartup,
     requestWarmup, warmupEpoch: () => warmupEpoch, invalidateWarmup, stopWarmup, closePool,
-    providerConfig: () => ({ ...provider, models: initialModels, apiKey: auth.apiKeyFallback ? MARKER : undefined }),
-    evict() {
-      if (engine.disposed) return;
+    providerConfig: () => ({ ...provider, models: withRoleModels(initialModels), apiKey: auth.apiKeyFallback ? MARKER : undefined }),
+    async evict() {
+      if (engine.disposed) return closeRoleTurns();
       engine.disposed = true;
       stopObservingSessionStore();
       lifecycle.clearAllServerManagedMarks();
       if (sharedEngines.get(stateDir) === engine) sharedEngines.delete(stateDir);
+      await closeRoleTurns();
     },
   };
   const stopObservingSessionStore = registerSessionStoreMutationObserver(stateDir, {
