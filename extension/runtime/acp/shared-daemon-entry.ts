@@ -8,7 +8,7 @@ import path from "node:path";
 
 import { redactTail } from "./errors.ts";
 import { AcpMuxServer } from "./shared-daemon-mux.ts";
-import { processStartId, signalProcessTree } from "./shared-daemon-process.ts";
+import { processStartIds, signalProcessTree } from "./shared-daemon-process.ts";
 import {
 	BoundedLineSplitter,
 	DEFAULT_SHARED_DAEMON_IDLE_MS,
@@ -246,8 +246,10 @@ async function main(): Promise<void> {
 	// idle timeout on OS queries (in particular, starting Windows PowerShell).
 	const upstreamPid = agent.pid;
 	if (!upstreamPid) return; // The spawn error handler reports the failure.
-	const [daemonStartId, upstreamStartId] = await Promise.all([processStartId(process.pid), processStartId(upstreamPid)]);
+	const identities = await processStartIds([process.pid, upstreamPid]);
 	if (shuttingDown || upstreamExited) return;
+	const daemonStartId = identities.get(process.pid);
+	const upstreamStartId = identities.get(upstreamPid);
 	if (!daemonStartId || !upstreamStartId) {
 		writeStartupError(errorPath, "Unable to establish shared daemon and upstream process identities");
 		shutdown(1);
