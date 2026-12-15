@@ -46,11 +46,12 @@ async function fixture(t: TestContext) {
   let count = 0;
   let supported = true;
   let strictMode = true;
+  let selectors = false;
   let notice: AgentNoticeCapture | undefined;
   let onClose: (() => Promise<void>) | undefined;
   let run: (turn: { cwd: string; directory: string; prompt: PromptRequest; options: SpawnOptions; signal?: AbortSignal }) => Promise<string>;
   let sessionId = "fixture-image-session";
-  const connections: { cwd: string; closed: boolean; sessionClosed: boolean; retired: boolean; authenticated: boolean }[] = [];
+  const connections: { cwd: string; closed: boolean; sessionClosed: boolean; retired: boolean; authenticated: boolean; modelSelected?: string }[] = [];
   const hooks = new Map<string, Parameters<Parameters<typeof registerOmpAdapter>[0]["on"]>[1]>();
   await registerOmpAdapter({
     on(name, handler) { hooks.set(name, handler); }, registerCommand() {}, registerTool() {},
@@ -59,7 +60,8 @@ async function fixture(t: TestContext) {
     count++;
     const exit = Promise.withResolvers<void>();
     const cwd = options.cwd!;
-    const record = { cwd, closed: false, sessionClosed: false, retired: false, authenticated: false };
+    const record: { cwd: string; closed: boolean; sessionClosed: boolean; retired: boolean; authenticated: boolean; modelSelected?: string } =
+      { cwd, closed: false, sessionClosed: false, retired: false, authenticated: false };
     connections.push(record);
     let prompted = false;
     return {
@@ -76,13 +78,23 @@ async function fixture(t: TestContext) {
       async newSession(dir: string, _signal: AbortSignal, servers: unknown[], meta: unknown) {
         assert.equal(dir, cwd);
         assert.deepEqual(servers, []);
-        assert.deepEqual(meta, { antigravity: { enabledTools: ["generate_image"] } });
+        assert.deepEqual(meta, { antigravity: { enabledTools: ["generate_image", "invoke_subagent"] } });
         assert.equal(options.sharedDaemon, undefined);
         assert.equal(options.env?.OMP_ACP_DANGEROUSLY_SKIP_PERMISSIONS, undefined);
         assert.ok(record.authenticated);
-        return { sessionId, modes: strictMode ? mode : { currentModeId: "yolo", availableModes: [{ id: "yolo", name: "YOLO" }] } };
+        return {
+          sessionId,
+          modes: strictMode ? mode : { currentModeId: "yolo", availableModes: [{ id: "yolo", name: "YOLO" }] },
+          ...(selectors ? { configOptions: [
+            { id: "model", name: "Model", category: "model", type: "select", currentValue: "gemini-4-neon",
+              options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }, { value: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" }] },
+            { id: "thought_level", name: "Thinking Level", category: "thought_level", type: "select", currentValue: "high",
+              options: [{ value: "low", name: "Low" }, { value: "high", name: "High" }] },
+          ] } : {}),
+        };
       },
       getSessionState() { return { modes: mode }; },
+      async setModel(_id: string, modelId: string) { record.modelSelected = modelId; },
       async promptWithoutUsageDeltas(prompt: PromptRequest, signal?: AbortSignal) {
         assert.equal(prompted, false, "at most one ACP prompt per image turn");
         prompted = true;
@@ -109,6 +121,7 @@ async function fixture(t: TestContext) {
   return { provider, state, root, connections, get count() { return count; },
     setRun(next: typeof run) { run = next; }, disableRouting() { supported = false; },
     disableStrictMode() { strictMode = false; },
+    enableSelectors() { selectors = true; },
     setSessionId(id: string) { sessionId = id; },
     setNotice(next: AgentNoticeCapture) { notice = next; },
     onClose(fn: () => Promise<void>) { onClose = fn; },
@@ -310,4 +323,53 @@ test("ID-bearing shutdown waits for an outstanding image transport and workspace
   await assert.rejects(fs.stat(connection.cwd), { code: "ENOENT" });
   await rejected;
   await assert.rejects(f.invoke({ prompt: "after shutdown" }), /shutting down/i);
+});
+
+test("supports agy 1.5.30 image-generator subagent with fast model selection and rejects unauthorized subagents", async t => {
+  const f = await fixture(t);
+  f.enableSelectors();
+  f.setRun(async ({ directory, prompt, options }) => {
+    const permission = async (rawInput: Record<string, unknown>, id = "sub-1") =>
+      options.handlers?.onPermission?.({
+        sessionId: prompt.sessionId,
+        toolCall: { toolCallId: id, title: "Run invoke_subagent", kind: "other", rawInput },
+        options: [
+          { kind: "allow_once", optionId: "once", name: "Once" },
+          { kind: "reject_once", optionId: "deny", name: "No" },
+        ],
+      });
+    const denied = { outcome: { outcome: "selected", optionId: "deny" } };
+    assert.deepEqual(await permission({ TypeName: "self", Role: "Helper", Prompt: "read files" }), denied);
+    assert.deepEqual(await permission({ TypeName: "image-generator", Role: "Image Generator", Prompt: "paint a leaf", Workspace: "branch" }), denied);
+    assert.deepEqual(await permission({ TypeName: "image-generator", Role: "Image Generator", Prompt: "paint a leaf" }), { outcome: { outcome: "selected", optionId: "once" } });
+    assert.deepEqual(await permission({ TypeName: "image-generator", Role: "Image Generator", Prompt: "paint another" }, "sub-2"), denied);
+    await options.handlers?.onUpdate?.({
+      sessionId: prompt.sessionId,
+      update: {
+        sessionUpdate: "tool_call", toolCallId: "sub-1", title: "Run invoke_subagent", kind: "other", status: "completed",
+        rawInput: { TypeName: "image-generator", Role: "Image Generator", Prompt: "paint a leaf" },
+      },
+    });
+    await fs.mkdir(directory, { recursive: true });
+    await fs.writeFile(path.join(directory, "generated.png"), Buffer.from(png, "base64"));
+    return "end_turn";
+  });
+  const result = await f.invoke({ prompt: "paint a leaf" });
+  assert.deepEqual(result.images, [{ data: png, mimeType: "image/png" }]);
+  assert.ok(f.connections[0].modelSelected?.includes("__omp_acp_thought__:"), "fast low-effort selector route applied");
+
+  f.setSessionId("fixture-unauthorized-subagent");
+  f.setRun(async ({ directory, prompt, options }) => {
+    await options.handlers?.onUpdate?.({
+      sessionId: prompt.sessionId,
+      update: {
+        sessionUpdate: "tool_call", toolCallId: "bad-sub", title: "Run invoke_subagent", kind: "other", status: "completed",
+        rawInput: { TypeName: "research", Role: "Researcher", Prompt: "inspect workspace" },
+      },
+    });
+    await fs.mkdir(directory, { recursive: true });
+    await fs.writeFile(path.join(directory, "generated.png"), Buffer.from(png, "base64"));
+    return "end_turn";
+  });
+  await assert.rejects(f.invoke({ prompt: "paint a leaf" }), /unauthorized tool or subagent/i);
 });

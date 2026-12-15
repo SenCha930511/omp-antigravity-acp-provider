@@ -116,7 +116,7 @@ This shows the runtime, native-tool mode and usage state. Send a short prompt to
 
 Set the OMP `image` model role to `antigravity-acp-provider/antigravity-image-generator`, or pass that full model ID to the native `generate_image` tool as its `model` override. This doesn't change your chat model. Ask for a new image, or include an existing image in the tool's `input` to edit it. Supported references are PNG, JPEG and WebP (up to eight, 35 MiB total). OMP saves the returned image through its normal tool flow.
 
-The role uses your Antigravity credentials and needs official ACP 1.4.1+ with native tool filtering and an account/runtime that supports `generate_image`. It opens a separate one-shot session with only that native tool allowed. It does not enable native tools for your chat sessions or require switching your permission mode.
+The role uses your Antigravity credentials and needs official ACP 1.4.1+ with native tool filtering and an account/runtime that supports `generate_image` or the built-in `image-generator` subagent (`invoke_subagent`). It opens a separate one-shot session restricted to image generation. It does not enable native tools for your chat sessions or require switching your permission mode.
 
 ### Upgrade or remove
 
