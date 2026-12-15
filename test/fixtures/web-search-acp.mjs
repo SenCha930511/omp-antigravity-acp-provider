@@ -61,13 +61,34 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       break;
     }
     case "session/prompt": {
-      if (mode === "opaque-agy" || mode === "opaque-empty" || mode === "opaque-redirect") {
+      if (mode === "overflow-text") {
+        update({ sessionUpdate: "tool_call", toolCallId: "search-overflow", name: "search_web", kind: "search",
+          title: '"adapter fixture" on Web', status: "completed", rawInput: { query: "adapter fixture" } });
+        for (let i = 0; i < 5; i++) text("x".repeat(1024 * 1024));
+        reply(id, { stopReason: "end_turn" });
+        break;
+      }
+      if (mode === "overflow-calls") {
+        for (let i = 0; i < 65; i++) {
+          update({ sessionUpdate: "tool_call", toolCallId: `search-${i}`, name: "search_web", kind: "search",
+            title: '"adapter fixture" on Web', status: "completed", rawInput: { query: `query ${i}` } });
+        }
+        reply(id, { stopReason: "end_turn" });
+        break;
+      }
+      if (mode === "opaque-agy" || mode === "opaque-empty" || mode === "opaque-redirect" || mode === "many-redirects") {
         update({ sessionUpdate: "tool_call", toolCallId: "search-opaque", name: "search_web", kind: "search",
           title: '"adapter fixture" on Web', status: "in_progress", rawInput: { query: "adapter fixture" } });
         update({ sessionUpdate: "tool_call_update", toolCallId: "search-opaque", name: "search_web", kind: "search",
           title: '"adapter fixture" on Web', status: "completed", rawInput: { query: "adapter fixture" } });
         if (mode === "opaque-empty") {
           text(JSON.stringify({ answer: "Nothing found.", sources: [], citations: [] }));
+        } else if (mode === "many-redirects") {
+          const sources = Array.from({ length: 100 }, (_, index) => ({
+            title: `Source ${index}`,
+            url: `https://vertexaisearch.cloud.google.com/grounding-api-redirect/TOKEN_${index}`,
+          }));
+          text(JSON.stringify({ answer: "Many redirects.", sources, citations: [] }));
         } else if (mode === "opaque-redirect") {
           const r1 = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/TOKEN_ONE";
           const r2 = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/TOKEN_DUP";
