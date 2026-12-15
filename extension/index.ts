@@ -38,6 +38,7 @@ import { DEFAULT_USAGE_MODE, loadContextSettings, type ContextSettings } from ".
 import { PARTNER_FALLBACK_MODELS, projectCatalog, selectRuntimeModel, type PublicCatalogModel } from "./model-catalog.ts";
 import { TranscriptRouting, type RoutingAttempt } from "./transcript-routing.ts";
 import { attachHostBinding, type AdapterEngine, type HostBinding, type OmpHostApi } from "./host-binding.ts";
+import { generateAcpImage, IMAGE_MODEL, type ImageOptions, type ImageRequest } from "./image-role.ts";
 import { loadToolPolicy } from "./tool-policy.ts";
 import type { NativeToolMode } from "./tool-routing.ts";
 import {
@@ -755,6 +756,21 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     },
     canDispose: bundle => !bundle.isBusy(),
   });
+  roleModels.push(IMAGE_MODEL);
+
+  async function generateImage(model: { id: string }, request: ImageRequest, options?: ImageOptions) {
+    if (engine.disposed) throw new Error("Antigravity ACP is shutting down.");
+    if (model.id !== IMAGE_MODEL.id) throw new Error(`Unsupported Antigravity image model: ${model.id}`);
+    const controller = new AbortController();
+    const signal = options?.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
+    const turn = generateAcpImage(request, { ...options, signal }, {
+      async prepare(apiKey) { await requireAcpAuth(apiKey); await prepareRuntime(); },
+      spawn: opts => spawnConnection({ ...opts, ompCleanup: cleanup }, true),
+      acpDir: path.resolve(resolveAntigravityAcpDirectory()),
+    }).finally(() => roleTurns.delete(controller));
+    roleTurns.set(controller, turn);
+    return turn;
+  }
 
   // Logout, policy changes and a full shutdown all land here: a standby must
   // never outlive the pool it would serve.
@@ -1026,6 +1042,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
   // Each registration gets a fresh config snapshot but the same stream and
   // oauth identities, even if a host wraps/mutates the config it receives.
   const provider = {
+    generateImage,
     api: "antigravity-acp-provider",
     baseUrl: "acp://antigravity",
     async webSearch(params: WebSearchParams) {

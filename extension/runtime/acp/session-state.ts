@@ -36,8 +36,8 @@ const stateSchema = z.object({
 	models: z.object({ currentModelId: z.string(), availableModels: z.array(z.object({ modelId: z.string(), name: z.string() })) }).nullish(),
 });
 
-/** SDK 1.x no longer exports response validators or draft model types. Validate
- * the state we use explicitly, preserving legacy metadata without private imports. */
+/** Validate the state we consume explicitly: older Antigravity servers still
+ * return draft model metadata outside the current SDK session schema. */
 export function decodeSessionState(response: unknown): SessionState {
 	const parsed = stateSchema.safeParse(response);
 	if (!parsed.success) throw new AntigravityAcpError("protocol", "Invalid ACP session configuration");

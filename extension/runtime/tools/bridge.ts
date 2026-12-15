@@ -18,8 +18,6 @@ import { projectedMcpName } from "./relay.ts";
 import { projectToolSchema } from "./schema.ts";
 
 const BODY_LIMIT = 1024 * 1024;
-const MAX_TOOLS = 64;
-export const OMP_TASK_TOOL_NAME = "task";
 
 export interface ToolProjectionInput {
 	name: string;
@@ -273,7 +271,7 @@ export class PiMcpBridge {
 				response.end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32603, message: "MCP bridge error" } }));
 			});
 		});
-		this.server.maxConnections = 8;
+		this.server.maxConnections = 64;
 		this.server.keepAliveTimeout = 0;
 		this.server.requestTimeout = 0;
 		this.server.headersTimeout = 0;
@@ -423,59 +421,19 @@ function projectTool(tool: ToolProjectionInput, names: Set<string>): (Omit<Bridg
 	};
 }
 
-// Keep the first 64 projectable tools in OMP's input order. When `task` would
-// fall beyond that boundary, hold one slot open so the delegated-work
-// declaration survives without moving any retained tool.
+// agy's token-budget fit trims description prose instead of dropping tools.
 function projectTools(tools: readonly Tool[], omissions: ToolOmission[]): BridgeTool[];
 function projectTools(tools: readonly ToolProjectionInput[], omissions: ToolOmission[]): Array<Omit<BridgeTool, "originalSchema"> & { originalSchema: unknown }>;
 function projectTools(tools: readonly ToolProjectionInput[], omissions: ToolOmission[]): Array<Omit<BridgeTool, "originalSchema"> & { originalSchema: unknown }> {
-	const selected = new Map<number, Omit<BridgeTool, "originalSchema"> & { originalSchema: unknown }>();
-	const rejected = new Map<number, string>();
-	const limitSkipped = new Set<number>();
+	const selected: Array<Omit<BridgeTool, "originalSchema"> & { originalSchema: unknown }> = [];
 	const names = new Set<string>();
-	const taskPresent = tools.some((tool) => tool.name === OMP_TASK_TOOL_NAME);
-	let taskAccepted = false;
-	const attempt = (index: number): void => {
-		const result = projectTool(tools[index]!, names);
-		if ("reason" in result) {
-			rejected.set(index, result.reason);
-			return;
-		}
-		selected.set(index, result);
-		if (tools[index]!.name === OMP_TASK_TOOL_NAME) taskAccepted = true;
-	};
-	for (let index = 0; index < tools.length; index++) {
-		const tool = tools[index]!;
+	for (const tool of tools) {
 		if (tool.name === PERMISSION_TOOL_NAME) continue;
-		const isTask = tool.name === OMP_TASK_TOOL_NAME;
-		if (!isTask && taskPresent && !taskAccepted && selected.size >= MAX_TOOLS - 1) {
-			limitSkipped.add(index);
-			continue;
-		}
-		if (selected.size >= MAX_TOOLS) {
-			limitSkipped.add(index);
-			continue;
-		}
-		attempt(index);
+		const result = projectTool(tool, names);
+		if ("reason" in result) omissions.push({ name: tool.name, reason: result.reason });
+		else selected.push(result);
 	}
-	// A reserved slot is only useful if `task` itself is projectable. If it is
-	// invalid, restore the ordinary first-64 behavior from the earliest skipped
-	// candidates without reordering what was already retained.
-	if (taskPresent && !taskAccepted) {
-		for (const index of [...limitSkipped].sort((a, b) => a - b)) {
-			if (selected.size >= MAX_TOOLS) break;
-			attempt(index);
-			limitSkipped.delete(index);
-		}
-	}
-	for (let index = 0; index < tools.length; index++) {
-		const tool = tools[index]!;
-		if (tool.name === PERMISSION_TOOL_NAME || selected.has(index)) continue;
-		const reason = rejected.get(index);
-		if (reason) omissions.push({ name: tool.name, reason });
-		else if (limitSkipped.has(index)) omissions.push({ name: tool.name, reason: `Tool limit ${MAX_TOOLS} reached` });
-	}
-	return [...selected.entries()].sort(([a], [b]) => a - b).map(([, tool]) => tool);
+	return selected;
 }
 
 async function readJson(request: IncomingMessage): Promise<unknown> {

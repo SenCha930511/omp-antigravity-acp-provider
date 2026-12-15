@@ -23,6 +23,7 @@ This plugin registers the OMP provider and API name `antigravity-acp-provider`. 
 - All server-advertised models, including Claude, GPT-OSS and future IDs when the ACP endpoint advertises them.
 - CLI-first selection. When a usable `agy` CLI is on `PATH`, the adapter launches it through a generated `AGY_ACP_BIN` wrapper. The managed runtime is the fallback. An explicit `AGY_ACP_BIN` always wins.
 - Per-model thinking levels, exposed only when the server confirms them. The offline catalog includes Gemini 4 Hydrogen through `xhigh` and known partner models; the first inference after an empty cache attempts real server discovery.
+- Opt-in OMP `@image` role for generating and editing images from any chat provider through Antigravity ACP.
 - OMP tools through an authenticated loopback MCP bridge, exposed to ACP as `omp_*` names.
 - ACP-native tools are disabled by default for strict OMP-only sessions; `/antigravity-acp native-tools prefer` restores them, and `native-tools search` keeps only native web search.
 - Native Antigravity searches through OMP's `@web` role, independent of the active chat model.
@@ -112,6 +113,12 @@ Run `/login`, choose **Google Antigravity (ACP)**, and complete Google's consent
 
 This shows the runtime, native-tool mode and usage state. Send a short prompt to confirm inference.
 
+### Generate or edit images with `@image`
+
+Set the OMP `image` model role to `antigravity-acp-provider/antigravity-image-generator`, or pass that full model ID to the native `generate_image` tool as its `model` override. This doesn't change your chat model. Ask for a new image, or include an existing image in the tool's `input` to edit it. Supported references are PNG, JPEG and WebP (up to eight, 35 MiB total). OMP saves the returned image through its normal tool flow.
+
+The role uses your Antigravity credentials and needs official ACP 1.4.1+ with native tool filtering and an account/runtime that supports `generate_image` or the built-in `image-generator` subagent (`invoke_subagent`). It opens a separate one-shot session restricted to image generation. It does not enable native tools for your chat sessions or require switching your permission mode.
+
 ### Upgrade or remove
 
 ```sh
@@ -185,6 +192,8 @@ Create or edit `~/.omp/agent/antigravity-acp-provider/config.json`:
 - `managed` requires the managed runtime. If it is missing, the first ACP use fails and nothing is downloaded.
 
 A pinned source never falls back to the other channel and never downloads it. An explicit non-wrapper `AGY_ACP_BIN` still wins over this setting. If `PI_CODING_AGENT_DIR` is set, use its actual path for `config.json`. Other `runtimeSource` values fail provider startup.
+
+With `runtimeUpdates: "automatic"`, a working managed runtime checks for a newer signed release in the background at most once per day; it never waits on the network before a turn. The recorded payload hashes are verified before the runtime can start, a damaged payload is repaired inline, and a damaged newer-than-approved payload fails readiness without a downgrade. Background update failures are reported in the runtime setup status. `/antigravity-acp update` forces an immediate check and repair.
 
 ### Shared ACP daemon (opt-in)
 

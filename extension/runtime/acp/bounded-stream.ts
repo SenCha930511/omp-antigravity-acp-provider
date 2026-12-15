@@ -16,9 +16,8 @@ export interface BoundedNdjsonOptions {
 }
 
 /**
- * ACP SDK's stock NDJSON adapter is intentionally permissive and unbounded.
- * This adapter keeps the official connection implementation while enforcing a
- * hard per-frame limit and failing the transport on malformed protocol output.
+ * Keep the adapter’s configurable frame limit, compatibility-noise accounting
+ * and strict protocol failure handling underneath the SDK connection.
  */
 export function boundedNdjsonStream(
 	output: WritableStream<Uint8Array>,
@@ -133,9 +132,8 @@ export function boundedNdjsonStream(
 				queuedIndex = 0;
 				const error = cause instanceof Error ? cause : new Error(String(cause));
 				options.onProtocolError?.(error);
-				// ACP SDK 0.16.1 starts its receive loop without observing the
-				// returned promise. Closing lets its loop settle cleanly while the
-				// connection races requests against onProtocolError.
+				// The connection races requests against onProtocolError, so its
+				// reader can close without surfacing the same failure twice.
 				if (options.closeOnProtocolError) controller.close();
 				else controller.error(error);
 				releaseReader();
