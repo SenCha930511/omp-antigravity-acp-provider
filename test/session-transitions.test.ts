@@ -58,6 +58,7 @@ function captureRebuildTrace(t: TestContext) {
 const payload = (prompt: any) => JSON.stringify(prompt.prompt);
 const current = (prompt: any) => prompt.prompt.filter((b: any) => b.type === "text").map((b: any) => b.text).join("\n");
 const quotaResetReply = "Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset on Nov 12, 2026 01:02 UTC.";
+const contextOverflowReply = "The input token count exceeds the maximum number of tokens allowed (1048576); input token count: 1098935.";
 
 async function fixture(maxIdleEntries = 2) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-session-transitions-"));
@@ -127,7 +128,8 @@ async function fixture(maxIdleEntries = 2) {
           connection.frozen.delete(connection.id);
           connection.prompts.push({ ...structuredClone(request), model: connection.getSessionState().models.currentModelId });
           try {
-            const action = actions[0] === "seed-quota-reset" && payload(request).includes("Historical context chunk (seed step)")
+            const seedAction = actions[0] === "seed-quota-reset" || actions[0] === "seed-overflow";
+            const action = seedAction && payload(request).includes("Historical context chunk (seed step)")
               ? actions[0]
               : actions.shift();
             if (action === "tools" || action === "tools-cap" || action === "tools-max") {
@@ -172,6 +174,19 @@ async function fixture(maxIdleEntries = 2) {
               connection.emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
               return action === "seed-quota-reset" || action === "seed-quota-reply" ? { stopReason: "end_turn" } : okResponse();
             }
+            if (action === "overflow" || action === "preamble-overflow") {
+              const text = action === "preamble-overflow" ? `Normal explanation follows\n${contextOverflowReply}` : contextOverflowReply;
+              connection.emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+              return okResponse();
+            }
+            if (action === "seed-overflow") {
+              if (payload(request).includes("Historical context chunk (seed step)")) {
+                connection.emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "OK" } });
+                return { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 2, thoughtTokens: 1 } };
+              }
+              connection.emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: contextOverflowReply } });
+              return { stopReason: "end_turn" };
+            }
             if (action === "presentation") {
               connection.emit({ sessionUpdate: "plan", entries: [{ status: "in_progress", content: "Synthetic plan" }] });
               connection.emit({ sessionUpdate: "tool_call", toolCallId: "synthetic-call", title: "Synthetic tool", status: "in_progress" });
@@ -201,7 +216,11 @@ async function fixture(maxIdleEntries = 2) {
         { sessionId: id, promptCacheKey: options.promptCacheKey, signal: options.signal }).stream) events.push(structuredClone(event));
       await tick();
       const error = events.find(e => e.type === "error");
-      if (error) throw new Error(error.error.errorMessage);
+      if (error) {
+        const failure = new Error(error.error.errorMessage);
+        if (error.error.errorRequiresCompaction) Object.assign(failure, { errorRequiresCompaction: true });
+        throw failure;
+      }
       return events.find(e => e.type === "done")?.message;
     } finally { lease.release(); }
   }
@@ -258,6 +277,39 @@ test("a quoted quota notice after ordinary text remains a normal assistant answe
     const answer = await f.turn("quoted-quota", [user("REQ_QUOTED_NOTICE")]);
     assert.match(answer.content.map((block: any) => block.type === "text" ? block.text : "").join(""), /Normal explanation follows/);
     assert.ok((await f.store.get("quoted-quota"))!.expectedAssistantFingerprint);
+    assert.equal(f.connections[0].process.alive, true);
+  } finally { await f.close(); }
+});
+
+test("a plain-text context overflow notice fails the turn with a compacting error and retires the checkpoint", async () => {
+  const f = await fixture();
+  try {
+    f.actions.push("overflow");
+    await assert.rejects(f.turn("overflow", [user("REQ_OVERFLOW")]), error => {
+      assert.match(String(error), /Antigravity context overflow/);
+      assert.equal((error as any).errorRequiresCompaction, true, "OMP must be told to compact");
+      return true;
+    });
+    assert.equal(await f.store.get("overflow"), undefined, "the overflowed checkpoint must not be resumed");
+    const connection = f.connections[0];
+    assert.equal(connection.prompts.length, 1, "overflow must not trigger an automatic inference retry");
+    assert.equal(connection.process.alive, false, "the overflowed ACP session must be closed");
+
+    await f.turn("overflow", [user("REQ_OVERFLOW")]);
+    assert.equal(f.connections.length, 2, "the explicit retry must rebuild on a fresh connection");
+    assert.notEqual(f.connections[1], connection);
+    assert.equal(f.connections[1].prompts.length, 1, "only the explicit user retry sends another inference");
+    assert.equal((await f.store.get("overflow"))!.acpSessionId, f.connections[1].id);
+  } finally { await f.close(); }
+});
+
+test("a quoted context overflow notice after ordinary text remains a normal assistant answer", async () => {
+  const f = await fixture();
+  try {
+    f.actions.push("preamble-overflow");
+    const answer = await f.turn("quoted-overflow", [user("REQ_QUOTED_OVERFLOW")]);
+    assert.match(answer.content.map((block: any) => block.type === "text" ? block.text : "").join(""), /Normal explanation follows/);
+    assert.ok((await f.store.get("quoted-overflow"))!.expectedAssistantFingerprint);
     assert.equal(f.connections[0].process.alive, true);
   } finally { await f.close(); }
 });
@@ -860,6 +912,27 @@ test("seed-step usage cannot hide a final quota notice that has no response usag
     assert.ok(f.connections[0].prompts.length >= 2, "the test must include usage-bearing seed steps");
     const checkpoint = await f.store.get("seed-quota");
     assert.equal(checkpoint, undefined, "the quota-uncertain seed checkpoint must be retired");
+  } finally { await f.close(); }
+});
+
+test("seed-step usage cannot hide a final overflow notice that has no response usage", async () => {
+  const f = await fixture();
+  try {
+    f.actions.push("seed-overflow");
+    const messages = [
+      user("OVERFLOW_SEED_1_" + "a".repeat(75_000)),
+      { role: "assistant", content: [{ type: "text", text: "OVERFLOW_SEED_2_" + "b".repeat(75_000) }] },
+      user("OVERFLOW_SEED_3_" + "c".repeat(75_000)),
+      { role: "assistant", content: [{ type: "text", text: "OVERFLOW_SEED_4_" + "d".repeat(75_000) }] },
+      user("FINAL_OVERFLOW_QUESTION"),
+    ];
+    await assert.rejects(f.turn("seed-overflow", messages), error => {
+      assert.match(String(error), /Antigravity context overflow/);
+      assert.equal((error as any).errorRequiresCompaction, true, "OMP must be told to compact");
+      return true;
+    });
+    assert.ok(f.connections[0].prompts.length >= 2, "the test must include usage-bearing seed steps");
+    assert.equal(await f.store.get("seed-overflow"), undefined, "the overflowed checkpoint must be retired");
   } finally { await f.close(); }
 });
 

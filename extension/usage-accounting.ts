@@ -339,3 +339,12 @@ export function quotaExhaustion(text: string, now = Date.now()): { resetAt?: str
   }
   return undefined;
 }
+
+// agy answers an oversized prompt with this plain-text notice as an ordinary
+// end_turn reply that reports no usage.
+const CONTEXT_OVERFLOW = /^The input token count exceeds the maximum number of tokens allowed \(\d+\)(?:; input token count: \d+)?\.?$/u;
+
+export function contextOverflow(text: string): string | undefined {
+  const notice = text.trim();
+  return CONTEXT_OVERFLOW.test(notice) ? `Antigravity context overflow: ${notice}` : undefined;
+}
