@@ -45,6 +45,9 @@ export function resolveAntigravityAcpLaunch(): AntigravityLaunch {
 export type AntigravityAuthStatus =
 	| "api-key-env"
 	| "oauth-refreshable"
+	/** gcloud Application Default Credentials plus a configured GCP project
+	 * (`agy` "agent-platform" / Vertex login). The server signs in with ADC. */
+	| "gcp-adc"
 	| "configured-not-authenticated"
 	| "corrupt"
 	| "missing";
@@ -169,6 +172,9 @@ export function inspectAntigravityAuth(
 		}
 		return { status: "corrupt", ...(authType ? { authType } : {}), tokenFile, settingsFile };
 	}
+	if (!settingsCorrupt && gcpAdcAvailable(settingsPath, env)) {
+		return { status: "gcp-adc", authType: authType ?? "agent-platform", tokenFile, settingsFile };
+	}
 	if (settingsCorrupt) return { status: "corrupt", ...(authType ? { authType } : {}), tokenFile, settingsFile };
 	if (authType) return { status: "configured-not-authenticated", authType, tokenFile, settingsFile };
 	return { status: "missing", tokenFile, settingsFile };
@@ -176,7 +182,27 @@ export function inspectAntigravityAuth(
 
 export function hasAntigravityAuth(): boolean {
 	const status = inspectAntigravityAuth().status;
-	return status === "api-key-env" || status === "oauth-refreshable";
+	return status === "api-key-env" || status === "oauth-refreshable" || status === "gcp-adc";
+}
+
+/** True when the ACP tree configures a GCP project (or `GOOGLE_CLOUD_PROJECT`
+ * is set) and gcloud Application Default Credentials exist on disk. Only file
+ * presence is checked; the server validates the credential itself. */
+function gcpAdcAvailable(settingsPath: string, env: NodeJS.ProcessEnv): boolean {
+	let project = env.GOOGLE_CLOUD_PROJECT?.trim();
+	try {
+		const configured = (JSON.parse(fs.readFileSync(settingsPath, "utf8")) as { gcp?: { project?: unknown } } | null)?.gcp?.project;
+		if (typeof configured === "string" && configured.trim()) project = configured.trim();
+	} catch {
+		// No settings file: only the environment can name a project.
+	}
+	if (!project) return false;
+	const explicit = env.GOOGLE_APPLICATION_CREDENTIALS?.trim();
+	if (explicit) return regularFile(expandHome(explicit, effectiveHome(env)));
+	const configDir = process.platform === "win32" && env.APPDATA
+		? path.join(env.APPDATA, "gcloud")
+		: env.CLOUDSDK_CONFIG?.trim() || path.join(effectiveHome(env), ".config", "gcloud");
+	return regularFile(path.join(configDir, "application_default_credentials.json"));
 }
 
 /** Local logout. Google currently advertises logout as an agent command rather

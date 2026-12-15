@@ -224,6 +224,7 @@ function authStatusOf(value: unknown): AntigravityAuthHealth["status"] | undefin
   switch (value) {
     case "api-key-env":
     case "oauth-refreshable":
+    case "gcp-adc":
     case "configured-not-authenticated":
     case "corrupt":
     case "missing":
@@ -248,14 +249,14 @@ export async function inspectAcpAuth(directory?: string, env: NodeJS.ProcessEnv 
   // An API key or a refreshable token file is a complete login on its own. A
   // corrupt or unauthenticated file store must still fall through: the ACP
   // server reads the keyring first, so a valid keyring login remains usable.
-  if (status === "api-key-env" || status === "oauth-refreshable") return health;
+  if (status === "api-key-env" || status === "oauth-refreshable" || status === "gcp-adc") return health;
   if ((await secretService.present()) !== true) return health;
   return { ...health, status: "oauth-refreshable", authType: health.authType ?? "oauth-personal", keyring: true };
 }
 
 export async function authReady(getSource?: () => RuntimeLaunchSource | Promise<RuntimeLaunchSource>): Promise<boolean> {
   const health = await inspectAcpAuth();
-  if (health.status === "api-key-env" || health.status === "oauth-refreshable") return true;
+  if (health.status === "api-key-env" || health.status === "oauth-refreshable" || health.status === "gcp-adc") return true;
   if (await getSource?.() !== "managed") return (await keychain.present()) === true;
   if (health.authType !== "oauth-personal" || isAntigravityLoggedOut()) return false;
   // The registry server accepts these values case-insensitively for its file backend.
