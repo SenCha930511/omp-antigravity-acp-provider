@@ -34,7 +34,7 @@ import type {
 	RequestPermissionRequest,
 	RequestPermissionResponse,
 	SessionNotification,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import {
 	collapseSystemMessages,
 	getCurrentSystemPrompt,
@@ -60,7 +60,7 @@ import {
 } from "./acp/antigravity.ts";
 import { AntigravityAcpConnection, type AntigravityConnectionOptions } from "./acp/connection.ts";
 import { abortError, AntigravityAcpError, errorMessage } from "./acp/errors.ts";
-import { parseUsageQuota, quotaExhaustion, type AntigravityQuotaSnapshot } from "../usage-accounting.ts";
+import { contextOverflow, parseUsageQuota, quotaExhaustion, type AntigravityQuotaSnapshot } from "../usage-accounting.ts";
 import { AcpSessionStore } from "../session-store.ts";
 import type { OmpProviderSessionState, ServerManagedSessionMark } from "../omp-session-lifecycle.ts";
 import { sessionModels, sessionModes, type AcpModelInfo, type AcpNewSessionResponse, type SessionState } from "./acp/session-state.ts";
@@ -1664,8 +1664,8 @@ export class AntigravityRuntime {
 			if (binding.ompInvalidated) throw new AntigravityAcpError('protocol', 'ACP session ownership was lost');
 			binding.ompTerminalStopReason = response.stopReason;
 			if (binding.abortRequested) throw abortError();
-			const usage = usageFromPrompt(response, binding.ompFallbackContextTokens);
-			if (ompSeedUsage) mergeUsage(usage, ompSeedUsage);
+			const promptUsage = usageFromPrompt(response, binding.ompFallbackContextTokens);
+			const usage = ompSeedUsage ? mergeUsage(promptUsage, ompSeedUsage) : promptUsage;
 			activeWriter.message.usage = usage;
 			this.metrics.record(response, usage);
 			const noticeCapture = binding.connection.consumeNoticeCapture?.(binding.session.sessionId);
@@ -1674,6 +1674,9 @@ export class AntigravityRuntime {
 			const failureCapture = !substantive || noticeCapture?.terminal !== undefined ? noticeCapture : undefined;
 			const quota = response.stopReason === "cancelled" ? undefined : quotaFromEvidence(turnText, failureCapture);
 			if (quota) await this.ompThrowQuota(binding, quota);
+			const rejected = response.stopReason === "refusal" || promptUsage.totalTokens === 0;
+			const overflow = response.stopReason !== "cancelled" && rejected ? contextOverflow(turnText) : undefined;
+			if (overflow) throw new AcpFailure("context", overflow, { requiresCompaction: true });
 			// agy reports its own failures as dropped notice lines; a terminal
 			// banner always fails the turn, and any captured detail fails a turn
 			// that produced no substantive output (while allowing a transient
@@ -1954,8 +1957,8 @@ export class AntigravityRuntime {
 			const activeWriter = binding.writer ?? writer;
 			if (binding.ompInvalidated) throw new AntigravityAcpError("protocol", "ACP session ownership was lost");
 			binding.ompTerminalStopReason = response.stopReason;
-			const usage = usageFromPrompt(response, binding.ompFallbackContextTokens);
-			if (seedUsage) mergeUsage(usage, seedUsage);
+			const promptUsage = usageFromPrompt(response, binding.ompFallbackContextTokens);
+			const usage = seedUsage ? mergeUsage(promptUsage, seedUsage) : promptUsage;
 			activeWriter.message.usage = usage;
 			this.metrics.record(response, usage);
 			const shadowNoticeCapture = binding.connection.consumeNoticeCapture?.(binding.session.sessionId);
@@ -1964,6 +1967,9 @@ export class AntigravityRuntime {
 			const failureCapture = !substantive || shadowNoticeCapture?.terminal !== undefined ? shadowNoticeCapture : undefined;
 			const quota = response.stopReason === "cancelled" ? undefined : quotaFromEvidence(turnText, failureCapture);
 			if (quota) await this.ompThrowQuota(binding, quota);
+			const rejected = response.stopReason === "refusal" || promptUsage.totalTokens === 0;
+			const overflow = response.stopReason !== "cancelled" && rejected ? contextOverflow(turnText) : undefined;
+			if (overflow) throw new AcpFailure("context", overflow, { requiresCompaction: true });
 			if (failureCapture && response.stopReason !== "cancelled") {
 				throw captureFailure(failureCapture, activeWriter.failureContext, undefined, substantive);
 			}
@@ -3049,18 +3055,22 @@ function planShadowDispatch(
 }
 
 function mergeUsage(target: PromptUsageResult, add: PromptUsageResult): PromptUsageResult {
-	target.input += add.input;
-	target.output += add.output;
-	target.cacheRead += add.cacheRead;
-	target.cacheWrite += add.cacheWrite;
-	target.totalTokens += add.totalTokens;
-	target.cost.input += add.cost.input;
-	target.cost.output += add.cost.output;
-	target.cost.cacheRead += add.cost.cacheRead;
-	target.cost.cacheWrite += add.cost.cacheWrite;
-	target.cost.total += add.cost.total;
-	if (add.reasoning !== undefined) target.reasoning = (target.reasoning ?? 0) + add.reasoning;
-	return target;
+	return {
+		...target,
+		input: target.input + add.input,
+		output: target.output + add.output,
+		cacheRead: target.cacheRead + add.cacheRead,
+		cacheWrite: target.cacheWrite + add.cacheWrite,
+		totalTokens: target.totalTokens + add.totalTokens,
+		cost: {
+			input: target.cost.input + add.cost.input,
+			output: target.cost.output + add.cost.output,
+			cacheRead: target.cost.cacheRead + add.cost.cacheRead,
+			cacheWrite: target.cost.cacheWrite + add.cost.cacheWrite,
+			total: target.cost.total + add.cost.total,
+		},
+		...(add.reasoning === undefined ? {} : { reasoning: (target.reasoning ?? 0) + add.reasoning }),
+	};
 }
 
 function findToolResult(
@@ -3191,7 +3201,8 @@ function captureFailure(
 			if (!seed) return classified;
 			// API detail can quote the transcript. Emit only a recognized cause
 			// that the stream writer can still classify without the raw detail.
-			return new AcpFailure(classified.code, `Antigravity ended history seed step ${seed.stepIndex}/${seed.stepCount} with its own error banner: ${acpFailureHint(classified.code)}`);
+			return new AcpFailure(classified.code, `Antigravity ended history seed step ${seed.stepIndex}/${seed.stepCount} with its own error banner: ${acpFailureHint(classified.code)}`,
+				classified.requiresCompaction ? { requiresCompaction: true } : undefined);
 		}
 	}
 	if (fixedTerminal) {
@@ -3200,7 +3211,8 @@ function captureFailure(
 		const message = seed
 			? `Antigravity ended history seed step ${seed.stepIndex}/${seed.stepCount} with its own error banner (${fixedTerminal})`
 			: `Antigravity ended the turn with its own error banner (${fixedTerminal})${hadOutput ? "" : " and produced no output"}`;
-		return new AcpFailure(code, message);
+		return new AcpFailure(code, message,
+			classified instanceof AcpFailure && classified.requiresCompaction ? { requiresCompaction: true } : undefined);
 	}
 	if (seed) {
 		return new AcpFailure("server", `Antigravity ended history seed step ${seed.stepIndex}/${seed.stepCount} with its own error banner`);

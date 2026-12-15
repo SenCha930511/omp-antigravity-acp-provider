@@ -6,11 +6,13 @@ import os from "node:os";
 import path from "node:path";
 import { setImmediate as tick } from "node:timers/promises";
 import { DatabaseSync } from "node:sqlite";
+import type { PromptRequest } from "@agentclientprotocol/sdk/unstable";
 import { usageFromPrompt } from "../extension/usage.ts";
 import { resolveAntigravityAcpDirectory } from "../extension/runtime/acp/antigravity.ts";
 import type { SessionCleanup } from "../extension/session-cleanup.ts";
 import { conversationDbPath } from "../extension/usage-db.ts";
 import { TierConnection, usageFromStepBatch } from "../extension/tier-connection.ts";
+import { mockAcpPrompt } from "./fixtures/mock-acp-prompt.ts";
 
 interface StepCounts {
   input: number;
@@ -125,12 +127,10 @@ test("promptWithoutUsageDeltas bypasses supplemental usage accounting and prompt
     handlers: {},
   });
   let calls = 0;
-  Object.defineProperty(connection, "connection", { value: {
-    prompt: async () => {
-      calls++;
-      return { stopReason: "end_turn" };
-    },
-  } });
+  mockAcpPrompt(connection, async () => {
+    calls++;
+    return { stopReason: "end_turn" };
+  });
   try {
     const response = await connection.promptWithoutUsageDeltas({ sessionId: "session", prompt: [{ type: "text", text: "/usage" }] });
     assert.equal(calls, 1);
@@ -150,18 +150,17 @@ test("concurrent /usage reads coalesce while a later read starts fresh", async (
     handlers: {},
   });
   let calls = 0;
-  connection.connection = {
-    prompt: async () => {
-      calls++;
-      await new Promise(resolve => setTimeout(resolve, 20));
-      return { stopReason: "end_turn" };
-    },
-  };
+  const inFlight = Promise.withResolvers<void>();
+  mockAcpPrompt(connection, async () => {
+    calls++;
+    await inFlight.promise;
+    return { stopReason: "end_turn" };
+  });
   try {
-    const [first, second] = await Promise.all([
-      connection.readUsage("session"),
-      connection.readUsage("session"),
-    ]);
+    const firstRead = connection.readUsage("session");
+    const secondRead = connection.readUsage("session");
+    inFlight.resolve();
+    const [first, second] = await Promise.all([firstRead, secondRead]);
     assert.equal(first, undefined);
     assert.equal(second, undefined);
     assert.equal(calls, 1, "a second caller must share the inflight read");
@@ -176,10 +175,10 @@ test("a /usage timeout cancels the side turn and closes a transport that never s
   const connection = createConnection();
   let cancels = 0;
   let closes = 0;
-  connection.connection = {
-    prompt: () => new Promise(() => {}),
-    cancel: async () => { cancels++; },
-  };
+  mockAcpPrompt(connection, () => Promise.withResolvers<never>().promise, async ({ sessionId }) => {
+    assert.equal(sessionId, "session");
+    cancels++;
+  });
   connection.close = async () => { closes++; };
   context.mock.timers.enable({ apis: ["setTimeout"] });
   try {
@@ -200,10 +199,11 @@ test("a /usage timeout closes the transport even when cancel never settles", asy
   const connection = createConnection();
   let cancels = 0;
   let closes = 0;
-  connection.connection = {
-    prompt: () => new Promise(() => {}),
-    cancel: () => { cancels++; return new Promise(() => {}); },
-  };
+  mockAcpPrompt(connection, () => Promise.withResolvers<never>().promise, ({ sessionId }) => {
+    assert.equal(sessionId, "session");
+    cancels++;
+    return Promise.withResolvers<never>().promise;
+  });
   connection.close = async () => { closes++; };
   context.mock.timers.enable({ apis: ["setTimeout"] });
   try {
@@ -228,14 +228,12 @@ test("a turn without /usage reports the local session db delta inline", async ()
   // The default usage mode suppresses /usage prompts; local token accounting
   // must still report the completed step without sending one.
   const connection = createConnection({ ompAcpDirectory: store.dir, ompUsageMode: "off" });
-  const prompts: Array<{ prompt: Array<{ type: string; text?: string }> }> = [];
-  connection.connection = {
-    prompt: async (request: { prompt: Array<{ type: string; text?: string }> }) => {
-      prompts.push(request);
-      insertStep(file, 5, { input: 100, output: 20, cachedWrite: 5, cachedRead: 40, thought: 10 });
-      return { stopReason: "end_turn" };
-    },
-  };
+  const prompts: PromptRequest[] = [];
+  mockAcpPrompt(connection, async request => {
+    prompts.push(request);
+    insertStep(file, 5, { input: 100, output: 20, cachedWrite: 5, cachedRead: 40, thought: 10 });
+    return { stopReason: "end_turn" };
+  });
   try {
     const response = await connection.prompt({ sessionId, prompt: [{ type: "text", text: "hello" }] });
     assert.deepEqual(response.usage, {
@@ -247,7 +245,7 @@ test("a turn without /usage reports the local session db delta inline", async ()
       totalTokens: 165,
     });
     assert.equal(prompts.length, 1, "the db fallback must not add a prompt");
-    assert.equal(prompts[0].prompt[0].text, "hello");
+    assert.deepEqual(prompts[0].prompt, [{ type: "text", text: "hello" }]);
     assert.equal(connection.usageQueryCount, 0, "the db fallback must not send /usage");
     assert.deepEqual(connection.usageStatus.get(sessionId), { source: "local session db (1 call)", cache: "reported" });
   } finally {
@@ -263,13 +261,11 @@ test("the session db cursor is per session", async () => {
   insertStep(first, 1, { input: 500, output: 50, cachedWrite: 0, cachedRead: 0, thought: 0 });
   insertStep(second, 8, { input: 700, output: 70, cachedWrite: 0, cachedRead: 0, thought: 0 });
   const connection = createConnection({ ompAcpDirectory: store.dir, ompUsageMode: "off" });
-  connection.connection = {
-    prompt: async (request: { sessionId: string }) => {
-      if (request.sessionId === "00000000-0000-4000-8000-000000000002") insertStep(first, 2, { input: 10, output: 1, cachedWrite: 0, cachedRead: 0, thought: 0 });
-      else insertStep(second, 9, { input: 20, output: 2, cachedWrite: 0, cachedRead: 0, thought: 0 });
-      return { stopReason: "end_turn" };
-    },
-  };
+  mockAcpPrompt(connection, async request => {
+    if (request.sessionId === "00000000-0000-4000-8000-000000000002") insertStep(first, 2, { input: 10, output: 1, cachedWrite: 0, cachedRead: 0, thought: 0 });
+    else insertStep(second, 9, { input: 20, output: 2, cachedWrite: 0, cachedRead: 0, thought: 0 });
+    return { stopReason: "end_turn" };
+  });
   try {
     const a = await connection.prompt({ sessionId: "00000000-0000-4000-8000-000000000002", prompt: [{ type: "text", text: "a" }] });
     const b = await connection.prompt({ sessionId: "00000000-0000-4000-8000-000000000003", prompt: [{ type: "text", text: "b" }] });
@@ -294,12 +290,10 @@ test("native response usage wins over the local session db", async () => {
     ompUsageRetry: async () => { retries++; },
   });
   const native = { inputTokens: 7, outputTokens: 3, totalTokens: 10 };
-  connection.connection = {
-    prompt: async () => {
-      insertStep(file, 2, { input: 800, output: 80, cachedWrite: 0, cachedRead: 0, thought: 0 });
-      return { stopReason: "end_turn", usage: native };
-    },
-  };
+  mockAcpPrompt(connection, async () => {
+    insertStep(file, 2, { input: 800, output: 80, cachedWrite: 0, cachedRead: 0, thought: 0 });
+    return { stopReason: "end_turn", usage: native };
+  });
   try {
     const response = await connection.prompt({ sessionId: "00000000-0000-4000-8000-000000000004", prompt: [{ type: "text", text: "hello" }] });
     assert.deepEqual(response.usage, native);
@@ -323,20 +317,18 @@ test("an advertised /usage query keeps the official delta instead of the session
   };
   const connection = createConnection({ ompAcpDirectory: store.dir, ompUsageMode: "auto" });
   let usageQueries = 0;
-  connection.connection = {
-    prompt: async (request: { prompt: Array<{ text?: string }> }) => {
-      if (request.prompt[0]?.text === "/usage") {
-        usageQueries++;
-        const totals = usageQueries === 1
-          ? "**Session total:** 100 tokens (prompt: 80, completion: 20, thinking: 0, cached: 10)"
-          : "**Session total:** 200 tokens (prompt: 180, completion: 20, thinking: 0, cached: 30)";
-        await handler?.({ sessionId: "00000000-0000-4000-8000-000000000005", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: totals } } });
-        return { stopReason: "end_turn" };
-      }
-      insertStep(file, 4, { input: 999, output: 99, cachedWrite: 0, cachedRead: 0, thought: 0 });
+  mockAcpPrompt(connection, async ({ prompt: [first] }) => {
+    if (first?.type === "text" && first.text === "/usage") {
+      usageQueries++;
+      const totals = usageQueries === 1
+        ? "**Session total:** 100 tokens (prompt: 80, completion: 20, thinking: 0, cached: 10)"
+        : "**Session total:** 200 tokens (prompt: 180, completion: 20, thinking: 0, cached: 30)";
+      await handler?.({ sessionId: "00000000-0000-4000-8000-000000000005", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: totals } } });
       return { stopReason: "end_turn" };
-    },
-  };
+    }
+    insertStep(file, 4, { input: 999, output: 99, cachedWrite: 0, cachedRead: 0, thought: 0 });
+    return { stopReason: "end_turn" };
+  });
   try {
     await handler?.({
       sessionId: "00000000-0000-4000-8000-000000000005",
@@ -371,20 +363,18 @@ test("a failed official /usage query degrades without a db fallback or extra pro
   };
   const connection = createConnection({ ompAcpDirectory: store.dir, ompUsageMode: "auto" });
   let usageQueries = 0;
-  connection.connection = {
-    prompt: async (request: { prompt: Array<{ text?: string }> }) => {
-      if (request.prompt[0]?.text === "/usage") {
-        usageQueries++;
-        if (usageQueries === 1) {
-          await handler?.({ sessionId: "00000000-0000-4000-8000-000000000006", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "**Session total:** 100 tokens (prompt: 80, completion: 20, thinking: 0, cached: 10)" } } });
-          return { stopReason: "end_turn" };
-        }
-        throw new Error("usage query failed");
+  mockAcpPrompt(connection, async ({ prompt: [first] }) => {
+    if (first?.type === "text" && first.text === "/usage") {
+      usageQueries++;
+      if (usageQueries === 1) {
+        await handler?.({ sessionId: "00000000-0000-4000-8000-000000000006", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "**Session total:** 100 tokens (prompt: 80, completion: 20, thinking: 0, cached: 10)" } } });
+        return { stopReason: "end_turn" };
       }
-      insertStep(file, 4, { input: 999, output: 99, cachedWrite: 0, cachedRead: 0, thought: 0 });
-      return { stopReason: "end_turn" };
-    },
-  };
+      throw new Error("usage query failed");
+    }
+    insertStep(file, 4, { input: 999, output: 99, cachedWrite: 0, cachedRead: 0, thought: 0 });
+    return { stopReason: "end_turn" };
+  });
   try {
     await handler?.({
       sessionId: "00000000-0000-4000-8000-000000000006",
@@ -417,12 +407,10 @@ test("OMP_ACP_USAGE=off disables both the /usage query and the local session db"
     ompUsageMode: "auto",
     ompUsageRetry: async () => { retries++; },
   });
-  connection.connection = {
-    prompt: async () => {
-      insertStep(file, 2, { input: 800, output: 80, cachedWrite: 0, cachedRead: 0, thought: 0 });
-      return { stopReason: "end_turn" };
-    },
-  };
+  mockAcpPrompt(connection, async () => {
+    insertStep(file, 2, { input: 800, output: 80, cachedWrite: 0, cachedRead: 0, thought: 0 });
+    return { stopReason: "end_turn" };
+  });
   try {
     const response = await connection.prompt({ sessionId: "00000000-0000-4000-8000-000000000007", prompt: [{ type: "text", text: "hello" }] });
     assert.equal(response.usage, undefined);
