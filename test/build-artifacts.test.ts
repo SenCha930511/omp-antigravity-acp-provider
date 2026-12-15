@@ -49,10 +49,10 @@ test("built runtime passes the full-context estimate to the final usage projecti
 
 test("final-response usage call sites pass the OMP fallback context estimate", () => {
   const text = fs.readFileSync(path.resolve("extension/runtime/runtime.ts"), "utf8");
-  const calls = text.match(/const usage = usageFromPrompt\(response[^)]*\);/g) ?? [];
+  const calls = text.match(/const promptUsage = usageFromPrompt\(response[^)]*\);/g) ?? [];
   assert.equal(calls.length, 2, "both final-response paths must project usage");
   for (const call of calls) {
-    assert.equal(call, "const usage = usageFromPrompt(response, binding.ompFallbackContextTokens);");
+    assert.equal(call, "const promptUsage = usageFromPrompt(response, binding.ompFallbackContextTokens);");
   }
 });
 

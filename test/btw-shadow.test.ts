@@ -32,6 +32,7 @@ const DEVELOPER = "<system-reminder>\nEphemeral side-channel turn; reuses curren
   "Do NOT emit tool calls; reply plain text only. Tool calls discarded without execution.\n</system-reminder>";
 const user = (content: string) => ({ role: "user", content, timestamp: 1 });
 const assistant = (content: string) => ({ role: "assistant", content, provider: "antigravity-acp-provider", model: model.id, timestamp: 2 });
+const contextOverflowReply = "The input token count exceeds the maximum number of tokens allowed (1048576); input token count: 1098935.";
 
 // Mirrors the observed OMP side context: main history, a developer ephemeral
 // instruction, then the `<btw>` question.
@@ -95,6 +96,11 @@ async function fixture(options: { store?: boolean; routing?: boolean } = {}) {
             return await cancelled.promise;
           }
           if (action === "fail") throw new Error("synthetic shadow failure");
+          if (action === "overflow") {
+            connectionOptions.handlers.onUpdate({ sessionId: connection.id,
+              update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: contextOverflowReply } } });
+            return { stopReason: "end_turn" };
+          }
           connectionOptions.handlers.onUpdate({ sessionId: connection.id,
             update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `SIDE_ANSWER:${connection.prompts.length}` } } });
           return { stopReason: "end_turn" };
@@ -324,6 +330,24 @@ test("shadow: cancellation and prompt failure rebuild before the next question",
       assert.match(wire(rebuilt.prompts[0]), /MAIN_ASK/, "reconstruction re-seeds the supplied side context");
     } finally { await f.close(); }
   }
+});
+
+test("shadow: a zero-usage overflow reply fails with compaction and rebuilds", async () => {
+  const f = await fixture();
+  try {
+    const main = [user("MAIN_ASK"), assistant("MAIN_ANSWER")];
+    f.actions.push("overflow");
+    const events = await f.side(main, "BTW_OVERFLOW");
+    const error = events.find(event => event.type === "error")?.error;
+    assert.match(error.errorMessage, /Antigravity context overflow/);
+    assert.equal(error.errorRequiresCompaction, true, "OMP must be told to compact");
+    assert.equal(f.connections[0].process.alive, false, "the uncertain shadow must close");
+    assert.deepEqual(await shadowProcesses(f.runtime), []);
+
+    await f.side(main, "BTW_RECOVERED", { sessionId: "MAIN:side:conversation:btw:b:0" });
+    assert.equal(f.connections.length, 2, "the next side question must rebuild");
+    assert.match(wire(f.connections[1].prompts[0]), /BTW_RECOVERED/);
+  } finally { await f.close(); }
 });
 
 test("shadow: model, mode and instruction changes each rebuild the shadow", async () => {

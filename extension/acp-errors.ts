@@ -188,6 +188,9 @@ export function classifyAcpFailure(error: unknown, context: AcpFailureContext = 
       && OAUTH_NETWORK_REFRESH.test(error.message) && !/invalid_grant/i.test(error.message)) {
       return new AcpFailure("transport", appendHint(error.message, TRANSPORT_RULE), cause);
     }
+    if ((error.code === "protocol" || error.code === "invalid_input") && CONTEXT_RULE.match.test(error.message)) {
+      return new AcpFailure("context", appendHint(error.message, CONTEXT_RULE), { ...cause, requiresCompaction: true });
+    }
     if (error.code === "protocol" || error.code === "invalid_input") return new AcpFailure("protocol", appendHint(error.message, PROTOCOL_RULE), cause);
     if (error.code === "model") return new AcpFailure("model", error.message, cause);
   }
@@ -201,7 +204,10 @@ export function classifyAcpFailure(error: unknown, context: AcpFailureContext = 
   }
   for (const rule of RULES) {
     if (rule.match.test(message)) {
-      return new AcpFailure(rule.code, appendHint(message, rule), { cause: error });
+      return new AcpFailure(rule.code, appendHint(message, rule), {
+        cause: error,
+        ...(rule.code === "context" ? { requiresCompaction: true } : {}),
+      });
     }
   }
   const redacted = redactSensitiveText(message);
