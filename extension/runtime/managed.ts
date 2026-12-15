@@ -36,6 +36,7 @@ let inFlight: Promise<void> | undefined;
 let managedInFlight: Promise<void> | undefined;
 let nextUpdateCheckAt = 0;
 let backgroundUpdate: Promise<void> | undefined;
+let backgroundUpdateError: string | undefined;
 
 interface RegistryEntry {
 	archive: string;
@@ -97,6 +98,7 @@ export interface RuntimeSetupStatus {
 	updateMode: RuntimeUpdateMode;
 	platform: string;
 	musl: boolean;
+	backgroundError?: string;
 }
 
 export interface RuntimeUpdateStatus {
@@ -128,6 +130,7 @@ export function inspectRuntimeSetup(): RuntimeSetupStatus {
 		updateMode: loadConfig().runtimeUpdates,
 		platform: key,
 		musl: isMuslLinux(),
+		...(backgroundUpdateError ? { backgroundError: backgroundUpdateError } : {}),
 	};
 }
 
@@ -331,15 +334,21 @@ function scheduleBackgroundUpdate(managedLaunch: AntigravityLaunch, seams: Manag
 	const install = seams.installRuntime ?? installRuntime;
 	const directory = path.dirname(managedLaunch.command);
 	const update = (async () => {
+		backgroundUpdateError = undefined;
 		const { release } = await latestRelease(platformKey(), false);
 		const record = readInstallRecord(directory);
 		if (record) {
 			const comparison = compareRuntimeVersions(record.version, release.version);
-			if (comparison > 0) return;
+			if (comparison > 0) {
+				if (await verifyRuntimeRecordPayload(directory, record)) return;
+				throw new Error(`Managed Antigravity ACP ${record.version} is damaged and newer than the approved ${release.version}. Reinstall it manually.`);
+			}
 			if (comparison === 0 && await verifyRuntimeRecordPayload(directory, record) && isInstalledRelease(directory, release)) return;
 		}
 		await install(release);
-	})().catch(() => undefined).finally(() => { backgroundUpdate = undefined; });
+	})().catch((error: unknown) => {
+		backgroundUpdateError = error instanceof Error ? error.message : String(error);
+	}).finally(() => { backgroundUpdate = undefined; });
 	backgroundUpdate = update;
 	seams.onBackgroundUpdate?.(update);
 }

@@ -38,6 +38,10 @@ test("context, timeout, server and transport failures remain distinguishable", (
   const wrapped = classifyAcpFailure(new AntigravityAcpError("protocol", "prompt is too long for this model"));
   assert.equal(wrapped.code, "context");
   assert.equal((wrapped as AcpFailure).requiresCompaction, true);
+  const overflow = classifyAcpFailure(new AntigravityAcpError("protocol",
+    "The input token count exceeds the maximum number of tokens allowed (1048576)"));
+  assert.equal(overflow.code, "context");
+  assert.equal((overflow as AcpFailure).requiresCompaction, true);
   assert.equal(classify("request timed out after 5000ms").code, "timeout");
   assert.equal(classify("Antigravity ACP error 503: service unavailable").code, "server");
   assert.equal(classify("socket hang up").code, "transport");

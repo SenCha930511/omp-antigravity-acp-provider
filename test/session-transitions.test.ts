@@ -174,10 +174,10 @@ async function fixture(maxIdleEntries = 2) {
               connection.emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
               return action === "seed-quota-reset" || action === "seed-quota-reply" ? { stopReason: "end_turn" } : okResponse();
             }
-            if (action === "overflow" || action === "preamble-overflow") {
+            if (action === "overflow" || action === "preamble-overflow" || action === "refusal-overflow") {
               const text = action === "preamble-overflow" ? `Normal explanation follows\n${contextOverflowReply}` : contextOverflowReply;
               connection.emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
-              return okResponse();
+              return action === "refusal-overflow" ? { stopReason: "refusal" } : okResponse();
             }
             if (action === "seed-overflow") {
               if (payload(request).includes("Historical context chunk (seed step)")) {
@@ -310,6 +310,31 @@ test("a quoted context overflow notice after ordinary text remains a normal assi
     const answer = await f.turn("quoted-overflow", [user("REQ_QUOTED_OVERFLOW")]);
     assert.match(answer.content.map((block: any) => block.type === "text" ? block.text : "").join(""), /Normal explanation follows/);
     assert.ok((await f.store.get("quoted-overflow"))!.expectedAssistantFingerprint);
+    assert.equal(f.connections[0].process.alive, true);
+  } finally { await f.close(); }
+});
+
+test("a refusal overflow reply fails with compaction even without usage", async () => {
+  const f = await fixture();
+  try {
+    f.actions.push("refusal-overflow");
+    await assert.rejects(f.turn("refusal-overflow", [user("REQ_REFUSAL_OVERFLOW")]), error => {
+      assert.match(String(error), /Antigravity context overflow/);
+      assert.equal((error as any).errorRequiresCompaction, true, "OMP must be told to compact");
+      return true;
+    });
+    assert.equal(await f.store.get("refusal-overflow"), undefined, "the overflowed checkpoint must be retired");
+  } finally { await f.close(); }
+});
+
+test("an exact overflow notice with response usage remains a normal answer", async () => {
+  const f = await fixture();
+  try {
+    f.setPromptUsage({ inputTokens: 10, outputTokens: 2, thoughtTokens: 1 });
+    f.actions.push("overflow");
+    const answer = await f.turn("metered-overflow", [user("REQ_METERED_OVERFLOW")]);
+    assert.match(answer.content.map((block: any) => block.type === "text" ? block.text : "").join(""), /The input token count exceeds/);
+    assert.ok((await f.store.get("metered-overflow"))!.expectedAssistantFingerprint);
     assert.equal(f.connections[0].process.alive, true);
   } finally { await f.close(); }
 });

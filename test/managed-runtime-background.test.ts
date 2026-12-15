@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { ensureManagedRuntime, platformKey } from "../extension/runtime/managed.ts";
+import { ensureManagedRuntime, inspectRuntimeSetup, platformKey } from "../extension/runtime/managed.ts";
 
 const DAY_MS = 24 * 60 * 60_000;
 const ENV_KEYS = ["HOME", "USERPROFILE", "GEMINI_HOME", "PI_CODING_AGENT_DIR", "AGY_ACP_BIN", "PATH"] as const;
@@ -101,6 +101,52 @@ test("a background update check installs an approved newer release", async (t) =
   assert.equal(updates.length, 1, "a valid managed runtime schedules one background check");
   await updates[0]!;
   assert.equal(installs, 1, "the background check installs the approved release");
+});
+
+test("a damaged newer-than-approved payload is reported without a downgrade", async (t) => {
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "omp-managed-background-newer-damaged-"));
+  const home = path.join(work, "home");
+  if (!isolate(t, work, home)) return;
+  const { release: installed, binary } = installManagedFixture(home, "999.0.0");
+  fs.writeFileSync(binary, "#!/bin/sh\nexit 1\n");
+  fakeNow += 2 * DAY_MS;
+  const updates: Promise<void>[] = [];
+  let installs = 0;
+  await ensureManagedRuntime(undefined, {
+    now: () => fakeNow,
+    onBackgroundUpdate: (promise: Promise<void>) => { updates.push(promise); },
+    resolveLatestRelease: async () => ({ release: { ...installed, version: "1.0.0" }, officialVersion: "1.0.0" }),
+    installRuntime: async () => {
+      installs += 1;
+      throw new Error("a newer-than-approved payload must not be downgraded");
+    },
+  });
+  await updates[0]!;
+  assert.equal(installs, 0, "a newer-than-approved payload must not be downgraded");
+  assert.match(inspectRuntimeSetup().backgroundError ?? "", /damaged and newer than the approved 1\.0\.0/u);
+});
+
+test("an intact newer-than-approved payload is retained and still schedules a check", async (t) => {
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "omp-managed-background-newer-intact-"));
+  const home = path.join(work, "home");
+  if (!isolate(t, work, home)) return;
+  const { release: installed } = installManagedFixture(home, "999.0.0");
+  fakeNow += 2 * DAY_MS;
+  const updates: Promise<void>[] = [];
+  let installs = 0;
+  await ensureManagedRuntime(undefined, {
+    now: () => fakeNow,
+    onBackgroundUpdate: (promise: Promise<void>) => { updates.push(promise); },
+    resolveLatestRelease: async () => ({ release: { ...installed, version: "1.0.0" }, officialVersion: "1.0.0" }),
+    installRuntime: async () => {
+      installs += 1;
+      throw new Error("an intact newer payload must not be replaced by an older release");
+    },
+  });
+  assert.equal(updates.length, 1, "the background check still runs for a newer payload");
+  await updates[0]!;
+  assert.equal(installs, 0, "the background check must not downgrade an intact newer payload");
+  assert.equal(inspectRuntimeSetup().backgroundError, undefined, "an intact newer payload is not an error");
 });
 
 test("readiness resolves without waiting on a pending background update check", async (t) => {
