@@ -171,6 +171,18 @@ function assertWarmDelta(wire: Wire, previous: number, sessionId: string, curren
   return delta;
 }
 
+test("ACP v1 wire turns preserve prompt billing and streamed server occupancy", async t => {
+  const f = await fixture(t);
+  const events = await turn(f.start(), [user("ACP_USAGE_WIRE")], OLD, { routing: {} });
+  const { usage } = completed(events);
+  assert.equal(usage.input, 31, "the SDK must preserve session/prompt's input usage");
+  assert.equal(usage.output, 7, "the SDK must preserve session/prompt's output usage");
+  assert.equal(usage.totalTokens, 38);
+  assert.equal(usage.contextTokens, 12_345, "the streamed usage_update is independent of billing usage");
+  assert.equal(usage.contextTokensSource, "server");
+  assert.equal(events.flatMap(event => event.type === "text_delta" ? [event.delta] : []).join(""), "WIRE_USAGE_ANSWER");
+});
+
 test("persistent main creation keeps Slot 1 empty and installs policy through resume without losing routing metadata", async t => {
   const f = await fixture(t);
   completed(await turn(f.start(), [user("FIRST_TURN")], OLD, { tools: [read] }));

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import type { PromptRequest, PromptResponse, SessionNotification } from "@agentclientprotocol/sdk";
+import type { PromptRequest, PromptResponse, SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import {
   alignContextTokens,
   applyCompactionUpdate,
@@ -8,6 +8,7 @@ import {
 } from "../extension/acp-compaction.ts";
 import { AntigravityAcpConnection, type AntigravityConnectionHandlers } from "../extension/runtime/acp/connection.ts";
 import { TierConnection } from "../extension/tier-connection.ts";
+import { mockAcpPrompt } from "./fixtures/mock-acp-prompt.ts";
 
 function bareConnection() {
   const connection: any = Object.create(TierConnection.prototype);
@@ -100,7 +101,7 @@ function tierWithUsageUpdates(prompt: (connection: TierConnection, request: Prom
     args: ["-e", "process.stdin.resume()"],
     ompAcpDirectory: "",
   });
-  Object.defineProperty(connection, "connection", { value: { prompt: (request: PromptRequest) => prompt(connection, request) } });
+  mockAcpPrompt(connection, request => prompt(connection, request));
   return connection;
 }
 
