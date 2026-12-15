@@ -7,6 +7,7 @@ import { cleanOmpSystemInstructions } from "../extension/tool-routing.ts";
 import { ColdRebuildSeedOverflowError } from "../extension/runtime/prompt.ts";
 import { PiEventWriter } from "../extension/runtime/stream/pi-events.ts";
 import { usageFromPrompt } from "../extension/usage.ts";
+import { contextOverflow } from "../extension/usage-accounting.ts";
 
 function classify(message: string): AcpFailure {
   const failure = classifyAcpFailure(new Error(message));
@@ -31,11 +32,29 @@ test("quota exhaustion stays non-retryable while throttling stays retryable", ()
 });
 
 test("context, timeout, server and transport failures remain distinguishable", () => {
-  assert.equal(classify("prompt is too long for this model").code, "context");
+  const context = classify("prompt is too long for this model");
+  assert.equal(context.code, "context");
+  assert.equal(context.requiresCompaction, true);
+  const wrapped = classifyAcpFailure(new AntigravityAcpError("protocol", "prompt is too long for this model"));
+  assert.equal(wrapped.code, "context");
+  assert.equal((wrapped as AcpFailure).requiresCompaction, true);
+  const overflow = classifyAcpFailure(new AntigravityAcpError("protocol",
+    "The input token count exceeds the maximum number of tokens allowed (1048576)"));
+  assert.equal(overflow.code, "context");
+  assert.equal((overflow as AcpFailure).requiresCompaction, true);
   assert.equal(classify("request timed out after 5000ms").code, "timeout");
   assert.equal(classify("Antigravity ACP error 503: service unavailable").code, "server");
   assert.equal(classify("socket hang up").code, "transport");
   assert.equal(classify("ACP session ownership was lost").code, "protocol");
+});
+
+test("contextOverflow matches only the whole plain-text overflow notice", () => {
+  const notice = "The input token count exceeds the maximum number of tokens allowed (1048576); input token count: 1098935.";
+  assert.equal(contextOverflow(notice), `Antigravity context overflow: ${notice}`);
+  assert.equal(contextOverflow(`\n  ${notice}\n`), `Antigravity context overflow: ${notice}`, "surrounding whitespace is trimmed");
+  assert.equal(contextOverflow(notice.replace(/\.$/u, "")), `Antigravity context overflow: ${notice.replace(/\.$/u, "")}`, "the trailing period is optional");
+  assert.equal(contextOverflow(`Normal explanation follows\n${notice}`), undefined, "a prefixed quotation is an answer");
+  assert.equal(contextOverflow(`${notice} Extra trailing text`), undefined, "a suffixed quotation is an answer");
 });
 
 test("vendor codes survive when the message is ambiguous", () => {

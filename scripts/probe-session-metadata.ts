@@ -1,5 +1,6 @@
 // Explicit, isolated live probe of Google ACP session metadata. No production
 // configuration is changed. The only OMP tool reads a synthetic in-memory value.
+import { observeSessionRequests } from "./acp-session-probe.ts";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -27,17 +28,15 @@ const runtime = new AntigravityRuntime((options: any) => {
     },
     onPermission: async () => ({ outcome: { outcome: "cancelled" } }),
   } });
-  const rpc = connection.connection;
-  const createSession = rpc.newSession.bind(rpc);
-  rpc.newSession = async (request: any) => {
-    const response = await createSession({ ...request, _meta: { antigravity: {
+  observeSessionRequests(connection, (method, params) => {
+    if (method !== "session/new") return;
+    params._meta = { antigravity: {
       systemPrompt: { append: `For this diagnostic only: use the supplied omp_read tool to read probe://fixture. Do not access real files or use any other tool. After the tool result, append this exact confirmation: ${marker}` },
       eagerMcpServers: ["pi-bridge"],
       enabledTools: [],
-    } } });
+    } };
     report.metadataSent = true;
-    return response;
-  };
+  });
   return connection;
 }, "yolo");
 

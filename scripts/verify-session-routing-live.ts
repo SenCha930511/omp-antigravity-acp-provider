@@ -1,5 +1,6 @@
 // Explicit live smoke test. Synthetic OMP tools do not read/write real files
 // or execute commands. Session restoration uses an isolated temporary mapping.
+import { observeSessionRequests } from "./acp-session-probe.ts";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -48,19 +49,15 @@ function createRuntime(mode: string, mapping: string) {
       assert.ok(supportsReplaceableSystemPrompt(response), "This diagnostic requires official ACP with private append and replaceable session/resume");
       return response;
     };
-    const transport = connection.connection.connection;
-    const send = transport.sendRequest.bind(transport);
-    transport.sendRequest = (method: string, params: any, ...rest: any[]) => {
-      if (["session/new", "session/load", "session/resume"].includes(method)) {
-        const meta = params._meta?.antigravity;
-        const append = meta?.systemPrompt?.append ?? "";
-        report.sessions.push({ method, mode, sessionId: params.sessionId,
-          systemPromptPresent: meta !== undefined && Object.hasOwn(meta, "systemPrompt"),
-          systemAppend: append.includes("Diagnostic only."), taskMapping: append.includes("maps to omp_task"),
-          eager: meta?.eagerMcpServers, enabledTools: meta?.enabledTools, disabledTools: meta?.disabledTools });
-      }
-      return send(method, params, ...rest);
-    };
+    observeSessionRequests(connection, (method, params) => {
+      if (method === "session/prompt") return;
+      const meta = params._meta?.antigravity;
+      const append = meta?.systemPrompt?.append ?? "";
+      report.sessions.push({ method, mode, sessionId: params.sessionId,
+        systemPromptPresent: meta !== undefined && Object.hasOwn(meta, "systemPrompt"),
+        systemAppend: append.includes("Diagnostic only."), taskMapping: append.includes("maps to omp_task"),
+        eager: meta?.eagerMcpServers, enabledTools: meta?.enabledTools, disabledTools: meta?.disabledTools });
+    });
     return connection;
   }, "yolo", new AcpSessionStore(mapping));
 }

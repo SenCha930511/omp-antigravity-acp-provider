@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { TierConnection } from "../extension/tier-connection.ts";
+import { mockAcpPrompt } from "./fixtures/mock-acp-prompt.ts";
 
 function connection(): any {
   return new TierConnection({
@@ -14,14 +15,12 @@ function connection(): any {
 test("continues a max_tokens turn on the same session", async () => {
   const tier = connection();
   const calls: any[] = [];
-  tier.connection = {
-    prompt: async (request: any) => {
-      calls.push(request);
-      return calls.length === 1
-        ? { stopReason: "max_tokens", usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15, thoughtTokens: 2, cachedReadTokens: 3, cachedWriteTokens: 1 } }
-        : { stopReason: "end_turn", usage: { inputTokens: 20, outputTokens: 7, totalTokens: 27, thoughtTokens: 4, cachedReadTokens: 5, cachedWriteTokens: 1 } };
-    },
-  };
+  mockAcpPrompt(tier, async request => {
+    calls.push(request);
+    return calls.length === 1
+      ? { stopReason: "max_tokens", usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15, thoughtTokens: 2, cachedReadTokens: 3, cachedWriteTokens: 1 } }
+      : { stopReason: "end_turn", usage: { inputTokens: 20, outputTokens: 7, totalTokens: 27, thoughtTokens: 4, cachedReadTokens: 5, cachedWriteTokens: 1 } };
+  });
   try {
     const response = await tier.prompt({ sessionId: "session", prompt: [{ type: "text", text: "hello" }] });
     assert.equal(response.stopReason, "end_turn");
@@ -43,16 +42,14 @@ test("continues a max_tokens turn on the same session", async () => {
 test("does not continue when agy already reported its own output-limit notice", async () => {
   const tier = connection();
   let calls = 0;
-  tier.connection = {
-    prompt: async () => {
-      calls++;
-      await tier.handlers.onUpdate({
-        sessionId: "session",
-        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "your previous response was cut off because it exceeded the output token limit" } },
-      });
-      return { stopReason: "max_tokens" };
-    },
-  };
+  mockAcpPrompt(tier, async () => {
+    calls++;
+    await tier.handlers.onUpdate({
+      sessionId: "session",
+      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "your previous response was cut off because it exceeded the output token limit" } },
+    });
+    return { stopReason: "max_tokens" };
+  });
   try {
     const response = await tier.prompt({ sessionId: "session", prompt: [{ type: "text", text: "hello" }] });
     assert.equal(response.stopReason, "max_tokens");
@@ -65,15 +62,13 @@ test("does not continue when agy already reported its own output-limit notice", 
 test("a throwing held-notice handler cannot leak active prompt accounting", async () => {
   const tier = connection();
   (tier as any).noticeHandler = async () => { throw new Error("notice delivery failed"); };
-  tier.connection = {
-    prompt: async () => {
-      await tier.handlers.onUpdate({
-        sessionId: "session",
-        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "your previous response was cut off because it exceeded the output" } },
-      });
-      return { stopReason: "end_turn" };
-    },
-  };
+  mockAcpPrompt(tier, async () => {
+    await tier.handlers.onUpdate({
+      sessionId: "session",
+      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "your previous response was cut off because it exceeded the output" } },
+    });
+    return { stopReason: "end_turn" };
+  });
   try {
     const response = await tier.prompt({ sessionId: "session", prompt: [{ type: "text", text: "hello" }] });
     assert.equal(response.stopReason, "end_turn");

@@ -29,7 +29,7 @@ try {
   const sessionId = session.sessionId;
 
   await assert.rejects(
-    connection.connection.request("unknown/method", {}),
+    connection.connection.agent.request("unknown/method", {}),
     (error: any) => error.code === -32601,
   );
 

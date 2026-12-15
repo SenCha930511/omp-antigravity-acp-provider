@@ -10,7 +10,10 @@ async function probe(capability) {
   connection.processFailure = new Promise(() => {});
   connection.initialize = async () => ({ agentCapabilities: { sessionCapabilities: { close: capability } } });
   connection.connection = {
-    closeSession: async request => { closeCalls.push(request); },
+    agent: { async request(method, params) {
+      assert.equal(method, "session/close");
+      closeCalls.push(params);
+    } },
   };
   connection.sessions = new Map([["fixture-session", { sessionId: "fixture-session" }]]);
   const closed = await connection.closeSession("fixture-session");
@@ -35,7 +38,7 @@ timeoutConnection.protocolFailure = Promise.withResolvers().promise;
 timeoutConnection.processFailure = Promise.withResolvers().promise;
 timeoutConnection.initialize = async () => ({ agentCapabilities: { sessionCapabilities: { close: {} } } });
 timeoutConnection.operationTimeoutMs = 25;
-timeoutConnection.connection = { closeSession: () => Promise.withResolvers().promise };
+timeoutConnection.connection = { agent: { request: () => Promise.withResolvers().promise } };
 timeoutConnection.sessions = new Map([["fixture-session", { sessionId: "fixture-session" }]]);
 timeoutConnection.close = async () => { timeoutCalls.push("process-close"); };
 if (mock?.timers?.enable) {

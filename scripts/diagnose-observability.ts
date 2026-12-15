@@ -1,5 +1,6 @@
 // Explicit live diagnostic: consumes quota and creates official ACP sessions.
 // Run with Bun. Prints only test prompts/results and event counts, never auth.
+import { observeSessionRequests } from "./acp-session-probe.ts";
 import assert from "node:assert/strict";
 import path from "node:path";
 import os from "node:os";
@@ -21,6 +22,7 @@ const reports: any[] = [];
 let active: any;
 let provider: any;
 const hooks = new Map<string, Function>();
+const observed = new WeakSet<object>();
 const wrapped = new WeakSet<object>();
 const originalPrompt = TierConnection.prototype.prompt;
 const originalInitialize = TierConnection.prototype.initialize;
@@ -28,22 +30,20 @@ const synthetic = "[SYNTHETIC_THOUGHT_DIAGNOSTIC]";
 
 TierConnection.prototype.initialize = async function(signal) {
   const initialize = await originalInitialize.call(this, signal);
-  const transport = this.connection.connection;
-  const send = transport.sendRequest.bind(transport);
-  transport.sendRequest = (method, params, ...rest) => {
-    if (["session/new", "session/load", "session/resume"].includes(method)) {
-      const append = params._meta?.antigravity?.systemPrompt?.append;
-      active.sessionRouting.push({
-        method,
-        nativeInstructionPresent: append?.includes("DIAGNOSTIC_SYSTEM_MARKER") === true,
-        piTaskMappingPresent: append?.includes("guidance about task maps to omp_task") === true,
-        schemaGuidancePresent: append?.includes("supplied tool schema") === true,
-        legacyApprovalTextPresent: append?.includes("obtain explicit approval") === true,
-        append,
-      });
-    }
-    return send(method, params, ...rest);
-  };
+  if (observed.has(this)) return initialize;
+  observed.add(this);
+  observeSessionRequests(this, (method, params) => {
+    if (method === "session/prompt") return;
+    const append = params._meta?.antigravity?.systemPrompt?.append;
+    active.sessionRouting.push({
+      method,
+      nativeInstructionPresent: append?.includes("DIAGNOSTIC_SYSTEM_MARKER") === true,
+      piTaskMappingPresent: append?.includes("guidance about task maps to omp_task") === true,
+      schemaGuidancePresent: append?.includes("supplied tool schema") === true,
+      legacyApprovalTextPresent: append?.includes("obtain explicit approval") === true,
+      append,
+    });
+  });
   return initialize;
 };
 
