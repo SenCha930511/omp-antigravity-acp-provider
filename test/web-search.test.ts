@@ -7,6 +7,7 @@ import test from "node:test";
 import type { OmpCommandContext } from "../extension/auth-sync.ts";
 import { registerOmpAdapter } from "../extension/index.ts";
 import { TierConnection } from "../extension/runtime.mjs";
+import { runWebSearch } from "../extension/web-search.ts";
 
 const fixture = fileURLToPath(new URL("../../test/fixtures/web-search-acp.mjs", import.meta.url));
 
@@ -197,6 +198,65 @@ test("OMP's registered web hook runs an isolated, grounded ACP search", async t 
     }, "keep in-scope results but do not show synthesis from mixed-scope evidence");
   });
 
+  await t.test("opaque agy 1.5.30 search_web updates validate structured URLs and select fast low-effort model", async () => {
+    fixtureMode = "opaque-agy";
+    const beforeCount = (await calls()).length;
+    assert.deepEqual(await search("adapter fixture"), {
+      provider: "google",
+      answer: "Opaque agy 1.5.30 answer.",
+      sources: [{ title: "Docs release", url: "https://docs.example.org/release.pdf", snippet: "From agy 1.5.30." }],
+      citations: [{ title: "Docs release", url: "https://docs.example.org/release.pdf", citedText: "From agy 1.5.30." }],
+      searchQueries: ["adapter fixture"],
+      usage: { searchRequests: 1, inputTokens: 12, outputTokens: 18, totalTokens: 30 },
+    });
+    const recent = (await calls()).slice(beforeCount);
+    const configChanges = recent
+      .filter(call => call.method === "session/set_config_option")
+      .map(call => call.params as { configId?: string; value?: string });
+    assert.ok(configChanges.some(change => change.configId === "model" && change.value === "gemini-4-hydrogen"));
+    assert.ok(configChanges.some(change => change.configId === "thought_level" && change.value === "low"));
+
+    fixtureMode = "opaque-empty";
+    await assert.rejects(search("adapter fixture"), /no verifiable.*source/i);
+  });
+
+  await t.test("grounding redirect URLs resolve before deduplication and site scope filtering", async () => {
+    const resolvedTargets = new Map<string, string>([
+      ["https://vertexaisearch.cloud.google.com/grounding-api-redirect/TOKEN_ONE", "https://docs.example.org/release.pdf"],
+      ["https://vertexaisearch.cloud.google.com/grounding-api-redirect/TOKEN_DUP", "https://docs.example.org/release.pdf#top"],
+      ["https://vertexaisearch.cloud.google.com/grounding-api-redirect/TOKEN_BLOCKED", "https://blocked.example.org/extra.pdf"],
+    ]);
+    const result = await runWebSearch(
+      {
+        query: "adapter fixture",
+        parsedQuery: { sites: ["example.org"], excludedSites: ["blocked.example.org"] },
+      },
+      {
+        requireAuth: async () => {},
+        prepareRuntime: async () => {},
+        signal: new AbortController().signal,
+        connect: cwd => new TierConnection({
+          cwd, command: process.execPath, args: [fixture, callsFile, "opaque-redirect"],
+          ompNativeTools: "search", ompDebugToolUpdates: true,
+        }),
+        resolveRedirect: async url => {
+          const target = resolvedTargets.get(url.href);
+          if (!target) return undefined;
+          const parsed = new URL(target);
+          parsed.hash = "";
+          return parsed;
+        },
+      },
+    );
+    assert.deepEqual(result, {
+      provider: "google",
+      sources: [{ title: "Docs", url: "https://docs.example.org/release.pdf", snippet: "Resolved doc." }],
+      citations: [{ title: "Docs", url: "https://docs.example.org/release.pdf", citedText: "Resolved doc." }],
+      searchQueries: ["adapter fixture"],
+      usage: { searchRequests: 1, inputTokens: 12, outputTokens: 18, totalTokens: 30 },
+    });
+  });
+
   fixtureMode = "pending";
   await assert.rejects(search("adapter fixture", { timeoutMs: 2_000 }), /timed out/i);
   assert.equal(connections.at(-1)?.process.alive, false);
@@ -214,4 +274,64 @@ test("OMP's registered web hook runs an isolated, grounded ACP search", async t 
   await events.get("session_shutdown")?.({}, { sessionManager: { getSessionId: () => "another-provider-chat" } } as OmpCommandContext);
   events.delete("session_shutdown");
   await assert.rejects(search("after shutdown"), /adapter is closed/i);
+});
+
+test("warm isolated search connection reuses initialized ACP process across searches and closes on shutdown", async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-acp-web-warm-"));
+  const callsFile = path.join(root, "calls.jsonl");
+  const stateDir = path.join(root, "adapter");
+  const testEnv = {
+    HOME: root, USERPROFILE: root,
+    AGY_ACP_BIN: process.execPath, GEMINI_HOME: path.join(root, "gemini"), GEMINI_API_KEY: "offline-fixture",
+  };
+  const previous = Object.keys(testEnv).map(key => [key, process.env[key]] as const);
+  Object.assign(process.env, testEnv);
+  const events = new Map<string, (event: unknown, ctx: OmpCommandContext) => unknown>();
+  const connections: Array<{ connection: TierConnection; cwd?: string }> = [];
+  t.after(async () => {
+    try { await events.get("session_shutdown")?.({}, {} as OmpCommandContext); }
+    finally {
+      for (const [key, value] of previous) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+  type Provider = { webSearch: (params: Record<string, unknown>) => Promise<unknown> };
+  let provider: Provider | undefined;
+  await registerOmpAdapter({
+    on: (name, handler) => { events.set(name, handler); },
+    registerProvider(_name, config) { provider = config as Provider; },
+    registerTool() {},
+    registerCommand() {},
+  }, stateDir, options => {
+    const connection = new TierConnection({
+      ...options, launch: undefined, sharedDaemon: undefined,
+      command: process.execPath, args: [fixture, callsFile, "opaque-agy"],
+    });
+    connections.push({ connection, cwd: options.cwd });
+    return connection;
+  }, { warmup: true });
+  assert.ok(provider);
+
+  const first = await provider.webSearch({ query: "first query" });
+  const second = await provider.webSearch({ query: "second query" });
+  assert.ok(first && second);
+  assert.equal(connections.length, 1, "second search should reuse the warm isolated connection");
+  assert.equal(connections[0]?.connection.process.alive, true, "warm connection stays ready while idle");
+
+  const wire = (await fs.readFile(callsFile, "utf8")).trim().split("\n").map(line => JSON.parse(line) as { method?: string; params?: { cwd?: string } });
+  assert.equal(wire.filter(call => call.method === "initialize").length, 1);
+  assert.equal(wire.filter(call => call.method === "session/new").length, 2);
+  assert.equal(wire.filter(call => call.method === "session/close").length, 2);
+  for (const created of wire.filter(call => call.method === "session/new")) {
+    assert.ok(created.params?.cwd);
+    assert.equal(await fs.stat(created.params.cwd).catch(() => undefined), undefined, "ephemeral session cwd removed");
+  }
+
+  await events.get("session_shutdown")?.({}, { sessionManager: { getSessionId: () => "warm-chat" } } as OmpCommandContext);
+  events.delete("session_shutdown");
+  assert.equal(connections[0]?.connection.process.alive, false, "shutdown closes the warm search connection");
+  assert.equal(await fs.stat(connections[0]!.cwd!).catch(() => undefined), undefined, "warm connection cwd removed on shutdown");
 });

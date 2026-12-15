@@ -53,7 +53,7 @@ import { CatalogStore, type ConfiguredCatalogModel } from "./catalog-store.ts";
 import type { CommandControllerDeps, ToolAuditSummary } from "./commands.ts";
 import { formatCompactionNotice } from "./acp-compaction.ts";
 import { classifyAcpFailure } from "./acp-errors.ts";
-import { runWebSearch, WEB_SEARCH_MODEL, type WebSearchParams } from "./web-search.ts";
+import { runWebSearch, WEB_SEARCH_MODEL, type WarmSearchEntry, type WarmSearchPool, type WebSearchParams } from "./web-search.ts";
 import {
   AcpSessionStore,
   AntigravityRuntime,
@@ -381,9 +381,33 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
 
   const roleTurns = new Map<AbortController, Promise<unknown>>();
 
+  interface WarmSearchSlot extends WarmSearchEntry {
+    idleTimer?: NodeJS.Timeout;
+  }
+  let warmSearch: WarmSearchSlot | undefined;
+  const warmSearchClosings = new Set<Promise<void>>();
+
+  function closeWarmSearchEntry(entry: WarmSearchSlot): Promise<void> {
+    if (entry.idleTimer) clearTimeout(entry.idleTimer);
+    entry.idleTimer = undefined;
+    const closing = Promise.resolve()
+      .then(() => entry.connection.close())
+      .catch(() => undefined)
+      .finally(() => fs.promises.rm(entry.cwd, { recursive: true, force: true }).catch(() => undefined));
+    warmSearchClosings.add(closing);
+    void closing.then(() => { warmSearchClosings.delete(closing); });
+    return closing;
+  }
+
+  function evictWarmSearch(): Promise<void> {
+    const entry = warmSearch;
+    warmSearch = undefined;
+    return entry ? closeWarmSearchEntry(entry) : Promise.resolve();
+  }
+
   async function closeRoleTurns() {
     for (const controller of roleTurns.keys()) controller.abort();
-    await Promise.allSettled(roleTurns.values());
+    await Promise.allSettled([...roleTurns.values(), evictWarmSearch(), ...warmSearchClosings]);
   }
 
   const roleModels: { id: string; kind: string; api: string }[] = [];
@@ -546,6 +570,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     warmupStandby = undefined;
     if (ready?.idleTimer) clearTimeout(ready.idleTimer);
     if (ready) void closeWarmupConnection(ready.connection);
+    void evictWarmSearch();
   }
 
   async function runWarmup(generation: number, controller: AbortController): Promise<void> {
@@ -965,6 +990,39 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
 
   roleModels.push(WEB_SEARCH_MODEL);
 
+  const warmSearchReuse: WarmSearchPool = {
+    take(credentialKey) {
+      const entry = warmSearch;
+      if (!entry || entry.credentialKey !== credentialKey) return undefined;
+      warmSearch = undefined;
+      if (entry.idleTimer) clearTimeout(entry.idleTimer);
+      entry.idleTimer = undefined;
+      return entry;
+    },
+    put(entry) {
+      if (!warmupEnabled || engine.disposed || warmSearch || entry.connection.process?.alive === false) return false;
+      const slot: WarmSearchSlot = { ...entry };
+      warmSearch = slot;
+      if (standbyTtlMs > 0) {
+        slot.idleTimer = setTimeout(() => {
+          if (warmSearch !== slot) return;
+          warmSearch = undefined;
+          void closeWarmSearchEntry(slot);
+        }, standbyTtlMs);
+        slot.idleTimer.unref?.();
+      }
+      void entry.connection.process?.exited.finally(() => {
+        if (slot.idleTimer) clearTimeout(slot.idleTimer);
+        slot.idleTimer = undefined;
+        if (warmSearch === slot) {
+          warmSearch = undefined;
+          void fs.promises.rm(slot.cwd, { recursive: true, force: true }).catch(() => undefined);
+        }
+      });
+      return true;
+    },
+  };
+
   // Each registration gets a fresh config snapshot but the same stream and
   // oauth identities, even if a host wraps/mutates the config it receives.
   const provider = {
@@ -976,6 +1034,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       const pending = runWebSearch(params, {
         requireAuth: requireAcpAuth, prepareRuntime, signal: controller.signal,
         connect: cwd => spawnConnection({ cwd, ompNativeTools: "search", ompDebugToolUpdates: true, ompCleanup: cleanup }, true),
+        ...(warmupEnabled ? { reuse: warmSearchReuse } : {}),
       });
       roleTurns.set(controller, pending);
       return pending.finally(() => { roleTurns.delete(controller); });
