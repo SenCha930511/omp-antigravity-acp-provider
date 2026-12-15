@@ -408,7 +408,7 @@ function projectTool(tool: ToolProjectionInput, names: Set<string>): (Omit<Bridg
 		return { name: tool.name, reason: "duplicate or invalid projected name" };
 	}
 	const originalSchema = bridgeExecutionSchema(tool);
-	const projected = projectToolSchema(originalSchema);
+	const projected = projectToolSchema(originalSchema, tool.name);
 	if ("reason" in projected) {
 		return { name: tool.name, reason: `schema omitted (${projected.reason})` };
 	}
