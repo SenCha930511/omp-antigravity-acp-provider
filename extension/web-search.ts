@@ -70,15 +70,39 @@ interface SearchCall {
   queries: Set<string>;
   rawOutput?: unknown;
   content?: ToolUpdate["content"];
+  rawOutputBytes?: number;
+  contentBytes?: number;
 }
+
+type SearchSource = { title: string; url: string; snippet?: string; publishedDate?: string; verified?: false };
+type SearchCitation = { title: string; url: string; citedText?: string; verified?: false };
 
 const GROUNDING_REDIRECT_HOST = "vertexaisearch.cloud.google.com";
 const GROUNDING_REDIRECT_PREFIX = "/grounding-api-redirect/";
 const REDIRECT_TIMEOUT_MS = 3_000;
+const MAX_REDIRECTS = 32;
+const REDIRECT_CONCURRENCY = 4;
+const MAX_RESPONSE_TEXT_BYTES = 4 * 1024 * 1024;
+const MAX_TOTAL_OUTPUT_BYTES = 4 * 1024 * 1024;
+const MAX_CALL_OUTPUT_BYTES = 1024 * 1024;
+const MAX_SEARCH_CALLS = 64;
+const MAX_QUERIES_PER_CALL = 64;
+const MAX_SOURCE_CANDIDATES = 256;
 const FAST_EFFORTS = ["none", "minimal", "low"] as const;
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+function byteSize(value: unknown): number {
+  if (value === undefined) return 0;
+  if (typeof value === "string") return Buffer.byteLength(value, "utf8");
+  try {
+    const json = JSON.stringify(value);
+    return json === undefined ? 0 : Buffer.byteLength(json, "utf8");
+  } catch {
+    return Number.POSITIVE_INFINITY;
+  }
 }
 
 function nonempty(value: unknown): string | undefined {
@@ -135,14 +159,23 @@ async function resolveGroundingRedirects(
 ): Promise<Map<string, URL>> {
   const redirects = new Map<string, URL>();
   for (const url of urls) {
-    if (isGroundingRedirect(url) && !redirects.has(url.href)) redirects.set(url.href, url);
+    if (isGroundingRedirect(url) && !redirects.has(url.href)) {
+      redirects.set(url.href, url);
+      if (redirects.size >= MAX_REDIRECTS) break;
+    }
   }
   const resolved = new Map<string, URL>();
   if (!redirects.size) return resolved;
-  await Promise.all([...redirects.entries()].map(async ([href, url]) => {
-    const target = await resolveRedirect(url, signal).catch(() => undefined);
-    if (target) resolved.set(href, target);
-  }));
+  const entries = [...redirects.entries()];
+  let next = 0;
+  const workers = Array.from({ length: Math.min(REDIRECT_CONCURRENCY, entries.length) }, async () => {
+    while (!signal.aborted && next < entries.length) {
+      const [href, url] = entries[next++];
+      const target = await resolveRedirect(url, signal).catch(() => undefined);
+      if (target) resolved.set(href, target);
+    }
+  });
+  await Promise.all(workers);
   return resolved;
 }
 
@@ -168,11 +201,17 @@ function captureCall(call: SearchCall, update: ToolUpdate) {
     ...(Array.isArray(raw?.Queries) ? raw.Queries : []),
   ]) {
     const query = nonempty(value);
-    if (query) call.queries.add(query);
+    if (query && call.queries.size < MAX_QUERIES_PER_CALL) call.queries.add(query);
   }
   // ACP tool updates replace each supplied snapshot; omitted fields survive.
-  if (update.rawOutput !== undefined) call.rawOutput = update.rawOutput;
-  if (update.content !== undefined) call.content = update.content;
+  if (update.rawOutput !== undefined) {
+    call.rawOutput = update.rawOutput;
+    call.rawOutputBytes = byteSize(update.rawOutput);
+  }
+  if (update.content !== undefined) {
+    call.content = update.content;
+    call.contentBytes = byteSize(update.content);
+  }
 }
 
 function* textSourceUrls(text: string): Iterable<URL> {
@@ -311,26 +350,37 @@ async function searchResult(
   const structuredCitations = Array.isArray(structured?.citations) ? structured.citations : undefined;
 
   const rawCandidates: URL[] = [];
+  const addCandidate = (url: URL) => {
+    if (rawCandidates.length < MAX_SOURCE_CANDIDATES) rawCandidates.push(url);
+  };
   if (hasNativeOutputs) {
-    for (const call of completed) rawCandidates.push(...nativeSourceUrls(call));
+    for (const call of completed) {
+      for (const url of nativeSourceUrls(call)) addCandidate(url);
+    }
   } else if (structuredSources) {
     for (const value of structuredSources) {
+      if (rawCandidates.length >= MAX_SOURCE_CANDIDATES) break;
       const url = publicSourceUrl(record(value)?.url);
-      if (url) rawCandidates.push(url);
+      if (url) addCandidate(url);
     }
   } else if (!structured) {
-    rawCandidates.push(...textSourceUrls(text));
+    for (const url of textSourceUrls(text)) addCandidate(url);
   }
 
-  const redirectInputs: URL[] = [...rawCandidates];
+  const redirectInputs: URL[] = [];
+  const addRedirect = (url: URL | undefined) => {
+    if (url && isGroundingRedirect(url) && redirectInputs.length < MAX_REDIRECTS) redirectInputs.push(url);
+  };
+  for (const url of rawCandidates) addRedirect(url);
   for (const list of [structuredSources, structuredCitations]) {
     for (const value of list ?? []) {
-      const url = publicSourceUrl(record(value)?.url);
-      if (url && isGroundingRedirect(url)) redirectInputs.push(url);
+      if (redirectInputs.length >= MAX_REDIRECTS) break;
+      addRedirect(publicSourceUrl(record(value)?.url));
     }
   }
   const resolvedRedirects = await resolveGroundingRedirects(redirectInputs, resolveRedirect, signal);
   const canonical = (url: URL): URL => resolvedRedirects.get(url.href) ?? url;
+  const provenance = hasNativeOutputs ? "native" : "model";
 
   const verified = new Set<string>();
   let mixedScope = false;
@@ -346,8 +396,10 @@ async function searchResult(
   }
   if (!verified.size) throw new Error("Antigravity native search returned no verifiable source URLs matching the requested scope.");
 
-  const sources = new Map<string, { title: string; url: string; snippet?: string; publishedDate?: string }>();
+  const sources = new Map<string, SearchSource>();
+  let structuredCount = 0;
   for (const value of structuredSources ?? []) {
+    if (structuredCount++ >= MAX_SOURCE_CANDIDATES) break;
     const source = record(value);
     const rawUrl = publicSourceUrl(source?.url);
     if (!rawUrl) continue;
@@ -355,13 +407,19 @@ async function searchResult(
     if (!verified.has(url.href) || sources.has(url.href)) continue;
     sources.set(url.href, { url: url.href, title: nonempty(source?.title) ?? url.hostname,
       ...(nonempty(source?.snippet) ? { snippet: nonempty(source?.snippet) } : {}),
-      ...(nonempty(source?.publishedDate) ? { publishedDate: nonempty(source?.publishedDate) } : {}) });
+      ...(nonempty(source?.publishedDate) ? { publishedDate: nonempty(source?.publishedDate) } : {}),
+      ...(provenance === "model" ? { verified: false } : {}) });
   }
-  for (const url of verified) if (!sources.has(url)) sources.set(url, { url, title: new URL(url).hostname });
+  for (const url of verified) {
+    if (!sources.has(url)) sources.set(url, { url, title: new URL(url).hostname,
+      ...(provenance === "model" ? { verified: false } : {}) });
+  }
   const results = [...sources.values()].slice(0, limit);
   const returnedUrls = new Set(results.map(source => source.url));
-  const citations = new Map<string, { title: string; url: string; citedText?: string }>();
+  const citations = new Map<string, SearchCitation>();
+  let citationCount = 0;
   for (const value of structuredCitations ?? []) {
+    if (citationCount++ >= MAX_SOURCE_CANDIDATES) break;
     const citation = record(value);
     const rawUrl = publicSourceUrl(citation?.url);
     if (!rawUrl) continue;
@@ -369,7 +427,8 @@ async function searchResult(
     if (!returnedUrls.has(url.href) || citations.has(url.href)) continue;
     const citedText = nonempty(citation?.citedText);
     citations.set(url.href, { url: url.href, title: nonempty(citation?.title) ?? sources.get(url.href)!.title,
-      ...(citedText ? { citedText } : {}) });
+      ...(citedText ? { citedText } : {}),
+      ...(provenance === "model" ? { verified: false } : {}) });
   }
   // Scope filtering removes links, not the claims generated from them.
   const answer = !mixedScope && citations.size ? nonempty(structured?.answer) : undefined;
@@ -377,6 +436,7 @@ async function searchResult(
   return {
     ...(answer ? { answer } : {}), sources: results,
     ...(citations.size ? { citations: [...citations.values()] } : {}),
+    ...(provenance === "model" ? { provenance } : {}),
     ...(searchQueries.length ? { searchQueries } : {}), searchRequests: completed.length,
   };
 }
@@ -395,6 +455,8 @@ export async function runWebSearch(params: WebSearchParams, deps: SearchDeps) {
   let connCwd: string | undefined;
   let sessionId: string | undefined;
   let permissionBlocked = false;
+  let aggregateOverflow = false;
+  const overflow = new AbortController();
   let healthy = false;
   let credentialKey = "managed";
   try {
@@ -478,23 +540,46 @@ export async function runWebSearch(params: WebSearchParams, deps: SearchDeps) {
     ];
     const calls = new Map<string, SearchCall>();
     let text = "";
+    let textBytes = 0;
+    let outputBytes = 0;
+    const failSearch = () => {
+      aggregateOverflow = true;
+      overflow.abort();
+    };
     // Keep the connection’s notice filter while observing native tool updates.
     connection.rebindHandlers({
       onUpdate(notification) {
         if (notification.sessionId !== sessionId) return;
         const { update } = notification;
-        if (update.sessionUpdate === "agent_message_chunk" && update.content.type === "text") text += update.content.text;
+        if (update.sessionUpdate === "agent_message_chunk" && update.content.type === "text") {
+          const chunk = update.content.text;
+          textBytes += Buffer.byteLength(chunk, "utf8");
+          if (textBytes > MAX_RESPONSE_TEXT_BYTES) { failSearch(); return; }
+          text += chunk;
+        }
         if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") return;
         let call = calls.get(update.toolCallId);
+        const previousBytes = call ? (call.rawOutputBytes ?? 0) + (call.contentBytes ?? 0) : 0;
+        if (!call && calls.size >= MAX_SEARCH_CALLS) { failSearch(); return; }
         if (!call) calls.set(update.toolCallId, call = { queries: new Set() });
         captureCall(call, update);
+        const nextBytes = (call.rawOutputBytes ?? 0) + (call.contentBytes ?? 0);
+        if (nextBytes > MAX_CALL_OUTPUT_BYTES || outputBytes - previousBytes + nextBytes > MAX_TOTAL_OUTPUT_BYTES) {
+          call.rawOutput = undefined;
+          call.content = undefined;
+          call.rawOutputBytes = 0;
+          call.contentBytes = 0;
+          failSearch();
+          return;
+        }
+        outputBytes = outputBytes - previousBytes + nextBytes;
       },
       async onPermission() {
         permissionBlocked = true;
         return { outcome: { outcome: "cancelled" } };
       },
     });
-    const response = await connection.promptWithoutUsageDeltas({ sessionId, prompt: [{ type: "text", text: lines.join("\n") }] }, signal);
+    const response = await connection.promptWithoutUsageDeltas({ sessionId, prompt: [{ type: "text", text: lines.join("\n") }] }, AbortSignal.any([signal, overflow.signal]));
     signal.throwIfAborted();
     if (permissionBlocked) throw new Error("Antigravity web search requested permission; the isolated search session denied it.");
     const notice = connection.consumeNoticeCapture(sessionId);
@@ -521,6 +606,7 @@ export async function runWebSearch(params: WebSearchParams, deps: SearchDeps) {
       usage: { searchRequests, ...(response.usage ? { inputTokens, outputTokens, totalTokens } : {}) },
     };
   } catch (error) {
+    if (aggregateOverflow) throw new Error("Antigravity web search exceeded the aggregate output limit.");
     if (params.signal?.aborted || deps.signal.aborted) throw new Error("Antigravity web search cancelled.");
     if (timeout.aborted) throw new Error("Antigravity web search timed out.");
     throw classifyAcpFailure(error);

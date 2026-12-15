@@ -204,8 +204,9 @@ test("OMP's registered web hook runs an isolated, grounded ACP search", async t 
     assert.deepEqual(await search("adapter fixture"), {
       provider: "google",
       answer: "Opaque agy 1.5.30 answer.",
-      sources: [{ title: "Docs release", url: "https://docs.example.org/release.pdf", snippet: "From agy 1.5.30." }],
-      citations: [{ title: "Docs release", url: "https://docs.example.org/release.pdf", citedText: "From agy 1.5.30." }],
+      sources: [{ title: "Docs release", url: "https://docs.example.org/release.pdf", snippet: "From agy 1.5.30.", verified: false }],
+      citations: [{ title: "Docs release", url: "https://docs.example.org/release.pdf", citedText: "From agy 1.5.30.", verified: false }],
+      provenance: "model",
       searchQueries: ["adapter fixture"],
       usage: { searchRequests: 1, inputTokens: 12, outputTokens: 18, totalTokens: 30 },
     });
@@ -250,11 +251,77 @@ test("OMP's registered web hook runs an isolated, grounded ACP search", async t 
     );
     assert.deepEqual(result, {
       provider: "google",
-      sources: [{ title: "Docs", url: "https://docs.example.org/release.pdf", snippet: "Resolved doc." }],
-      citations: [{ title: "Docs", url: "https://docs.example.org/release.pdf", citedText: "Resolved doc." }],
+      sources: [{ title: "Docs", url: "https://docs.example.org/release.pdf", snippet: "Resolved doc.", verified: false }],
+      citations: [{ title: "Docs", url: "https://docs.example.org/release.pdf", citedText: "Resolved doc.", verified: false }],
+      provenance: "model",
       searchQueries: ["adapter fixture"],
       usage: { searchRequests: 1, inputTokens: 12, outputTokens: 18, totalTokens: 30 },
     });
+  });
+
+  await t.test("bounds grounding redirect fan-out and concurrency", async () => {
+    let calls = 0;
+    let active = 0;
+    let maxActive = 0;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const result = await runWebSearch(
+      { query: "adapter fixture", numSearchResults: 5 },
+      {
+        requireAuth: async () => {},
+        prepareRuntime: async () => {},
+        signal: new AbortController().signal,
+        connect: cwd => new TierConnection({
+          cwd, command: process.execPath, args: [fixture, callsFile, "many-redirects"],
+          ompNativeTools: "search", ompDebugToolUpdates: true,
+        }),
+        resolveRedirect: async url => {
+          calls++;
+          active++;
+          maxActive = Math.max(maxActive, active);
+          if (calls === 4) release();
+          await gate;
+          active--;
+          const token = url.pathname.split("/").at(-1);
+          return new URL(`https://docs.example.org/${token}`);
+        },
+      },
+    );
+    assert.equal(result.provenance, "model");
+    assert.ok(calls <= 32, `resolved ${calls} redirects`);
+    assert.ok(maxActive <= 4, `max concurrency ${maxActive}`);
+    assert.equal(result.sources.length, 5);
+    for (const source of result.sources) assert.equal(source.verified, false);
+  });
+
+  await t.test("fails closed on aggregate response text overflow", async () => {
+    await assert.rejects(runWebSearch(
+      { query: "adapter fixture" },
+      {
+        requireAuth: async () => {},
+        prepareRuntime: async () => {},
+        signal: new AbortController().signal,
+        connect: cwd => new TierConnection({
+          cwd, command: process.execPath, args: [fixture, callsFile, "overflow-text"],
+          ompNativeTools: "search", ompDebugToolUpdates: true,
+        }),
+      },
+    ), /aggregate output limit/i);
+  });
+
+  await t.test("fails closed on aggregate tool-call overflow", async () => {
+    await assert.rejects(runWebSearch(
+      { query: "adapter fixture" },
+      {
+        requireAuth: async () => {},
+        prepareRuntime: async () => {},
+        signal: new AbortController().signal,
+        connect: cwd => new TierConnection({
+          cwd, command: process.execPath, args: [fixture, callsFile, "overflow-calls"],
+          ompNativeTools: "search", ompDebugToolUpdates: true,
+        }),
+      },
+    ), /aggregate output limit/i);
   });
 
   fixtureMode = "pending";

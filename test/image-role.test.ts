@@ -325,10 +325,15 @@ test("ID-bearing shutdown waits for an outstanding image transport and workspace
   await assert.rejects(f.invoke({ prompt: "after shutdown" }), /shutting down/i);
 });
 
-test("supports agy 1.5.30 image-generator subagent with fast model selection and rejects unauthorized subagents", async t => {
+test("supports agy 1.5.30 image-generator subagent with exact staged input and aborts unauthorized calls", async t => {
   const f = await fixture(t);
   f.enableSelectors();
   f.setRun(async ({ directory, prompt, options }) => {
+    const content = prompt.prompt[0];
+    assert.equal(content.type, "text");
+    const [, json] = content.text.split("\n\n");
+    const args = JSON.parse(json);
+    const subagent = { TypeName: "image-generator", Role: "Image Generator", Prompt: JSON.stringify(args) };
     const permission = async (rawInput: Record<string, unknown>, id = "sub-1") =>
       options.handlers?.onPermission?.({
         sessionId: prompt.sessionId,
@@ -339,15 +344,17 @@ test("supports agy 1.5.30 image-generator subagent with fast model selection and
         ],
       });
     const denied = { outcome: { outcome: "selected", optionId: "deny" } };
-    assert.deepEqual(await permission({ TypeName: "self", Role: "Helper", Prompt: "read files" }), denied);
-    assert.deepEqual(await permission({ TypeName: "image-generator", Role: "Image Generator", Prompt: "paint a leaf", Workspace: "branch" }), denied);
-    assert.deepEqual(await permission({ TypeName: "image-generator", Role: "Image Generator", Prompt: "paint a leaf" }), { outcome: { outcome: "selected", optionId: "once" } });
-    assert.deepEqual(await permission({ TypeName: "image-generator", Role: "Image Generator", Prompt: "paint another" }, "sub-2"), denied);
+    assert.deepEqual(await permission({ TypeName: "self", Role: "Helper", Prompt: JSON.stringify(args) }), denied);
+    assert.deepEqual(await permission({ ...subagent, Workspace: "branch" }), denied);
+    assert.deepEqual(await permission({ ...subagent, Model: "gemini-4-neon" }), denied);
+    assert.deepEqual(await permission({ ...subagent, Prompt: JSON.stringify({ ...args, ImagePaths: ["/outside.png"] }) }), denied);
+    assert.deepEqual(await permission(subagent), { outcome: { outcome: "selected", optionId: "once" } });
+    assert.deepEqual(await permission(subagent, "sub-2"), denied);
     await options.handlers?.onUpdate?.({
       sessionId: prompt.sessionId,
       update: {
         sessionUpdate: "tool_call", toolCallId: "sub-1", title: "Run invoke_subagent", kind: "other", status: "completed",
-        rawInput: { TypeName: "image-generator", Role: "Image Generator", Prompt: "paint a leaf" },
+        rawInput: subagent,
       },
     });
     await fs.mkdir(directory, { recursive: true });
@@ -359,7 +366,9 @@ test("supports agy 1.5.30 image-generator subagent with fast model selection and
   assert.ok(f.connections[0].modelSelected?.includes("__omp_acp_thought__:"), "fast low-effort selector route applied");
 
   f.setSessionId("fixture-unauthorized-subagent");
-  f.setRun(async ({ directory, prompt, options }) => {
+  let unauthorizedAborted = false;
+  f.setRun(async ({ directory, prompt, options, signal }) => {
+    signal?.addEventListener("abort", () => { unauthorizedAborted = true; });
     await options.handlers?.onUpdate?.({
       sessionId: prompt.sessionId,
       update: {
@@ -367,8 +376,24 @@ test("supports agy 1.5.30 image-generator subagent with fast model selection and
         rawInput: { TypeName: "research", Role: "Researcher", Prompt: "inspect workspace" },
       },
     });
+    await setImmediate();
+    assert.equal(unauthorizedAborted, true, "an unauthorized subagent aborts the prompt immediately");
     await fs.mkdir(directory, { recursive: true });
     await fs.writeFile(path.join(directory, "generated.png"), Buffer.from(png, "base64"));
+    return "end_turn";
+  });
+  await assert.rejects(f.invoke({ prompt: "paint a leaf" }), /unauthorized tool or subagent/i);
+
+  f.setSessionId("fixture-missing-subagent-input");
+  let missingAborted = false;
+  f.setRun(async ({ prompt, options, signal }) => {
+    signal?.addEventListener("abort", () => { missingAborted = true; });
+    await options.handlers?.onUpdate?.({
+      sessionId: prompt.sessionId,
+      update: { sessionUpdate: "tool_call", toolCallId: "missing-sub", title: "Run invoke_subagent", kind: "other", status: "in_progress" },
+    });
+    await setImmediate();
+    assert.equal(missingAborted, true, "a subagent call without rawInput aborts the prompt");
     return "end_turn";
   });
   await assert.rejects(f.invoke({ prompt: "paint a leaf" }), /unauthorized tool or subagent/i);

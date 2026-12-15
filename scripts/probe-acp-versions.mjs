@@ -80,12 +80,27 @@ function isolatedEnv(home, gemini) {
   };
 }
 
+export function killTree(child) {
+  if (!child.pid) return;
+  if (process.platform === "win32") {
+    const killer = spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+    killer.on("error", () => {});
+    return;
+  }
+  try {
+    process.kill(-child.pid, "SIGKILL");
+  } catch {
+    child.kill("SIGKILL");
+  }
+}
+
 async function probe(command, args, requestedVersion, timeoutMs) {
   const home = await mkdtemp(path.resolve(os.tmpdir(), "omp-acp-versions-"));
   try {
     const gemini = path.join(home, ".gemini");
     const child = spawn(command, [...args, "acp", "--disable-telemetry", "--gemini-dir", gemini, "--app-data-dir", "antigravity-acp"], {
       cwd: home, env: isolatedEnv(home, gemini), stdio: ["pipe", "pipe", "ignore"], windowsHide: true,
+      detached: process.platform !== "win32",
     });
     const closed = new Promise(resolve => child.once("close", () => resolve(true)));
     let reply;
@@ -118,9 +133,10 @@ async function probe(command, args, requestedVersion, timeoutMs) {
     } finally {
       child.stdin.end();
       child.stdout.destroy();
-      const kill = setTimeout(() => child.kill("SIGKILL"), 250);
+      const kill = setTimeout(() => killTree(child), 250);
+      const cleanupGraceMs = process.platform === "win32" ? 5_000 : 1_500;
       let deadline;
-      const stopped = await Promise.race([closed, new Promise(resolve => { deadline = setTimeout(resolve, 1_500, false); })]);
+      const stopped = await Promise.race([closed, new Promise(resolve => { deadline = setTimeout(resolve, cleanupGraceMs, false); })]);
       clearTimeout(kill);
       clearTimeout(deadline);
       if (!stopped) {
@@ -139,13 +155,22 @@ export async function probeAcpVersions(command, args = [], timeoutMs = 12_000) {
   return [await probe(command, args, 1, timeoutMs), await probe(command, args, 2, timeoutMs)];
 }
 
-async function findAgy() {
+function isTrustedPathEntry(directory) {
+  if (!path.isAbsolute(directory)) return false;
+  const parts = path.resolve(directory).split(path.sep).filter(Boolean).map(part => part.toLowerCase());
+  return !parts.includes("node_modules");
+}
+
+export async function findAgy() {
   const name = process.platform === "win32" ? "agy.exe" : "agy";
   for (const directory of (process.env.PATH ?? "").split(path.delimiter).filter(Boolean)) {
+    if (!isTrustedPathEntry(directory)) continue;
     const candidate = path.resolve(directory, name);
     try {
       if (!(await stat(candidate)).isFile()) continue;
       await access(candidate, constants.X_OK);
+      // Resolve symlinks so an impostor cannot hide behind a trusted directory.
+      if (!isTrustedPathEntry(await realpath(candidate))) continue;
       return candidate;
     } catch {
       // Continue searching if this PATH entry has no executable.
@@ -153,8 +178,10 @@ async function findAgy() {
   }
 }
 
+export { isTrustedPathEntry };
+
 const entry = process.argv[1] && await realpath(process.argv[1]).catch(() => undefined);
-if (entry && entry === await realpath(fileURLToPath(import.meta.url))) {
+if (entry && path.basename(entry) === "probe-acp-versions.mjs" && entry === await realpath(fileURLToPath(import.meta.url))) {
   try {
     if (process.argv.length !== 3 || process.argv[2] !== "--probe") {
       console.error("Usage: npm run probe:acp-versions -- --probe");
