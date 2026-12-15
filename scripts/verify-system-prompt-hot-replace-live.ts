@@ -1,5 +1,6 @@
 // Run with Bun after building the adapter. This probe uses real Antigravity
 // inference and the real MCP bridge, but its sole OMP tool has no side effects.
+import { observeSessionRequests, type SessionMethod, type WireParams } from "./acp-session-probe.ts";
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
@@ -40,14 +41,8 @@ const memories = { first: randomBytes(6).toString("hex"), second: randomBytes(6)
 const messages: Message[] = [];
 const sessionId = `system-prompt-probe-${randomUUID()}`;
 
-type Method = "session/new" | "session/load" | "session/resume" | "session/prompt";
-type WireParams = {
-  sessionId?: string;
-  _meta?: { antigravity?: { systemPrompt?: { append?: string }; eagerMcpServers?: string[]; enabledTools?: string[] } };
-  prompt?: unknown;
-};
 interface WireEvent {
-  method: Method;
+  method: SessionMethod;
   generation: number;
   params: WireParams;
 }
@@ -82,16 +77,9 @@ function open(store: InstanceType<typeof AcpSessionStore>) {
       return response;
     };
     // Capture the actual SDK requests without altering their payload or result.
-    const transport = Reflect.get(Reflect.get(connection, "connection"), "connection") as {
-      sendRequest(method: string, params: WireParams, ...rest: unknown[]): Promise<unknown>;
-    };
-    const send = transport.sendRequest.bind(transport);
-    transport.sendRequest = (method, params, ...rest) => {
-      if (method === "session/new" || method === "session/load" || method === "session/resume" || method === "session/prompt") {
-        requests.push({ method, generation: connection.process.generation, params });
-      }
-      return send(method, params, ...rest);
-    };
+    observeSessionRequests(connection, (method, params) => {
+      requests.push({ method, generation: connection.process.generation, params });
+    });
     return connection;
   }, "yolo", store);
 }

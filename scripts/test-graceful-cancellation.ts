@@ -4,7 +4,7 @@ process.env.OMP_ACP_STEER_MODE = "steer";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import type { PromptRequest } from "@agentclientprotocol/sdk";
+import { mockAcpPrompt } from "../test/fixtures/mock-acp-prompt.ts";
 import type { AntigravityConnectionHandlers } from "../extension/runtime/acp/connection.ts";
 import { AntigravityRuntime, TierConnection } from "../extension/runtime.mjs";
 
@@ -246,18 +246,16 @@ console.log("Mode-change shutdown cannot deadlock with queued requests: PASS");
   // Inject the fake transport's notifications at the normal Tier update handler.
   const { handlers } = connection as unknown as { handlers: Required<Pick<AntigravityConnectionHandlers, "onUpdate">> };
   let usageQueries = 0;
-  Object.defineProperty(connection, "connection", { value: {
-    prompt: async ({ sessionId, prompt }: PromptRequest) => {
-      if (prompt[0]?.type === "text" && prompt[0].text === "/usage") {
-        usageQueries++;
-        await handlers.onUpdate({ sessionId, update: { sessionUpdate: "agent_message_chunk",
-          content: { type: "text", text: "**Session total:** 100 tokens (prompt: 80, completion: 20)" } } });
-        return { stopReason: "end_turn" };
-      }
-      await handlers.onUpdate({ sessionId, update: { sessionUpdate: "usage_update", used: 123, size: 1_000 } });
-      return { stopReason: "cancelled" };
-    },
-  } });
+  mockAcpPrompt(connection, async ({ sessionId, prompt }) => {
+    if (prompt[0]?.type === "text" && prompt[0].text === "/usage") {
+      usageQueries++;
+      await handlers.onUpdate({ sessionId, update: { sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "**Session total:** 100 tokens (prompt: 80, completion: 20)" } } });
+      return { stopReason: "end_turn" };
+    }
+    await handlers.onUpdate({ sessionId, update: { sessionUpdate: "usage_update", used: 123, size: 1_000 } });
+    return { stopReason: "cancelled" };
+  });
   try {
     await handlers.onUpdate({ sessionId: "test", update: {
       sessionUpdate: "available_commands_update", availableCommands: [{ name: "usage", description: "fixture" }],
