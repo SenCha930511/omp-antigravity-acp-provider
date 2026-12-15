@@ -14,6 +14,15 @@ import {
   withInstallLock,
 } from "../extension/runtime/managed.ts";
 
+// The module keeps one process-wide update-check timestamp. Start every test's
+// deterministic clock beyond any schedule an earlier test left behind.
+const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60_000;
+let fakeNow = 0;
+
+function advanceClock(ms = 2 * UPDATE_CHECK_INTERVAL_MS): void {
+  fakeNow += ms;
+}
+
 test("automatic readiness repairs same-size payload corruption instead of trusting the version record", async (t) => {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "omp-managed-integrity-"));
   const home = path.join(work, "home");
@@ -78,7 +87,11 @@ test("automatic readiness repairs same-size payload corruption instead of trusti
     }));
 
     let installs = 0;
+    advanceClock();
+    const updates: Promise<void>[] = [];
     const seams = {
+      now: () => fakeNow,
+      onBackgroundUpdate: (promise: Promise<void>) => { updates.push(promise); },
       resolveLatestRelease: async () => ({ release, officialVersion: release.version }),
       installRuntime: async () => {
         installs += 1;
@@ -86,11 +99,16 @@ test("automatic readiness repairs same-size payload corruption instead of trusti
       },
     };
     await ensureManagedRuntime(undefined, seams);
+    await updates[0]!;
     assert.equal(installs, 0, "a valid installed payload must not reinstall");
+    await ensureManagedRuntime(undefined, seams);
+    assert.equal(updates.length, 1, "a readiness call inside the interval must not check again");
 
     // Same byte length: only the recorded SHA-256 can detect this damage.
     fs.writeFileSync(binary, "#!/bin/sh\nexit 1\n");
+    advanceClock(UPDATE_CHECK_INTERVAL_MS + 1);
     await ensureManagedRuntime(undefined, seams);
+    await updates[1]!;
     assert.equal(installs, 1, "an equal-version payload with a different hash must be repaired");
   } finally {
     for (const [key, value] of Object.entries(previous)) {
@@ -165,13 +183,18 @@ test("hashless legacy records are not trusted or adopted", async (t) => {
     }));
 
     let installs = 0;
+    advanceClock();
+    const updates: Promise<void>[] = [];
     await ensureManagedRuntime(undefined, {
+      now: () => fakeNow,
+      onBackgroundUpdate: (promise: Promise<void>) => { updates.push(promise); },
       resolveLatestRelease: async () => ({ release, officialVersion: release.version }),
       installRuntime: async () => {
         installs += 1;
         return { version: release.version, changed: true, binary };
       },
     });
+    await updates[0]!;
     assert.equal(installs, 1, "a hashless equal-version record must go through installRuntime");
     const record = JSON.parse(fs.readFileSync(path.join(managedRoot, "install-integrity.json"), "utf8"));
     assert.equal(record.binarySha256, undefined, "the legacy record must not be adopted with hashes of current files");

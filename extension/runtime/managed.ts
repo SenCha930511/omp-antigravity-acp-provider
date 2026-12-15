@@ -34,6 +34,8 @@ const LOCK_POLL_MS = 250;
 const LOCK_STALE_MS = INSTALL_TIMEOUT_MS + 5 * 60_000;
 let inFlight: Promise<void> | undefined;
 let managedInFlight: Promise<void> | undefined;
+let nextUpdateCheckAt = 0;
+let backgroundUpdate: Promise<void> | undefined;
 
 interface RegistryEntry {
 	archive: string;
@@ -145,6 +147,10 @@ export interface ManagedInstallSeams {
 		release: ResolvedRuntimeRelease,
 		onProgress?: (message: string) => void,
 	) => Promise<{ version: string; changed: boolean; binary: string }>;
+	/** Deterministic clock for the background update-check interval. */
+	now?: () => number;
+	/** Observes the scheduled background update check in tests. */
+	onBackgroundUpdate?: (promise: Promise<void>) => void;
 }
 
 export function ensureAntigravityAcpReady(onProgress?: (message: string) => void): Promise<void> {
@@ -275,12 +281,18 @@ async function ensureOnce(
 			if (updateMode !== "automatic") throw error;
 		}
 	}
-	if (managedLaunch && updateMode !== "automatic") {
+	if (managedLaunch) {
 		const record = managedDirectory ? readInstallRecord(managedDirectory) : undefined;
-		if (!managedDirectory || !record || !(await verifyRuntimeRecordPayload(managedDirectory, record))) {
-			throw new Error("The managed Antigravity ACP runtime is damaged. Run /antigravity-acp update to repair it.");
+		if (updateMode !== "automatic") {
+			if (!managedDirectory || !record || !(await verifyRuntimeRecordPayload(managedDirectory, record))) {
+				throw new Error("The managed Antigravity ACP runtime is damaged. Run /antigravity-acp update to repair it.");
+			}
+			return;
 		}
-		return;
+		if (record && managedDirectory) {
+			scheduleBackgroundUpdate(managedLaunch, seams);
+			return;
+		}
 	}
 
 	const latestRelease = seams.resolveLatestRelease ?? resolveLatestRelease;
@@ -308,6 +320,28 @@ async function ensureOnce(
 		if (comparison === 0 && intact && isInstalledRelease(managedDirectory, release)) return;
 	}
 	await install(release, onProgress);
+}
+
+// Failures stay silent; the installed runtime is still usable.
+function scheduleBackgroundUpdate(managedLaunch: AntigravityLaunch, seams: ManagedInstallSeams): void {
+	const now = seams.now ?? Date.now;
+	if (backgroundUpdate || now() < nextUpdateCheckAt) return;
+	nextUpdateCheckAt = now() + UPDATE_CHECK_INTERVAL_MS;
+	const latestRelease = seams.resolveLatestRelease ?? resolveLatestRelease;
+	const install = seams.installRuntime ?? installRuntime;
+	const directory = path.dirname(managedLaunch.command);
+	const update = (async () => {
+		const { release } = await latestRelease(platformKey(), false);
+		const record = readInstallRecord(directory);
+		if (record) {
+			const comparison = compareRuntimeVersions(record.version, release.version);
+			if (comparison > 0) return;
+			if (comparison === 0 && await verifyRuntimeRecordPayload(directory, record) && isInstalledRelease(directory, release)) return;
+		}
+		await install(release);
+	})().catch(() => undefined).finally(() => { backgroundUpdate = undefined; });
+	backgroundUpdate = update;
+	seams.onBackgroundUpdate?.(update);
 }
 
 async function resolveLatestRelease(
