@@ -129,6 +129,11 @@ async function handle({ id, method, params = {} }) {
       return;
     case "session/prompt": {
       const current = prompt.at(-1);
+      if (current.includes("ACP_USAGE_WIRE")) {
+        text(sessionId, "WIRE_USAGE_ANSWER");
+        update(sessionId, { sessionUpdate: "usage_update", used: 12_345, size: 524_288 });
+        return respond(id, { stopReason: "end_turn", usage: { inputTokens: 31, outputTokens: 7, totalTokens: 38 } });
+      }
       if (seed) text(sessionId, "OK");
       else if (current.includes("PARK_ON_READ")) text(sessionId, `TOOL_REPLY:${await readTool(session)}`);
       else if (!current.includes("EMPTY_OUTPUT_TURN")) text(sessionId, "WIRE_ANSWER");

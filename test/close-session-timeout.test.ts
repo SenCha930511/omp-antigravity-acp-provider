@@ -12,7 +12,7 @@ interface CloseFixture {
   operationTimeoutMs: number;
   protocolFailure: Promise<never>;
   processFailure: Promise<never>;
-  connection: { closeSession: () => Promise<unknown> };
+  connection: { agent: { request: (method: string, params: { sessionId: string }) => Promise<unknown> } };
   sessions: Map<string, { sessionId: string }>;
   close: () => Promise<void>;
   closeSession: (sessionId: string) => Promise<boolean>;
@@ -24,7 +24,11 @@ function fixture(capability: CloseCapability, close: () => Promise<unknown>, ope
   connection.operationTimeoutMs = operationTimeoutMs;
   connection.protocolFailure = Promise.withResolvers<never>().promise;
   connection.processFailure = Promise.withResolvers<never>().promise;
-  connection.connection = { closeSession: close };
+  connection.connection = { agent: { request: async (method, params) => {
+    assert.equal(method, "session/close");
+    assert.deepEqual(params, { sessionId: "fixture-session" });
+    return close();
+  } } };
   connection.sessions = new Map([["fixture-session", { sessionId: "fixture-session" }]]);
   return connection;
 }
