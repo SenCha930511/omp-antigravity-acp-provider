@@ -108,8 +108,8 @@ test("automatic readiness repairs same-size payload corruption instead of trusti
     fs.writeFileSync(binary, "#!/bin/sh\nexit 1\n");
     advanceClock(UPDATE_CHECK_INTERVAL_MS + 1);
     await ensureManagedRuntime(undefined, seams);
-    await updates[1]!;
-    assert.equal(installs, 1, "an equal-version payload with a different hash must be repaired");
+    assert.equal(installs, 1, "an equal-version payload with a different hash must be repaired before launch");
+    assert.equal(updates.length, 1, "a damaged payload is repaired inline, not scheduled behind a launch");
   } finally {
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete process.env[key];
@@ -194,8 +194,8 @@ test("hashless legacy records are not trusted or adopted", async (t) => {
         return { version: release.version, changed: true, binary };
       },
     });
-    await updates[0]!;
     assert.equal(installs, 1, "a hashless equal-version record must go through installRuntime");
+    assert.equal(updates.length, 0, "an unverifiable record is repaired inline, not scheduled behind a launch");
     const record = JSON.parse(fs.readFileSync(path.join(managedRoot, "install-integrity.json"), "utf8"));
     assert.equal(record.binarySha256, undefined, "the legacy record must not be adopted with hashes of current files");
     assert.equal(record.harnessSha256, undefined);

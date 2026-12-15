@@ -3,7 +3,7 @@
 ## Unreleased
 
 - Fail a turn when Antigravity returns its plain-text context-overflow notice as an ordinary reply. The turn reports a compacting `context` error, the uncertain ACP session is retired, and OMP can compact instead of treating the notice as an answer or appending the same request again. Adapted from upstream #132.
-- Check for managed runtime updates in the background at most once per day, so a working managed runtime never waits on the network before a turn. Local executable-permission repair stays inline. A damaged payload at or below the approved release is repaired by the background check; a damaged newer-than-approved payload is reported in the runtime setup status and is never downgraded automatically. `/antigravity-acp update` still forces an immediate check. Adapted from upstream #146.
+- Check for managed runtime updates in the background at most once per day, so a working managed runtime never waits on the network before a turn. Local executable-permission repair stays inline, and the recorded payload hashes are verified before the runtime can start. A damaged payload is repaired inline; a damaged newer-than-approved payload fails readiness and is never downgraded automatically. Background update failures are reported in the runtime setup status. `/antigravity-acp update` still forces an immediate check. Adapted from upstream #146.
 - Project every bridgeable OMP tool instead of stopping at 64, and raise the loopback MCP connection cap for parallel tool calls. Adapted from upstream #100.
 
 ## 0.4.2 — 2026-12-14

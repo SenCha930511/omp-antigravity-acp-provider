@@ -110,20 +110,35 @@ test("a damaged newer-than-approved payload is reported without a downgrade", as
   const { release: installed, binary } = installManagedFixture(home, "999.0.0");
   fs.writeFileSync(binary, "#!/bin/sh\nexit 1\n");
   fakeNow += 2 * DAY_MS;
-  const updates: Promise<void>[] = [];
   let installs = 0;
-  await ensureManagedRuntime(undefined, {
+  await assert.rejects(ensureManagedRuntime(undefined, {
     now: () => fakeNow,
-    onBackgroundUpdate: (promise: Promise<void>) => { updates.push(promise); },
     resolveLatestRelease: async () => ({ release: { ...installed, version: "1.0.0" }, officialVersion: "1.0.0" }),
     installRuntime: async () => {
       installs += 1;
       throw new Error("a newer-than-approved payload must not be downgraded");
     },
+  }), /damaged and newer than the approved 1\.0\.0/u);
+  assert.equal(installs, 0, "a newer-than-approved payload must not be downgraded");
+  assert.equal(inspectRuntimeSetup().backgroundError, undefined, "the failure happens before a background check");
+});
+
+test("a background update failure is reported without blocking the installed runtime", async (t) => {
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "omp-managed-background-failure-"));
+  const home = path.join(work, "home");
+  if (!isolate(t, work, home)) return;
+  const { release: installed } = installManagedFixture(home, "1.0.0");
+  const approved = { ...installed, version: "2.0.0" };
+  fakeNow += 2 * DAY_MS;
+  const updates: Promise<void>[] = [];
+  await ensureManagedRuntime(undefined, {
+    now: () => fakeNow,
+    onBackgroundUpdate: (promise: Promise<void>) => { updates.push(promise); },
+    resolveLatestRelease: async () => ({ release: approved, officialVersion: approved.version }),
+    installRuntime: async () => { throw new Error("synthetic background update failure"); },
   });
   await updates[0]!;
-  assert.equal(installs, 0, "a newer-than-approved payload must not be downgraded");
-  assert.match(inspectRuntimeSetup().backgroundError ?? "", /damaged and newer than the approved 1\.0\.0/u);
+  assert.match(inspectRuntimeSetup().backgroundError ?? "", /synthetic background update failure/u);
 });
 
 test("an intact newer-than-approved payload is retained and still schedules a check", async (t) => {
@@ -169,7 +184,7 @@ test("readiness resolves without waiting on a pending background update check", 
   };
   const first = await Promise.race([
     ensureManagedRuntime(undefined, seams).then(() => "ready" as const),
-    new Promise<"immediate">(resolve => setImmediate(() => resolve("immediate"))),
+    new Promise<"immediate">(resolve => setTimeout(() => resolve("immediate"), 1_000)),
   ]);
   assert.equal(first, "ready", "readiness must not await the network check");
   assert.equal(checks, 1, "exactly one background check starts");

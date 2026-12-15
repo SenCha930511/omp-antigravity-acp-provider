@@ -284,6 +284,7 @@ async function ensureOnce(
 			if (updateMode !== "automatic") throw error;
 		}
 	}
+	let damaged = false;
 	if (managedLaunch) {
 		const record = managedDirectory ? readInstallRecord(managedDirectory) : undefined;
 		if (updateMode !== "automatic") {
@@ -293,8 +294,13 @@ async function ensureOnce(
 			return;
 		}
 		if (record && managedDirectory) {
-			scheduleBackgroundUpdate(managedLaunch, seams);
-			return;
+			// Verify the payload before it can run. The network check stays in
+			// the background, but a modified executable must never start.
+			if (await verifyRuntimeRecordPayload(managedDirectory, record)) {
+				scheduleBackgroundUpdate(managedLaunch, seams);
+				return;
+			}
+			damaged = true;
 		}
 	}
 
@@ -305,7 +311,7 @@ async function ensureOnce(
 		resolved = await latestRelease(platformKey(), false);
 	} catch (error) {
 		// Registry or manifest outages must not disable a working managed runtime.
-		if (managedLaunch) return;
+		if (managedLaunch && !damaged) return;
 		throw error;
 	}
 	const { release } = resolved;
@@ -325,7 +331,8 @@ async function ensureOnce(
 	await install(release, onProgress);
 }
 
-// Failures stay silent; the installed runtime is still usable.
+// The inline check already proved the installed payload intact, so a failed
+// update only delays the next release; it never blocks the current runtime.
 function scheduleBackgroundUpdate(managedLaunch: AntigravityLaunch, seams: ManagedInstallSeams): void {
 	const now = seams.now ?? Date.now;
 	if (backgroundUpdate || now() < nextUpdateCheckAt) return;

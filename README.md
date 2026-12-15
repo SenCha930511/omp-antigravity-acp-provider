@@ -185,7 +185,7 @@ Create or edit `~/.omp/agent/antigravity-acp-provider/config.json`:
 
 A pinned source never falls back to the other channel and never downloads it. An explicit non-wrapper `AGY_ACP_BIN` still wins over this setting. If `PI_CODING_AGENT_DIR` is set, use its actual path for `config.json`. Other `runtimeSource` values fail provider startup.
 
-With `runtimeUpdates: "automatic"`, a working managed runtime checks for a newer signed release in the background at most once per day; it never waits on the network before a turn. A damaged payload at or below the approved release is repaired by that background check; a damaged newer-than-approved payload is reported in the runtime setup status and is never downgraded automatically. `/antigravity-acp update` forces an immediate check and repair.
+With `runtimeUpdates: "automatic"`, a working managed runtime checks for a newer signed release in the background at most once per day; it never waits on the network before a turn. The recorded payload hashes are verified before the runtime can start, a damaged payload is repaired inline, and a damaged newer-than-approved payload fails readiness without a downgrade. Background update failures are reported in the runtime setup status. `/antigravity-acp update` forces an immediate check and repair.
 
 ### Shared ACP daemon (opt-in)
 
