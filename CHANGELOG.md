@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Login readiness now accepts gcloud Application Default Credentials with a configured GCP project, so an `agy` Google Cloud login no longer fails every message with "Antigravity ACP is not signed in".
+
 ## 0.4.3 — 2026-12-15
 
 - Fail a turn when Antigravity returns its plain-text context-overflow notice as an ordinary reply. The turn reports a compacting `context` error, the uncertain ACP session is retired, and OMP can compact instead of treating the notice as an answer or appending the same request again. Adapted from upstream #132.

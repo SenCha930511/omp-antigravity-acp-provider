@@ -2843,7 +2843,7 @@ function adaptPromptToCapabilities(parts: PromptParts, initialize: InitializeRes
 }
 
 function hasUsableLocalAuth(health: AntigravityAuthHealth): boolean {
-	return health.status === "api-key-env" || health.status === "oauth-refreshable";
+	return health.status === "api-key-env" || health.status === "oauth-refreshable" || health.status === "gcp-adc";
 }
 
 function supportsMode(session: SessionState, mode: PermissionMode): boolean {
