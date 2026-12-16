@@ -4,6 +4,7 @@
 
 - Login readiness now accepts gcloud Application Default Credentials with a configured GCP project, so an `agy` Google Cloud login no longer fails every message with "Antigravity ACP is not signed in".
 - Disable ACP-native tools on the `agy` CLI runtime by launching it with a generated tool-less `omp-acp-bridge` main agent (`tools: []`, `inheritMcp: true`, `excludeDefaultComponents: true`). The CLI ignores `_meta.antigravity.enabledTools`, so `native-tools disabled` previously left `invoke_subagent`, `run_command`, `write_file`, and other native tools visible. The agent launch requires agy 1.5.30 or newer; older CLI versions keep their previous launch and native tools remain visible, so upgrade to enforce this mode. agy core plumbing tools (`list_resources`, `read_resource`, `manage_task`) remain. Fixed in [#90](https://github.com/SenCha930511/omp-antigravity-acp-provider/issues/90).
+- Restore OMP's inlined tool descriptions on the ACP MCP bridge for Gemini models. When `inlineToolDescriptors` is active, OMP moves the full tool documentation into the system prompt and strips the provider tool schemas; the adapter now reads the request's own `namespace functions` catalog and backfills missing top-level and parameter descriptions before projecting tools to ACP. Existing descriptions are preserved, `customWireName` tools such as `apply_patch` are matched, and `Examples:` blocks remain trimmable by the bridge budget. Fixed in [#92](https://github.com/SenCha930511/omp-antigravity-acp-provider/issues/92).
 
 ## 0.4.3 — 2026-12-15
 
