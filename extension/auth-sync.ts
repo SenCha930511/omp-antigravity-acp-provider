@@ -162,20 +162,23 @@ function emailFromCliTokenJson(raw: string): string | undefined {
   } catch { return undefined; }
 }
 
-// The signed-in Google account from the ACP token file, then the agy CLI file
-// token, then the Linux Secret Service metadata when no file is present. The
-// keyring payload is parsed only for the non-secret email claim.
-export async function antigravityAccountEmail(): Promise<string | undefined> {
+// Account/login callers may inspect both stores. Quota must use the store
+// belonging to the selected runtime, even if the other one has a valid login.
+export async function antigravityAccountEmail(source?: "cli" | "managed"): Promise<string | undefined> {
   const directory = resolveAntigravityAcpDirectory();
-  try {
-    const fileEmail = emailFromTokenJson(fs.readFileSync(path.join(directory, "acp_token.json"), "utf8"));
-    if (fileEmail) return fileEmail;
-  } catch { /* no token file */ }
-  try {
-    const cliEmail = emailFromCliTokenJson(fs.readFileSync(path.join(directory, "antigravity-oauth-token"), "utf8"));
-    if (cliEmail) return cliEmail;
-  } catch { /* no token file */ }
-  return await secretService.accountEmail?.();
+  if (source !== "cli") {
+    try {
+      const fileEmail = emailFromTokenJson(fs.readFileSync(path.join(directory, "acp_token.json"), "utf8"));
+      if (fileEmail) return fileEmail;
+    } catch { /* no token file */ }
+  }
+  if (source !== "managed") {
+    try {
+      const cliEmail = emailFromCliTokenJson(fs.readFileSync(path.join(directory, "antigravity-oauth-token"), "utf8"));
+      if (cliEmail) return cliEmail;
+    } catch { /* no token file */ }
+  }
+  return source === "cli" ? undefined : await secretService.accountEmail?.();
 }
 
 // Timing knobs for following OMP-side logouts; mutable so offline tests can
