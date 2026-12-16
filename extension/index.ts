@@ -4,10 +4,10 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { applyApiCostEstimate } from "./pricing.ts";
-import { fetchCliQuota, type AntigravityQuotaSnapshot } from "./usage-accounting.ts";
-import { createQuotaUsageProvider } from "./quota-usage.ts";
+import { fetchCliQuota } from "./usage-accounting.ts";
+import { createQuotaUsageProvider, type QuotaSnapshotWithIdentity } from "./quota-usage.ts";
 import { ensureLoopbackBypass } from "./proxy-env.ts";
 import {
   type DirectCommand,
@@ -56,7 +56,8 @@ import { CatalogStore, type ConfiguredCatalogModel } from "./catalog-store.ts";
 import type { CommandControllerDeps, ToolAuditSummary } from "./commands.ts";
 import { formatCompactionNotice } from "./acp-compaction.ts";
 import { classifyAcpFailure } from "./acp-errors.ts";
-import { runWebSearch, WEB_SEARCH_MODEL, type WarmSearchEntry, type WarmSearchPool, type WebSearchParams } from "./web-search.ts";
+import { runWebSearch, WEB_SEARCH_MODEL, type WebSearchParams } from "./web-search.ts";
+import { createWarmRolePool } from "./warm-role-pool.ts";
 import {
   AcpSessionStore,
   AntigravityRuntime,
@@ -77,6 +78,7 @@ import {
   registerSessionStoreMutationObserver,
   resolveAntigravityAcpDirectory,
   resolveAntigravityCliTokenPath,
+  sharedDaemonCredentialFingerprint,
   stopSharedDaemons,
   usableApiKey,
   type OmpStreamOptions,
@@ -116,6 +118,38 @@ export function offlineFallbackModels(): PublicCatalogModel[] {
 
 const defaultConnectionFactory = (options: ConstructorParameters<typeof TierConnection>[0]): TierConnection =>
   new TierConnection(options);
+
+// Match gcpAdcAvailable's file selection without reading the credential. An
+// in-place rotation or atomic replacement must also retire the old identity.
+function adcFileIdentity(env: NodeJS.ProcessEnv, home: string) {
+  const explicit = env.GOOGLE_APPLICATION_CREDENTIALS?.trim();
+  const config = process.platform === "win32" && env.APPDATA
+    ? path.join(env.APPDATA, "gcloud")
+    : env.CLOUDSDK_CONFIG?.trim() || path.join(home, ".config", "gcloud");
+  const file = explicit || path.join(config, "application_default_credentials.json");
+  const resolved = path.resolve(file === "~" || file.startsWith("~/") || file.startsWith("~\\")
+    ? path.join(home, file.slice(2)) : file);
+  try {
+    const stat = fs.statSync(resolved);
+    return [resolved, stat.dev, stat.ino, stat.mtimeMs, stat.ctimeMs, stat.size];
+  } catch { return [resolved]; }
+}
+
+// Role processes inherit local OAuth, API key and Google ADC configuration.
+// Only the digest is retained by the pool or quota cache.
+function roleCredentialKey(apiKey?: string): string {
+  const env = process.env;
+  const home = env.HOME?.trim() || env.USERPROFILE?.trim() || os.homedir();
+  const inherited = usableApiKey(env.GEMINI_API_KEY);
+  return createHash("sha256").update(JSON.stringify([
+    sharedDaemonCredentialFingerprint(apiKey),
+    inherited ? sharedDaemonCredentialFingerprint(inherited) : "oauth",
+    env.GEMINI_HOME, home, env.AGY_ACP_FORCE_FILE_STORAGE,
+    env.GOOGLE_CLOUD_PROJECT, env.GOOGLE_CLOUD_PROJECT_ID, env.GCLOUD_PROJECT, env.CLOUDSDK_CORE_PROJECT,
+    env.GOOGLE_APPLICATION_CREDENTIALS, env.CLOUDSDK_CONFIG, env.APPDATA, env.XDG_CONFIG_HOME,
+    adcFileIdentity(env, home),
+  ])).digest("hex");
+}
 
 export interface OmpAdapterOptions {
   // An injected factory keeps fixtures offline, so warmup stays opt-in for it:
@@ -302,7 +336,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
   const legacyToolPolicy = loadToolPolicy(toolPolicyPath);
   const diagnosticsPath = path.join(stateDir, "diagnostics.json");
   const legacyDiagnostics = new Diagnostics(diagnosticsPath);
-  const adapterConfig = loadAdapterConfig(configPath, {
+  let adapterConfig = loadAdapterConfig(configPath, {
     nativeTools: legacyToolPolicy.nativeTools,
     debugToolUpdates: legacyToolPolicy.debugToolUpdates,
     usageMode: legacyContextSettings.defaults.usageMode,
@@ -349,7 +383,10 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
   const currentPermissionProfile = () => resolveAcpPermissionProfile(selectedLaunchPlan, permissionMode);
 
   function prepareRuntime() {
-    syncAntigravityOAuthToken();
+    if (syncAntigravityOAuthToken()) {
+      invalidateWarmup();
+      invalidateQuota();
+    }
     launchPlan ??= resolveRuntimeLaunchPlan(stateDir).then(plan => {
       selectedLaunchPlan = plan;
       return plan;
@@ -384,33 +421,10 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
 
   const roleTurns = new Map<AbortController, Promise<unknown>>();
 
-  interface WarmSearchSlot extends WarmSearchEntry {
-    idleTimer?: NodeJS.Timeout;
-  }
-  let warmSearch: WarmSearchSlot | undefined;
-  const warmSearchClosings = new Set<Promise<void>>();
-
-  function closeWarmSearchEntry(entry: WarmSearchSlot): Promise<void> {
-    if (entry.idleTimer) clearTimeout(entry.idleTimer);
-    entry.idleTimer = undefined;
-    const closing = Promise.resolve()
-      .then(() => entry.connection.close())
-      .catch(() => undefined)
-      .finally(() => fs.promises.rm(entry.cwd, { recursive: true, force: true }).catch(() => undefined));
-    warmSearchClosings.add(closing);
-    void closing.then(() => { warmSearchClosings.delete(closing); });
-    return closing;
-  }
-
-  function evictWarmSearch(): Promise<void> {
-    const entry = warmSearch;
-    warmSearch = undefined;
-    return entry ? closeWarmSearchEntry(entry) : Promise.resolve();
-  }
-
   async function closeRoleTurns() {
     for (const controller of roleTurns.keys()) controller.abort();
-    await Promise.allSettled([...roleTurns.values(), evictWarmSearch(), ...warmSearchClosings]);
+    await Promise.allSettled(roleTurns.values());
+    await Promise.allSettled([warmSearchPool.drain(), warmImagePool.drain()]);
   }
 
   const roleModels: { id: string; kind: string; api: string }[] = [];
@@ -446,17 +460,21 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     signature: WarmupSignature;
   }
 
-  function prepareSpawn(options: ConstructorParameters<typeof TierConnection>[0], isolated = false): PreparedSpawn {
-    const profile = isolated ? resolveAcpPermissionProfile(selectedLaunchPlan, "default") : currentPermissionProfile();
+  function prepareSpawn(
+    options: ConstructorParameters<typeof TierConnection>[0],
+    isolated = false,
+    bundleAutoApprove?: boolean,
+  ): PreparedSpawn {
+    const autoApproveProcess = !isolated && (bundleAutoApprove ?? currentPermissionProfile().autoApproveProcess);
     const env = ensureLoopbackBypass({
       ...process.env,
       ...options.env,
     });
-    if (profile.autoApproveProcess) env.OMP_ACP_DANGEROUSLY_SKIP_PERMISSIONS = "1";
+    if (autoApproveProcess) env.OMP_ACP_DANGEROUSLY_SKIP_PERMISSIONS = "1";
     else delete env.OMP_ACP_DANGEROUSLY_SKIP_PERMISSIONS;
     const identity = {
       cwd: path.resolve(options.cwd ?? process.cwd()),
-      autoApprove: profile.autoApproveProcess,
+      autoApprove: autoApproveProcess,
       nativeTools: toolPolicy.nativeTools,
       debugToolUpdates: toolPolicy.debugToolUpdates,
       usageMode: contextSettings.defaults.usageMode ?? DEFAULT_USAGE_MODE,
@@ -484,7 +502,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     if (!plan) throw new Error("ACP runtime launch plan is not ready; prepare the runtime before spawning ACP.");
     // The verified plan target is spawned through the owned supervisor, so the
     // process tree, Windows batch wrappers and node resolution stay owned.
-    const target = resolveLaunchTarget(plan, { autoApproveProcess: profile.autoApproveProcess });
+    const target = resolveLaunchTarget(plan, { autoApproveProcess });
     const launch = withBridgeAgent(plan, target, options.ompNativeTools, env);
     return {
       options: { ...options, launch, ...(sharedDaemon ? { sharedDaemon } : {}), env },
@@ -522,6 +540,11 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
   if (!Number.isSafeInteger(standbyTtlMs) || standbyTtlMs < 0 || standbyTtlMs > 2_147_483_647) {
     throw new Error("OMP_ACP_STANDBY_TTL_MS must be 0 or an integer between 1 and 2147483647");
   }
+  const rolePoolOptions = {
+    maxSlots: 2, ttlMs: standbyTtlMs, enabled: () => warmupEnabled, disposed: () => engine.disposed,
+  };
+  const warmSearchPool = createWarmRolePool(rolePoolOptions);
+  const warmImagePool = createWarmRolePool(rolePoolOptions);
   let warmupStandby: WarmupStandby | undefined;
   let warmupTask: Promise<void> | undefined;
   let warmupTaskKey: string | undefined;
@@ -574,7 +597,8 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     warmupStandby = undefined;
     if (ready?.idleTimer) clearTimeout(ready.idleTimer);
     if (ready) void closeWarmupConnection(ready.connection);
-    void evictWarmSearch();
+    warmSearchPool.invalidate();
+    warmImagePool.invalidate();
   }
 
   async function runWarmup(generation: number, controller: AbortController): Promise<void> {
@@ -638,6 +662,8 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
 
   function startWarmup(): void {
     if (!warmupEnabled) return;
+    // Resolution and invalidation happen synchronously before the idle sweep yields.
+    void syncFollowedPermissions();
     if (connections.size > 0 || runtimes.values().length > 0) return;
     const key = currentWarmupKey();
     if (warmupStandby && warmupKeyOf(warmupStandby.signature) === key) return;
@@ -685,13 +711,15 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     const task = warmupTask;
     const pending = [...warmupClosings];
     if (task) pending.push(task.catch(() => undefined));
-    if (!pending.length) return;
+    const roles = closeRoleTurns();
+    if (!pending.length) return roles;
     // The generation bump already prevents a spawn or publish after this
     // point, so teardown waits finitely instead of following discovery.
     await Promise.race([
       Promise.allSettled(pending),
       new Promise<void>(resolve => { const timer = setTimeout(resolve, WARMUP_STOP_TIMEOUT_MS); timer.unref?.(); }),
     ]);
+    await roles;
   }
 
   function requestWarmup(expectedEpoch = warmupEpoch): void {
@@ -719,6 +747,8 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     return retained?.catalogModelId === modelId && retained.cwd === cwd && retained.wireMode === wireMode;
   });
   const runtimes = new SessionRuntimePool(() => {
+    // A delayed spawn on a leased bundle must use the policy it was created for.
+    const bundleAutoApprove = currentPermissionProfile().autoApproveProcess;
     const ownedConnections = new Set<TierConnection>();
     const runtime = new AntigravityRuntime((options: ConstructorParameters<typeof TierConnection>[0]) => {
       const requested = {
@@ -729,7 +759,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
         ompCleanup: cleanup,
         ompDiagnostics: diagnostics,
       };
-      const prepared = prepareSpawn(requested);
+      const prepared = prepareSpawn(requested, false, bundleAutoApprove);
       // A warmed standby is reused only for this exact target, cwd, permission
       // process flag, tool policy and usage mode; otherwise it was closed and
       // this request spawns cold.
@@ -745,6 +775,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     instrumentRuntime(runtime, diagnostics);
     return {
       runtime,
+      autoApproveProcess: bundleAutoApprove,
       provider: createAntigravityProvider(runtime).provider,
       isBusy: () => [...ownedConnections].some(connection => connection.activePrompts > 0),
     };
@@ -759,6 +790,47 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     },
     canDispose: bundle => !bundle.isBusy(),
   });
+
+  async function syncFollowedPermissions(cwd?: string): Promise<void> {
+    if (permissionPreference !== "follow") return;
+    const nextMode = resolveAdapterPermissionMode("follow", path.dirname(stateDir), cwd ?? process.cwd());
+    if (nextMode !== permissionMode) {
+      permissionMode = nextMode;
+      invalidateWarmup();
+    }
+    // An owner skipped by the last sweep may now be idle. The pool checks
+    // both leases and outstanding prompts before visiting each idle bundle.
+    const desired = currentPermissionProfile();
+    const updates: Promise<void>[] = [];
+    await runtimes.closeIdleMatching(bundle => {
+      if (bundle.autoApproveProcess !== desired.autoApproveProcess) return true;
+      updates.push(bundle.runtime.setPermissionMode(desired.wireMode).catch(() => undefined));
+      return false;
+    });
+    await Promise.all(updates);
+  }
+
+  async function acquireRuntimeChecked(ownerId?: string): Promise<ReturnType<typeof runtimes.acquire>> {
+    // Another owner may have noticed a change while this bundle was busy.
+    // Never rely on a wire-mode update to undo a process-level permission flag.
+    for (let attempt = 0; attempt < 4; attempt++) {
+      await syncFollowedPermissions();
+      const desiredAutoApprove = currentPermissionProfile().autoApproveProcess;
+      const existing = runtimes.peek(ownerId);
+      if (existing && existing.autoApproveProcess !== desiredAutoApprove) {
+        if (!await runtimes.closeIdle(ownerId)) {
+          throw new Error("Antigravity permission policy changed during a turn. Retry when the session is idle.");
+        }
+        continue;
+      }
+      const lease = runtimes.acquire(ownerId);
+      if (lease.value.autoApproveProcess === currentPermissionProfile().autoApproveProcess) return lease;
+      lease.release();
+      await runtimes.close(ownerId, "explicit");
+    }
+    throw new Error("Antigravity permission policy changed during startup. Retry the request.");
+  }
+
   roleModels.push(IMAGE_MODEL);
 
   async function generateImage(model: { id: string }, request: ImageRequest, options?: ImageOptions) {
@@ -770,6 +842,8 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       async prepare(apiKey) { await requireAcpAuth(apiKey); await prepareRuntime(); },
       spawn: opts => spawnConnection({ ...opts, ompCleanup: cleanup }, true),
       acpDir: path.resolve(resolveAntigravityAcpDirectory()),
+      credentialKey: roleCredentialKey,
+      ...(warmupEnabled ? { reuse: warmImagePool } : {}),
     }).finally(() => roleTurns.delete(controller));
     roleTurns.set(controller, turn);
     return turn;
@@ -778,11 +852,11 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
   // Logout, policy changes and a full shutdown all land here: a standby must
   // never outlive the pool it would serve.
   async function closePool() {
-    await closeRoleTurns();
-    managedQuotaProbe?.controller.abort();
-    await managedQuotaProbe?.promise.catch(() => undefined);
-    lifecycle.clearAllServerManagedMarks();
     await stopWarmup();
+    const probe = managedQuota?.probe;
+    probe?.controller.abort();
+    await probe?.promise;
+    lifecycle.clearAllServerManagedMarks();
     await lifecycle.closeAll();
     await runtimes.closeAll();
   }
@@ -814,6 +888,13 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     onCatalogInvalidate: () => invalidateCatalog(),
   });
 
+  // onSyncProvider only fires when the OMP fallback marker changes. Both
+  // login entry points must also discard quota fetched during sign-in.
+  const noteLoginSucceeded: OmpAuthCoordinator["noteLoginSucceeded"] = attempt => {
+    auth.noteLoginSucceeded(attempt);
+    invalidateQuota();
+  };
+
   const notifyAcpCompactions = async (ctx: OmpCommandContext) => {
     const transcriptId = ctx?.sessionManager?.getSessionId?.();
     if (!transcriptId) return;
@@ -834,6 +915,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     async execute(_id: string, params: { requestId: string }, _signal: unknown, _update: unknown, ctx: OmpCommandContext) {
       const request = runtimes.values().map(bundle => bundle.runtime.getPermission(params.requestId)).find(Boolean);
       if (!request) throw new Error("Permission request expired or missing");
+      await syncFollowedPermissions();
       const decision = await resolvePermissionDecision(request, ctx, permissionMode);
       return {
         content: [{ type: "text", text: decision.text }],
@@ -870,9 +952,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     startupRefresh = undefined;
     // Quota is account-scoped too: an in-flight probe or a cached snapshot
     // from the previous account must not answer for the new one.
-    managedQuotaProbe?.controller.abort();
-    managedQuota = undefined;
-    managedQuotaFailedAt = 0;
+    invalidateQuota();
     catalogStore.invalidate();
     try {
       initialModels = catalogStore.loadInitialOrCached(contextSettings);
@@ -897,23 +977,45 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       && (catalogStore.upstreamModels.has(id) || catalogStore.currentModels.some(candidate => candidate.id === id));
   };
 
-  let managedQuota: { snapshot: AntigravityQuotaSnapshot; at: number } | undefined;
-  let managedQuotaFailedAt = 0;
-  let managedQuotaProbe: { promise: Promise<void>; controller: AbortController } | undefined;
+  interface ManagedQuota {
+    cacheKey: string;
+    cached?: QuotaSnapshotWithIdentity & { at: number };
+    failedAt?: number;
+    probe?: { promise: Promise<void>; controller: AbortController };
+  }
+  let managedQuota: ManagedQuota | undefined;
+  let quotaGeneration = 0;
+
+  function quotaCacheKey(): string {
+    return createHash("sha256").update(JSON.stringify([
+      quotaGeneration, adapterConfig.runtimeSource, process.env.AGY_ACP_BIN, roleCredentialKey(),
+    ])).digest("hex");
+  }
+
+  function invalidateQuota(): void {
+    quotaGeneration++;
+    quotaUsageProvider.invalidate?.();
+    const probe = managedQuota?.probe;
+    managedQuota = undefined;
+    probe?.controller.abort();
+  }
 
   // The probe runs on its own signal. OMP's 10-second usage deadline must stop
   // the caller from waiting, not kill the managed runtime mid-unpack, or every
   // poll would repeat the same cold start and timeout.
-  async function refreshManagedQuota(launch: DirectCommand, signal: AbortSignal): Promise<void> {
+  async function refreshManagedQuota(
+    state: ManagedQuota, launch: DirectCommand, signal: AbortSignal, email: string | undefined,
+  ): Promise<void> {
     let runtime: AntigravityRuntime | undefined;
     try {
       runtime = new AntigravityRuntime(
         options => spawnConnection({ ...options, launch, ompCleanup: cleanup }),
         currentPermissionProfile().wireMode,
       );
-      managedQuota = { snapshot: await runtime.quota(undefined, signal), at: Date.now() };
+      const snapshot = await runtime.quota(undefined, signal);
+      if (!signal.aborted) state.cached = { snapshot, email, at: Date.now() };
     } catch {
-      if (!signal.aborted) managedQuotaFailedAt = Date.now();
+      if (!signal.aborted) state.failedAt = Date.now();
     } finally {
       await runtime?.close().catch(() => undefined);
     }
@@ -922,20 +1024,28 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
   function waitForManagedQuota(
     probe: Promise<void>,
     signal: AbortSignal | undefined,
-  ): Promise<AntigravityQuotaSnapshot | undefined> {
-    if (!signal) return probe.then(() => managedQuota?.snapshot);
-    if (signal.aborted) return Promise.resolve(managedQuota?.snapshot);
-    const { promise, resolve } = Promise.withResolvers<AntigravityQuotaSnapshot | undefined>();
-    const settle = () => resolve(managedQuota?.snapshot);
+  ): Promise<void> {
+    if (!signal) return probe;
+    if (signal.aborted) return Promise.resolve();
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const settle = () => resolve();
     signal.addEventListener("abort", settle, { once: true });
     void probe.then(settle);
     return promise.finally(() => signal.removeEventListener("abort", settle));
   }
 
-  async function loadQuotaSnapshot(signal?: AbortSignal): Promise<AntigravityQuotaSnapshot | undefined> {
+  async function loadQuotaSnapshot(signal?: AbortSignal): Promise<QuotaSnapshotWithIdentity | undefined> {
+    const usingApiKey = Boolean(usableApiKey(process.env.GEMINI_API_KEY));
+    const cacheKey = quotaCacheKey();
+    if (managedQuota && managedQuota.cacheKey !== cacheKey) {
+      const stale = managedQuota;
+      managedQuota = undefined;
+      stale.probe?.controller.abort();
+    }
     // Derive quota from the plan that inference will spawn. Before the plan
     // exists, inspect the same order without writing a wrapper or a record.
     const plan = selectedLaunchPlan ?? await inspectRuntimeLaunchPlan(stateDir, { signal }).catch(() => undefined);
+    if (signal?.aborted || cacheKey !== quotaCacheKey()) return undefined;
     const source = plan ? quotaSourceForPlan(plan) : undefined;
     if (!plan || !source) return undefined;
     if (source.kind === "cli") {
@@ -944,29 +1054,40 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       // prepareRuntime runs after an ACP login check or during sign-in; without
       // it here, every probe would start agy's interactive sign-in instead of
       // reporting quota.
-      syncAntigravityOAuthToken();
-      return fetchCliQuota(source.cliPath, signal);
+      // This read already bypassed the report cache and will query the new
+      // account. Do not abort its own signal when importing the CLI login.
+      if (syncAntigravityOAuthToken()) invalidateWarmup();
+      const email = usingApiKey ? undefined : await antigravityAccountEmail("cli").catch(() => undefined);
+      if (signal?.aborted || cacheKey !== quotaCacheKey()) return undefined;
+      return { snapshot: await fetchCliQuota(source.cliPath, signal), email };
     }
     // Quota keeps the local-login credential route: OMP's usage provider has no
     // credential parameter, so an OMP-stored API key is not forwarded here.
     if (!(await authReady(() => plan.source))) return undefined;
-    if (managedQuota && Date.now() - managedQuota.at < MANAGED_QUOTA_CACHE_TTL_MS) return managedQuota.snapshot;
-    if (!managedQuotaProbe && Date.now() - managedQuotaFailedAt >= MANAGED_QUOTA_RETRY_MS) {
+    if (signal?.aborted || cacheKey !== quotaCacheKey()) return undefined;
+    const state: ManagedQuota = managedQuota ??= { cacheKey };
+    if (state.cached && Date.now() - state.cached.at < MANAGED_QUOTA_CACHE_TTL_MS) return state.cached;
+    if (!state.probe && (!state.failedAt || Date.now() - state.failedAt >= MANAGED_QUOTA_RETRY_MS)) {
+      const email = usingApiKey ? undefined : await antigravityAccountEmail("managed").catch(() => undefined);
+      if (signal?.aborted || cacheKey !== quotaCacheKey()) return undefined;
       // The short-lived ACP session uses the exact verified launch record from
       // the same plan as inference, never a direct fixture-style command.
       const controller = new AbortController();
-      const probe = { promise: refreshManagedQuota(resolveLaunchTarget(plan), controller.signal), controller };
-      managedQuotaProbe = probe;
+      const probe = { promise: refreshManagedQuota(state, resolveLaunchTarget(plan), controller.signal, email), controller };
+      state.probe = probe;
       void probe.promise.finally(() => {
-        if (managedQuotaProbe === probe) managedQuotaProbe = undefined;
+        state.probe = undefined;
       });
     }
-    const probe = managedQuotaProbe;
-    if (!probe) return managedQuota?.snapshot;
-    return await waitForManagedQuota(probe.promise, signal);
+    if (state.probe) await waitForManagedQuota(state.probe.promise, signal);
+    return state.cached;
   }
   const quotaUsageProvider = createQuotaUsageProvider({
     loadSnapshot: loadQuotaSnapshot,
+    cacheKey: quotaCacheKey,
+    // OMP can reuse a persisted report across invocations without calling
+    // fetchUsage. Scope its numeric version to the route as well (48 bits).
+    get cacheVersion() { return Number.parseInt(quotaCacheKey().slice(0, 12), 16); },
     modelIds: () => catalogStore.currentModels.map(model => model.id),
   });
 
@@ -991,8 +1112,10 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       permissionMode = resolveAdapterPermissionMode(permissionPreference, path.dirname(stateDir), process.cwd());
       invalidateWarmup();
     },
+    syncFollowedPermissions,
     getRuntimeForSession: sessionId => runtimes.get(sessionId),
     acquireRuntimeForSession: sessionId => runtimes.acquire(sessionId),
+    acquireRuntimeForSessionAsync: acquireRuntimeChecked,
     peekRuntimeForSession: sessionId => runtimes.peek(sessionId),
     getSavedSessionCount: savedSessionCount,
     getPermissionMode: () => permissionMode,
@@ -1000,6 +1123,12 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     getAllRuntimes: () => runtimes.values(),
     closeAllRuntimes: closePool,
     isSharedDaemonEnabled: () => resolveSharedDaemonEnabled(adapterConfig.sharedDaemon),
+    getSharedDaemonConfigured: () => adapterConfig.sharedDaemon,
+    async setSharedDaemon(enabled) {
+      adapterConfig = { ...adapterConfig, sharedDaemon: enabled };
+      invalidateWarmup();
+      await closePool();
+    },
     inspectSharedDaemons: () => inspectSharedDaemons(stateDir),
     onModelsUpdated: models => {
       initialModels = models;
@@ -1008,39 +1137,6 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
   };
 
   roleModels.push(WEB_SEARCH_MODEL);
-
-  const warmSearchReuse: WarmSearchPool = {
-    take(credentialKey) {
-      const entry = warmSearch;
-      if (!entry || entry.credentialKey !== credentialKey) return undefined;
-      warmSearch = undefined;
-      if (entry.idleTimer) clearTimeout(entry.idleTimer);
-      entry.idleTimer = undefined;
-      return entry;
-    },
-    put(entry) {
-      if (!warmupEnabled || engine.disposed || warmSearch || entry.connection.process?.alive === false) return false;
-      const slot: WarmSearchSlot = { ...entry };
-      warmSearch = slot;
-      if (standbyTtlMs > 0) {
-        slot.idleTimer = setTimeout(() => {
-          if (warmSearch !== slot) return;
-          warmSearch = undefined;
-          void closeWarmSearchEntry(slot);
-        }, standbyTtlMs);
-        slot.idleTimer.unref?.();
-      }
-      void entry.connection.process?.exited.finally(() => {
-        if (slot.idleTimer) clearTimeout(slot.idleTimer);
-        slot.idleTimer = undefined;
-        if (warmSearch === slot) {
-          warmSearch = undefined;
-          void fs.promises.rm(slot.cwd, { recursive: true, force: true }).catch(() => undefined);
-        }
-      });
-      return true;
-    },
-  };
 
   // Each registration gets a fresh config snapshot but the same stream and
   // oauth identities, even if a host wraps/mutates the config it receives.
@@ -1054,7 +1150,8 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       const pending = runWebSearch(params, {
         requireAuth: requireAcpAuth, prepareRuntime, signal: controller.signal,
         connect: cwd => spawnConnection({ cwd, ompNativeTools: "search", ompDebugToolUpdates: true, ompCleanup: cleanup }, true),
-        ...(warmupEnabled ? { reuse: warmSearchReuse } : {}),
+        credentialKey: roleCredentialKey,
+        ...(warmupEnabled ? { reuse: warmSearchPool } : {}),
       });
       roleTurns.set(controller, pending);
       return pending.finally(() => { roleTurns.delete(controller); });
@@ -1126,6 +1223,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
           // Discovery uses the same request credential inference will send;
           // the server validates it through its advertised api-key method.
           if (!catalogStore.upstreamModels.has(model.id) && !catalogStore.hasUpstreamCatalog) {
+            await syncFollowedPermissions();
             // Publish first-turn discovery to every attached host instead
             // of only filling the lookup map; otherwise the model selector
             // keeps the offline effort list until the next restart.
@@ -1136,7 +1234,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
           const original = catalogStore.upstreamModels.get(model.id);
           if (!original) throw new Error(`Antigravity model was not discovered: ${model.id}. Run /antigravity-acp refresh.`);
           await lifecycle.ready(ticket);
-          const lease = runtimes.acquire(ownerId);
+          const lease = await acquireRuntimeChecked(ownerId);
           const { runtime, provider } = lease.value;
           try {
             lifecycle.attach(ticket, lease.value);
@@ -1181,7 +1279,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
         // process silently reuses the saved login and keeps the old account.
         const loginAttempt = await auth.beginFreshGoogleLogin();
         try {
-          const lease = runtimes.acquire();
+          const lease = await acquireRuntimeChecked();
           try {
             const result = await lease.value.provider.auth.oauth.login({
               signal: callbacks.signal,
@@ -1192,7 +1290,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
               },
               prompt: (request: { message: string; placeholder?: string }) => callbacks.onPrompt({ message: request.message, placeholder: request.placeholder }),
             });
-            auth.noteLoginSucceeded(loginAttempt);
+            noteLoginSucceeded(loginAttempt);
             // Record the signed-in account on the marker credential so OMP's
             // account list can label it; the email is identity data, not a secret.
             const email = await antigravityAccountEmail();
@@ -1209,7 +1307,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
         // A refresh can be the first thing that needs a connection, and
         // every spawn uses the resolved launch plan.
         await prepareRuntime();
-        const lease = runtimes.acquire();
+        const lease = await acquireRuntimeChecked();
         try {
           return await lease.value.provider.auth.oauth.refresh(credentials);
         } finally {
@@ -1245,6 +1343,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
 
   const engine: AdapterEngine = {
     activeHosts, disposed: false, lifecycle, runtimes, routing, cleanup, sessionStore, auth,
+    noteLoginSucceeded, syncFollowedPermissions,
     commandDeps, permissionTool, notifyAcpCompactions, isAntigravitySelection, refreshModelsOnStartup,
     requestWarmup, warmupEpoch: () => warmupEpoch, invalidateWarmup, stopWarmup, closePool,
     providerConfig: () => ({ ...provider, models: withRoleModels(initialModels), apiKey: auth.apiKeyFallback ? MARKER : undefined }),

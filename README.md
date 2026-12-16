@@ -119,7 +119,7 @@ This shows the runtime, native-tool mode and usage state. Send a short prompt to
 
 Set the OMP `image` model role to `antigravity-acp-provider/antigravity-image-generator`, or pass that full model ID to the native `generate_image` tool as its `model` override. This doesn't change your chat model. Ask for a new image, or include an existing image in the tool's `input` to edit it. Supported references are PNG, JPEG and WebP (up to eight, 35 MiB total). OMP saves the returned image through its normal tool flow.
 
-The role uses your Antigravity credentials and needs official ACP 1.4.1+ with native tool filtering and an account/runtime that supports `generate_image` or the built-in `image-generator` subagent (`invoke_subagent`). It opens a separate one-shot session restricted to image generation. It does not enable native tools for your chat sessions or require switching your permission mode.
+The role uses your Antigravity credentials and needs official ACP 1.4.1+ with native tool filtering and an account/runtime that supports `generate_image` or the built-in `image-generator` subagent (`invoke_subagent`). It opens a separate one-shot session restricted to image generation (reusing a pooled warm process when warmup is enabled, with a fresh session and workspace). It does not enable native tools for your chat sessions or require switching your permission mode.
 
 ### Upgrade or remove
 
@@ -171,6 +171,8 @@ Warmup is enabled by default. Set `OMP_ACP_WARMUP=off` to keep every request on 
 
 Runtime target, cwd, permission auto-approval, native-tool policy and usage mode must match before reuse. Policy changes, failed initialization, invalidation and shutdown close the standby; initialization or authentication failure is silent and leaves the normal inference path available. Synthetic tests cover invalidation and handler rebinding; [Supported platforms](#supported-platforms) distinguishes those from live platform validation.
 
+When warmup is enabled, `@web` and `@image` also maintain bounded in-process warm connection pools (up to two idle processes per role). Each call still uses a fresh session and workspace and stays isolated from `sharedDaemon`. Slots are partitioned by credential and auth environment: switching API keys per request leaves existing slots available for later compatible requests. Explicit logout, shutdown, account invalidation, and CLI token sync invalidate the pools and close their idle processes.
+
 The CLI selection record caches binary stat metadata to avoid repeatedly querying an unchanged binary's version. This is a local cache optimization, not a claim that every CLI runtime is equally fast on every platform.
 
 Create or edit `~/.omp/agent/antigravity-acp-provider/config.json`:
@@ -187,7 +189,11 @@ Create or edit `~/.omp/agent/antigravity-acp-provider/config.json`:
 }
 ```
 
-`permissions` accepts `default`, `auto_edit`, `yolo`, or `follow`. `runtimeSource` accepts `auto`, `cli`, or `managed`. `nativeTools` accepts `prefer`, `disabled`, or `search`. `usageMode` accepts `auto` or `off`. `debugToolUpdates`, `diagnostics`, and `sharedDaemon` are config-only booleans. Missing fields use these defaults: `permissions: "follow"`, `runtimeSource: "auto"`, `nativeTools: "disabled"`, `debugToolUpdates: false`, `usageMode: "off"`, `diagnostics: false`, and `sharedDaemon: false`. `follow` reads OMP's effective approval mode at plugin startup: OMP CLI `--approval-mode` and `--auto-approve` take precedence, then the project `.omp` override, then the active agent config. It maps `yolo` to `yolo`, `write` to `auto_edit`, and both ask modes to `default`. Restart OMP after changing OMP's approval mode so the ACP process is recreated with the matching auto-approval policy. Slash commands write the command-backed fields and keep the legacy setting files in sync. Context budgets remain in `context.json`; cleanup policy remains in `cleanup.json`.
+`permissions` accepts `default`, `auto_edit`, `yolo`, or `follow`. `runtimeSource` accepts `auto`, `cli`, or `managed`. `nativeTools` accepts `prefer`, `disabled`, or `search`. `usageMode` accepts `auto` or `off`. `debugToolUpdates` and `diagnostics` are config-only booleans; `sharedDaemon` is a boolean configured here or via `/antigravity-acp shared-daemon on|off` (and overridden by `OMP_ACP_SHARED_DAEMON`). Missing fields use these defaults: `permissions: "follow"`, `runtimeSource: "auto"`, `nativeTools: "disabled"`, `debugToolUpdates: false`, `usageMode: "off"`, `diagnostics: false`, and `sharedDaemon: false`.
+
+`follow` re-evaluates OMP's effective approval mode during turns, session switches, permission prompts, and the `status`, `login`, `refresh`, `account`, and `permissions follow` commands. Explicit OMP CLI `--approval-mode` and `--auto-approve` flags take precedence, followed by `--config` overlays (last one wins), project `.omp` settings, and the active agent config. The adapter maps `yolo` to `yolo`, `write` to `auto_edit`, and both ask modes to `default`.
+
+Slash commands write the command-backed fields and keep the legacy setting files in sync. Context budgets remain in `context.json`; cleanup policy remains in `cleanup.json`.
 
 - `auto` uses the CLI first and falls back to the managed runtime. If no usable CLI exists, it downloads the managed runtime.
 - `cli` requires a usable `agy` CLI. If the CLI is missing or unusable, the first ACP use fails and nothing is downloaded.
@@ -199,7 +205,7 @@ With `runtimeUpdates: "automatic"`, a working managed runtime checks for a newer
 
 ### Shared ACP daemon (opt-in)
 
-By default, each OMP process spawns its own supervised ACP server process. When running many concurrent OMP sessions, set `"sharedDaemon": true` in `config.json` (or `OMP_ACP_SHARED_DAEMON=1`) to multiplex compatible clients onto one detached background ACP daemon instead of duplicating the upstream server per process.
+By default, each OMP process spawns its own supervised ACP server process. When running many concurrent OMP sessions, run `/antigravity-acp shared-daemon on`, set `"sharedDaemon": true` in `config.json`, or set `OMP_ACP_SHARED_DAEMON=1` (`0` to force off) to multiplex compatible clients onto one detached background ACP daemon instead of duplicating the upstream server per process. Toggling `/antigravity-acp shared-daemon on|off` persists to `config.json` and closes local runtimes so subsequent turns pick up the change, while leaving daemons used by other OMP processes running until idle or logout.
 
 - **Transport and auth.** POSIX hosts use a `0600` Unix domain socket. If the state path is too long, the daemon chooses a random socket name in a private `0700` temporary directory. Windows uses loopback TCP (`127.0.0.1`). Both transports check a per-daemon 256-bit random token in constant time before forwarding JSON-RPC frames.
 - **Isolation.** Daemons are keyed by state directory, resolved launch command/args, permission auto-approval flag (`OMP_ACP_DANGEROUSLY_SKIP_PERMISSIONS`), credential environment (`GEMINI_HOME`, hashed `GEMINI_API_KEY`, `AGY_ACP_FORCE_FILE_STORAGE`), proxy settings, and TLS roots. Incompatible processes never share a daemon, and `session/update` notifications and `session/request_permission` prompts route strictly to the owning client.
@@ -211,7 +217,7 @@ Session storage follows the server's own `--app_data_dir`. The generated wrapper
 
 The active channel and its versions are recorded in `~/.omp/agent/antigravity-acp-provider/acp-runtime-source.json` whenever the CLI is chosen.
 
-Permission IDs differ between the channels. Managed ACP 1.4.5 supports `default`, `auto_edit`, and `yolo` directly. CLI ACP 1.5.3 advertises `default`, `accept-edits`, and `plan` instead. The adapter maps `auto-edit` to `accept-edits`. For `yolo`, it selects wire mode `default` and passes the CLI's official `--dangerously-skip-permissions` flag. This preserves auto-approval instead of substituting `accept-edits`. `follow` resolves OMP's effective approval mode first, with CLI `--approval-mode` and `--auto-approve` overrides taking precedence over project and agent config: `yolo` to `yolo`, `write` to `auto_edit`, and `always-ask` or `always-ask-cached` to `default`. Changing permission modes recreates the ACP runtime so a process with auto-approval cannot serve a later `default` or `auto-edit` request. An explicit `AGY_ACP_BIN` is left unchanged.
+Permission IDs differ between the channels. Managed ACP 1.4.5 supports `default`, `auto_edit`, and `yolo` directly. CLI ACP 1.5.3 advertises `default`, `accept-edits`, and `plan` instead. The adapter maps `auto-edit` to `accept-edits`. For `yolo`, it selects wire mode `default` and passes the CLI's official `--dangerously-skip-permissions` flag. This preserves auto-approval instead of substituting `accept-edits`. A change to explicit or followed permissions that affects process-level auto-approval prevents a mismatched process from serving requests under the new policy. An explicit `AGY_ACP_BIN` is left unchanged.
 
 CLI ACP 1.5.3 omits `mcpCapabilities` from its initialization response, but it still discovers HTTP MCP servers and calls `tools/list`. The adapter normalizes this capability for that server identity so OMP tools remain available. CLI 1.5.3 reports no audio input, while the adapter's model catalog already limits input to text and images.
 
@@ -219,7 +225,7 @@ CLI ACP 1.5.3 omits `mcpCapabilities` from its initialization response, but it s
 
 ACP may report live occupancy with `usage_update`. On a warm session, OMP can use a fresh server measurement to decide when to compact, rather than treating all history saved on disk as active model context. Tool and permission continuations need a new measurement after their results are sent; an earlier measurement is not reused. Without a fresh reading, the adapter estimates occupancy from the OMP context, and OMP uses its normal local compaction checks. Billable `input`, `cacheRead` and `output` counters are left untouched.
 
-Use an OMP build that supports isolated compaction summaries and provider-directed recovery for these continuity guarantees. Local `/compact` summaries get a separate ACP session and do not replace the warm conversation.
+Use an OMP build that supports isolated compaction summaries and provider-directed recovery for these continuity guarantees. Local `/compact` summaries get a separate ACP session and do not replace the warm conversation. After a clean server-side ACP compaction completes, OMP instructions are re-applied on the next warm turn (via in-place `resumeSession` when supported, or via an embedded instructions resource fallback) without forcing a cold history rebuild.
 
 The estimate is a heuristic, not a server measurement. To use managed ACP when exact occupancy matters, set `AGY_ACP_BIN` to the managed binary. CLI-first selection does not switch automatically. In this source checkout, `scripts/with-managed-context.sh` starts OMP with the installed managed binary while preserving an explicit `AGY_ACP_BIN`. Run `/antigravity-acp refresh` afterward to inspect the models that runtime actually advertises.
 
@@ -290,9 +296,10 @@ OMP's built-in `omp usage`, interactive `/usage`, and the statusline `usage` seg
 | `native-tools prefer` | Retain ACP-native built-ins and let OMP tools shadow matching native tools. |
 | `native-tools search` | Keep only ACP-native web search (`search_web`); reads, writes, commands and delegation stay on OMP tools, and OMP `web_search` remains available as a fallback. Requires ACP 1.4.1+. |
 | `permissions default` | Confirm edits and commands. |
-| `permissions follow` | Follow OMP's `tools.approvalMode`; this is the default. |
+| `permissions follow` | Re-evaluate OMP's approval mode from CLI flags, `--config` overlays, project `.omp` settings, and agent config. This is the default. |
 | `permissions auto-edit` | Auto-accept edits. |
 | `permissions yolo` | Auto-accept everything; changing modes recreates runtimes to avoid reusing an unsafe process. |
+| `shared-daemon on\|off` | Toggle the shared ACP daemon in `config.json` (`OMP_ACP_SHARED_DAEMON` still overrides). Closes local runtimes so subsequent turns pick it up; daemons used by other OMP processes stay running until idle or logout. |
 
 Context `KEY` is one of `contextWindow`, `maxTokens`, `inputTokenBudget`, `reserveTokens`, `maxTransferBytes`, `maxImageBytes` or `maxColdSeedSteps`.
 
@@ -302,7 +309,7 @@ The OMP input autocompletes this command. Type `/antigravity-acp ` to list the s
 
 In OMP 19.4.11 or newer, open `/model` → **Roles**, select **Web Search** (`@web`), and choose **Antigravity Web Search** (`antigravity-acp-provider/google`). This selects the provider used by `web_search`; it does not switch your chat model. You can also set `modelRoles.web` to `antigravity-acp-provider/google` in OMP's settings.
 
-Sign in to Antigravity first and use official ACP 1.4.1 or newer with system-append support. Each search runs native `search_web` in a fresh ACP session, with no project working directory or OMP tools attached. It does not change the `native-tools` setting for chat. The adapter sends the query, requested source limit and any domain, date, language and file-type directives to ACP, and reports the queries observed from the tool. The separate OMP recency option is not supported because ACP does not expose a hard recency parameter. Search fails when ACP cannot complete a permitted native call or return matching source URLs; it does not return a model-only answer.
+Sign in to Antigravity first and use official ACP 1.4.1 or newer with system-append support. Each search runs native `search_web` in a fresh ACP session (reusing a pooled warm process when warmup is enabled), with no project working directory or OMP tools attached. It does not change the `native-tools` setting for chat. The adapter sends the query, requested source limit and any domain, date, language and file-type directives to ACP, and reports the queries observed from the tool. The separate OMP recency option is not supported because ACP does not expose a hard recency parameter. Search fails when ACP cannot complete a permitted native call or return matching source URLs; it does not return a model-only answer.
 
 OMP treats the `google` catalog entry as a keyless search engine for routing, even though the ACP hook needs Antigravity credentials. Leave OMP's `providers.webKeyless` setting enabled for role-based routing. OMP may try other entries in your configured `@web` fallback chain after a search failure.
 
@@ -326,7 +333,7 @@ A tool call that outlives `OMP_ACP_TOOL_RELAY_MS` (default 85000, `0` disables, 
 
 Permission requests are correlated by session, turn and `toolCallId` with structured `mcpServerName`/`mcpToolName` metadata. A conflicting update, a previous-turn id, or a permission-before-update that claims MCP identity is rejected with `reject_once` when available, otherwise `cancelled`. Normal requests still go through OMP's human review.
 
-The bridge's MCP `tools/list` always reflects the current OMP tool set. The offline wire test covers add, remove and restore on one warm ACP session. A live agent re-list has not been verified against the official agy runtime, so the adapter does not claim that the agent will always see a changed list.
+The bridge advertises `tools.listChanged` and sends `notifications/tools/list_changed` to authenticated SSE clients on `GET /mcp`. When OMP's tool list changes, the adapter uses `session/resume` to refresh resume-capable warm sessions; instruction-policy changes use hot replacement on warm sessions that support replaceable prompts. The offline wire test covers adding, removing, and restoring tools on one warm ACP session. Whether the live agent re-lists tools still depends on the official agy runtime.
 
 A `refusal` stop reason is reported as an explicit provider refusal. An empty `end_turn` remains tolerated to preserve OMP's warm `/retry` path.
 

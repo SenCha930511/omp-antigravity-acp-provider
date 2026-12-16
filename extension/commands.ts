@@ -87,13 +87,17 @@ export interface CommandControllerDeps {
   setPermissionModeState: (mode: string) => void;
   getRuntimeForSession: (sessionId?: string) => RuntimeBundleView;
   acquireRuntimeForSession?: (sessionId?: string) => { value: RuntimeBundleView; release: () => void };
+  acquireRuntimeForSessionAsync?: (sessionId?: string) => Promise<{ value: RuntimeBundleView; release: () => void }>;
   peekRuntimeForSession: (sessionId?: string) => RuntimeBundleView | undefined;
   getSavedSessionCount: () => number;
   getPermissionMode: () => string;
   getPermissionPreference?: () => string;
+  syncFollowedPermissions?: (cwd?: string) => Promise<void> | void;
   getAllRuntimes: () => RuntimeBundleView[];
   closeAllRuntimes: () => Promise<void>;
   isSharedDaemonEnabled?: () => boolean;
+  setSharedDaemon?: (enabled: boolean) => Promise<void> | void;
+  getSharedDaemonConfigured?: () => boolean;
   inspectSharedDaemons?: () => Promise<SharedDaemonStatus[]>;
   onModelsUpdated: (models: ConfiguredCatalogModel[]) => void;
 }
@@ -170,6 +174,12 @@ const SUBCOMMANDS: SubcommandSpec[] = [
     ],
   },
   {
+    name: "shared-daemon",
+    description: "Toggle shared ACP daemon for concurrent OMP sessions",
+    usage: "on|off",
+    values: [["on", "Share the daemon with concurrent OMP sessions"], ["off", "Use local ACP runtimes"]],
+  },
+  {
     name: "permissions",
     description: "Requested ACP permission mode",
     usage: "default|auto-edit|yolo|follow",
@@ -182,6 +192,7 @@ const SUBCOMMANDS: SubcommandSpec[] = [
   },
   { name: "refresh", description: "Discover and cache advertised models" },
 ];
+const USAGE_ERROR = `Usage: /antigravity-acp [${SUBCOMMANDS.map(spec => spec.name).join("|")}]`;
 
 function completeValues(typed: string, values: Array<[label: string, description: string]>,
   valueOf: (label: string) => string): AntigravityCompletionItem[] | null {
@@ -437,6 +448,24 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
       return;
     }
 
+    if (command === "shared-daemon") {
+      if (!value || !["on", "off"].includes(value) || parts.length > 2) {
+        throw new Error("Usage: /antigravity-acp shared-daemon on|off");
+      }
+      const enabled = value === "on";
+      updateAdapterConfig(deps.configPath, { sharedDaemon: enabled });
+      await deps.setSharedDaemon?.(enabled);
+      const effective = deps.isSharedDaemonEnabled?.() ?? enabled;
+      ctx.ui.notify(section("ACP shared daemon", [
+        ["Configured", enabled ? "on" : "off"],
+        ["Effective", effective ? "on" : "off"],
+        ["Override", effective !== enabled ? "OMP_ACP_SHARED_DAEMON overrides the configured setting." : undefined],
+        ["Local runtimes", "Closed so subsequent turns use the effective setting above."],
+        ["Other OMP processes", enabled ? undefined : "Their existing daemons are left running until idle or logout."],
+      ]), "info");
+      return;
+    }
+
     if (command === "login") {
       if (value) throw new Error("Usage: /antigravity-acp login");
       await deps.prepareRuntime();
@@ -444,7 +473,12 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
       // Direct Antigravity Google login through the command UI. OMP's /login
       // runs the same flow and additionally stores the provider marker.
       try {
-        const lease = deps.acquireRuntimeForSession ? deps.acquireRuntimeForSession() : { value: deps.getRuntimeForSession(), release: () => {} };
+        await deps.syncFollowedPermissions?.();
+        const lease = deps.acquireRuntimeForSessionAsync
+          ? await deps.acquireRuntimeForSessionAsync()
+          : deps.acquireRuntimeForSession
+            ? deps.acquireRuntimeForSession()
+            : { value: deps.getRuntimeForSession(), release: () => {} };
         try {
           await lease.value.provider.auth.oauth.login({
             signal: undefined,
@@ -483,6 +517,7 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
 
     if (command === "account") {
       if (value) throw new Error("Usage: /antigravity-acp account");
+      await deps.syncFollowedPermissions?.();
       const auth = await inspectAcpAuth();
       let ompSource: string | undefined;
       try { ompSource = ctx?.modelRegistry?.authStorage?.keys?.describe?.("antigravity-acp-provider", sessionIdOf(ctx)); } catch { /* host version dependent */ }
@@ -557,6 +592,7 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
 
     if (command === "refresh") {
       if (value !== undefined) throw new Error("Usage: /antigravity-acp refresh");
+      await deps.syncFollowedPermissions?.();
       const refreshed = await deps.catalog.refresh(deps.getContextSettings());
       deps.onModelsUpdated(refreshed);
       const fields: DisplayField[] = [["Models", refreshed.length ? refreshed.map(model => model.id).join(", ") : "none advertised"]];
@@ -592,17 +628,21 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
         deps.setPermissionModeState(mode);
         await deps.closeAllRuntimes();
       }
+      if (mode === "follow") await deps.syncFollowedPermissions?.();
     }
-    const usageError = "Usage: /antigravity-acp [status|account|login|logout|usage|context|cleanup|native-tools|permissions|refresh]";
     if (command && command !== "status" && command !== "permissions") {
-      throw new Error(usageError);
+      throw new Error(USAGE_ERROR);
     }
-    if (command === "status" && value !== undefined) throw new Error(usageError);
+    if (command === "status" && value !== undefined) throw new Error(USAGE_ERROR);
 
-    // Status inspects a runtime snapshot; the earlier commands stay offline.
-    const lease = deps.acquireRuntimeForSession
-      ? deps.acquireRuntimeForSession(sessionIdOf(ctx))
-      : { value: deps.getRuntimeForSession(sessionIdOf(ctx)), release: () => {} };
+    // Both status and the permissions command report a live runtime snapshot.
+    if (!command || command === "status") await deps.syncFollowedPermissions?.();
+    const sessionId = sessionIdOf(ctx);
+    const lease = deps.acquireRuntimeForSessionAsync
+      ? await deps.acquireRuntimeForSessionAsync(sessionId)
+      : deps.acquireRuntimeForSession
+        ? deps.acquireRuntimeForSession(sessionId)
+        : { value: deps.getRuntimeForSession(sessionId), release: () => {} };
     try {
       const snapshot = await lease.value.runtime.snapshot();
       const policy = deps.getToolPolicy();
