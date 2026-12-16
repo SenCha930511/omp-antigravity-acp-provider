@@ -8,6 +8,8 @@ import type { InitializeResponse, PromptRequest, RequestPermissionRequest } from
 import { registerOmpAdapter } from "../extension/index.ts";
 import type { AgentNoticeCapture } from "../extension/agent-notices.ts";
 import type { TierConnection } from "../extension/tier-connection.ts";
+import { generateAcpImage } from "../extension/image-role.ts";
+import { createWarmRolePool } from "../extension/warm-role-pool.ts";
 
 const imageId = "antigravity-image-generator";
 const chatId = "fixture-chat";
@@ -397,4 +399,227 @@ test("supports agy 1.5.30 image-generator subagent with exact staged input and a
     return "end_turn";
   });
   await assert.rejects(f.invoke({ prompt: "paint a leaf" }), /unauthorized tool or subagent/i);
+});
+
+type ImageHandlers = NonNullable<SpawnOptions["handlers"]>;
+type WarmImageTurn = {
+  id: string;
+  cwd: string;
+  connCwd: string;
+  args: Record<string, unknown>;
+  handlers: ImageHandlers;
+};
+
+async function warmImageFixture(t: TestContext, controls: {
+  closeSession?: () => Promise<boolean>;
+  discardSession?: () => Promise<void>;
+  credentialKey?: (apiKey?: string) => string;
+} = {}) {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-acp-image-warm-test-"));
+  const pool = createWarmRolePool({ enabled: () => true, disposed: () => false, ttlMs: 0 });
+  const processes: { cwd: string; initialized: number; closed: boolean; handlers: ImageHandlers }[] = [];
+  const sessions: { id: string; cwd: string; connCwd: string }[] = [];
+  const modeChanges: string[] = [];
+  const confirmedModes: string[] = [];
+  const authenticated: string[] = [];
+  const closedSessions: string[] = [];
+  const discardedSessions: string[] = [];
+  let run = async (turn: WarmImageTurn) => { await fs.writeFile(path.join(turn.cwd, "output.png"), Buffer.from(png, "base64")); };
+  let failNextSession = false;
+  const acp = {
+    acpDir: path.join(root, "antigravity-acp"),
+    reuse: pool,
+    credentialKey: controls.credentialKey,
+    async prepare() {},
+    spawn(options: SpawnOptions) {
+      const record = { cwd: options.cwd!, initialized: 0, closed: false, handlers: options.handlers! };
+      processes.push(record);
+      const exit = Promise.withResolvers<void>();
+      const process = { alive: true, exited: exit.promise };
+      let activeMode: string;
+      let session: (typeof sessions)[number];
+      return {
+        process,
+        async initialize(): Promise<InitializeResponse> {
+          record.initialized++;
+          return { protocolVersion: 1, agentInfo: { name: "antigravity-acp", version: "1.5.14" },
+            agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } },
+            authMethods: [{ id: "key", name: "API key" }] };
+        },
+        async authenticate(params: { _meta: Record<string, string> }) { authenticated.push(params._meta["api-key"]); },
+        async newSession(cwd: string, _signal: AbortSignal, servers: unknown[], meta: unknown) {
+          assert.notEqual(cwd, record.cwd);
+          assert.deepEqual(servers, []);
+          assert.deepEqual(meta, { antigravity: { enabledTools: ["generate_image", "invoke_subagent"] } });
+          if (failNextSession) {
+            failNextSession = false;
+            throw new Error("stale connection");
+          }
+          session = { id: `image-${sessions.length + 1}`, cwd, connCwd: record.cwd };
+          sessions.push(session);
+          activeMode = "yolo";
+          return { sessionId: session.id, modes: { ...mode, currentModeId: activeMode } };
+        },
+        async setMode(id: string, next: string) {
+          assert.equal(id, session.id);
+          assert.equal(next, "default");
+          modeChanges.push(id);
+          activeMode = next;
+        },
+        getSessionState(id: string) {
+          assert.equal(id, session.id);
+          confirmedModes.push(id);
+          return { modes: { ...mode, currentModeId: activeMode } };
+        },
+        rebindHandlers(handlers: ImageHandlers) { record.handlers = handlers; },
+        async promptWithoutUsageDeltas(prompt: PromptRequest) {
+          assert.equal(prompt.sessionId, session.id);
+          assert.equal(activeMode, "default");
+          const content = prompt.prompt[0];
+          assert.equal(content.type, "text");
+          await run({ ...session, args: JSON.parse(content.text.split("\n\n")[1]), handlers: record.handlers });
+          return { stopReason: "end_turn" };
+        },
+        consumeNoticeCapture() {},
+        async closeSession(id: string) { closedSessions.push(id); return controls.closeSession ? controls.closeSession() : true; },
+        async discardSession(id: string) { discardedSessions.push(id); await controls.discardSession?.(); },
+        async close() { record.closed = true; process.alive = false; exit.resolve(); },
+      } as unknown as TierConnection;
+    },
+  };
+  t.after(async () => {
+    await pool.drain();
+    await Promise.all([root, ...processes.map(item => item.cwd), ...sessions.map(item => item.cwd)]
+      .map(cwd => fs.rm(cwd, { recursive: true, force: true })));
+  });
+  return { pool, processes, sessions, modeChanges, confirmedModes, authenticated, closedSessions, discardedSessions,
+    setRun(next: typeof run) { run = next; },
+    failNextSession() { failNextSession = true; },
+    invoke(request: Request, apiKey?: string) { return generateAcpImage(request, { apiKey }, acp); },
+  };
+}
+
+function imagePermission(turn: WarmImageTurn): RequestPermissionRequest {
+  return {
+    sessionId: turn.id,
+    toolCall: { toolCallId: "image", kind: "other", title: "generate_image", rawInput: turn.args },
+    options: [
+      { kind: "allow_once", optionId: "once", name: "Once" },
+      { kind: "reject_once", optionId: "deny", name: "No" },
+    ],
+  };
+}
+
+test("reuses an initialized image connection while isolating workspaces and one-shot permissions", async t => {
+  const f = await warmImageFixture(t);
+  let firstPermission: RequestPermissionRequest | undefined;
+  f.setRun(async turn => {
+    const currentPermission = imagePermission(turn);
+    const requestPermission = turn.handlers.onPermission!;
+    const denied = { outcome: { outcome: "selected", optionId: "deny" } };
+    if (firstPermission) {
+      assert.deepEqual(await requestPermission(firstPermission), denied, "old session cannot reuse its grant");
+      assert.deepEqual(await requestPermission({ ...firstPermission, sessionId: turn.id }), denied, "old staged inputs cannot be granted");
+    } else {
+      firstPermission = currentPermission;
+    }
+    const [input] = turn.args.ImagePaths as string[];
+    assert.equal(path.dirname(path.dirname(input)), turn.cwd);
+    assert.equal((await fs.readFile(input)).toString("base64"), png);
+    assert.deepEqual(await requestPermission(currentPermission), { outcome: { outcome: "selected", optionId: "once" } });
+    assert.deepEqual(await requestPermission(currentPermission), denied);
+    await fs.writeFile(path.join(turn.cwd, "output.png"), Buffer.from(png, "base64"));
+  });
+  const request = { prompt: "edit", inputImages: [{ data: png, mimeType: "image/png" }] };
+  for (const key of ["image-fixture-key", " image-fixture-key "]) {
+    assert.deepEqual((await f.invoke(request, key)).images, [{ data: png, mimeType: "image/png" }]);
+    assert.equal(f.pool.size, 1);
+    assert.equal(f.processes.length, 1);
+    assert.equal(f.processes[0].initialized, 1);
+    assert.equal(f.processes[0].closed, false);
+    assert.ok((await fs.stat(f.processes[0].cwd)).isDirectory());
+    await assert.rejects(fs.stat(f.sessions.at(-1)!.cwd), { code: "ENOENT" });
+    assert.ok(firstPermission);
+    assert.deepEqual(await f.processes[0].handlers.onPermission!(firstPermission), { outcome: { outcome: "cancelled" } });
+  }
+  assert.equal(f.sessions.length, 2);
+  assert.notEqual(f.sessions[0].cwd, f.sessions[1].cwd);
+  const ids = f.sessions.map(session => session.id);
+  assert.notEqual(ids[0], ids[1]);
+  assert.deepEqual(f.modeChanges, ids);
+  assert.deepEqual(f.confirmedModes, ids);
+  assert.deepEqual(f.authenticated, ["image-fixture-key"]);
+  assert.deepEqual(f.closedSessions, ids);
+  assert.deepEqual(f.discardedSessions, ids);
+});
+
+test("image role closes connections when session close is false, rejected or stalled, or discard fails", async t => {
+  for (const [label, controls] of [
+    ["false", { closeSession: async () => false }],
+    ["rejected", { closeSession: async () => { throw new Error("close failed"); } }],
+    ["stalled", {}],
+    ["discard failed", { discardSession: async () => { throw new Error("discard failed"); } }],
+  ] as const) {
+    await t.test(label, { timeout: 3_000 }, async t => {
+      const closingSession = Promise.withResolvers<void>();
+      const stalls = label === "stalled";
+      if (stalls) t.mock.timers.enable({ apis: ["setTimeout"] });
+      const f = await warmImageFixture(t, stalls ? {
+        closeSession() {
+          closingSession.resolve();
+          return new Promise<boolean>(() => {});
+        },
+      } : controls);
+      const turn = f.invoke({ prompt: "paint" });
+      if (stalls) {
+        await closingSession.promise;
+        t.mock.timers.tick(500);
+      }
+      assert.equal((await turn).images[0].data, png);
+      assert.deepEqual(f.discardedSessions, [f.sessions[0].id]);
+      assert.equal(f.pool.size, 0);
+      assert.equal(f.processes[0].closed, true);
+      await assert.rejects(fs.stat(f.processes[0].cwd), { code: "ENOENT" });
+      await assert.rejects(fs.stat(f.sessions[0].cwd), { code: "ENOENT" });
+    });
+  }
+});
+
+test("image errors and unauthorized tool calls close the process and remove both workspaces", async t => {
+  const f = await warmImageFixture(t);
+  f.setRun(async turn => {
+    // Images written to the process cwd, not the session cwd, are never output.
+    await fs.writeFile(path.join(turn.connCwd, "output.png"), Buffer.from(png, "base64"));
+  });
+  await assert.rejects(f.invoke({ prompt: "paint" }), /no safe image/i);
+  f.setRun(async turn => {
+    await turn.handlers.onUpdate!({ sessionId: turn.id, update: {
+      sessionUpdate: "tool_call", toolCallId: "other", title: "Unexpected tool", kind: "other",
+    } });
+    await fs.writeFile(path.join(turn.cwd, "output.png"), Buffer.from(png, "base64"));
+  });
+  await assert.rejects(f.invoke({ prompt: "paint" }), /unauthorized tool/i);
+  assert.equal(f.pool.size, 0);
+  assert.equal(f.processes.length, 2);
+  for (const record of f.processes) {
+    assert.equal(record.closed, true);
+    await assert.rejects(fs.stat(record.cwd), { code: "ENOENT" });
+  }
+  for (const session of f.sessions) await assert.rejects(fs.stat(session.cwd), { code: "ENOENT" });
+});
+
+test("image role spawns cold when the effective credential changes or a warm session fails to start", async t => {
+  let credential = "first";
+  const f = await warmImageFixture(t, { credentialKey: () => credential });
+  await f.invoke({ prompt: "paint" });
+  credential = "second";
+  await f.invoke({ prompt: "paint" });
+  assert.equal(f.processes.length, 2);
+  assert.equal(f.pool.size, 2);
+  f.failNextSession();
+  assert.equal((await f.invoke({ prompt: "paint" })).images[0].data, png);
+  assert.equal(f.processes.length, 3);
+  assert.equal(f.pool.size, 2);
+  assert.deepEqual(f.processes.map(record => record.closed), [false, true, false]);
+  await assert.rejects(fs.stat(f.processes[1].cwd), { code: "ENOENT" });
 });
