@@ -769,7 +769,7 @@ function historyRecordItems(
 }
 
 export function buildPromptParts(context: TransferContext, fresh: boolean, unseenStart?: number,
-  limits: { contextWindow?: number; maxTokens?: number; policy?: ContextOptions; sessionRouting?: boolean; sessionGuidance?: string; promptKind?: PromptKind; deliveryBlocks?: readonly TransferBlock[]; estimatedContextTokens?: number } = {}, retryResend = false): PromptParts {
+  limits: { contextWindow?: number; maxTokens?: number; policy?: ContextOptions; sessionRouting?: boolean; sessionGuidance?: string; reapplyInstructions?: boolean; promptKind?: PromptKind; deliveryBlocks?: readonly TransferBlock[]; estimatedContextTokens?: number } = {}, retryResend = false): PromptParts {
   // catalog-store attaches ompContextPolicy to discovered models; re-resolution
   // is only needed for partial input in tests and standalone callers.
   const policy = limits.policy;
@@ -801,11 +801,11 @@ export function buildPromptParts(context: TransferContext, fresh: boolean, unsee
   }
   const end = messages.length > latest + 1 ? messages.length : latest;
   const start = fresh ? 0 : unseenStart!;
-  // The append channel already carried the complete OMP system instruction on
-  // session/new, session/load or session/resume. A second copy in the first
-  // user prompt would duplicate policy text and consume the step budget.
-  const instructions = fresh && !limits.sessionRouting ? currentSystemInstructions(context) : "";
-  const guidance = fresh && !limits.sessionRouting ? limits.sessionGuidance ?? "" : "";
+  // Normally the append channel already carried policy and routing guidance.
+  // After compaction a refused refresh needs policy in the prompt even on that
+  // channel, but its routing guidance must not be duplicated.
+  const instructions = (fresh && !limits.sessionRouting) || limits.reapplyInstructions === true ? currentSystemInstructions(context) : "";
+  const guidance = (fresh || limits.reapplyInstructions === true) && !limits.sessionRouting ? limits.sessionGuidance ?? "" : "";
   const deliveryBlocks = limits.deliveryBlocks ?? [];
   checkStepTextBytes(Buffer.byteLength(instructions, "utf8"));
   const instructionParts = [instructions, guidance].filter(Boolean);

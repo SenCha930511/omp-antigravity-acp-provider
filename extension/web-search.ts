@@ -9,6 +9,7 @@ import { thoughtRoute } from "./model-catalog.ts";
 import { choices, selector } from "./selectors.ts";
 import { authenticateForCredential, sessionModes, type TierConnection } from "./runtime.mjs";
 import type { AcpNewSessionResponse } from "./runtime/acp/session-state.ts";
+import type { WarmRoleEntry, WarmRolePool } from "./warm-role-pool.ts";
 
 export const WEB_SEARCH_MODEL = {
   id: "google",
@@ -41,16 +42,8 @@ export interface WebSearchParams {
   sessionId?: string;
 }
 
-export interface WarmSearchEntry {
-  connection: TierConnection;
-  cwd: string;
-  credentialKey: string;
-}
-
-export interface WarmSearchPool {
-  take(credentialKey: string): WarmSearchEntry | undefined;
-  put(entry: WarmSearchEntry): boolean;
-}
+export type WarmSearchEntry = WarmRoleEntry;
+export type WarmSearchPool = Pick<WarmRolePool, "take" | "put"> & Partial<Pick<WarmRolePool, "generation">>;
 
 interface SearchDeps {
   requireAuth(apiKey?: string): Promise<void>;
@@ -58,6 +51,7 @@ interface SearchDeps {
   connect(cwd: string): TierConnection;
   signal: AbortSignal;
   reuse?: WarmSearchPool;
+  credentialKey?: (apiKey?: string) => string;
   resolveRedirect?: (url: URL, signal: AbortSignal) => Promise<URL | undefined>;
 }
 
@@ -459,6 +453,7 @@ export async function runWebSearch(params: WebSearchParams, deps: SearchDeps) {
   const overflow = new AbortController();
   let healthy = false;
   let credentialKey = "managed";
+  const poolGeneration = deps.reuse?.generation?.();
   try {
     signal.throwIfAborted();
     // Auth lookup/runtime preparation may be shared with chat and cannot be
@@ -476,27 +471,27 @@ export async function runWebSearch(params: WebSearchParams, deps: SearchDeps) {
     };
     const apiKey = await Promise.race([startup(), aborted.promise]).finally(() => signal.removeEventListener("abort", onAbort));
     signal.throwIfAborted();
-    credentialKey = credentialKeyOf(apiKey);
+    credentialKey = deps.credentialKey ? deps.credentialKey(apiKey) : credentialKeyOf(apiKey);
 
     sessionCwd = await mkdtemp(path.join(os.tmpdir(), "omp-acp-search-"));
     signal.throwIfAborted();
 
     let session: AcpNewSessionResponse | undefined;
-    const warm = deps.reuse?.take(credentialKey);
+    const warm = deps.reuse?.take(credentialKey, poolGeneration);
     if (warm) {
-      if (warm.connection.process?.alive !== false) {
-        try {
+      try {
+        if (warm.connection.process?.alive !== false) {
           session = await warm.connection.newSession(sessionCwd, signal, []);
           connection = warm.connection;
           connCwd = warm.cwd;
-        } catch (error) {
+        }
+      } catch (error) {
+        if (signal.aborted) throw error;
+      } finally {
+        if (!connection) {
           await warm.connection.close().catch(() => undefined);
           await rm(warm.cwd, { recursive: true, force: true }).catch(() => undefined);
-          if (signal.aborted) throw error;
         }
-      } else {
-        await warm.connection.close().catch(() => undefined);
-        await rm(warm.cwd, { recursive: true, force: true }).catch(() => undefined);
       }
     }
     if (!connection || !session) {
@@ -614,26 +609,31 @@ export async function runWebSearch(params: WebSearchParams, deps: SearchDeps) {
     let keepWarm = false;
     try {
       if (connection) {
-        let sessionClosedCleanly = !sessionId;
+        let sessionClosedCleanly = false;
+        let discardedCleanly = false;
         try {
           if (sessionId) {
             // session/close is optional and must not hold up process teardown.
             const timer = new AbortController();
             try {
-              const closed = await Promise.race([
-                connection.closeSession(sessionId).then(() => true, () => false),
+              sessionClosedCleanly = await Promise.race([
+                connection.closeSession(sessionId).then(closed => closed === true, () => false),
                 delay(500, false, { signal: timer.signal, ref: false }),
               ]);
-              sessionClosedCleanly = closed;
-            } finally { timer.abort(); }
-            await connection.discardSession(sessionId);
+            } catch { /* Do not reuse a connection with incomplete session cleanup. */ }
+            finally { timer.abort(); }
+            try {
+              await connection.discardSession(sessionId);
+              discardedCleanly = true;
+            } catch { /* Do not reuse a connection with incomplete session cleanup. */ }
           }
-          if (healthy && sessionClosedCleanly && connection.process?.alive !== false && connCwd && deps.reuse) {
+          if (healthy && sessionClosedCleanly && discardedCleanly && !signal.aborted &&
+            connection.process?.alive !== false && connCwd && deps.reuse) {
             connection.rebindHandlers({
               onUpdate() {},
               async onPermission() { return { outcome: { outcome: "cancelled" } }; },
             });
-            keepWarm = deps.reuse.put({ connection, cwd: connCwd, credentialKey });
+            keepWarm = deps.reuse.put({ connection, cwd: connCwd, credentialKey, generation: poolGeneration });
           }
         } finally {
           if (!keepWarm) await connection.close();

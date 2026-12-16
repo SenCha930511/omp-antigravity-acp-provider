@@ -136,6 +136,41 @@ test("usage, account and refresh report without instantiating a runtime", async 
   fs.rmSync(fixture.state, { recursive: true, force: true });
 });
 
+test("refresh awaits followed permissions before discovering models", async t => {
+  const fixture = makeHandler();
+  t.after(() => fs.rmSync(fixture.state, { recursive: true, force: true }));
+  let synced = false;
+  fixture.deps.syncFollowedPermissions = async () => {
+    await Promise.resolve();
+    synced = true;
+  };
+  fixture.deps.catalog.refresh = async () => {
+    assert.equal(synced, true, "model discovery must use the updated permission mode");
+    return [];
+  };
+  await fixture.handler("refresh", fixture.ctx);
+  assert.match(fixture.notices[0]!, /ACP model cache refreshed/);
+});
+
+test("account reports the synchronized permission mode without instantiating a runtime", async t => {
+  const fixture = makeHandler();
+  t.after(() => fs.rmSync(fixture.state, { recursive: true, force: true }));
+  let mode = "yolo";
+  fixture.deps.getPermissionPreference = () => "follow";
+  fixture.deps.getPermissionMode = () => mode;
+  fixture.deps.syncFollowedPermissions = async () => {
+    await Promise.resolve();
+    mode = "default";
+  };
+  await fixture.handler("account", fixture.ctx);
+  assert.match(fixture.notices[0]!, /Permission:\s+default \(follow OMP\)/);
+  assert.equal(fixture.runtimeCreates(), 0);
+
+  fixture.deps.syncFollowedPermissions = async () => { throw new Error("Unable to sync followed permissions"); };
+  await assert.rejects(fixture.handler("account", fixture.ctx), /Unable to sync followed permissions/);
+  assert.equal(fixture.notices.length, 1, "failed synchronization must not report stale account state");
+});
+
 test("refresh adds the adapter to an existing model whitelist and reports it", async t => {
   const fixture = makeHandler();
   const config = path.join(fixture.state, "config.yml");
@@ -287,6 +322,34 @@ test("the login command clears fresh-login suppression when authorization is can
   assert.equal(successfulLogins, 0);
 });
 
+test("login awaits followed permissions before acquiring the async runtime lease", async t => {
+  const fixture = makeHandler();
+  t.after(() => fs.rmSync(fixture.state, { recursive: true, force: true }));
+  let mode = "yolo";
+  let leased = false;
+  fixture.deps.auth = {
+    watchOmpCredentials() {},
+    beginFreshGoogleLogin: async () => ({}),
+    cancelFreshGoogleLogin() {},
+    noteLoginSucceeded() {},
+  } as unknown as CommandControllerDeps["auth"];
+  fixture.deps.syncFollowedPermissions = async () => {
+    await Promise.resolve();
+    mode = "default";
+  };
+  fixture.deps.acquireRuntimeForSession = () => assert.fail("login must prefer the async runtime lease");
+  fixture.deps.acquireRuntimeForSessionAsync = async sessionId => {
+    assert.equal(sessionId, undefined);
+    assert.equal(mode, "default");
+    leased = true;
+    return { value: bundle, release: () => { leased = false; } };
+  };
+  await fixture.handler("login", fixture.ctx);
+  assert.match(fixture.notices[0]!, /Antigravity Google login finished/);
+  assert.equal(fixture.runtimeCreates(), 0);
+  assert.equal(leased, false);
+});
+
 test("removed quota, tools, diagnostics and debug subcommands reject without a runtime or settings", async () => {
   const fixture = makeHandler();
   let prepared = 0;
@@ -314,13 +377,34 @@ test("unknown subcommands and stray arguments fail with usage errors, not a runt
   await assert.rejects(fixture.handler("permissions default extra", fixture.ctx), /Usage: \/antigravity-acp permissions/);
   await assert.rejects(fixture.handler("refresh extra", fixture.ctx), /Usage: \/antigravity-acp refresh/);
   await assert.rejects(fixture.handler("status extra", fixture.ctx), /Usage: \/antigravity-acp \[status\|account\|/);
-  for (const command of ["usage off extra", "native-tools disabled extra"]) {
+  for (const command of ["usage off extra", "native-tools disabled extra", "shared-daemon", "shared-daemon yes", "shared-daemon on extra"]) {
     await assert.rejects(fixture.handler(command, fixture.ctx), /Usage: \/antigravity-acp/);
   }
   assert.deepEqual(fs.readdirSync(fixture.state), [], "Invalid commands must not write settings");
   assert.equal(fixture.notices.length, 0);
   assert.equal(fixture.runtimeCreates(), 0);
   fs.rmSync(fixture.state, { recursive: true, force: true });
+});
+
+test("shared-daemon persists before changing live policy and reports an environment override", async t => {
+  const f = makeHandler();
+  t.after(() => fs.rmSync(f.state, { recursive: true, force: true }));
+  const updates: boolean[] = [];
+  f.deps.setSharedDaemon = enabled => {
+    assert.equal(JSON.parse(fs.readFileSync(f.deps.configPath, "utf8")).sharedDaemon, enabled);
+    updates.push(enabled);
+  };
+  f.deps.isSharedDaemonEnabled = () => false;
+  await f.handler("shared-daemon on", f.ctx);
+  assert.match(f.notices[0]!, /Configured:\s+on/);
+  assert.match(f.notices[0]!, /Effective:\s+off/);
+  assert.match(f.notices[0]!, /OMP_ACP_SHARED_DAEMON overrides/);
+  await f.handler("shared-daemon off", f.ctx);
+  assert.doesNotMatch(f.notices[1]!, /Override:/);
+  fs.writeFileSync(f.deps.configPath, "invalid json");
+  await assert.rejects(f.handler("shared-daemon on", f.ctx));
+  assert.deepEqual(updates, [true, false]);
+  assert.equal(f.runtimeCreates(), 0);
 });
 
 test("valid permissions persist and expose the requested state before closing every runtime exactly once", async () => {
@@ -363,6 +447,35 @@ test("reselecting the current permission mode does not close runtimes or rewrite
   assert.equal(mutations, 0);
   assert.equal(fs.existsSync(fixture.deps.configPath), false);
   fs.rmSync(fixture.state, { recursive: true, force: true });
+});
+
+test("reselecting follow awaits an updated mode before leasing a runtime", async t => {
+  const fixture = makeHandler();
+  t.after(() => fs.rmSync(fixture.state, { recursive: true, force: true }));
+  let mode = "yolo";
+  fixture.deps.getPermissionPreference = () => "follow";
+  fixture.deps.getPermissionMode = () => mode;
+  fixture.deps.setPermissionModeState = () => assert.fail("reselecting follow must not rewrite the preference");
+  fixture.deps.syncFollowedPermissions = async () => {
+    await Promise.resolve();
+    mode = "default";
+  };
+  fixture.deps.acquireRuntimeForSession = () => {
+    assert.equal(mode, "default");
+    return {
+      value: {
+        ...bundle,
+        runtime: {
+          ...bundle.runtime,
+          snapshot: async () => ({ bindings: 0, permissionMode: mode, metrics: {}, processes: [] }),
+        },
+      },
+      release() {},
+    };
+  };
+  await fixture.handler("permissions follow", fixture.ctx);
+  assert.match(fixture.notices[0]!, /Permission:\s+requested default \(follow OMP\) → wire default/);
+  assert.equal(fs.existsSync(fixture.deps.configPath), false);
 });
 
 test("permissions and native-tools do not mutate live state or close runtimes if persistence fails", async () => {
@@ -548,7 +661,7 @@ test("argument completions list every subcommand and stay in sync with the handl
   const all = items("");
   const labels = all.map(item => item.label);
   assert.deepEqual(labels,
-    ["status", "account", "login", "logout", "usage", "context", "cleanup", "native-tools", "permissions", "refresh"]);
+    ["status", "account", "login", "logout", "usage", "context", "cleanup", "native-tools", "shared-daemon", "permissions", "refresh"]);
   for (const item of all) {
     assert.equal(item.value, `${item.label} `);
     assert.ok(item.description.length > 0);
@@ -576,6 +689,7 @@ test("argument completions filter by prefix, ignore case, and chain fixed values
   assert.equal(items("usage a")[0]!.value, "usage auto ");
   assert.deepEqual(items("native-tools p").map(item => item.label), ["prefer"]);
   assert.deepEqual(items("native-tools s").map(item => item.label), ["search"]);
+  assert.deepEqual(items("shared-daemon ").map(item => item.label), ["on", "off"]);
   assert.deepEqual(items("permissions auto-e").map(item => item.label), ["auto-edit"]);
   assert.deepEqual(items("permissions f").map(item => item.label), ["follow"]);
   assert.deepEqual(items("permissions y").map(item => item.label), ["yolo"]);

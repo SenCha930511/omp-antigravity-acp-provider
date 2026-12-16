@@ -39,12 +39,14 @@ export interface AdapterEngine {
   readonly sessionStore: AcpSessionStore;
   readonly routing: TranscriptRouting;
   readonly auth: OmpAuthCoordinator;
+  noteLoginSucceeded: OmpAuthCoordinator["noteLoginSucceeded"];
   readonly commandDeps: Omit<CommandControllerDeps, "auth">;
   readonly permissionTool: object;
   providerConfig(): object;
   isAntigravitySelection(event: unknown): boolean;
   notifyAcpCompactions(ctx: OmpCommandContext): Promise<void>;
   refreshModelsOnStartup(): Promise<void>;
+  syncFollowedPermissions?: (cwd?: string) => Promise<void> | void;
   requestWarmup(expectedEpoch?: number): void;
   warmupEpoch(): number;
   invalidateWarmup(): void;
@@ -154,6 +156,7 @@ export function attachHostBinding(engine: AdapterEngine, pi: OmpHostApi) {
         routing.noteSourceSwitch(reason, transcript, file, previous, previousFile, otherOwners());
       }
     }
+    await engine.syncFollowedPermissions?.();
     await trackSource(ctx);
     await engine.notifyAcpCompactions(ctx);
   }
@@ -164,6 +167,7 @@ export function attachHostBinding(engine: AdapterEngine, pi: OmpHostApi) {
     activeHosts.add(host);
     routing.clearPending({ excludeIds: otherTranscriptIds(activeHosts, host) });
     auth.watchOmpCredentials(ctx, host);
+    await engine.syncFollowedPermissions?.();
     await trackSource(ctx);
     await engine.notifyAcpCompactions(ctx);
     if (!activeHosts.has(host)) return;
@@ -180,16 +184,22 @@ export function attachHostBinding(engine: AdapterEngine, pi: OmpHostApi) {
   pi.on("session_switch", handleTransition);
   pi.on("session_branch", handleTransition);
   pi.on("credential_disabled", event => auth.handleCredentialDisabled(event));
-  pi.on("model_select", event => {
+  pi.on("model_select", async event => {
     host.selectedAntigravity = engine.isAntigravitySelection(event);
-    if (host.selectedAntigravity) engine.requestWarmup();
-    else {
+    if (host.selectedAntigravity) {
+      const epoch = engine.warmupEpoch();
+      await engine.syncFollowedPermissions?.();
+      if (host.selectedAntigravity && activeHosts.has(host)) engine.requestWarmup(epoch);
+    } else {
       for (const other of activeHosts) if (other.selectedAntigravity) return;
       engine.invalidateWarmup();
     }
   });
   pi.registerTool(engine.permissionTool);
-  const command = createAntigravityCommandHandler({ ...engine.commandDeps, auth: auth.forHost(host) });
+  const command = createAntigravityCommandHandler({
+    ...engine.commandDeps,
+    auth: { ...auth.forHost(host), noteLoginSucceeded: engine.noteLoginSucceeded },
+  });
   pi.registerCommand("antigravity-acp", {
     description: "Inspect ACP status/account/usage/context/cleanup, manage Antigravity login/logout, configure budgets, refresh models or set tool policies",
     handler(args, ctx) { observe(ctx); return command(args, ctx); },

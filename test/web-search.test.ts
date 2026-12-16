@@ -3,10 +3,12 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
+import { setImmediate } from "node:timers/promises";
 import type { OmpCommandContext } from "../extension/auth-sync.ts";
 import { registerOmpAdapter } from "../extension/index.ts";
 import { TierConnection } from "../extension/runtime.mjs";
+import { createWarmRolePool, type WarmRoleEntry } from "../extension/warm-role-pool.ts";
 import { runWebSearch } from "../extension/web-search.ts";
 
 const fixture = fileURLToPath(new URL("../../test/fixtures/web-search-acp.mjs", import.meta.url));
@@ -401,4 +403,203 @@ test("warm isolated search connection reuses initialized ACP process across sear
   events.delete("session_shutdown");
   assert.equal(connections[0]?.connection.process.alive, false, "shutdown closes the warm search connection");
   assert.equal(await fs.stat(connections[0]!.cwd!).catch(() => undefined), undefined, "warm connection cwd removed on shutdown");
+});
+
+async function poolFixture(t: TestContext, ttlMs = 0) {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-acp-role-pool-test-"));
+  const pool = createWarmRolePool({ enabled: () => true, disposed: () => false, ttlMs });
+  t.after(async () => {
+    await pool.drain();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  return { pool, async entry(credentialKey = "managed", beforeClose?: () => Promise<void>) {
+    const cwd = await fs.mkdtemp(path.join(root, "connection-"));
+    const exit = Promise.withResolvers<void>();
+    const watch = t.mock.method(exit.promise, "finally");
+    const process = { alive: true, exited: exit.promise };
+    const simulateExit = () => { process.alive = false; exit.resolve(); };
+    const closed = Promise.withResolvers<void>();
+    const connection = { process, async close() {
+      await beforeClose?.();
+      simulateExit();
+      closed.resolve();
+    } } as unknown as TierConnection;
+    const entry: WarmRoleEntry = { connection, cwd, credentialKey, generation: pool.generation() };
+    return { entry, simulateExit, watch, closed: closed.promise };
+  } };
+}
+
+test("warm pool is bounded, rejects duplicate and stale returns, and drains in-progress cleanup", async t => {
+  const { pool, entry } = await poolFixture(t);
+  const closing = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const a = await entry("a", async () => { closing.resolve(); await release.promise; });
+  const b = await entry("b");
+  const c = await entry("c");
+  const generation = pool.generation();
+  let drained = false;
+  let draining: Promise<void> | undefined;
+  try {
+    assert.equal(pool.put(a.entry), true);
+    assert.equal(pool.put(a.entry), false);
+    assert.equal(pool.put(b.entry), true);
+    assert.equal(pool.put(c.entry), false, "default cap is two idle processes");
+    assert.equal(pool.size, 2);
+    assert.equal(pool.take("b", generation), b.entry);
+    pool.invalidate();
+    assert.equal(pool.size, 0);
+    assert.equal(pool.generation(), generation + 1);
+    assert.equal(pool.put(b.entry), false, "invalidation fences a checked-out connection");
+    assert.equal(pool.put({ ...c.entry, generation: pool.generation() }), true);
+    assert.equal(pool.take("c", generation), undefined, "stale callers cannot take a newer entry");
+    draining = pool.drain().then(() => { drained = true; });
+    await closing.promise;
+    await c.closed;
+    await setImmediate();
+    assert.equal(drained, false, "drain must also await cleanup started by invalidate");
+    assert.ok((await fs.stat(a.entry.cwd)).isDirectory());
+  } finally {
+    release.resolve();
+    await draining;
+  }
+  assert.equal(pool.size, 0);
+  await assert.rejects(fs.stat(a.entry.cwd), { code: "ENOENT" });
+  await assert.rejects(fs.stat(c.entry.cwd), { code: "ENOENT" });
+  assert.ok((await fs.stat(b.entry.cwd)).isDirectory());
+  await b.entry.connection.close();
+});
+
+test("warm pool expires idle slots at their TTL and leaves zero-TTL slots idle", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const expiring = await poolFixture(t, 100);
+  const indefinite = await poolFixture(t, 0);
+  const a = await expiring.entry();
+  const b = await indefinite.entry();
+  assert.equal(expiring.pool.put(a.entry), true);
+  assert.equal(indefinite.pool.put(b.entry), true);
+  t.mock.timers.tick(99);
+  assert.equal(expiring.pool.size, 1);
+  t.mock.timers.tick(1);
+  assert.equal(expiring.pool.size, 0);
+  await expiring.pool.drain();
+  await a.closed;
+  await assert.rejects(fs.stat(a.entry.cwd), { code: "ENOENT" });
+  assert.equal(indefinite.pool.size, 1);
+  assert.equal(b.entry.connection.process.alive, true);
+  assert.ok((await fs.stat(b.entry.cwd)).isDirectory());
+});
+
+test("warm pool watches process exit once across reuses and removes only idle workspaces", async t => {
+  const { pool, entry } = await poolFixture(t);
+  const idle = await entry("idle");
+  const active = await entry("active");
+  for (const role of [idle, active]) {
+    for (let i = 0; i < 3; i++) {
+      assert.equal(pool.put(role.entry), true);
+      assert.equal(pool.take(role.entry.credentialKey), role.entry);
+    }
+    assert.equal(role.watch.mock.callCount(), 1);
+  }
+  assert.equal(pool.put(idle.entry), true);
+  idle.simulateExit();
+  active.simulateExit();
+  await Promise.all([idle.entry.connection.process.exited, active.entry.connection.process.exited]);
+  assert.equal(pool.size, 0, "idle exit removes the slot without checkout or invalidation");
+  await pool.drain();
+  await assert.rejects(fs.stat(idle.entry.cwd), { code: "ENOENT" });
+  assert.ok((await fs.stat(active.entry.cwd)).isDirectory(), "a checked-out cwd still belongs to its caller");
+});
+
+function warmSearchFixture(t: TestContext, controls: {
+  closeSession?: () => Promise<boolean>;
+  discardSession?: () => Promise<void>;
+} = {}) {
+  const pool = createWarmRolePool({ enabled: () => true, disposed: () => false, ttlMs: 0 });
+  const records: { cwd: string; closed: boolean; discarded: boolean }[] = [];
+  const sessionDirs: string[] = [];
+  const modes = { currentModeId: "default", availableModes: [{ id: "default", name: "Default" }] };
+  t.after(async () => {
+    await pool.drain();
+    await Promise.all([...records.map(record => record.cwd), ...sessionDirs]
+      .map(cwd => fs.rm(cwd, { recursive: true, force: true })));
+  });
+  const connect = (cwd: string) => {
+    const record = { cwd, closed: false, discarded: false };
+    records.push(record);
+    const exit = Promise.withResolvers<void>();
+    const process = { alive: true, exited: exit.promise };
+    let handlers: Parameters<TierConnection["rebindHandlers"]>[0];
+    const sessionId = `search-${records.length}`;
+    return {
+      process,
+      async initialize() { return { protocolVersion: 1 }; },
+      async newSession(sessionCwd: string) { sessionDirs.push(sessionCwd); return { sessionId, modes }; },
+      getSessionState() { return { modes }; },
+      rebindHandlers(next: typeof handlers) { handlers = next; },
+      async promptWithoutUsageDeltas() {
+        await handlers?.onUpdate?.({ sessionId, update: {
+          sessionUpdate: "tool_call", toolCallId: "search", title: "search_web", kind: "search", status: "completed",
+          rawOutput: [{ url: "https://example.org/source" }],
+        } });
+        return { stopReason: "end_turn" };
+      },
+      consumeNoticeCapture() {},
+      async closeSession() { return controls.closeSession ? controls.closeSession() : true; },
+      async discardSession() { record.discarded = true; await controls.discardSession?.(); },
+      async close() { record.closed = true; process.alive = false; exit.resolve(); },
+    } as unknown as TierConnection;
+  };
+  return { pool, records, sessionDirs, search(prepareRuntime: () => Promise<void> = async () => {}) {
+    return runWebSearch({ query: "offline fixture" }, {
+      signal: new AbortController().signal,
+      reuse: pool,
+      credentialKey: () => "credential-fixture",
+      requireAuth: async () => {},
+      prepareRuntime,
+      connect,
+    });
+  } };
+}
+
+test("web search never pools a connection when session/close returns false or discard rejects", async t => {
+  for (const [label, controls] of [
+    ["close false", { closeSession: async () => false }],
+    ["discard rejects", { discardSession: async () => { throw new Error("discard failed"); } }],
+  ] as const) {
+    await t.test(label, async t => {
+      const f = warmSearchFixture(t, controls);
+      assert.equal((await f.search()).sources[0].url, "https://example.org/source");
+      assert.equal(f.pool.size, 0);
+      assert.equal(f.records[0].discarded, true);
+      assert.equal(f.records[0].closed, true);
+      await assert.rejects(fs.stat(f.records[0].cwd), { code: "ENOENT" });
+      await assert.rejects(fs.stat(f.sessionDirs[0]), { code: "ENOENT" });
+    });
+  }
+});
+
+test("web search fences checkout and return across invalidation during startup", async t => {
+  const f = warmSearchFixture(t);
+  const preparing = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const stale = f.search(async () => { preparing.resolve(); await release.promise; });
+  try {
+    await preparing.promise;
+    f.pool.invalidate();
+    await f.search();
+    assert.equal(f.pool.size, 1);
+  } finally {
+    release.resolve();
+    await stale.catch(() => undefined);
+  }
+  assert.equal((await stale).sources[0].url, "https://example.org/source");
+  assert.equal(f.records.length, 2, "stale search must not take the new generation's connection");
+  assert.equal(f.pool.size, 1, "stale connection must not refill the pool");
+  assert.equal(f.records[0].closed, false);
+  assert.equal(f.records[1].closed, true);
+  await assert.rejects(fs.stat(f.records[1].cwd), { code: "ENOENT" });
+  const fresh = f.pool.take("credential-fixture");
+  assert.ok(fresh, "the custom credential identifies the retained connection");
+  assert.equal(fresh.cwd, f.records[0].cwd);
+  assert.equal(f.pool.put(fresh), true);
 });

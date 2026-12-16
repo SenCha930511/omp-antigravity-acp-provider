@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -11,6 +12,8 @@ import type { AcpNewSessionResponse } from "./runtime/acp/session-state.ts";
 import { choices, selector } from "./selectors.ts";
 import { supportsSessionRouting } from "./tool-routing.ts";
 import { quotaExhaustion } from "./usage-accounting.ts";
+import type { WarmRoleEntry, WarmRolePool } from "./warm-role-pool.ts";
+
 export const IMAGE_MODEL = {
   id: "antigravity-image-generator",
   name: "Antigravity Image Generator",
@@ -61,10 +64,20 @@ interface ImageArgs {
   AspectRatio?: string;
   ImagePaths?: string[];
 }
+export type WarmImageEntry = WarmRoleEntry;
+export type WarmImagePool = Pick<WarmRolePool, "take" | "put"> & Partial<Pick<WarmRolePool, "generation">>;
+
 interface ImageAcp {
   prepare(apiKey?: string): Promise<void>;
   spawn: (options: ConstructorParameters<typeof TierConnection>[0]) => TierConnection;
   acpDir: string;
+  reuse?: WarmImagePool;
+  credentialKey?: (apiKey?: string) => string;
+}
+
+function credentialKeyOf(apiKey?: string): string {
+  const key = apiKey?.trim();
+  return key ? `key:${createHash("sha256").update(key).digest("hex")}` : "managed";
 }
 
 function imageMime(bytes: Buffer): keyof typeof IMAGE_EXTENSIONS | undefined {
@@ -229,17 +242,24 @@ async function collectImages(roots: readonly string[], count: number, existing: 
   return images;
 }
 
-async function finishImageSession(connection: TierConnection, id: string | undefined) {
+async function closeImageSession(connection: TierConnection, id: string): Promise<boolean> {
+  const { promise, resolve } = Promise.withResolvers<boolean>();
+  const timer = setTimeout(() => resolve(false), 500);
+  timer.unref?.();
   try {
-    if (!id) return;
-    const { promise, resolve } = Promise.withResolvers<void>();
-    const timer = setTimeout(resolve, 500);
-    try { await Promise.race([connection.closeSession(id), promise]).catch(() => undefined); }
-    finally { clearTimeout(timer); }
-    await connection.discardSession(id).catch(() => undefined);
-  } finally {
-    await connection.close().catch(() => undefined);
-  }
+    return await Promise.race([
+      connection.closeSession(id).then(closed => closed === true, () => false),
+      promise,
+    ]);
+  } catch {
+    return false;
+  } finally { clearTimeout(timer); }
+}
+
+async function closeImageConnection(connection: TierConnection | undefined, cwd: string | undefined): Promise<void> {
+  try { await connection?.close(); }
+  catch { /* Still remove the private process workspace if close fails. */ }
+  if (cwd) await fs.rm(cwd, { recursive: true, force: true }).catch(() => undefined);
 }
 
 // A shared runtime preparation may continue for other callers, but an
@@ -263,7 +283,11 @@ export async function generateAcpImage(request: ImageRequest, options: ImageOpti
     throw new Error(`Antigravity image count must be between 1 and ${MAX_OUTPUT_COUNT}.`);
   }
   const inputs = decodeInputs(request.inputImages);
-  let cwd: string | undefined, connection: TierConnection | undefined, sessionId: string | undefined;
+  let sessionCwd: string | undefined, connCwd: string | undefined;
+  let connection: TierConnection | undefined, sessionId: string | undefined;
+  let credentialKey = "managed";
+  const poolGeneration = acp.reuse?.generation?.();
+  let healthy = false;
   let prompting = false;
   let unauthorizedTool = false;
   const unauthorized = new AbortController();
@@ -281,8 +305,10 @@ export async function generateAcpImage(request: ImageRequest, options: ImageOpti
     signal.throwIfAborted();
     await beforeImageSpawn(acp.prepare(apiKey), signal);
     signal.throwIfAborted();
-    cwd = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), "omp-acp-image-"));
-    const inputDir = path.join(cwd, "inputs");
+    credentialKey = acp.credentialKey ? acp.credentialKey(apiKey) : credentialKeyOf(apiKey);
+    const tmpRoot = await fs.realpath(os.tmpdir());
+    sessionCwd = await fs.mkdtemp(path.join(tmpRoot, "omp-acp-image-"));
+    const inputDir = path.join(sessionCwd, "inputs");
     const inputPaths: string[] = [];
     if (inputs.length) {
       await fs.mkdir(inputDir, { mode: 0o700 });
@@ -299,7 +325,7 @@ export async function generateAcpImage(request: ImageRequest, options: ImageOpti
       ...(inputPaths.length ? { ImagePaths: inputPaths } : {}),
     };
     signal.throwIfAborted();
-    connection = acp.spawn({ cwd, ompDebugToolUpdates: true, handlers: {
+    const handlers: NonNullable<ConstructorParameters<typeof TierConnection>[0]["handlers"]> = {
       onUpdate(notification) {
         if (!prompting || notification.sessionId !== sessionId) return;
         const { update } = notification;
@@ -337,13 +363,34 @@ export async function generateAcpImage(request: ImageRequest, options: ImageOpti
         const reject = choices.find(option => option?.kind === "reject_once" && typeof option.optionId === "string" && option.optionId);
         return reject && !signal.aborted ? { outcome: { outcome: "selected", optionId: reject.optionId } } : { outcome: { outcome: "cancelled" } };
       },
-    } });
-    const initialize = await connection.initialize(signal);
-    if (!supportsSessionRouting(initialize)) {
-      throw new Error("Antigravity image generation requires an official ACP runtime with native tool filtering (1.4.1+).");
+    };
+    const meta = { antigravity: { enabledTools: [IMAGE_TOOL, SUBAGENT_TOOL] } };
+    let session: AcpNewSessionResponse | undefined;
+    const warm = acp.reuse?.take(credentialKey, poolGeneration);
+    if (warm) {
+      try {
+        if (warm.connection.process?.alive !== false) {
+          session = await warm.connection.newSession(sessionCwd, signal, [], meta);
+          connection = warm.connection;
+          connCwd = warm.cwd;
+        }
+      } catch (error) {
+        if (signal.aborted) throw error;
+      } finally {
+        if (!connection) await closeImageConnection(warm.connection, warm.cwd);
+      }
     }
-    await authenticateForCredential(connection, initialize, apiKey, signal);
-    const session = await connection.newSession(cwd, signal, [], { antigravity: { enabledTools: [IMAGE_TOOL, SUBAGENT_TOOL] } });
+    if (!connection || !session) {
+      connCwd = acp.reuse ? await fs.mkdtemp(path.join(tmpRoot, "omp-acp-image-conn-")) : sessionCwd;
+      signal.throwIfAborted();
+      connection = acp.spawn({ cwd: connCwd, ompDebugToolUpdates: true, handlers });
+      const initialize = await connection.initialize(signal);
+      if (!supportsSessionRouting(initialize)) {
+        throw new Error("Antigravity image generation requires an official ACP runtime with native tool filtering (1.4.1+).");
+      }
+      await authenticateForCredential(connection, initialize, apiKey, signal);
+      session = await connection.newSession(sessionCwd, signal, [], meta);
+    }
     if (!/^[a-z\d_-]{1,128}$/i.test(session.sessionId)) throw new Error("Antigravity returned an invalid image session ID.");
     sessionId = session.sessionId;
     const modes = sessionModes(session);
@@ -354,6 +401,7 @@ export async function generateAcpImage(request: ImageRequest, options: ImageOpti
     if (sessionModes(connection.getSessionState(sessionId))?.currentModeId !== "default") {
       throw new Error("Antigravity did not confirm the default image session permission mode; refusing to prompt.");
     }
+    connection.rebindHandlers?.(handlers);
     const fastModel = pickFastImageModel(session);
     if (fastModel) {
       try { await connection.setModel(sessionId, fastModel, signal); }
@@ -362,7 +410,7 @@ export async function generateAcpImage(request: ImageRequest, options: ImageOpti
     // Canonicalize the user's configured home (which may have an alias
     // such as /var on macOS), not the ACP data or artifact directories.
     const home = await fs.realpath(path.dirname(acp.acpDir)).catch(() => undefined);
-    const roots = home ? [path.join(home, path.basename(acp.acpDir), "brain", sessionId), cwd] : [cwd];
+    const roots = home ? [path.join(home, path.basename(acp.acpDir), "brain", sessionId), sessionCwd] : [sessionCwd];
     // Filesystem timestamps can lag Date.now() even for a fresh write.
     const existing = new Set(await imageFiles(roots));
     prompting = true;
@@ -398,14 +446,36 @@ export async function generateAcpImage(request: ImageRequest, options: ImageOpti
       if (result.stopReason !== "end_turn") throw new Error("Antigravity stopped before completing image generation.");
       throw new Error("Antigravity returned no safe image. Check that your account and ACP runtime support generate_image.");
     }
-    return { images, model: IMAGE_MODEL.id, usage: usageFromPrompt(result) };
+    const usage = usageFromPrompt(result);
+    healthy = true;
+    return { images, model: IMAGE_MODEL.id, usage };
   } catch (error) {
     if (unauthorizedTool) throw new Error("Antigravity image generation attempted an unauthorized tool or subagent.");
     signal.throwIfAborted();
     if (error instanceof Error && error.name === "AbortError") throw error;
     throw classifyAcpFailure(error);
   } finally {
-    try { if (connection) await finishImageSession(connection, sessionId); }
-    finally { if (cwd) await fs.rm(cwd, { force: true, recursive: true }).catch(() => undefined); }
+    let keepWarm = false;
+    try {
+      if (connection && sessionId) {
+        const sessionClosedCleanly = await closeImageSession(connection, sessionId);
+        let discardedCleanly = false;
+        try {
+          await connection.discardSession(sessionId);
+          discardedCleanly = true;
+        } catch { /* Do not reuse a connection with incomplete session cleanup. */ }
+        if (healthy && sessionClosedCleanly && discardedCleanly && !unauthorizedTool && !signal.aborted &&
+          connection.process?.alive !== false && connCwd && acp.reuse && typeof connection.rebindHandlers === "function") {
+          connection.rebindHandlers({
+            onUpdate() {},
+            async onPermission() { return { outcome: { outcome: "cancelled" } }; },
+          });
+          keepWarm = acp.reuse.put({ connection, cwd: connCwd, credentialKey, generation: poolGeneration });
+        }
+      }
+    } finally {
+      if (!keepWarm) await closeImageConnection(connection, connCwd !== sessionCwd ? connCwd : undefined);
+      if (sessionCwd) await fs.rm(sessionCwd, { recursive: true, force: true }).catch(() => undefined);
+    }
   }
 }
