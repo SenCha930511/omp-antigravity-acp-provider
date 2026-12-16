@@ -18,6 +18,8 @@ import { projectedMcpName } from "./relay.ts";
 import { projectToolSchema } from "./schema.ts";
 
 const BODY_LIMIT = 1024 * 1024;
+const MAX_SSE_SUBSCRIBERS = 8;
+const TOOLS_LIST_CHANGED = 'event: message\ndata: {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n\n';
 
 export interface ToolProjectionInput {
 	name: string;
@@ -240,6 +242,7 @@ export class PiMcpBridge {
 	private server: ReturnType<typeof createServer> | undefined;
 	private url: string | undefined;
 	private readonly responses = new Set<ServerResponse>();
+	private readonly sseSubscribers = new Set<ServerResponse>();
 
 	constructor(private readonly options: PiMcpBridgeOptions) {
 		this.tools = projectTools(options.tools, this.omissions);
@@ -247,11 +250,21 @@ export class PiMcpBridge {
 	}
 
 	updateTools(tools: readonly Tool[]): void {
+		const prevFingerprint = this.fingerprint;
 		this.omissions.length = 0;
 		this.tools = projectTools(tools, this.omissions);
 		this.fingerprint = projectionFingerprint(this.tools, this.omissions);
 		this.revision++;
 		this.fitted = undefined;
+		if (this.fingerprint === prevFingerprint) return;
+		for (const sub of this.sseSubscribers) {
+			if (sub.destroyed || !sub.writable || sub.writableNeedDrain || sub.writableLength > 65_536) {
+				this.sseSubscribers.delete(sub);
+				sub.destroy();
+			} else {
+				sub.write(TOOLS_LIST_CHANGED);
+			}
+		}
 	}
 
 	get empty(): boolean {
@@ -291,6 +304,8 @@ export class PiMcpBridge {
 		this.url = undefined;
 		if (!server) return;
 		const closing = new Promise<void>((resolve) => server.close(() => resolve()));
+		for (const sub of this.sseSubscribers) sub.destroy();
+		this.sseSubscribers.clear();
 		for (const response of this.responses) response.destroy();
 		this.responses.clear();
 		server.closeAllConnections();
@@ -326,6 +341,34 @@ export class PiMcpBridge {
 	}
 
 	private async handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
+		if (request.url === "/mcp" && request.method === "GET") {
+			if (!validBearerToken(request.headers.authorization, this.token)) {
+				response.writeHead(401).end();
+				return;
+			}
+			if (!request.headers.accept?.includes("text/event-stream")) {
+				response.writeHead(406).end();
+				return;
+			}
+			if (this.sseSubscribers.size >= MAX_SSE_SUBSCRIBERS) {
+				response.writeHead(503).end();
+				return;
+			}
+			// POST transports are stateless and close after each RPC. Keep the
+			// independent notification stream open until disconnect or shutdown.
+			const remove = () => this.sseSubscribers.delete(response);
+			response.once("close", remove);
+			response.once("error", remove);
+			response.writeHead(200, {
+				"content-type": "text/event-stream",
+				"cache-control": "no-cache",
+				"connection": "keep-alive",
+			});
+			response.flushHeaders();
+			response.write(": ok\n\n");
+			this.sseSubscribers.add(response);
+			return;
+		}
 		this.responses.add(response);
 		response.once("close", () => this.responses.delete(response));
 		if (request.url !== "/mcp" || request.method !== "POST") {
@@ -354,7 +397,7 @@ export class PiMcpBridge {
 		}
 		const protocol = new Server(
 			{ name: "pi-antigravity-acp-tools", version: PACKAGE_VERSION },
-			{ capabilities: { tools: {} } },
+			{ capabilities: { tools: { listChanged: true } } },
 		);
 		protocol.setRequestHandler(ListToolsRequestSchema, () => ({ tools: this.listing() }));
 		protocol.setRequestHandler(CallToolRequestSchema, async (call) => {
