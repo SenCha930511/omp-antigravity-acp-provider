@@ -33,6 +33,7 @@ import { Diagnostics, instrumentRuntime } from "./diagnostics.ts";
 import { stableTools } from "./tool-order.ts";
 import type { Context, Message, Tool } from "@earendil-works/pi-ai";
 import { toolDeclarations, normalizeOmpSystemDeltas } from "./omp-context.ts";
+import { withBridgeAgent } from "./runtime/bridge-agent.ts";
 import { OmpSessionLifecycle, type OmpProviderSessionState } from "./omp-session-lifecycle.ts";
 import { DEFAULT_USAGE_MODE, loadContextSettings, type ContextSettings } from "./context-settings.ts";
 import { PARTNER_FALLBACK_MODELS, projectCatalog, selectRuntimeModel, type PublicCatalogModel } from "./model-catalog.ts";
@@ -482,7 +483,8 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     if (!plan) throw new Error("ACP runtime launch plan is not ready; prepare the runtime before spawning ACP.");
     // The verified plan target is spawned through the owned supervisor, so the
     // process tree, Windows batch wrappers and node resolution stay owned.
-    const launch = resolveLaunchTarget(plan, { autoApproveProcess: profile.autoApproveProcess });
+    const target = resolveLaunchTarget(plan, { autoApproveProcess: profile.autoApproveProcess });
+    const launch = withBridgeAgent(plan, target, options.ompNativeTools, env);
     return {
       options: { ...options, launch, ...(sharedDaemon ? { sharedDaemon } : {}), env },
       signature: { ...identity, target: `launch:${launch.command}\u0000${launch.args.join("\u0000")}` },
@@ -586,7 +588,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       if (stale()) return;
       let prepared: PreparedSpawn;
       try {
-        prepared = prepareSpawn({ cwd: process.cwd() });
+        prepared = prepareSpawn({ cwd: process.cwd(), ompNativeTools: toolPolicy.nativeTools });
       } catch {
         // No usable provider target: stay silent and let inference report it.
         return;

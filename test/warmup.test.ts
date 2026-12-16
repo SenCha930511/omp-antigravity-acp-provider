@@ -33,6 +33,17 @@ async function waitFor(context: TestContext, predicate: () => boolean, label: st
   throw new Error(`no progress waiting for ${label}`);
 }
 
+// The CLI plan probes a real agy binary, so this wait must yield real time as
+// well as the fake clock used by the rest of the warmup harness.
+async function waitForCli(context: TestContext, predicate: () => boolean, label: string): Promise<void> {
+  for (let iteration = 0; iteration < 128; iteration++) {
+    if (predicate()) return;
+    context.mock.timers.tick(2_000);
+    await new Promise<void>(resolve => realSetTimeout(resolve, 10));
+  }
+  throw new Error(`no progress waiting for ${label}`);
+}
+
 async function driveToSettlement(context: TestContext, pending: Promise<unknown>, label: string): Promise<void> {
   let state: "pending" | "fulfilled" | "rejected" = "pending";
   void pending.then(
@@ -788,5 +799,83 @@ test("shutdown closes a published standby without creating a session", async t =
     assert.equal(handle.created.length, 1, "shutdown must not spawn replacement connections");
   } finally {
     await handle.restore();
+  }
+});
+
+function isLaunchCommand(value: unknown): value is { command: string; args: string[] } {
+  if (value === null || typeof value !== "object") return false;
+  const command = Reflect.get(value, "command");
+  const args = Reflect.get(value, "args");
+  return typeof command === "string" && Array.isArray(args) && args.every(arg => typeof arg === "string");
+}
+
+interface CliRuntimeFixture {
+  root: string;
+  gemini: string;
+  env: Record<string, string | undefined>;
+}
+
+async function cliRuntimeFixture(): Promise<CliRuntimeFixture> {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-bridge-agent-"));
+  const bin = path.join(root, "bin");
+  const gemini = path.join(root, "gemini");
+  await fs.mkdir(bin, { recursive: true });
+  await fs.mkdir(gemini, { recursive: true });
+  const posix = path.join(bin, "agy");
+  const windows = path.join(bin, "agy.cmd");
+  await fs.writeFile(posix, "#!/bin/sh\nif [ \"$1\" = \"acp\" ] && [ \"$2\" = \"--version\" ]; then echo 1.5.30; exit 0; fi\nexit 0\n");
+  await fs.writeFile(windows, "@echo off\r\nif \"%~1\"==\"acp\" if \"%~2\"==\"--version\" echo 1.5.30\r\nexit /b 0\r\n");
+  await fs.chmod(posix, 0o755);
+  return {
+    root,
+    gemini,
+    env: {
+      AGY_ACP_BIN: undefined,
+      GEMINI_HOME: gemini,
+      PATH: `${bin}${path.delimiter}${process.env.PATH ?? "/usr/bin:/bin"}`,
+    },
+  };
+}
+
+test("native tools disabled launches the agy CLI with the tool-less bridge agent", async t => {
+  const fixture = await cliRuntimeFixture();
+  const handle = await startAdapter(t, { env: fixture.env });
+  try {
+    const events = await streamOnce(handle);
+    assert.ok(events.some(event => event.type === "text_delta"));
+    const inference = handle.created.find(connection => connection.options.ompNativeTools === "disabled");
+    assert.ok(inference, "the inference connection must run with native tools disabled");
+    const launch = inference.options.launch;
+    assert.ok(isLaunchCommand(launch), "the inference connection must carry a launch command");
+    assert.deepEqual(launch.args.slice(-2), ["--agent", "omp-acp-bridge"]);
+    const definition = await fs.readFile(path.join(fixture.gemini, "config", "agents", "omp-acp-bridge.md"), "utf8");
+    assert.match(definition, /^tools: \[\]$/m);
+    assert.match(definition, /^inheritMcp: true$/m);
+    assert.match(definition, /^excludeDefaultComponents: true$/m);
+  } finally {
+    await handle.restore();
+    await fs.rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("native tools disabled warmup reuses the CLI launch with the bridge agent", async t => {
+  const fixture = await cliRuntimeFixture();
+  const handle = await startAdapter(t, { env: fixture.env });
+  try {
+    handle.hooks.get("model_select")?.({ provider: "antigravity-acp-provider" }, {});
+    await waitForCli(t, () => handle.created.length === 1, "the CLI warmup connection");
+    const warm = handle.created[0]!;
+    await warm.initialized();
+    await settle(t);
+    const launch = warm.options.launch;
+    assert.ok(isLaunchCommand(launch), "the warm connection must carry a launch command");
+    assert.deepEqual(launch.args.slice(-2), ["--agent", "omp-acp-bridge"]);
+    const events = await streamOnce(handle);
+    assert.ok(events.some(event => event.type === "text_delta"));
+    assert.equal(handle.created.length, 1, "the warm CLI standby must serve the turn");
+    assert.equal(warm.newSessionCalls, 1);
+  } finally {
+    await handle.restore();
+    await fs.rm(fixture.root, { recursive: true, force: true });
   }
 });
