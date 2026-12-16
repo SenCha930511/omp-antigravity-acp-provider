@@ -25,6 +25,7 @@ This plugin registers the OMP provider and API name `antigravity-acp-provider`. 
 - Per-model thinking levels, exposed only when the server confirms them. The offline catalog includes Gemini 4 Hydrogen through `xhigh` and known partner models; the first inference after an empty cache attempts real server discovery.
 - Opt-in OMP `@image` role for generating and editing images from any chat provider through Antigravity ACP.
 - OMP tools through an authenticated loopback MCP bridge, exposed to ACP as `omp_*` names.
+- Restore OMP's inlined tool descriptions on the MCP bridge for Gemini models, so `omp_*` tools keep their usage contracts and parameter guidance even when OMP strips provider schemas.
 - ACP-native tools are disabled by default for strict OMP-only sessions; `/antigravity-acp native-tools prefer` restores them, and `native-tools search` keeps only native web search.
 - Native Antigravity searches through OMP's `@web` role, independent of the active chat model.
 - Standby ACP initialization coordinated with discovery, plus warm session reuse and guarded oldest-image history continuity.

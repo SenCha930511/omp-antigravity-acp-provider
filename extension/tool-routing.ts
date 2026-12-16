@@ -239,10 +239,10 @@ function internalSectionRanges(lines: readonly string[], fenced: readonly boolea
   return ranges;
 }
 
-// Balanced-brace scan for `namespace functions { ... }`, skipping strings and
+// Balanced-brace scan for a block that opens on `start`, skipping strings and
 // comments so a brace in a type literal or comment cannot end the block early.
 // Returns the closing line, or undefined when the block never closes.
-function namespaceClosingLine(lines: readonly string[], start: number): number | undefined {
+export function balancedClosingLine(lines: readonly string[], start: number): number | undefined {
   const openColumn = lines[start]!.indexOf("{");
   if (openColumn < 0) return undefined;
   let depth = 0;
@@ -323,7 +323,7 @@ export function cleanOmpSystemInstructions(instructions: string): string {
   for (let line = 0; line < lines.length; line++) {
     if (fenced[line]) continue;
     if (!/^\s*namespace\s+functions\s*\{/.test(lines[line]!)) continue;
-    const closing = namespaceClosingLine(lines, line);
+    const closing = balancedClosingLine(lines, line);
     // An unbalanced block is left alone: truncating the rest of the prompt
     // would delete user instructions instead of internal schema text.
     if (closing === undefined) continue;
@@ -333,6 +333,23 @@ export function cleanOmpSystemInstructions(instructions: string): string {
   }
   if (!dropped.some(Boolean)) return instructions;
   return lines.filter((_, index) => !dropped[index]).join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+// The raw `namespace functions { ... }` catalog before cleanOmpSystemInstructions
+// removes it. OMP renders the complete tool documentation there and strips the
+// provider tool schemas when inlineToolDescriptors is active for Gemini models.
+export function ompToolCatalog(instructions: string): string | undefined {
+  if (!instructions) return undefined;
+  const lines = instructions.split("\n");
+  const fenced = fencedLines(lines);
+  for (let line = 0; line < lines.length; line++) {
+    if (fenced[line]) continue;
+    if (!/^\s*namespace\s+functions\s*\{/.test(lines[line]!)) continue;
+    const closing = balancedClosingLine(lines, line);
+    if (closing === undefined) continue;
+    return lines.slice(line, closing + 1).join("\n");
+  }
+  return undefined;
 }
 
 // Composes the session append: optional Antigravity override, the cleaned

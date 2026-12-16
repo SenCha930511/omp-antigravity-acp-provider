@@ -33,6 +33,7 @@ import { Diagnostics, instrumentRuntime } from "./diagnostics.ts";
 import { stableTools } from "./tool-order.ts";
 import type { Context, Message, Tool } from "@earendil-works/pi-ai";
 import { toolDeclarations, normalizeOmpSystemDeltas } from "./omp-context.ts";
+import { restoreOmpToolDescriptions } from "./tool-catalog.ts";
 import { withBridgeAgent } from "./runtime/bridge-agent.ts";
 import { OmpSessionLifecycle, type OmpProviderSessionState } from "./omp-session-lifecycle.ts";
 import { DEFAULT_USAGE_MODE, loadContextSettings, type ContextSettings } from "./context-settings.ts";
@@ -1069,7 +1070,8 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       context: { tools?: Tool[]; systemPrompt?: string | string[]; messages: Message[] },
       options?: Omit<OmpStreamOptions, "ompSessionContinuity"> & { providerSessionState?: Map<string, OmpProviderSessionState> },
     ) {
-      const inputTools = toolDeclarations(context.tools ?? []);
+      const instructions = Array.isArray(context.systemPrompt) ? context.systemPrompt.join("\n\n") : context.systemPrompt;
+      const inputTools = toolDeclarations(restoreOmpToolDescriptions(context.tools ?? [], instructions));
       let tools: Tool[];
       const cached = cachedToolProjection;
       const revision = toolProjectionMemo(inputTools, () => String(++toolRevision));
@@ -1097,7 +1099,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
         // Preserve OMP's complete instruction. Projection guidance and the
         // task-to-omp_task mapping travel through the ACP system-append
         // channel once per session; no duplicate paragraph belongs here.
-        systemPrompt: Array.isArray(context.systemPrompt) ? context.systemPrompt.join("\n\n") : context.systemPrompt,
+        systemPrompt: instructions,
       };
       if (process.env.OMP_ACP_TRACE === "1") {
         console.error("[ACP tools]", JSON.stringify(lastToolAudit));
