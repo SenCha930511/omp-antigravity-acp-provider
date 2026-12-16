@@ -588,7 +588,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       if (stale()) return;
       let prepared: PreparedSpawn;
       try {
-        prepared = prepareSpawn({ cwd: process.cwd() });
+        prepared = prepareSpawn({ cwd: process.cwd(), ompNativeTools: toolPolicy.nativeTools });
       } catch {
         // No usable provider target: stay silent and let inference report it.
         return;

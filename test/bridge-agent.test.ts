@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 
 import {
+  MIN_CLI_BRIDGE_AGENT_VERSION,
   OMP_ACP_BRIDGE_AGENT,
   ensureBridgeAgent,
   withBridgeAgent,
@@ -90,8 +91,34 @@ test("withBridgeAgent adds --agent only for a CLI plan with native tools disable
     assert.equal(withBridgeAgent(cliPlan(), target, "prefer", env), target);
     assert.equal(withBridgeAgent(cliPlan(), target, "search", env), target);
     assert.equal(withBridgeAgent(cliPlan(), target, undefined, env), target);
+    assert.equal(withBridgeAgent(cliPlan({ cliVersion: "1.5.29" }), target, "disabled", env), target);
+    assert.equal(withBridgeAgent(cliPlan({ cliVersion: undefined }), target, "disabled", env), target);
+    assert.deepEqual(
+      withBridgeAgent(cliPlan({ cliVersion: MIN_CLI_BRIDGE_AGENT_VERSION }), target, "disabled", env),
+      { command: "/fixture/agy", args: ["acp", "--agent", "omp-acp-bridge"] },
+    );
     const existing: DirectCommand = { command: "/fixture/agy", args: ["acp", "--agent", "custom"] };
     assert.equal(withBridgeAgent(cliPlan(), existing, "disabled", env), existing);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("ensureBridgeAgent repairs loose file and directory modes", async t => {
+  if (process.platform === "win32") {
+    t.skip("POSIX file modes");
+    return;
+  }
+  const { root, gemini } = await fixture();
+  try {
+    const env = { GEMINI_HOME: gemini };
+    const file = bridgeAgentFile(gemini);
+    ensureBridgeAgent(env);
+    await fs.chmod(file, 0o644);
+    await fs.chmod(path.dirname(file), 0o755);
+    ensureBridgeAgent(env);
+    assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
+    assert.equal((await fs.stat(path.dirname(file))).mode & 0o777, 0o700);
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
@@ -104,6 +131,8 @@ test("withBridgeAgent leaves no agent file when the mode does not need it", asyn
     const target: DirectCommand = { command: "/fixture/agy", args: ["acp"] };
     withBridgeAgent(cliPlan({ source: "managed" }), target, "disabled", env);
     withBridgeAgent(cliPlan(), target, "prefer", env);
+    withBridgeAgent(cliPlan({ cliVersion: "1.5.29" }), target, "disabled", env);
+    withBridgeAgent(cliPlan({ cliVersion: undefined }), target, "disabled", env);
     await assert.rejects(fs.access(bridgeAgentFile(gemini)));
   } finally {
     await fs.rm(root, { recursive: true, force: true });

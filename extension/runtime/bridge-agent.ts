@@ -3,9 +3,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { isMissingFileError } from "../fs-atomic.ts";
 import { resolveAntigravityAcpDirectory } from "./acp/antigravity.ts";
-import type { DirectCommand, RuntimeLaunchPlan } from "./launch.ts";
+import { compareVersions, type DirectCommand, type RuntimeLaunchPlan } from "./launch.ts";
 
 export const OMP_ACP_BRIDGE_AGENT = "omp-acp-bridge";
+// agy 1.5.9 through 1.5.29 hid session MCP tools from custom agents; 1.5.30 is
+// the first version verified to keep them with inheritMcp: true.
+export const MIN_CLI_BRIDGE_AGENT_VERSION = "1.5.30";
 
 // agy's Go ACP server ignores `_meta.antigravity.enabledTools`. A custom main
 // agent with an empty tool list hides its built-ins while inheritMcp keeps the
@@ -31,21 +34,35 @@ export function ensureBridgeAgent(env: NodeJS.ProcessEnv = process.env): string 
     "agents",
     `${OMP_ACP_BRIDGE_AGENT}.md`,
   );
+  const directory = path.dirname(file);
   let current: string | undefined;
   try {
     current = fs.readFileSync(file, "utf8");
   } catch (error) {
     if (!isMissingFileError(error)) throw error;
   }
-  if (current !== BRIDGE_AGENT_DEFINITION) {
-    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    const temporary = `${file}.${randomUUID()}.tmp`;
-    try {
-      fs.writeFileSync(temporary, BRIDGE_AGENT_DEFINITION, { mode: 0o600 });
-      fs.renameSync(temporary, file);
-    } finally {
-      fs.rmSync(temporary, { force: true });
+  if (current === BRIDGE_AGENT_DEFINITION) {
+    // The definition has no secrets, but converge a pre-existing loose file on
+    // the same private modes as a fresh write. Best effort: an unreadable mode
+    // must not fail an otherwise usable launch.
+    if (process.platform !== "win32") {
+      try {
+        if ((fs.statSync(directory).mode & 0o777) !== 0o700) fs.chmodSync(directory, 0o700);
+        if ((fs.statSync(file).mode & 0o777) !== 0o600) fs.chmodSync(file, 0o600);
+      } catch { /* Keep the existing file when its mode cannot be repaired. */ }
     }
+    return OMP_ACP_BRIDGE_AGENT;
+  }
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  if (process.platform !== "win32") {
+    try { fs.chmodSync(directory, 0o700); } catch { /* Keep the existing directory mode. */ }
+  }
+  const temporary = `${file}.${randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(temporary, BRIDGE_AGENT_DEFINITION, { mode: 0o600 });
+    fs.renameSync(temporary, file);
+  } finally {
+    fs.rmSync(temporary, { force: true });
   }
   return OMP_ACP_BRIDGE_AGENT;
 }
@@ -57,5 +74,6 @@ export function withBridgeAgent(
   env: NodeJS.ProcessEnv = process.env,
 ): DirectCommand {
   if (plan.source !== "cli" || nativeTools !== "disabled" || target.args.includes("--agent")) return target;
+  if (plan.cliVersion === undefined || compareVersions(plan.cliVersion, MIN_CLI_BRIDGE_AGENT_VERSION) < 0) return target;
   return { command: target.command, args: [...target.args, "--agent", ensureBridgeAgent(env)] };
 }
