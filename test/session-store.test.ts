@@ -160,6 +160,60 @@ test("unknown or malformed individual records cannot be silently dropped by a wr
   }
 }));
 
+test("unknown directories and malformed delivery obligations cannot be erased by old single-head operations", async () => fixture(async file => {
+  const store = new sourceStore.AcpSessionStore(file);
+  for (const invalid of [
+    { ompDirectory: { version: 2, revision: "future" } },
+    { ompDirectory: { version: 1, active: {}, parked: [] } },
+    { ompPendingDeliveries: [{ callId: "call", toolName: "read", resultFingerprint: "" }] },
+  ]) {
+    const bytes = JSON.stringify([{ ...record("chat"), ...invalid }]);
+    await fs.writeFile(file, bytes);
+    await assert.rejects(store.save(record("other")), /unsupported ACP session registry/);
+    await assert.rejects(store.remove("chat"), /unsupported ACP session registry/);
+    await assert.rejects(store.clear(), /unsupported ACP session registry/);
+    assert.equal(await fs.readFile(file, "utf8"), bytes);
+  }
+}));
+
+test("legacy revision covers the complete old record and the first commit migrates the restricted proof only once", async () => fixture(async file => {
+  const store = new sourceStore.AcpSessionStore(file);
+  const row = cancelled();
+  const raw = JSON.stringify([row]);
+  await fs.writeFile(file, raw);
+  const legacy = (await store.readDirectory("chat"))!;
+  const revision = legacy.ompDirectory!.revision;
+  assert.deepEqual(legacy.ompDirectory!.active.legacy, row.ompForkEvidence);
+  assert.deepEqual(legacy.ompDirectory!.active.anchors, []);
+  assert.equal(await fs.readFile(file, "utf8"), raw);
+  await fs.writeFile(file, JSON.stringify([{ ...row, lastActive: row.lastActive + 1 }]));
+  const next = sourceStore.nextDirectory(legacy, row);
+  assert.equal(await store.commitDirectory("chat", revision, next), "conflict");
+  const changed = (await store.readDirectory("chat"))!;
+  assert.equal(await store.commitDirectory("chat", changed.ompDirectory!.revision, sourceStore.nextDirectory(changed, row)), "committed");
+  const [migrated] = JSON.parse(await fs.readFile(file, "utf8"));
+  assert.equal(migrated.ompForkEvidence, undefined);
+  assert.deepEqual(migrated.ompDirectory.active.legacy, row.ompForkEvidence);
+  assert.deepEqual((await store.get("chat"))?.ompForkEvidence, row.ompForkEvidence);
+}));
+
+test("a second writer cannot publish or remove from a stale snapshot, including across a save wrapper", async () => fixture(async file => {
+  const store = new sourceStore.AcpSessionStore(file), other = new sourceStore.AcpSessionStore(file);
+  const first = sourceStore.nextDirectory(undefined, record("chat"));
+  assert.equal(await store.commitDirectory("chat", undefined, first), "committed");
+  const stale = sourceStore.nextDirectory(first, { ...record("chat"), acpSessionId: "stale" });
+  const winner = sourceStore.nextDirectory(first, { ...record("chat"), acpSessionId: "winner" });
+  const save = store.save.bind(store);
+  store.save = row => save(row);
+  assert.equal(await other.commitDirectory("chat", first.ompDirectory.revision, winner), "committed");
+  assert.equal(await store.commitDirectory("chat", first.ompDirectory.revision, stale), "conflict");
+  assert.equal(await store.commitDirectory("chat", undefined, stale), "conflict");
+  assert.equal(await store.commitDirectory("chat", first.ompDirectory.revision, undefined), "conflict");
+  assert.equal((await store.get("chat"))?.acpSessionId, "winner");
+  assert.equal(await store.commitDirectory("chat", winner.ompDirectory.revision, undefined), "committed");
+  assert.deepEqual(await store.listMappings(), []);
+}));
+
 test("session ownership excludes another process until the owner releases it", async () => fixture(async file => {
   const owner = new AcpSessionStore(file), release = await owner.acquireSessionLease("chat", () => {});
   const bundle = pathToFileURL(path.resolve("extension/runtime.mjs")).href;
@@ -176,9 +230,11 @@ test("ambiguous mappings never restore another OMP conversation's ACP session", 
   await fs.writeFile(file, JSON.stringify([record("A"), { ...record("B"), acpSessionId: "A" }]));
   assert.equal(await store.get("A"), undefined);
   assert.equal(await store.get("B"), undefined);
-  await store.save({ ...record("A"), acpSessionId: "fresh-A" });
-  assert.equal((await store.get("A"))?.acpSessionId, "fresh-A");
-  assert.equal((await store.get("B"))?.acpSessionId, "A");
+  const before = await fs.readFile(file, "utf8");
+  await assert.rejects(store.save({ ...record("A"), acpSessionId: "fresh-A" }), /ambiguous/);
+  await store.removeMappings(await store.listMappings());
+  assert.equal(await fs.readFile(file, "utf8"), before);
+  assert.equal(await store.get("B"), undefined);
   await assert.rejects(store.save({ ...record("C"), acpSessionId: "A" }), /another OMP session/);
   assert.equal(await store.get("C"), undefined);
 }));

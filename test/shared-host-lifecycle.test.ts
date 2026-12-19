@@ -193,7 +193,7 @@ for (const removal of ["remove", "clear", "cleanup"] as const) {
 }
 
 for (const queuedDuplicate of [false, true]) {
-  test(`checkpoint self-eviction preserves ${queuedDuplicate ? "queued duplicate rejection after process exit" : "only live occupancy"}`,
+  test(`terminal checkpoint eviction preserves ${queuedDuplicate ? "queued duplicate rejection after process exit" : "only live occupancy"}`,
     { timeout: 3000 }, async t => {
       const f = await sharedHostFixture(t);
       process.env.OMP_ACP_MAX_IDLE_RUNTIMES = "1";
@@ -202,20 +202,21 @@ for (const queuedDuplicate of [false, true]) {
       const query = { sessionId: "main", model: { provider: providerId, api: providerId, id: modelId } };
       const store = new AcpSessionStore(path.join(f.state, "sessions.json"));
       const now = Date.now();
-      await fs.writeFile(store.file, JSON.stringify(Array.from({ length: 256 }, (_, i) => ({
-        piSessionId: `existing-${i}`, acpSessionId: `acp-existing-${i}`, acpModelId: modelId,
-        cwd: process.cwd(), messageCount: 1, historyFingerprint: "existing", lastActive: now,
-      }))));
 
-      const saved = Promise.withResolvers<boolean>(), finishSave = Promise.withResolvers<void>();
+      const evicted = Promise.withResolvers<void>(), finishSave = Promise.withResolvers<void>();
       const save = AcpSessionStore.prototype.save;
       const capture = t.mock.method(AcpSessionStore.prototype, "save", async function (
         this: AcpSessionStore, row: Parameters<AcpSessionStore["save"]>[0],
       ) {
         const retained = await save.call(this, row);
         if (row.piSessionId === "main" && row.ompInFlight === false && row.messageCount > 0) {
-          saved.resolve(retained);
+          // Losing a terminal row is different from failing to install the
+          // pre-dispatch marker, which must prevent the prompt altogether.
+          assert.ok(retained);
+          assert.ok(await this.removeIfMatches(row.piSessionId, row.acpSessionId));
+          evicted.resolve();
           if (queuedDuplicate) await finishSave.promise;
+          return false;
         }
         return retained;
       });
@@ -229,7 +230,6 @@ for (const queuedDuplicate of [false, true]) {
         }
       }
 
-      const clock = t.mock.method(Date, "now", () => now - 10_000);
       const connected = f.nextConnection();
       const owner = request();
       let duplicate: ReturnType<typeof request> | undefined;
@@ -240,7 +240,7 @@ for (const queuedDuplicate of [false, true]) {
             return { ...await conn.prompt(request), _meta: { ompContextTokens: 55_000 } };
           },
         });
-        assert.equal(await saved.promise, false, "the successful write did not retain its own checkpoint");
+        await evicted.promise;
         assert.equal(await store.get("main"), undefined);
         const scope = host.owner.get(providerId)!;
         if (queuedDuplicate) {
@@ -269,14 +269,12 @@ for (const queuedDuplicate of [false, true]) {
         } else {
           assert.equal((await owner)?.type, "done");
           assert.equal(scope.managesServerContext!(query), true, "live ACP occupancy does not depend on disk capacity");
-          clock.mock.restore();
           await turn(f, host, "evict warm connection", "other");
           await conn.process.exited;
-          assert.equal(scope.managesServerContext!(query), false, "self-eviction did not authorize a retained mark");
+          assert.equal(scope.managesServerContext!(query), false, "terminal eviction did not authorize a retained mark");
         }
       } finally {
         finishSave.resolve();
-        clock.mock.restore();
         capture.mock.restore();
         await Promise.all([owner, duplicate]);
       }
@@ -334,10 +332,11 @@ test("the read-only probe keeps a valid retained mark until separate cleanup ret
   const saved = await store.get("main");
   assert.equal(saved?.acpSessionId, connection.sessionId);
   for (let i = 0; i < 256; i++) {
-    await store.save({ ...saved!, piSessionId: `other-${i}`, acpSessionId: `acp-${i}`, lastActive: recent + 1 });
+    await store.save({ piSessionId: `other-${i}`, acpSessionId: `acp-${i}`, lastActive: recent + 1,
+      cwd: process.cwd(), acpModelId: modelId, messageCount: 1, historyFingerprint: "existing" });
   }
-  assert.equal(await store.get("main"), undefined);
-  assert.equal(scope.managesServerContext!(query), true, "row eviction does not discard live occupancy");
+  assert.equal((await store.get("main"))?.acpSessionId, connection.sessionId, "capacity protects the leased route");
+  assert.equal(scope.managesServerContext!(query), true, "evicting other routes does not discard live occupancy");
   assert.equal(await turn(f, host, "publish a new checkpoint on the same ACP session"), connection);
   const replacement = await store.get("main");
   assert.equal(replacement?.acpSessionId, connection.sessionId);

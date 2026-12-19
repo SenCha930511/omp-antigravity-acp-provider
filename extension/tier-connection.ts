@@ -1,6 +1,6 @@
 // OMP-facing seam over the owned ACP connection.
 // OMP effort -> advertised legacy ID -> official model/thought selectors.
-import { AcpForkSetupError, AntigravityAcpConnection, type AntigravityConnectionHandlers, type SessionMeta, type TargetedForkInput, type TargetedForkMeta } from "./runtime/acp/connection.ts";
+import { AcpForkSetupError, AntigravityAcpConnection, classifyRecoveryFailure, type AntigravityConnectionHandlers, type SessionMeta, type TargetedForkInput, type TargetedForkMeta } from "./runtime/acp/connection.ts";
 import { resolveAntigravityAcpDirectory } from "./runtime/acp/antigravity.ts";
 import type { AcpNewSessionResponse, SessionState } from "./runtime/acp/session-state.ts";
 import type { OmpModelPromptEvidence, OmpRoutedConnection } from "./runtime/runtime.ts";
@@ -183,10 +183,13 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
       handlers.onHiddenToolAttempt?.(sessionId);
     };
     this.setHandlers({ ...handlers, onHiddenToolAttempt, onPermission: async request => {
-      this.noteHiddenActivity(request.sessionId);
-      await this.emitHeldNotice(request.sessionId);
+      const held = this.emitHeldNotice(request.sessionId);
+      this.resetModelOutput(request.sessionId);
+      if (!handlers.onPermission || this.steerMuted.has(request.sessionId)) this.noteHiddenActivity(request.sessionId);
+      await held;
       const decision = this.permissionIdentity?.check(request.sessionId, this.permissionTurn(request.sessionId), request);
       if (decision) {
+        this.noteHiddenActivity(request.sessionId);
         handlers.onHiddenToolAttempt?.(request.sessionId);
         return decision;
       }
@@ -226,8 +229,16 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
         });
       }
       if (update.sessionUpdate === "compaction_update" || update.sessionUpdate === "compaction_summary_chunk") {
-        await this.emitHeldNotice(notification.sessionId);
-        this.recordCompaction(notification.sessionId, update);
+        const held = this.emitHeldNotice(id);
+        if (update.status === "completed") {
+          const evidence = this.modelCaptures?.get(id);
+          if (evidence) {
+            this.resetModelOutput(id);
+            evidence.anchorInvalidated = true;
+          }
+        }
+        this.recordCompaction(id, update);
+        await held;
         // Keep the server-owned summary out of OMP's transcript, but let the
         // runtime mark a binding unsafe when a tool/permission is parked.
         if (showAcpUpdate(notification, this.debugToolUpdates)) await handlers.onUpdate?.(notification);
@@ -258,7 +269,9 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
         const retriesBefore = this.noticeFilter.retryNotices;
         const text = this.noticeFilter.accept(id, update.content.text, typeof update.messageId === "string" ? update.messageId : undefined);
         const messageId = this.noticeFilter.emittedMessageId(id);
-        this.captureModelMessageId(id, messageId);
+        // A filtered notice can emit only a formatting newline, without
+        // any model content. It must not replace the last genuine output.
+        if (text && /[^\n]/.test(text)) this.captureModelMessageId(id, messageId);
         if (this.noticeFilter.retryNotices > retriesBefore) await handlers.onActivity?.(id);
         if (text === undefined) return;
         this.markFirstOutput(id);
@@ -267,7 +280,8 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
         }
       } else {
         const held = this.emitHeldNotice(id);
-        if (isThought) this.captureModelMessageId(id, update.messageId);
+        if (isToolUpdate) this.resetModelOutput(id);
+        if (isThought || isAgentMessage) this.captureModelMessageId(id, update.messageId);
         await held;
       }
       if (visible) await handlers.onUpdate?.(forward);
@@ -282,9 +296,18 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
     if (this.steerMuted.has(sessionId)) evidence.anchorInvalidated = true;
   }
 
+  private resetModelOutput(sessionId: string): void {
+    const evidence = this.modelCaptures?.get(sessionId);
+    if (!evidence) return;
+    evidence.messageId = undefined;
+    evidence.finalOutput = "none";
+  }
+
   private captureModelMessageId(sessionId: string, messageId: unknown): void {
     const evidence = this.modelCaptures?.get(sessionId);
-    if (evidence && !evidence.anchorInvalidated && isCanonicalForkMessageId(messageId)) evidence.messageId = messageId;
+    if (!evidence || evidence.anchorInvalidated) return;
+    evidence.messageId = isCanonicalForkMessageId(messageId) ? messageId : undefined;
+    evidence.finalOutput = evidence.messageId ? "identified" : "unidentified";
   }
 
   // The complete OMP system instruction is only known once the turn context is
@@ -477,9 +500,6 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
     const session = await this.retryStartupAuthRace(signal, () => super.newSession(cwd, signal, mcpServers, routed));
     await this.registerOwnedSession(session.sessionId);
     this.usageBaselines.set(session.sessionId, { input: 0, completion: 0, thinking: 0, cached: 0, total: 0 });
-    if ("availableCommands" in session && Array.isArray(session.availableCommands)) {
-      this.updateUsageCommands(session.sessionId, session.availableCommands);
-    }
     return session;
   }
 
@@ -497,35 +517,55 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
     }
   }
   override async resumeSession(
-    sessionId: string,
-    cwd: string,
-    mcpServers: McpServer[] = [],
-    signal?: AbortSignal,
-    meta?: SessionMeta,
+    sessionId: string, cwd: string, mcpServers: McpServer[] = [], signal?: AbortSignal,
+    meta?: SessionMeta, includeSystemPrompt = true,
   ): Promise<SessionState> {
-    await this.protectSession(sessionId);
-    const routed = await this.sessionMeta({ sessionId, cwd, mcpServers, ...(meta === undefined ? {} : { _meta: meta }) }, true);
-    const session = await this.retryStartupAuthRace(signal, () => super.resumeSession(sessionId, cwd, mcpServers, signal, routed));
-    if ("availableCommands" in session && Array.isArray(session.availableCommands)) {
-      this.updateUsageCommands(sessionId, session.availableCommands);
-    }
-    return session;
+    return this.restoreSession("resume", sessionId, cwd, mcpServers, signal, meta, includeSystemPrompt);
   }
+
   override async loadSession(
-    sessionId: string,
-    cwd: string,
-    mcpServers: McpServer[] = [],
-    signal?: AbortSignal,
-    meta?: SessionMeta,
+    sessionId: string, cwd: string, mcpServers: McpServer[] = [], signal?: AbortSignal,
+    meta?: SessionMeta, includeSystemPrompt = true,
   ): Promise<SessionState> {
-    await this.protectSession(sessionId);
-    const routed = await this.sessionMeta({ sessionId, cwd, mcpServers, ...(meta === undefined ? {} : { _meta: meta }) }, true);
-    const session = await this.retryStartupAuthRace(signal, () => super.loadSession(sessionId, cwd, mcpServers, signal, routed));
-    if ("availableCommands" in session && Array.isArray(session.availableCommands)) {
-      this.updateUsageCommands(sessionId, session.availableCommands);
-    }
-    return session;
+    return this.restoreSession("load", sessionId, cwd, mcpServers, signal, meta, includeSystemPrompt);
   }
+
+  private async restoreSession(
+    method: "resume" | "load", sessionId: string, cwd: string, mcpServers: McpServer[],
+    signal: AbortSignal | undefined, meta: SessionMeta | undefined, includeSystemPrompt: boolean,
+  ): Promise<SessionState> {
+    const routed = await this.sessionMeta({ sessionId, cwd, mcpServers, ...(meta === undefined ? {} : { _meta: meta }) }, includeSystemPrompt);
+    // An attach can outlive a shared client. Keep an upstream guard through
+    // the RPC, not just after we have a successful response and a binding.
+    const guard = this.cleanup && this.process.shared && !this.sharedUpstreamLeases.has(sessionId);
+    if (guard) {
+      await this.initialize(signal);
+      await this.protectSupersededSharedSession(sessionId);
+    }
+    try {
+      await this.protectSession(sessionId);
+    } catch (error) {
+      if (guard) await this.releaseSupersededSharedLease(sessionId);
+      throw error;
+    }
+    let attached = false;
+    try {
+      const state = await this.retryStartupAuthRace(signal, () => method === "load"
+        ? super.loadSession(sessionId, cwd, mcpServers, signal, routed)
+        : super.resumeSession(sessionId, cwd, mcpServers, signal, routed));
+      attached = true;
+      return state;
+    } catch (error) {
+      if (classifyRecoveryFailure(error) !== "uncertain") {
+        attached = this.hasSessionState(sessionId);
+        await this.releaseUnloadedSession(sessionId);
+      }
+      throw error;
+    } finally {
+      if (guard && attached) await this.releaseSupersededSharedLease(sessionId).catch(() => { /* Retried by the cleanup ledger. */ });
+    }
+  }
+
   private dropSessionState(id: string) {
     this.contextUsage?.delete(id);
     this.compactions?.delete(id);
@@ -534,6 +574,8 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
     this.usageBaselines?.delete(id);
     this.usageCommands?.delete(id);
     this.usageReads?.delete(id);
+    this.usageCaptures?.delete(id);
+    this.firstOutput?.delete(id);
     this.modelCaptures?.delete(id);
     this.noticeFilter?.forget(id);
     this.noticeClosed?.delete(id);
@@ -560,7 +602,7 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
     const retriesBefore = this.noticeFilter?.retryNotices;
     const held = this.noticeFilter?.flush(sessionId);
     const messageId = this.noticeFilter?.emittedMessageId(sessionId);
-    this.captureModelMessageId(sessionId, messageId);
+    if (held) this.captureModelMessageId(sessionId, messageId);
     if (this.noticeFilter?.retryNotices !== retriesBefore) await this.ompHandlers.onActivity?.(sessionId);
     if (held === undefined) return;
     this.markFirstOutput(sessionId);
@@ -585,24 +627,47 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
     this.sharedUpstreamLeases.set(sessionId, token);
   }
 
+  override async closeSupersededSession(id: string, timeoutMs?: number): Promise<boolean> {
+    // An unpublished child or temporary source may need closing before
+    // the runtime has reached the parent handoff and acquired its guards.
+    if (!this.hasSessionState(id)) return false;
+    try { await this.protectSupersededSharedSession(id); }
+    catch { return false; }
+    return super.closeSupersededSession(id, timeoutMs);
+  }
+
+  override async closeSession(id: string): Promise<boolean> {
+    if (!this.process.shared || !this.cleanup) return super.closeSession(id);
+    if (!await this.closeSupersededSession(id)) return false;
+    await this.releaseUnloadedSession(id);
+    return true;
+  }
+
   async releaseSupersededSharedLease(sessionId: string): Promise<void> {
     const token = this.sharedUpstreamLeases.get(sessionId);
     if (token === undefined) return;
-    await this.cleanup?.release(token, true);
     this.sharedUpstreamLeases.delete(sessionId);
+    await this.cleanup?.release(token, true);
+  }
+
+  override async releaseUnloadedSession(id: string): Promise<void> {
+    await this.retryOwnership();
+    if (this.hasSessionState(id)) return;
+    this.dropSessionState(id);
+    const token = this.cleanupLeases.get(id);
+    this.cleanupLeases.delete(id);
+    // Detach tokens synchronously: later resumes must acquire their own
+    // protection even when cleanup is waiting for the ledger lock.
+    const shared = this.releaseSupersededSharedLease(id).catch(() => { /* Retried by the cleanup ledger. */ });
+    await super.releaseUnloadedSession(id);
+    if (token) {
+      try { await this.cleanup?.release(token, true); } catch { /* Retried by the cleanup ledger. */ }
+    }
+    await shared;
   }
 
   override async retireForReplacement(key: string, id: string) {
-    await this.retryOwnership();
-    const unloaded = !this.hasSessionState(id);
-    if (!this.activePrompts) this.dropSessionState(id);
-    if (unloaded) {
-      const token = this.cleanupLeases?.get(id);
-      if (token) {
-        try { await this.cleanup?.release(token, true); this.cleanupLeases.delete(id); } catch { /* Retry on close. */ }
-      }
-      try { await this.releaseSupersededSharedLease(id); } catch { /* Retried by the cleanup ledger. */ }
-    }
+    await this.releaseUnloadedSession(id);
     try { await this.cleanup?.retire(key, id); } catch { /* Retried by the cleanup ledger. */ }
   }
   async confirmReplacement(key: string, id: string) {
@@ -752,8 +817,8 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
     if (context) context.promptStartRev = context.rev;
     this.noticeClosed?.delete(id);
     if (evidence) {
-      evidence.messageId = undefined;
       this.modelCaptures.set(id, evidence);
+      this.resetModelOutput(id);
     }
     try {
       return await super.prompt(request, signal);

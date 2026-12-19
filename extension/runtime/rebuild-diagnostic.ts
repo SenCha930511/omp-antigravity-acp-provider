@@ -1,3 +1,4 @@
+import type { HistoryMatch } from "./history-boundary.ts";
 import type { PrefixMismatchReason } from "./pruned-history.ts";
 import type { ShadowRebuildReason } from "./runtime.ts";
 
@@ -42,6 +43,32 @@ export const COLD_START_REASONS = {
 } as const;
 
 export type ColdStartReason = keyof typeof COLD_START_REASONS;
+
+export interface RecoveryObservation {
+  readonly route: "continue" | "resume" | "fork" | "cold";
+  readonly matchedBy?: HistoryMatch["matchedBy"];
+  readonly replayedMessages: number;
+  readonly historySeedSteps: number;
+  readonly fallback?: ForkFallbackReason | ColdStartReason | "ambiguous-history" | "anchor-rejected" | "directory-conflict";
+}
+
+// Observations describe the selected route, not the RPC attempts made to reach it.
+export function projectRecoveryObservation(value: RecoveryObservation): RecoveryObservation | undefined {
+  const { route, replayedMessages, historySeedSteps, matchedBy, fallback } = value;
+  if ((route !== "continue" && route !== "resume" && route !== "fork" && route !== "cold") ||
+      !Number.isSafeInteger(replayedMessages) || replayedMessages < 0 ||
+      !Number.isSafeInteger(historySeedSteps) || historySeedSteps < 0) return;
+  const validMatch = matchedBy === "exact" || matchedBy === "system-delta" || matchedBy === "rewrite";
+  const validFallback = typeof fallback === "string" && (
+    Object.hasOwn(FORK_FALLBACK_REASONS, fallback) || Object.hasOwn(COLD_START_REASONS, fallback) ||
+    fallback === "ambiguous-history" || fallback === "anchor-rejected" || fallback === "directory-conflict"
+  );
+  return {
+    route, replayedMessages, historySeedSteps,
+    ...(validMatch && { matchedBy }),
+    ...(validFallback && { fallback }),
+  };
+}
 
 export interface ColdRebuildAttribution {
   readonly reason: MainRebuildReason | ColdStartReason;

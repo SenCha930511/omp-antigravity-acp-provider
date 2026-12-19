@@ -3,6 +3,7 @@ import { test, type TestContext } from "node:test";
 import {
   AcpForkSetupError,
   AntigravityAcpConnection,
+  classifyRecoveryFailure,
   type TargetedForkInput,
   type TargetedForkMeta,
 } from "../extension/runtime/acp/connection.ts";
@@ -28,7 +29,7 @@ const peer = String.raw`
           agentCapabilities: {sessionCapabilities: {
             fork: {}, ...(options.close === "unsupported" ? {} : {close: {}}), list: {}, resume: {},
           }}});
-      case "session/resume": return reply(id, {});
+      case "session/resume": return reply(id, params.sessionId === "conflict" ? {sessionId: "source"} : {});
       case "session/list": return reply(id, {sessions: [], _meta: {methods}});
       case "session/fork":
         if (options.rejectFork !== undefined) {
@@ -153,7 +154,7 @@ test("a fork aborted after dispatch still returns the child for caller cleanup",
 });
 
 test("RPC rejection and invalid fork child IDs leave preexisting sessions intact", async t => {
-  for (const options of [{ rejectFork: -32601 }, { rejectFork: -32602 },
+  for (const options of [{ rejectFork: -32601 }, { rejectFork: -32602 }, { rejectFork: -32002 }, { rejectFork: -32603 },
     { forkResult: { sessionId: "" } }, { forkResult: { sessionId: "source" } }, { forkResult: { sessionId: "existing" } }]) {
     const connection = await fixture(t, options);
     await connection.resumeSession("existing", process.cwd());
@@ -161,6 +162,8 @@ test("RPC rejection and invalid fork child IDs leave preexisting sessions intact
       assert.ok(error instanceof AntigravityAcpError);
       assert.equal(error.code, "protocol");
       assert.ok(!(error instanceof AcpForkSetupError), "a rejected or colliding ID is not owned by the fork");
+      assert.equal(classifyRecoveryFailure(error), options.rejectFork === -32601 ? "unsupported"
+        : options.rejectFork === -32602 || options.rejectFork === -32002 ? "rejected" : "uncertain");
       return true;
     });
     assert.deepEqual(await rpcMethods(connection), ["initialize", "session/resume", "session/resume", "session/fork", "session/list"]);
@@ -168,6 +171,16 @@ test("RPC rejection and invalid fork child IDs leave preexisting sessions intact
     assert.equal(connection.loaded("existing"), true);
     assert.equal(connection.closing, false);
   }
+});
+
+test("a restore that names another session is uncertain and cannot claim the requested identity", async t => {
+  const connection = await fixture(t);
+  await assert.rejects(connection.resumeSession("conflict", process.cwd()), error => {
+    assert.equal(classifyRecoveryFailure(error), "uncertain");
+    return true;
+  });
+  assert.equal(connection.loaded("conflict"), false);
+  assert.equal(connection.loaded("source"), true);
 });
 
 test("invalid child state produces a closeable placeholder, not an orphan or a lost source", async t => {

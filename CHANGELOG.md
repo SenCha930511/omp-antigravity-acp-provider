@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Restore saved conversation branches and replay only missing history after edits or menu Retry, including after partial answers, on explicitly verified Antigravity ACP builds. Keep pending tool results with their original branch across restarts.
+
 - Keep long conversations warm when you cancel before any output and edit the last request on compatible Antigravity ACP servers. Cold replay errors now explain why the adapter had to rebuild and why a warm fork was unavailable.
 
 ## 0.4.4 — 2026-12-16

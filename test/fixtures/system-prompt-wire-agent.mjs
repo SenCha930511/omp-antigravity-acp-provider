@@ -7,7 +7,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 
 const [log, script] = process.argv.slice(2);
 const { resume = true, standard = false, load = false, onResume = [], fork = false,
-  version = "1.5.27", onFork = [], onPrompt = [] } = JSON.parse(script);
+  version = "1.5.27", onFork = [], onPrompt = [], newId } = JSON.parse(script);
 const pending = new Map();
 const sessions = new Map();
 const availableModes = [{ id: "yolo", name: "Yolo" }, { id: "default", name: "Default" }];
@@ -48,7 +48,7 @@ async function readTool(session) {
 
 async function handle({ id, method, params = {} }) {
   if (!method) return;
-  const sessionId = params.sessionId ?? (method === "session/new" ? randomUUID() : undefined);
+  const sessionId = params.sessionId ?? (method === "session/new" ? newId ?? randomUUID() : undefined);
   const session = sessions.get(sessionId);
   const { mcpServers, ...payload } = params;
   const prompt = params.prompt?.filter(block => block.type === "text").map(block => block.text);
@@ -77,6 +77,12 @@ async function handle({ id, method, params = {} }) {
     case "session/resume": {
       const action = onResume.shift();
       if (!resume || action === "method-not-found") return reject(id, -32601, "Method not found");
+      if (action === "missing") return reject(id, -32002, "Session not found");
+      if (action === "compact-then-fail") {
+        update(sessionId, { sessionUpdate: "compaction_update", compactionId: "restore", status: "completed" });
+        return reject(id, -32603, "Unknown resume outcome");
+      }
+      if (action === "uncertain") return reject(id, -32603, "Unknown resume outcome");
       if (action === "timeout") return;
       if (action === "process-exit") process.exit(17);
       if (action === "eof") {
@@ -113,8 +119,9 @@ async function handle({ id, method, params = {} }) {
     }
     case "session/fork": {
       const action = onFork.shift();
-      if (!fork || !session) return reject(id, -32601, "Missing fork source");
+      if (!fork || !session || action === "unsupported") return reject(id, -32601, "Missing fork source");
       if (action === "reject") return reject(id, -32602, "Invalid step");
+      if (action === "uncertain") return reject(id, -32603, "Unknown fork outcome");
       const child = randomUUID();
       const created = attach(child, params);
       const result = { sessionId: child, ...state(created) };
@@ -155,6 +162,9 @@ async function handle({ id, method, params = {} }) {
       if (!seed && onPrompt.length) {
         const action = onPrompt.shift();
         if (action.tool) await readTool(session);
+        if (action.thought) update(sessionId, {
+          sessionUpdate: "agent_thought_chunk", content: { type: "text", text: action.thought }, messageId: action.messageId,
+        });
         if (action.text) text(sessionId, action.text.repeat(action.repeat ?? 1), action.messageId);
         if (action.hold) {
           pending.set(sessionId, id);

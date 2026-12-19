@@ -54,6 +54,16 @@ createInterface({ input: process.stdin }).on("line", line => {
     }
     case "session/load":
       text(sessionId, "Your previous", "step-80");
+      notify(sessionId, { sessionUpdate: "usage_update", used: 89, size: 1024 });
+      notify(sessionId, { sessionUpdate: "tool_call", toolCallId: "replay", title: "Read", status: "completed" });
+      // fall through
+    case "session/resume":
+      if (process.env.FORK_TIER_REJECT_RESTORE) {
+        notify(sessionId, { sessionUpdate: "config_option_update", configOptions: [] });
+        notify(sessionId, { sessionUpdate: "available_commands_update", availableCommands: [{ name: "usage", description: "Show usage" }] });
+        error(id, -32002, "Session not found");
+        break;
+      }
       sessions.set(sessionId, { total: 0 });
       respond(id, { availableCommands: usageCommands });
       break;
@@ -107,6 +117,20 @@ createInterface({ input: process.stdin }).on("line", line => {
         text(sessionId, "real output", "step-20");
         text(sessionId, "\n⚠ API error (attempt 2): 503\n", "step-91");
         done(id);
+      } else if (value === "missing-final" || value === "invalid-thought" || value === "held-invalid") {
+        text(sessionId, "real output\n", "step-20");
+        if (value === "missing-final") text(sessionId, "last");
+        if (value === "invalid-thought") text(sessionId, "last", "step-051", "agent_thought_chunk");
+        if (value === "held-invalid") text(sessionId, "Your previous", "invalid");
+        done(id);
+      } else if (value === "before-tool" || value === "after-tool" || value === "before-permission") {
+        text(sessionId, "Your previous", "step-10");
+        if (value === "before-permission") requestPermission(sessionId, id, "end_turn");
+        else {
+          notify(sessionId, { sessionUpdate: "tool_call", toolCallId: "read", title: "Read", status: "completed" });
+          if (value === "after-tool") text(sessionId, "final answer", "step-30");
+          done(id);
+        }
       } else if (value === "hidden-tool") {
         notify(sessionId, { sessionUpdate: "tool_call", toolCallId: "hidden", title: "Read", status: "pending" });
         done(id);

@@ -223,6 +223,50 @@ test("AcpMuxServer binds a fork to its requester and closes only the requested p
 	}
 });
 
+test("a late close cannot detach a resumed session on the same shared client", () => {
+	const upstream: Array<Record<string, unknown>> = [];
+	const mux = new AcpMuxServer({ writeUpstream: line => { upstream.push(JSON.parse(line)); return true; } });
+	const peer = makePeer();
+	const client = mux.attachClient(peer);
+	const send = (method: string) => {
+		mux.handleClientLine(client, JSON.stringify({ jsonrpc: "2.0", id: upstream.length + 1, method, params: { sessionId: "branch" } }));
+		return upstream.at(-1)!.id;
+	};
+	const complete = (id: unknown) => mux.handleUpstreamLine(JSON.stringify({ jsonrpc: "2.0", id, result: {} }));
+	complete(send("session/resume"));
+	const delayed = send("session/close");
+	complete(send("session/resume"));
+	complete(delayed);
+	mux.handleUpstreamLine(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "branch", update: {} } }));
+	assert.equal(peer.sent.at(-1)?.method, "session/update");
+	mux.shutdown();
+});
+
+test("the shared mux routes pre-response compaction only to the proven child owner and refuses colliding IDs", () => {
+	const upstream: Array<Record<string, unknown>> = [];
+	const mux = new AcpMuxServer({ writeUpstream: line => { upstream.push(JSON.parse(line)); return true; } });
+	const a = makePeer(), b = makePeer();
+	const first = mux.attachClient(a), second = mux.attachClient(b);
+	const request = (client: number, id: number) => {
+		mux.handleClientLine(client, JSON.stringify({ jsonrpc: "2.0", id, method: "session/fork", params: { sessionId: `parent-${client}` } }));
+		return upstream.at(-1)!.id;
+	};
+	const one = request(first, 1), two = request(second, 1);
+	const notice = { jsonrpc: "2.0", method: "session/update", params: { sessionId: "child",
+		update: { sessionUpdate: "compaction_update", status: "completed", compactionId: "summary" } } };
+	mux.handleUpstreamLine(JSON.stringify(notice));
+	assert.deepEqual(a.sent, []);
+	assert.deepEqual(b.sent, []);
+	for (const id of [one, two]) mux.handleUpstreamLine(JSON.stringify({ jsonrpc: "2.0", id, result: { sessionId: "child" } }));
+	assert.deepEqual(a.sent[0], notice);
+	assert.equal(a.sent[1]?.id, 1);
+	assert.ok(b.sent[0]?.error);
+	mux.handleUpstreamLine(JSON.stringify(notice));
+	assert.deepEqual(a.sent.at(-1), notice);
+	assert.equal(b.sent.some(frame => frame.method === "session/update"), false);
+	mux.shutdown();
+});
+
 test("AcpMuxServer disconnect cancels active prompts, closes owned sessions, and cancels orphan requests", () => {
 	const upstream: Array<Record<string, unknown>> = [];
 	const mux = new AcpMuxServer({
@@ -752,11 +796,69 @@ test("shared fork sends both metadata namespaces and releases upstream protectio
 	await f.promptPeer();
 });
 
+test("shared unload and reattach reacquire protection without retiring a historical branch", { skip: !BUILT }, async t => {
+	const f = await sharedForkFixture(t);
+	const child = await f.fork();
+	await f.a.protectSupersededSharedSession(f.parent);
+	assert.equal(await f.a.closeSupersededSession(f.parent), true);
+	await f.a.releaseUnloadedSession(f.parent);
+	await f.cleanup.collect();
+	assert.equal(f.cleanup.status().active, 1, "the active child is the only loaded session");
+	await f.a.resumeSession(f.parent, path.dirname(f.log), [], undefined, undefined, false);
+	const resume = readJsonLines(f.log).find(frame => frame.method === "session/resume");
+	assert.ok(resume);
+	assert.ok(resume.params && typeof resume.params === "object" && "_meta" in resume.params);
+	const meta = resume.params._meta;
+	assert.ok(meta && typeof meta === "object" && "antigravity" in meta);
+	const routing = meta.antigravity;
+	assert.ok(routing && typeof routing === "object" && !("systemPrompt" in routing));
+	await f.cleanup.collect();
+	assert.equal(f.cleanup.status().active, 2);
+	// A late release from the original unload cannot drop this load's protection.
+	await f.a.releaseUnloadedSession(f.parent);
+	await f.cleanup.confirm("chat", child);
+	assert.ok(fs.existsSync(f.oldFile));
+	assert.equal(f.cleanup.status().active, 2);
+	assert.equal((await f.a.prompt({ sessionId: f.parent, prompt: [] })).stopReason, "end_turn");
+	await f.promptPeer();
+});
+
+test("shared close timeout leaves upstream protection and does not close the active child", { skip: !BUILT }, async t => {
+	const f = await sharedForkFixture(t, true);
+	const child = await f.fork();
+	await f.a.protectSupersededSharedSession(f.parent);
+	assert.equal(await f.a.closeSupersededSession(f.parent, 20), false);
+	await f.a.releaseUnloadedSession(f.parent);
+	assert.equal((await f.a.prompt({ sessionId: child, prompt: [] })).stopReason, "end_turn");
+	await f.a.close();
+	f.hostExited();
+	await f.cleanup.collect();
+	assert.equal(f.cleanup.status().active, 1);
+	assert.ok(fs.existsSync(f.oldFile));
+	await f.promptPeer();
+});
+
+test("unpublished shared children are pinned on close timeout even before parent handoff", { skip: !BUILT }, async t => {
+	const f = await sharedForkFixture(t, true);
+	const child = await f.fork();
+	const file = path.join(path.dirname(f.oldFile), `${child}.db`);
+	fs.writeFileSync(file, "unpublished");
+	assert.equal(await f.a.closeSupersededSession(child, 20), false);
+	await f.a.discardSession(child);
+	await f.a.close();
+	f.hostExited();
+	await f.cleanup.collect();
+	assert.ok(fs.existsSync(file), "an unconfirmed unload must still be protected by the upstream, even after client exit");
+	await f.promptPeer();
+});
+
 test("shared cleanup refuses to protect a superseded session without upstream PID", { skip: !BUILT }, async t => {
 	const f = await sharedForkFixture(t);
 	assert.ok(f.a.hasCleanupRegistry());
 	t.mock.getter(f.a.process as SharedDaemonTransport, "upstreamPid", () => undefined);
 	await assert.rejects(f.a.protectSupersededSharedSession(f.parent), /upstream PID/i);
+	await assert.rejects(f.a.resumeSession("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", path.dirname(f.log)), /upstream PID/i);
+	assert.equal(readJsonLines(f.log).some(frame => frame.method === "session/resume"), false);
 	assert.ok(fs.existsSync(f.oldFile));
 	await f.promptPeer();
 });

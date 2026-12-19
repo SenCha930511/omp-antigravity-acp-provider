@@ -46,6 +46,7 @@ export interface TransferContext {
 
 export interface PromptParts {
   prompt: TransferBlock[];
+  historySeedSteps?: number;
   seedSteps?: TransferBlock[][];
   messageCount: number;
   // Full OMP context estimate, not just the unseen delta. OMP uses this as a
@@ -780,6 +781,42 @@ function historyRecordItems(
   }
 }
 
+interface HistoryReplayRange {
+  readonly start: number;
+  readonly end: number;
+}
+
+// A historical tool result is data, not permission to repeat the operation.
+// Require complete call batches and a final answer before replaying a suffix.
+function validateReplay(messages: TransferMessage[], { start, end }: HistoryReplayRange): void {
+  const pending = new Map<string, string>();
+  let awaitingAnswer = false;
+  const invalid = () => new Error("Cannot safely replay an incomplete or conflicting historical tool batch");
+  for (let i = start; i < end; i++) {
+    const message = messages[i]!;
+    if (message.role === "system") continue;
+    if (message.role === "toolResult") {
+      const id = message.toolCallId;
+      if (!id || !message.toolName || pending.get(id) !== message.toolName || isPrunedToolResult(message)) throw invalid();
+      pending.delete(id);
+      continue;
+    }
+    if (pending.size || (awaitingAnswer && message.role === "user")) throw invalid();
+    if (message.role !== "assistant") continue;
+    const content = message.content;
+    if (Array.isArray(content)) for (const block of content) {
+      if (block.type !== "toolCall") continue;
+      if (!block.id || !block.name || pending.has(block.id)) throw invalid();
+      pending.set(block.id, block.name);
+    }
+    if (pending.size) awaitingAnswer = true;
+    else if (typeof content === "string" ? content.trim() : content.some(b => b.type === "text" && b.text?.trim())) {
+      awaitingAnswer = false;
+    }
+  }
+  if (awaitingAnswer) throw invalid();
+}
+
 export function buildPromptParts(context: TransferContext, fresh: boolean, unseenStart?: number,
   limits: {
     contextWindow?: number;
@@ -792,6 +829,7 @@ export function buildPromptParts(context: TransferContext, fresh: boolean, unsee
     deliveryBlocks?: readonly TransferBlock[];
     estimatedContextTokens?: number;
     coldRebuild?: ColdRebuildAttribution;
+    historyReplay?: HistoryReplayRange;
   } = {}, retryResend = false): PromptParts {
   // catalog-store attaches ompContextPolicy to discovered models; re-resolution
   // is only needed for partial input in tests and standalone callers.
@@ -824,6 +862,11 @@ export function buildPromptParts(context: TransferContext, fresh: boolean, unsee
   }
   const end = messages.length > latest + 1 ? messages.length : latest;
   const start = fresh ? 0 : unseenStart!;
+  const replay = limits.historyReplay;
+  if (replay) {
+    if (replay.start !== start || replay.end !== latest || start > latest) throw new Error("Invalid ACP history replay range");
+    validateReplay(messages, replay);
+  }
   // Normally the append channel already carried policy and routing guidance.
   // After compaction a refused refresh needs policy in the prompt even on that
   // channel, but its routing guidance must not be duplicated.
@@ -945,7 +988,7 @@ export function buildPromptParts(context: TransferContext, fresh: boolean, unsee
   }
   const maxColdSeedSteps = resolveEffectiveMaxColdSeedSteps(options.maxColdSeedSteps);
   const requiredSteps = historySeedSteps?.length ?? 0;
-  if (fresh && recordItems.length > 0 && requiredSteps > maxColdSeedSteps) {
+  if ((fresh || replay) && recordItems.length > 0 && requiredSteps > maxColdSeedSteps) {
     throw new ColdRebuildSeedOverflowError(requiredSteps, maxColdSeedSteps, limits.coldRebuild);
   }
   const seedSteps = historySeedSteps?.length
@@ -989,5 +1032,6 @@ export function buildPromptParts(context: TransferContext, fresh: boolean, unsee
   if (bytes > budget) throw new Error(`Request payload too large (413): local ACP transfer needs ${bytes} bytes; budget is ${budget}. Use OMP /compact or raise maxTransferBytes. No history was silently truncated.`);
   if (estimatedTokens > options.inputTokenBudget) throw new Error(`Maximum context length exceeded: local ACP estimate is ${estimatedTokens} tokens; input budget is ${options.inputTokenBudget}. Use OMP /compact. This is a heuristic estimate, not a server token count. No history was silently truncated.`);
   const estimatedContextTokens = limits.estimatedContextTokens ?? estimateContextTokens(context);
-  return seedSteps.length ? { prompt, seedSteps, messageCount: messages.length, estimatedContextTokens } : { prompt, messageCount: messages.length, estimatedContextTokens };
+  return { prompt, ...(seedSteps.length ? { seedSteps } : {}), ...(requiredSteps ? { historySeedSteps: requiredSteps } : {}),
+    messageCount: messages.length, estimatedContextTokens };
 }

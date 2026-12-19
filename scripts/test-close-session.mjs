@@ -51,6 +51,8 @@ for (const { replacement, timeoutMs, operationTimeoutMs, deadline } of [
   timeoutConnection.operationTimeoutMs = operationTimeoutMs;
   timeoutConnection.connection = { agent: { request: () => lateResponse } };
   timeoutConnection.sessions = new Map([["fixture-session", {}]]);
+  timeoutConnection.watchdogs = new Map();
+  timeoutConnection.attaching = new Set();
   timeoutConnection.close = async () => { timeoutCalls.push("process-close"); };
   const useMockTimers = Boolean(mock?.timers?.enable);
   if (useMockTimers) mock.timers.enable({ apis: ["setTimeout"] });

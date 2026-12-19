@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Type } from "typebox";
+import { nextDirectory } from "../extension/session-store.ts";
 import { answer, cancel, chat, fixture, longAnswer, model, user } from "./fixtures/fork-runtime.ts";
 
 const other = { ...model, id: "fixture-other" };
@@ -109,9 +110,16 @@ for (const shortened of [true, false]) test(`MCP cancellation on an empty writer
   const row = await f.checkpoint();
   assert.equal(row.ompCancelledHadOutput, false);
   assert.equal(row.ompForkEvidence, undefined);
-  await f.turn(shortened ? [...history, user("edited")] : [...boundary.slice(0, -1), user("edited")], options);
-  assert.equal(f.diagnostics.status().rebuilds.recent.at(-1)?.forkFallback, shortened ? "suffix-mismatch" : "no-checkpoint");
-  assert.equal(f.methods("fork").length, 0);
+  const edit = await f.turn(shortened ? [...history, user("edited")] : [...boundary.slice(0, -1), user("edited")], options);
+  if (shortened) {
+    assert.equal(edit.stopReason, "stop", edit.errorMessage);
+    assert.deepEqual(f.methods("fork").map(frame => frame._meta.jetbrains.air.fork.messageId), ["step-12"]);
+    assert.doesNotMatch(JSON.stringify(f.methods("prompt").at(-1)?.prompt), /read it|value/);
+  } else {
+    assert.equal(edit.stopReason, "error");
+    assert.match(edit.errorMessage ?? "", /tool batch/);
+    assert.equal(f.methods("prompt").length, 2);
+  }
 });
 
 for (const failure of ["abort", "before-write", "after-write", "evicted", "unknown", "not-persisted", "disconnect", "model"]) {
@@ -143,7 +151,7 @@ for (const failure of ["abort", "before-write", "after-write", "evicted", "unkno
       if (row.acpSessionId !== childId) return save(row);
       if (failure === "before-write") throw new Error("locked");
       if (failure === "unknown") {
-        await save({ ...parent, acpSessionId: "other-owner" });
+        await save(nextDirectory(parent, { ...parent, acpSessionId: "other-owner" }));
         throw new Error("lost ownership");
       }
       if (failure === "evicted") { await f.store.remove(chat); return false; }
@@ -206,7 +214,7 @@ for (const failure of ["abort", "compaction", "other-owner"]) test(`undispatched
       throw new Error("before atomic save");
     }
     const retained = await save(row);
-    if (failure === "other-owner") await save({ ...row, acpSessionId: "newer-owner" });
+    if (failure === "other-owner") await save(nextDirectory(row, { ...row, acpSessionId: "newer-owner" }));
     controller.abort("Esc");
     return retained;
   };

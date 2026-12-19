@@ -283,6 +283,16 @@ export class TranscriptRouting {
     return this.byTranscript.get(transcriptId)?.owner;
   }
 
+  // Tree events are observations, not joins. A known transcript alone can
+  // still name a parent after a fork or an alias left by a previous owner.
+  verifiedRoute(transcriptId: string, file: string): Readonly<Pick<Route, "id" | "owner">> | undefined {
+    const route = this.byTranscript.get(transcriptId);
+    if (!route?.owner || route.file !== file || route.attempt?.state === "failed") return;
+    const source = this.currentSources.get(route.owner);
+    if (source?.file !== file || source.transcriptId !== transcriptId || source.epoch !== this.transitionEpoch) return;
+    return route;
+  }
+
   take(transcriptId: string, file?: string): string {
     if (transcriptId.includes(":side:")) return transcriptId;
     const attempt = this.pending.get(transcriptId);

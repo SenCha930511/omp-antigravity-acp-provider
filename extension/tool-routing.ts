@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import type { InitializeResponse } from "@agentclientprotocol/sdk";
 
 import { cloakText } from "./prompt-cloak.ts";
@@ -149,6 +151,22 @@ export function supportsTargetedSessionFork(initialize: InitializeMetadata | und
   if (!version) return false;
   const [, major, minor, patch] = version;
   return Number(major) > 1 || (major === "1" && (Number(minor) > 5 || (minor === "5" && Number(patch) >= 31)));
+}
+
+export const WARM_REWIND_EVIDENCE = "warm-rewind-verified.json";
+
+// A fork declaration alone does not prove transcript truncation or inherited
+// step IDs. Only the explicit live gate establishes these for a server build.
+export function supportsVerifiedRewind(initialize: InitializeMetadata, stateDir: string): boolean {
+  if (!supportsTargetedSessionFork(initialize)) return false;
+  try {
+    const evidence = JSON.parse(readFileSync(path.join(stateDir, WARM_REWIND_EVIDENCE), "utf8"));
+    return evidence?.version === 1 && evidence.agentName === initialize.agentInfo?.name &&
+      evidence.agentVersion === initialize.agentInfo?.version && Object.keys(evidence).length === 3;
+  } catch {
+    // Missing, unreadable, or partially written evidence is not verification.
+    return false;
+  }
 }
 
 export function targetedForkMeta(messageId: string): TargetedForkMeta {

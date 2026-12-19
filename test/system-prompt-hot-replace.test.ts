@@ -537,7 +537,7 @@ for (const [failure, expectedError] of [
 }
 
 for (const origin of ["initial resume rejected", "server did not advertise resume"] as const) {
-  test(`${origin}: a later resume-capable process retires v1 exactly once and installs fresh v2`, async t => {
+  test(`${origin}: a later resume-capable process parks v1 and installs fresh v2`, async t => {
     const f = await fixture(t);
     const first = f.start(origin === "initial resume rejected" ? { onResume: ["method-not-found"] } : { resume: false });
     const firstQuestion = user("FIRST_TURN");
@@ -566,7 +566,8 @@ for (const origin of ["initial resume rejected", "server did not advertise resum
 
     completed(await turn(f.start(), [...followup, answer, user("AFTER_REOPEN")], NEW));
     assertWarmDelta(f.wires[2], 1, id!, "AFTER_REOPEN");
-    assert.equal(f.retire.mock.calls.filter(call => call.arguments[1] === old.acpSessionId).length, 1);
+    assert.equal(f.retire.mock.calls.filter(call => call.arguments[1] === old.acpSessionId).length, 0);
+    assert.deepEqual((await f.checkpoint()).ompDirectory?.parked.map(branch => branch.acpSessionId), [old.acpSessionId]);
   });
 }
 

@@ -16,6 +16,7 @@ import { emptyUsage } from "./usage.ts";
 
 // OMP consumes these fields, but the pinned Pi API predates their declarations.
 export type OmpAssistantMessage = AssistantMessage & {
+	ompAcpBoundaryId?: string;
 	usage: PromptUsageResult;
 	errorRequiresCompaction?: boolean;
 };
