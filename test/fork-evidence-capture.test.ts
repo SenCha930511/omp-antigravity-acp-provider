@@ -166,7 +166,8 @@ test("a rejected restore cannot leave replayed commands or a phantom loaded sess
 });
 
 test("a direct close timeout keeps the old lease even when the loaded session has empty state", async t => {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "omp-tier-direct-close-")));
+  // Match cleanup's native realpath, including expanded Windows short names.
+  const root = await fs.promises.realpath(fs.mkdtempSync(path.join(os.tmpdir(), "omp-tier-direct-close-")));
   const cleanup = new SessionCleanup(root, root);
   const { connection, cwd } = fixture(t, { ompCleanup: cleanup, env: { ...process.env, FORK_TIER_HOLD_CLOSE: "1" } }, root);
   const parent = (await connection.newSession(cwd)).sessionId;
@@ -184,7 +185,7 @@ test("a direct close timeout keeps the old lease even when the loaded session ha
 });
 
 test("malformed child state still permits owned disposal after temporarily deferred registration", async t => {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "omp-tier-bad-fork-")));
+  const root = await fs.promises.realpath(fs.mkdtempSync(path.join(os.tmpdir(), "omp-tier-bad-fork-")));
   const cleanup = new SessionCleanup(root, root);
   const { connection, cwd } = fixture(t, { ompCleanup: cleanup, env: { ...process.env, FORK_TIER_BAD_STATE: "1" } }, root);
   const parent = (await connection.newSession(cwd)).sessionId;

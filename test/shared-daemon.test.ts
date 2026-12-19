@@ -724,7 +724,8 @@ test("shared daemon multiplexes concurrent TierConnections over one fake-agy pro
 });
 
 async function sharedForkFixture(t: TestContext, holdClose = false) {
-	const stateDir = fs.realpathSync(makeTempDir("omp-shared-fork-"));
+	// Match cleanup's native realpath, including expanded Windows short names.
+	const stateDir = await fs.promises.realpath(makeTempDir("omp-shared-fork-"));
 	const acpDir = path.join(stateDir, "acp");
 	const log = path.join(stateDir, "wire.log");
 	const sharedDaemon = { stateDir, daemonEntryPath: BUILT_DAEMON, fallbackToDirect: false };

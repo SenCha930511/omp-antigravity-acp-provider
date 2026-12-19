@@ -21,7 +21,7 @@ const blockSpawn = `
   syncBuiltinESMExports();`;
 
 function cli(home: string, script: string, args: string[], peer?: string) {
-  const result = spawnSync(process.execPath, ["--no-warnings", "--experimental-transform-types",
+  const result = spawnSync(process.execPath, ["--no-warnings",
     "--import", `data:text/javascript,${encodeURIComponent(blockSpawn)}`, script, ...args], {
     stdio: ["ignore", "pipe", "pipe", "pipe"], encoding: "utf8", timeout: 8_000,
     env: { SystemRoot: process.env.SystemRoot, HOME: home, USERPROFILE: home, NODE: process.execPath, PATH: "",
@@ -38,10 +38,14 @@ function run(script: string, ...args: string[]) {
   try { return cli(home, script, args); } finally { rmSync(home, { recursive: true, force: true }); }
 }
 
+function gateScript(gate: string) {
+  return path.resolve(import.meta.dirname, `../scripts/verify-warm-${gate}-live.mjs`);
+}
+
 test("only an independently verified rewind transcript enables this server build", t => {
   const home = mkdtempSync(path.join(os.tmpdir(), "omp-test-rewind-gate-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
-  const script = path.resolve("scripts/verify-warm-rewind-live.ts");
+  const script = gateScript("rewind");
   const evidence = path.join(home, "antigravity-acp-provider", "warm-rewind-verified.json");
   const args = ["--live", "--agy", path.resolve(privateMarker)];
   for (const catalog of ["none", "neon-only"]) {
@@ -64,7 +68,7 @@ for (const fault of ["wrong-marker", "repeated"]) {
   test(`a ${fault} tool permission cannot enable rewind`, t => {
     const home = mkdtempSync(path.join(os.tmpdir(), "omp-test-permission-"));
     t.after(() => rmSync(home, { recursive: true, force: true }));
-    const result = cli(home, path.resolve("scripts/verify-warm-rewind-live.ts"), ["--live"], fault);
+    const result = cli(home, gateScript("rewind"), ["--live"], fault);
     assert.equal(result.status, 1);
     assert.deepEqual(JSON.parse(result.err), { scenario: "tool", result: "failed", stage: "activity" });
     assert.equal(existsSync(path.join(home, "antigravity-acp-provider", "warm-rewind-verified.json")), false);
@@ -72,7 +76,7 @@ for (const fault of ["wrong-marker", "repeated"]) {
 }
 
 for (const gate of ["fork", "rewind"]) {
-  const script = path.resolve(`scripts/verify-warm-${gate}-live.ts`);
+  const script = gateScript(gate);
   const agy = path.resolve(privateMarker);
 
   test(`warm ${gate} cannot dispatch without explicit opt-in and valid arguments`, () => {
