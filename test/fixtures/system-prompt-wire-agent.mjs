@@ -6,7 +6,9 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
 const [log, script] = process.argv.slice(2);
-const { resume = true, standard = false, load = false, onResume = [] } = JSON.parse(script);
+const { resume = true, standard = false, load = false, onResume = [], fork = false,
+  version = "1.5.27", onFork = [], onPrompt = [] } = JSON.parse(script);
+const pending = new Map();
 const sessions = new Map();
 const availableModes = [{ id: "yolo", name: "Yolo" }, { id: "default", name: "Default" }];
 const availableModels = [{ modelId: "gemini-3.8-flash", name: "Flash" }, { modelId: "fixture-other", name: "Other" }];
@@ -14,7 +16,7 @@ const write = frame => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", 
 const respond = (id, result) => write({ id, result });
 const reject = (id, code, message) => write({ id, error: { code, message } });
 const update = (sessionId, update) => write({ method: "session/update", params: { sessionId, update } });
-const text = (sessionId, text) => update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+const text = (sessionId, text, messageId) => update(sessionId, { sessionUpdate: "agent_message_chunk", messageId, content: { type: "text", text } });
 const state = session => ({
   modes: { currentModeId: session.mode, availableModes },
   models: { currentModelId: session.model, availableModels },
@@ -58,12 +60,12 @@ async function handle({ id, method, params = {} }) {
     case "initialize":
       respond(id, {
         protocolVersion: 1,
-        agentInfo: { name: "Antigravity ACP Server", version: "1.5.27" },
+        agentInfo: { name: "Antigravity ACP Server", version },
         agentCapabilities: {
           loadSession: load,
           mcpCapabilities: { http: true },
-          promptCapabilities: { embeddedContext: true },
-          sessionCapabilities: { ...(resume && { resume: {} }), ...(standard && { systemPrompt: {} }) },
+          promptCapabilities: { embeddedContext: true, ...(fork && { image: true }) },
+          sessionCapabilities: { ...(resume && { resume: {} }), ...(standard && { systemPrompt: {} }), ...(fork && { fork: {}, close: {} }) },
           _meta: { antigravity: { systemPrompt: { append: true } } },
         },
         authMethods: [],
@@ -109,6 +111,22 @@ async function handle({ id, method, params = {} }) {
       respond(id, state(resumed));
       return;
     }
+    case "session/fork": {
+      const action = onFork.shift();
+      if (!fork || !session) return reject(id, -32601, "Missing fork source");
+      if (action === "reject") return reject(id, -32602, "Invalid step");
+      const child = randomUUID();
+      const created = attach(child, params);
+      const result = { sessionId: child, ...state(created) };
+      if (action === "unsupported-mode") result.modes = { currentModeId: "default", availableModes: [availableModes[1]] };
+      if (action === "missing-model") delete result.models;
+      respond(id, result);
+      if (action === "compact-child") update(child, { sessionUpdate: "compaction_update", compactionId: "child", status: "completed" });
+      return;
+    }
+    case "session/close":
+      sessions.delete(sessionId);
+      return respond(id, {});
     case "session/load":
       if (!load) return reject(id, -32601, "Method not found");
       respond(id, state(attach(sessionId, params)));
@@ -134,6 +152,17 @@ async function handle({ id, method, params = {} }) {
         update(sessionId, { sessionUpdate: "usage_update", used: 12_345, size: 524_288 });
         return respond(id, { stopReason: "end_turn", usage: { inputTokens: 31, outputTokens: 7, totalTokens: 38 } });
       }
+      if (!seed && onPrompt.length) {
+        const action = onPrompt.shift();
+        if (action.tool) await readTool(session);
+        if (action.text) text(sessionId, action.text.repeat(action.repeat ?? 1), action.messageId);
+        if (action.hold) {
+          pending.set(sessionId, id);
+          update(sessionId, { sessionUpdate: "usage_update", used: 123, size: 524288 });
+          return;
+        }
+        return respond(id, { stopReason: action.stopReason ?? "end_turn" });
+      }
       if (seed) text(sessionId, "OK");
       else if (current.includes("PARK_ON_READ")) text(sessionId, `TOOL_REPLY:${await readTool(session)}`);
       else if (!current.includes("EMPTY_OUTPUT_TURN")) text(sessionId, "WIRE_ANSWER");
@@ -141,6 +170,10 @@ async function handle({ id, method, params = {} }) {
       return;
     }
     case "session/cancel":
+      if (pending.has(sessionId)) {
+        respond(pending.get(sessionId), { stopReason: "cancelled" });
+        pending.delete(sessionId);
+      }
       return;
     default:
       reject(id, -32601, `Unexpected method ${method}`);

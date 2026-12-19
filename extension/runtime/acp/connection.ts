@@ -18,6 +18,7 @@ import {
 	type SessionNotification,
 } from "@agentclientprotocol/sdk/unstable";
 
+import { isCanonicalForkMessageId, supportsTargetedSessionFork, targetedForkMeta } from "../../tool-routing.ts";
 import { PACKAGE_VERSION } from "../constants.ts";
 import { boundedNdjsonStream, DEFAULT_MAX_FRAME_BYTES, validateMaxFrameBytes } from "./bounded-stream.ts";
 import { abortError, AntigravityAcpError, redact } from "./errors.ts";
@@ -32,13 +33,35 @@ import {
 } from "./session-state.ts";
 
 const DEFAULT_OPERATION_TIMEOUT_MS = 120_000;
+export const SUPERSEDED_SESSION_CLOSE_TIMEOUT_MS = 1_500;
 
 /**
  * Official ACP session `_meta`. The SDK forwards the object verbatim, so
- * routing callers hand over the pure builder's output and the base methods
- * never inspect it.
+ * routing callers hand over the pure builder's output. The fork transport
+ * also verifies its required target survived routing.
  */
 export type SessionMeta = NonNullable<NewSessionRequest["_meta"]>;
+
+export interface TargetedForkInput {
+	readonly sessionId: string;
+	readonly cwd: string;
+	readonly mcpServers: McpServer[];
+	readonly messageId: string;
+	/** Replace the v2 system append; omit it for legacy v1 sessions. */
+	readonly includeSystemPrompt: boolean;
+}
+
+export interface TargetedForkMeta extends SessionMeta {
+	readonly jetbrains: { readonly air: { readonly fork: { readonly messageId: string } } };
+}
+
+/** A distinct child exists server-side and can be closed despite invalid session state. */
+export class AcpForkSetupError extends AntigravityAcpError {
+	constructor(readonly childSessionId: string, message: string, cause?: unknown) {
+		super("protocol", message, { cause });
+		this.name = "AcpForkSetupError";
+	}
+}
 
 export interface AntigravityConnectionHandlers {
 	onUpdate?: (notification: SessionNotification) => void | Promise<void>;
@@ -269,6 +292,58 @@ export class AntigravityAcpConnection {
 		return this.updateSessionState(sessionId, response);
 	}
 
+	async forkSession(input: TargetedForkInput, signal?: AbortSignal): Promise<AcpNewSessionResponse> {
+		if (signal?.aborted) throw abortError();
+		if (!supportsTargetedSessionFork(await this.initialize())) {
+			throw new AntigravityAcpError("protocol", "ACP peer does not support targeted session forks");
+		}
+		const { sessionId, cwd, mcpServers, messageId } = input;
+		if (!isCanonicalForkMessageId(messageId)) {
+			throw new AntigravityAcpError("invalid_input", "Invalid ACP fork message ID");
+		}
+		this.assertForkSourceAvailable(sessionId);
+		const _meta = await this.forkSessionMeta(input, targetedForkMeta(messageId));
+		if (signal?.aborted) throw abortError();
+		this.assertForkSourceAvailable(sessionId);
+		// The routing hook returns generic metadata, not a guaranteed target.
+		const routed = _meta as Partial<TargetedForkMeta>;
+		if (routed.jetbrains?.air?.fork?.messageId !== messageId) {
+			throw new AntigravityAcpError("protocol", "ACP fork metadata did not preserve its target");
+		}
+
+		// Once dispatched this non-idempotent request must settle so the caller
+		// can clean up a created child even when publication has been cancelled.
+		const response = await this.withDeadline(
+			this.connection.agent.request(methods.agent.session.fork, { sessionId, cwd, mcpServers, _meta }),
+			this.operationTimeoutMs,
+			"session/fork",
+		);
+		const childId = response?.sessionId;
+		if (typeof childId !== "string" || !childId || childId === sessionId || this.hasSessionState(childId)) {
+			throw new AntigravityAcpError("protocol", "Invalid or conflicting ACP fork session ID");
+		}
+		let state: SessionState;
+		try {
+			state = decodeSessionState(response);
+		} catch (cause) {
+			this.sessions.set(childId, {});
+			throw new AcpForkSetupError(childId, "Invalid ACP fork session configuration", cause);
+		}
+		const session = { ...response, ...state };
+		this.sessions.set(childId, session);
+		return session;
+	}
+
+	protected async forkSessionMeta(_input: TargetedForkInput, target: TargetedForkMeta): Promise<SessionMeta> {
+		return target;
+	}
+
+	private assertForkSourceAvailable(sessionId: string): void {
+		if (!this.hasSessionState(sessionId) || this.watchdogs.has(sessionId)) {
+			throw new AntigravityAcpError("invalid_input", "ACP fork requires a loaded session with no active prompt");
+		}
+	}
+
 	async setModel(sessionId: string, modelId: string, signal?: AbortSignal): Promise<void> {
 		await this.initialize(signal);
 		if (await this.setSelector(sessionId, "model", modelId, signal)) return;
@@ -303,6 +378,10 @@ export class AntigravityAcpConnection {
 
 	getSessionState(sessionId: string): SessionState {
 		return this.sessions.get(sessionId) ?? {};
+	}
+
+	protected hasSessionState(sessionId: string): boolean {
+		return this.sessions.has(sessionId);
 	}
 
 	/** A parked Pi tool gets the bounded work-inactivity window, not an absolute deadline. */
@@ -381,6 +460,27 @@ export class AntigravityAcpConnection {
 			// A failed or timed-out close must report false so process teardown and
 			// lease release can finish without waiting for the hung RPC.
 			return false;
+		}
+	}
+
+	async closeSupersededSession(sessionId: string, timeoutMs = SUPERSEDED_SESSION_CLOSE_TIMEOUT_MS): Promise<boolean> {
+		const budget = Math.min(this.operationTimeoutMs, timeoutMs);
+		let waiting = true;
+		try {
+			const closed = await this.withDeadline((async () => {
+				const initialize = await this.initialized;
+				if (!waiting || initialize.protocolVersion !== PROTOCOL_VERSION ||
+					!initialize.agentCapabilities?.sessionCapabilities?.close) return false;
+				await this.connection.agent.request(methods.agent.session.close, { sessionId });
+				return true;
+			})(), budget, "session/close", /* closeOnTimeout */ false);
+			// Keep mutation outside the race so a late reply cannot unload a session.
+			if (closed) this.sessions.delete(sessionId);
+			return closed;
+		} catch {
+			return false;
+		} finally {
+			waiting = false;
 		}
 	}
 
@@ -529,7 +629,7 @@ export class AntigravityAcpConnection {
 		}
 	}
 
-	private async withDeadline<T>(promise: Promise<T>, timeoutMs: number, phase: string): Promise<T> {
+	private async withDeadline<T>(promise: Promise<T>, timeoutMs: number, phase: string, closeOnTimeout = true): Promise<T> {
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		try {
 			return await Promise.race([
@@ -540,7 +640,7 @@ export class AntigravityAcpConnection {
 				this.processFailure,
 				new Promise<never>((_resolve, reject) => {
 					timer = setTimeout(() => {
-						void this.close();
+						if (closeOnTimeout) void this.close();
 						reject(new AntigravityAcpError("timeout", `Antigravity ACP ${phase} timed out after ${timeoutMs}ms`));
 					}, timeoutMs);
 					timer.unref?.();

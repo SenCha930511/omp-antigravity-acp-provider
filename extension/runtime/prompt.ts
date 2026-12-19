@@ -7,6 +7,11 @@ import {
   estimateTransferTokens, resolveContextOptions, resolveEffectiveMaxColdSeedSteps,
   type ContextOptions, type ResolvedContextOptions,
 } from "../context-settings.ts";
+import {
+  projectColdRebuildReason, projectForkFallbackReason, type ColdRebuildAttribution,
+  type ColdStartReason, type ForkFallbackReason, type MainRebuildReason,
+} from "./rebuild-diagnostic.ts";
+
 export interface TransferBlock {
   type: string;
   text?: string;
@@ -80,20 +85,27 @@ export const ACP_STEP_TEXT_BYTES = 188_000;
 export class ColdRebuildSeedOverflowError extends AcpFailure {
   readonly requiredSteps: number;
   readonly maxColdSeedSteps: number;
+  readonly rebuildReason?: MainRebuildReason | ColdStartReason;
+  readonly forkFallback?: ForkFallbackReason;
 
-  constructor(requiredSteps: number, maxColdSeedSteps: number) {
+  constructor(requiredSteps: number, maxColdSeedSteps: number, attribution?: ColdRebuildAttribution) {
+    const reason = projectColdRebuildReason(attribution?.reason);
+    const forkFallback = reason ? projectForkFallbackReason(attribution?.forkFallback) : undefined;
+    const detail = reason ? ` (reason: ${reason}${forkFallback ? `; warm fork unavailable: ${forkFallback}` : ""})` : "";
     const max = MAX_COLD_HISTORY_SEED_STEPS_RANGE[1];
     const guidance = requiredSteps <= max
       ? `You can also raise the limit with /antigravity-acp context set default maxColdSeedSteps ${requiredSteps} ` +
         `(or set it for the current model). If OMP_ACP_MAX_COLD_SEED_STEPS is set, change it to ${requiredSteps} instead.`
       : `The highest configurable limit is ${max} steps.`;
-    super("context", `Maximum context length exceeded: cold ACP session rebuild requires ${
+    super("context", `Maximum context length exceeded: cold ACP session rebuild${detail} requires ${
       requiredSteps} hidden history seed steps (safe limit is ${maxColdSeedSteps}). ` +
       `Shorten the conversation with /compact or /shake, or start a new conversation with /new. ${guidance} ` +
       "No history or current request was sent or silently truncated.", { requiresCompaction: true });
     this.name = "ColdRebuildSeedOverflowError";
     this.requiredSteps = requiredSteps;
     this.maxColdSeedSteps = maxColdSeedSteps;
+    this.rebuildReason = reason;
+    this.forkFallback = forkFallback;
   }
 }
 
@@ -769,7 +781,18 @@ function historyRecordItems(
 }
 
 export function buildPromptParts(context: TransferContext, fresh: boolean, unseenStart?: number,
-  limits: { contextWindow?: number; maxTokens?: number; policy?: ContextOptions; sessionRouting?: boolean; sessionGuidance?: string; reapplyInstructions?: boolean; promptKind?: PromptKind; deliveryBlocks?: readonly TransferBlock[]; estimatedContextTokens?: number } = {}, retryResend = false): PromptParts {
+  limits: {
+    contextWindow?: number;
+    maxTokens?: number;
+    policy?: ContextOptions;
+    sessionRouting?: boolean;
+    sessionGuidance?: string;
+    reapplyInstructions?: boolean;
+    promptKind?: PromptKind;
+    deliveryBlocks?: readonly TransferBlock[];
+    estimatedContextTokens?: number;
+    coldRebuild?: ColdRebuildAttribution;
+  } = {}, retryResend = false): PromptParts {
   // catalog-store attaches ompContextPolicy to discovered models; re-resolution
   // is only needed for partial input in tests and standalone callers.
   const policy = limits.policy;
@@ -923,7 +946,7 @@ export function buildPromptParts(context: TransferContext, fresh: boolean, unsee
   const maxColdSeedSteps = resolveEffectiveMaxColdSeedSteps(options.maxColdSeedSteps);
   const requiredSteps = historySeedSteps?.length ?? 0;
   if (fresh && recordItems.length > 0 && requiredSteps > maxColdSeedSteps) {
-    throw new ColdRebuildSeedOverflowError(requiredSteps, maxColdSeedSteps);
+    throw new ColdRebuildSeedOverflowError(requiredSteps, maxColdSeedSteps, limits.coldRebuild);
   }
   const seedSteps = historySeedSteps?.length
     ? requestSeedSteps.length ? historySeedSteps.concat(requestSeedSteps) : historySeedSteps

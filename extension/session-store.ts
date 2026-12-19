@@ -6,11 +6,27 @@ import { lock } from "proper-lockfile";
 import { releaseAfter } from "./lock-release.ts";
 import { resolvePiAgentDir } from "./runtime/config.ts";
 import { isCompactionSummaryRoutingId } from "./runtime/routing.ts";
+import { isCanonicalForkMessageId } from "./tool-routing.ts";
 
 export const SESSION_STORE_TTL_MS = 30 * 24 * 60 * 60_000;
 const SESSION_STORE_CAPACITY = 256;
 
-interface SavedSessionRecord {
+export interface SavedForkBase {
+  readonly messageCount: number;
+  readonly historyFingerprint: string;
+  readonly conversationFingerprint: string;
+  readonly expectedAssistantFingerprint: string;
+  readonly expectedAssistantNormalized: string;
+  readonly acpModelId: string;
+}
+
+export type SavedForkEvidence =
+  | { readonly kind: "completed"; readonly messageId: string }
+  | { readonly kind: "cancelled-base"; readonly messageId: string; readonly base: SavedForkBase };
+
+export interface SavedSessionRecord {
+  ompForkEvidence?: SavedForkEvidence;
+  ompForkUnconfirmed?: true;
   piSessionId: string; acpSessionId: string; acpModelId: string; cwd: string;
   messageCount: number; historyFingerprint: string; lastActive: number;
   expectedAssistantFingerprint?: string;
@@ -20,6 +36,31 @@ interface SavedSessionRecord {
   ompCancelledCheckpoint?: boolean; ompCancelledHadOutput?: boolean;
   ompCheckpointVersion?: 1 | 2; ompInFlight?: boolean; ompExpectedAssistantHasOutput?: boolean;
 }
+
+function digest(value: unknown): boolean {
+  return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+}
+
+function validForkFields(row: SavedSessionRecord): boolean {
+  const evidence = row.ompForkEvidence;
+  if (evidence === undefined && row.ompForkUnconfirmed === undefined) return true;
+  if (!row.ompCheckpointVersion || isCompactionSummaryRoutingId(row.piSessionId) ||
+      (row.ompForkUnconfirmed !== undefined && row.ompForkUnconfirmed !== true)) return false;
+  if (evidence === undefined) return true;
+  if (!evidence || row.ompInFlight !== false || !isCanonicalForkMessageId(evidence.messageId)) return false;
+  if (evidence.kind === "completed") {
+    return Object.keys(evidence).length === 2 && !row.ompCancelledCheckpoint && row.ompExpectedAssistantHasOutput === true &&
+      row.messageCount > 0 && row.acpModelId.trim() !== "" && digest(row.historyFingerprint) &&
+      digest(row.ompConversationFingerprint) && digest(row.expectedAssistantFingerprint) && digest(row.ompExpectedAssistantNormalized);
+  }
+  if (evidence.kind !== "cancelled-base" || Object.keys(evidence).length !== 3 ||
+      row.ompCancelledCheckpoint !== true || row.ompCancelledHadOutput !== false || row.ompExpectedAssistantHasOutput !== false) return false;
+  const base = evidence.base;
+  return !!base && Object.keys(base).length === 6 && base.messageCount === row.messageCount - 2 && base.messageCount > 0 &&
+    typeof base.acpModelId === "string" && base.acpModelId.trim() !== "" && digest(base.historyFingerprint) &&
+    digest(base.conversationFingerprint) && digest(base.expectedAssistantFingerprint) && digest(base.expectedAssistantNormalized);
+}
+
 export interface SessionStoreCleanupSink {
   noteStoreRetired(key: string, id: string): void;
   noteStoreDiscarded(id: string): void;
@@ -118,6 +159,8 @@ export class AcpSessionStore {
   list(): Promise<SavedSessionRecord[]> { return this.enqueue(() => this.read()); }
   save(record: SavedSessionRecord): Promise<boolean> {
     const captured = { ...record };
+    const evidence = record.ompForkEvidence;
+    if (evidence) captured.ompForkEvidence = evidence.kind === "completed" ? { ...evidence } : { ...evidence, base: { ...evidence.base } };
     let flushNotes = false;
     let retained = false;
     return this.update(async () => {
@@ -169,6 +212,36 @@ export class AcpSessionStore {
       await this.write((await this.read()).filter(record => record.piSessionId !== id));
       this.notifyRemoved(id);
     });
+  }
+  // Only undo our own pre-dispatch marker, not a replacement mapping or a
+  // newer checkpoint. No prompt reached ACP, so all other boundary fields
+  // still describe the child at publication.
+  restoreUndispatchedFork(id: string, acpSessionId: string, started: number, completedModel: string,
+    evidence: SavedForkEvidence | undefined): Promise<void> {
+    return this.update(async () => {
+      const records = await this.read();
+      const row = records.find(record => record.piSessionId === id && record.acpSessionId === acpSessionId);
+      if (!row?.ompForkUnconfirmed || !row.ompInFlight || row.lastActive !== started) return;
+      row.ompInFlight = false;
+      row.acpModelId = completedModel;
+      row.ompForkEvidence = evidence;
+      await this.write(records);
+    });
+  }
+  // A compaction can arrive while a checkpoint write is waiting for the lock.
+  // Remove only the anchor on the still-owned row, never republish a stale one.
+  async clearForkEvidenceIfMatches(id: string, acpSessionId: string): Promise<boolean> {
+    let retained = false;
+    await this.update(async () => {
+      const records = await this.read();
+      const row = records.find(record => record.piSessionId === id && record.acpSessionId === acpSessionId);
+      if (!row) return;
+      retained = true;
+      if (!row.ompForkEvidence) return;
+      delete row.ompForkEvidence;
+      await this.write(records);
+    });
+    return retained;
   }
   removeIfMatches(id: string, acpSessionId: string): Promise<boolean> {
     let removed = false;
@@ -249,7 +322,8 @@ export class AcpSessionStore {
         Reflect.get(record, key) === undefined || typeof Reflect.get(record, key) === "string") &&
       (Reflect.get(record, "ompCheckpointVersion") === undefined || Reflect.get(record, "ompCheckpointVersion") === 1 || Reflect.get(record, "ompCheckpointVersion") === 2) &&
       ["ompInFlight", "ompExpectedAssistantHasOutput", "ompCancelledCheckpoint", "ompCancelledHadOutput"].every(key =>
-        Reflect.get(record, key) === undefined || typeof Reflect.get(record, key) === "boolean");
+        Reflect.get(record, key) === undefined || typeof Reflect.get(record, key) === "boolean") &&
+      validForkFields(record as SavedSessionRecord);
     if (!parsed.every(valid)) throw new Error("Invalid or unsupported ACP session registry record; refusing to overwrite it");
     return parsed;
   }

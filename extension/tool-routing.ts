@@ -1,6 +1,7 @@
 import type { InitializeResponse } from "@agentclientprotocol/sdk";
 
 import { cloakText } from "./prompt-cloak.ts";
+import type { TargetedForkMeta } from "./runtime/acp/connection.ts";
 
 export type NativeToolMode = "prefer" | "disabled" | "search";
 
@@ -85,6 +86,7 @@ export interface InitializeMetadata {
     } | null;
     sessionCapabilities?: {
       resume?: unknown;
+      fork?: unknown;
       systemPrompt?: unknown;
       [key: string]: unknown;
     } | null;
@@ -129,8 +131,34 @@ function isOfficialAgentAtLeast(initialize: InitializeMetadata | undefined, mino
     (Number(version[2]) > minor || (Number(version[2]) === minor && Number(version[3]) >= patch));
 }
 
+export const CANONICAL_FORK_MESSAGE_ID_RE = /^step-(?:0|[1-9][0-9]*)$/;
+
+export function isCanonicalForkMessageId(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 32 &&
+    CANONICAL_FORK_MESSAGE_ID_RE.test(value) && Number.isSafeInteger(Number(value.slice(5)));
+}
+
+export function supportsTargetedSessionFork(initialize: InitializeMetadata | undefined): boolean {
+  const agent = initialize?.agentInfo;
+  if (agent?.name !== "Antigravity ACP Server" || typeof agent.version !== "string") return false;
+  const fork = initialize?.agentCapabilities?.sessionCapabilities?.fork;
+  if (!fork || typeof fork !== "object") return false;
+  const prototype = Object.getPrototypeOf(fork);
+  if (prototype !== Object.prototype && prototype !== null) return false;
+  const version = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(agent.version);
+  if (!version) return false;
+  const [, major, minor, patch] = version;
+  return Number(major) > 1 || (major === "1" && (Number(minor) > 5 || (minor === "5" && Number(patch) >= 31)));
+}
+
+export function targetedForkMeta(messageId: string): TargetedForkMeta {
+  return { jetbrains: { air: { fork: { messageId } } } };
+}
+
 export function supportsSessionRouting(initialize: InitializeMetadata | undefined): boolean {
-  if (!isOfficialAgentAtLeast(initialize, 4, 1)) return false;
+  // Later majors must establish the exact official identity and targeted
+  // fork capability. They still need the explicit append declaration below.
+  if (!isOfficialAgentAtLeast(initialize, 4, 1) && !supportsTargetedSessionFork(initialize)) return false;
   const meta = initialize?.agentCapabilities?._meta;
   const antigravity = meta && typeof meta === "object" ? Reflect.get(meta, "antigravity") : undefined;
   const systemPrompt = antigravity && typeof antigravity === "object" ? Reflect.get(antigravity, "systemPrompt") : undefined;
@@ -414,7 +442,7 @@ export function sessionRoutingRequest<T extends SessionRpcRequest>(
 ): T {
   if (!supportsSessionRouting(initialize)) {
     if (mode === "disabled") {
-      throw new Error("Native tool filtering requires official Antigravity ACP 1.4.1+ (1.x) with system-append support; refusing to weaken disabled mode");
+      throw new Error("Native tool filtering requires official Antigravity ACP 1.4.1+ with system-append support; refusing to weaken disabled mode");
     }
     if (mode === "search") {
       throw new Error("Native search routing requires official Antigravity ACP 1.4.1+ with system-append support; refusing to expose every native tool");

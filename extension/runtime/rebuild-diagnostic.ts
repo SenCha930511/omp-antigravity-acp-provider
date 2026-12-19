@@ -17,6 +17,37 @@ const MAIN_REASONS = {
 
 export type MainRebuildReason = keyof typeof MAIN_REASONS;
 
+export const FORK_FALLBACK_REASONS = {
+  "unsupported": true,
+  "no-checkpoint": true,
+  "had-output": true,
+  "compaction-pending": true,
+  "open-delivery": true,
+  "policy-incompatible": true,
+  "suffix-mismatch": true,
+  "assistant-mismatch": true,
+  "prefix-mismatch": true,
+  "mode-failed": true,
+  "rpc-failed": true,
+} as const;
+
+export type ForkFallbackReason = keyof typeof FORK_FALLBACK_REASONS;
+
+export const COLD_START_REASONS = {
+  "no-saved-session": true,
+  "in-flight-checkpoint": true,
+  "checkpoint-version-mismatch": true,
+  "cwd-changed": true,
+  "restore-failed": true,
+} as const;
+
+export type ColdStartReason = keyof typeof COLD_START_REASONS;
+
+export interface ColdRebuildAttribution {
+  readonly reason: MainRebuildReason | ColdStartReason;
+  readonly forkFallback?: ForkFallbackReason;
+}
+
 export interface RebuildMismatchSummary {
   readonly index: number;
   readonly expectedRole: string | undefined;
@@ -39,6 +70,7 @@ export interface RebuildDiagnosticEvent {
   readonly checkpointAvailable?: boolean;
   /** Only present for a located mismatch in the main prefix. */
   readonly firstMismatch?: RebuildMismatchSummary;
+  readonly forkFallback?: ForkFallbackReason;
 }
 
 const SHADOW_REASONS = {
@@ -78,6 +110,17 @@ function projectMismatch(mismatch: RebuildMismatchSummary | undefined): RebuildM
   };
 }
 
+export function projectForkFallbackReason(reason: unknown): ForkFallbackReason | undefined {
+  if (typeof reason === "string" && Object.hasOwn(FORK_FALLBACK_REASONS, reason)) return reason as ForkFallbackReason;
+}
+
+export function projectColdRebuildReason(reason: unknown): ColdRebuildAttribution["reason"] | undefined {
+  if (typeof reason === "string" &&
+      (Object.hasOwn(MAIN_REASONS, reason) || Object.hasOwn(COLD_START_REASONS, reason))) {
+    return reason as ColdRebuildAttribution["reason"];
+  }
+}
+
 // Keep trace and in-memory diagnostics on the same content-free allowlist.
 export function projectRebuildDiagnosticEvent(event: RebuildDiagnosticEvent): RebuildDiagnosticEvent | undefined {
   const { routeKind, reason, previousCount, incomingCount } = event;
@@ -89,6 +132,7 @@ export function projectRebuildDiagnosticEvent(event: RebuildDiagnosticEvent): Re
   const { restored, checkpointAvailable } = event;
   const prefixMismatch = routeKind === "main" && reason === "prefix-mismatch";
   const firstMismatch = prefixMismatch ? projectMismatch(event.firstMismatch) : undefined;
+  const forkFallback = routeKind === "main" ? projectForkFallbackReason(event.forkFallback) : undefined;
   return {
     routeKind,
     reason,
@@ -97,5 +141,6 @@ export function projectRebuildDiagnosticEvent(event: RebuildDiagnosticEvent): Re
     ...(routeKind === "main" && typeof restored === "boolean" && { restored }),
     ...(prefixMismatch && typeof checkpointAvailable === "boolean" && { checkpointAvailable }),
     ...(firstMismatch && { firstMismatch }),
+    ...(forkFallback && { forkFallback }),
   };
 }

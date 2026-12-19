@@ -330,7 +330,8 @@ try {
     await tier.resumeSession(id, root);
     assert.equal(resumeAcquire.owned, false);
     assert.equal(resumeAcquire.waitMs, 5000, "the recovery path carries the bounded lock budget");
-    tier.getSessionState = () => ({});
+    tier.sessions = new Map();
+    tier.sharedUpstreamLeases = new Map();
     let unloadedReleased = false;
     tier.cleanup.release = () => { unloadedReleased = true; };
     tier.cleanup.retire = () => {};

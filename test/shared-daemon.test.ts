@@ -9,6 +9,7 @@ import { test, type TestContext } from "node:test";
 
 import { OmpAuthCoordinator, keychain, secretService, type OmpCommandContext } from "../extension/auth-sync.ts";
 import { TierConnection } from "../extension/tier-connection.ts";
+import { SessionCleanup } from "../extension/session-cleanup.ts";
 import { AcpMuxServer } from "../extension/runtime/acp/shared-daemon-mux.ts";
 import {
 	inspectSharedDaemons,
@@ -27,7 +28,7 @@ import {
 	type SharedDaemonMetadata,
 } from "../extension/runtime/acp/shared-daemon-protocol.ts";
 
-const BUILT_DAEMON = path.resolve("extension/assets/src/acp/shared-daemon.mjs");
+const BUILT_DAEMON = path.resolve(process.env.OMP_ACP_TEST_DAEMON_ENTRY ?? "extension/assets/src/acp/shared-daemon.mjs");
 const FAKE_AGY = path.resolve("scripts/fake-agy.mjs");
 const BUILT = fs.existsSync(BUILT_DAEMON);
 
@@ -182,6 +183,44 @@ test("AcpMuxServer isolates updates, permissions, session/load pre-binding, and 
 	mux.handleUpstreamLine(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-replay", update: { replay: 2 } } }));
 	assert.equal(peerB.sent.length, bCountAfterErr);
 	mux.shutdown();
+});
+
+test("AcpMuxServer binds a fork to its requester and closes only the requested parent", () => {
+	const upstream: Array<Record<string, unknown>> = [];
+	const mux = new AcpMuxServer({ writeUpstream: line => { upstream.push(JSON.parse(line)); return true; } });
+	const peerA = makePeer();
+	const peerB = makePeer();
+	const a = mux.attachClient(peerA);
+	const b = mux.attachClient(peerB);
+	const send = (client: typeof a, id: number, method: string, params: Record<string, unknown>) =>
+		mux.handleClientLine(client, JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+	const complete = (result: object) =>
+		mux.handleUpstreamLine(JSON.stringify({ jsonrpc: "2.0", id: upstream.at(-1)?.id, result }));
+	try {
+		send(a, 1, "session/new", { cwd: "/a" });
+		complete({ sessionId: "parent" });
+		send(a, 2, "session/fork", { sessionId: "parent", cwd: "/a", _meta: { jetbrains: { air: { fork: { messageId: "step-4" } } } } });
+		complete({ sessionId: "child" });
+		assert.deepEqual(peerA.sent.at(-1), { jsonrpc: "2.0", id: 2, result: { sessionId: "child" } });
+
+		send(b, 2, "session/close", { sessionId: "child" });
+		const denied = peerB.sent.at(-1)?.error as { code?: number } | undefined;
+		assert.equal(denied?.code, -32001);
+		assert.equal(upstream.at(-1)?.method, "session/fork");
+
+		send(a, 3, "session/close", { sessionId: "parent" });
+		assert.deepEqual(upstream.at(-1)?.params, { sessionId: "parent" });
+		complete({});
+		for (const sessionId of ["parent", "child"]) {
+			mux.handleUpstreamLine(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: {} } }));
+		}
+		assert.deepEqual(peerA.sent.filter(frame => frame.method === "session/update").map(frame => frame.params), [
+			{ sessionId: "child", update: {} },
+		]);
+		assert.equal(peerB.sent.some(frame => frame.method === "session/update"), false);
+	} finally {
+		mux.shutdown();
+	}
 });
 
 test("AcpMuxServer disconnect cancels active prompts, closes owned sessions, and cancels orphan requests", () => {
@@ -638,6 +677,147 @@ test("shared daemon multiplexes concurrent TierConnections over one fake-agy pro
 	assert.equal(isPidAlive(daemonPid), false);
 	if (upstreamPid) assert.equal(isPidAlive(upstreamPid), false);
 	assert.deepEqual(await inspectSharedDaemons(stateDir), []);
+});
+
+async function sharedForkFixture(t: TestContext, holdClose = false) {
+	const stateDir = fs.realpathSync(makeTempDir("omp-shared-fork-"));
+	const acpDir = path.join(stateDir, "acp");
+	const log = path.join(stateDir, "wire.log");
+	const sharedDaemon = { stateDir, daemonEntryPath: BUILT_DAEMON, fallbackToDirect: false };
+	let hostAlive = true;
+	let upstreamPid: number | undefined;
+	const cleanup = new SessionCleanup(stateDir, acpDir, Date.now,
+		pid => pid === process.pid ? hostAlive : pid === upstreamPid && isPidAlive(pid));
+	const env = { ...process.env, FORK_TIER_LOG: log, ...(holdClose && { FORK_TIER_HOLD_CLOSE: "1" }) };
+	const options = {
+		cwd: stateDir, entryPath: path.resolve("test/fixtures/fork-tier-wire-agent.mjs"), env,
+		sharedDaemon, ompNativeTools: "disabled" as const, ompUsageMode: "off" as const, operationTimeoutMs: 2_000,
+	};
+	const a = new TierConnection({ ...options, ompCleanup: cleanup });
+	const b = new TierConnection(options);
+	t.after(async () => {
+		await Promise.all([a.close(), b.close()]);
+		await cleanup.stop();
+		await stopSharedDaemons(stateDir);
+		fs.rmSync(stateDir, { recursive: true, force: true });
+	});
+	await Promise.all([a.initialize(), b.initialize()]);
+	assert.equal(a.process.shared, true);
+	assert.equal(a.process.pid, b.process.pid);
+	upstreamPid = "upstreamPid" in b.process && typeof b.process.upstreamPid === "number" ? b.process.upstreamPid : undefined;
+	assert.ok(upstreamPid);
+	const { sessionId: parent } = await a.newSession(stateDir);
+	const dir = path.join(acpDir, "conversations");
+	fs.mkdirSync(dir, { recursive: true });
+	const oldFile = path.join(dir, `${parent}.db`);
+	fs.writeFileSync(oldFile, "parent");
+	const fork = async (includeSystemPrompt = true) => {
+		a.setOmpSystemInstructions("Updated fork instructions");
+		return (await a.forkSession({ sessionId: parent, cwd: stateDir, mcpServers: [], messageId: "step-4", includeSystemPrompt })).sessionId;
+	};
+	const promptPeer = async () => {
+		const other = await b.newSession(stateDir);
+		assert.equal((await b.prompt({ sessionId: other.sessionId, prompt: [] })).stopReason, "end_turn");
+	};
+	return { a, cleanup, fork, parent, log, oldFile, promptPeer, upstreamPid, hostExited: () => { hostAlive = false; } };
+}
+
+test("shared fork sends both metadata namespaces and releases upstream protection after successful unload", { skip: !BUILT }, async t => {
+	const f = await sharedForkFixture(t);
+	const v1 = await f.fork(false);
+	const v2 = await f.fork(true);
+	const forks = readJsonLines(f.log).filter(frame => frame.method === "session/fork");
+	assert.equal(forks.length, 2);
+	const [withoutAppend, withAppend] = forks.map(frame => {
+		const params = frame.params as {
+			sessionId: string;
+			_meta: { jetbrains: unknown; antigravity: { enabledTools: unknown; systemPrompt?: { append: string } } };
+		};
+		assert.equal(params.sessionId, f.parent);
+		assert.deepEqual(params._meta.jetbrains, { air: { fork: { messageId: "step-4" } } });
+		assert.deepEqual(params._meta.antigravity.enabledTools, []);
+		return params._meta.antigravity.systemPrompt?.append;
+	});
+	assert.equal(withoutAppend, undefined);
+	assert.match(withAppend ?? "", /Updated fork instructions/);
+
+	await f.a.protectSupersededSharedSession(f.parent);
+	assert.equal(await f.a.closeSupersededSession(f.parent), true);
+	await f.a.retireForReplacement("chat", f.parent);
+	assert.ok(fs.existsSync(f.oldFile), "unloaded data is retained until replacement confirmation");
+	await f.a.confirmReplacement("chat", v2);
+	await f.cleanup.collect();
+	assert.equal(fs.existsSync(f.oldFile), false, "successful unload releases both leases");
+	assert.equal((await f.a.prompt({ sessionId: v1, prompt: [] })).stopReason, "end_turn");
+	await f.promptPeer();
+});
+
+test("shared cleanup refuses to protect a superseded session without upstream PID", { skip: !BUILT }, async t => {
+	const f = await sharedForkFixture(t);
+	assert.ok(f.a.hasCleanupRegistry());
+	t.mock.getter(f.a.process as SharedDaemonTransport, "upstreamPid", () => undefined);
+	await assert.rejects(f.a.protectSupersededSharedSession(f.parent), /upstream PID/i);
+	assert.ok(fs.existsSync(f.oldFile));
+	await f.promptPeer();
+});
+
+test("shared lease lock contention fails closed without retiring the parent", { skip: !BUILT }, async t => {
+	const f = await sharedForkFixture(t);
+	const child = await f.fork();
+	const dir = path.dirname(f.log);
+	const registry = fs.readdirSync(dir).find(name => /^cleanup-sessions-.*\.json$/.test(name));
+	assert.ok(registry);
+	const lock = path.join(dir, `${registry}.lock`);
+	let lockClock = 0;
+	f.cleanup["acquireRetry"] = { now: () => lockClock, sleep: async ms => { lockClock += ms + 5_000; } };
+	fs.mkdirSync(lock);
+	try {
+		await assert.rejects(f.a.protectSupersededSharedSession(f.parent), /Timed out acquiring the ACP cleanup lease/);
+	} finally {
+		fs.rmdirSync(lock);
+	}
+	assert.equal(await f.a.closeSupersededSession(child), true);
+	await f.a.discardSession(child);
+	assert.ok(fs.existsSync(f.oldFile));
+	assert.equal((await f.a.prompt({ sessionId: f.parent, prompt: [] })).stopReason, "end_turn");
+});
+
+test("shared upstream lease survives disconnection during close and pins files after host exit", { skip: !BUILT }, async t => {
+	const f = await sharedForkFixture(t, true);
+	const child = await f.fork();
+	await f.a.protectSupersededSharedSession(f.parent);
+	const closing = f.a.closeSupersededSession(f.parent);
+	await waitUntil(() => readJsonLines(f.log).some(frame => frame.method === "session/close"));
+	await f.a.process.close();
+	assert.equal(await closing, false);
+	await f.a.retireForReplacement("chat", f.parent);
+	await f.a.confirmReplacement("chat", child);
+	f.hostExited();
+	await f.cleanup.collect();
+	assert.ok(isPidAlive(f.upstreamPid));
+	assert.ok(fs.existsSync(f.oldFile), "the surviving upstream PID still protects the retired parent");
+	await f.promptPeer();
+	await stopSharedDaemons(path.dirname(f.log));
+	await f.cleanup.collect();
+	assert.equal(fs.existsSync(f.oldFile), false, "no lease protects a retired parent after the upstream exits");
+});
+
+test("abandoning an unpublished shared fork releases only the unused upstream lease", { skip: !BUILT }, async t => {
+	const f = await sharedForkFixture(t);
+	const child = await f.fork();
+	await f.a.protectSupersededSharedSession(f.parent);
+	assert.equal(await f.a.closeSupersededSession(child), true);
+	await f.a.discardSession(child);
+	await f.a.releaseSupersededSharedLease(f.parent);
+	await f.a.retireForReplacement("later-adoption", f.parent);
+	await f.a.confirmReplacement("later-adoption", "later-child");
+	await f.cleanup.collect();
+	assert.ok(fs.existsSync(f.oldFile), "rollback does not release the active client's ordinary lease");
+	await f.a.close();
+	f.hostExited();
+	await f.cleanup.collect();
+	assert.equal(fs.existsSync(f.oldFile), false, "rollback did not leave a surviving upstream lease");
+	await f.promptPeer();
 });
 
 test("shared daemon isolates distinct permission auto-approval modes into separate daemons", { skip: !BUILT }, async (t) => {

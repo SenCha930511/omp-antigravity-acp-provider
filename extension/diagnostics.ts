@@ -1,7 +1,6 @@
 import fs from "node:fs";
 import { writeJsonAtomic, isMissingFileError } from "./fs-atomic.ts";
-import { projectRebuildDiagnosticEvent } from "./runtime/rebuild-diagnostic.ts";
-import type { RebuildDiagnosticEvent } from "./runtime/runtime.ts";
+import { projectRebuildDiagnosticEvent, type RebuildDiagnosticEvent } from "./runtime/rebuild-diagnostic.ts";
 
 export const MAX_REBUILD_DIAGNOSTICS = 32;
 
@@ -94,7 +93,13 @@ export function instrumentRuntime(runtime: object, diagnostics: Diagnostics) {
     const original = Reflect.get(runtime, method) as (...args: unknown[]) => unknown;
     Reflect.set(runtime, method, (...args: unknown[]) => diagnostics.sync(stage, () => original.apply(runtime, args)));
   }
-  for (const [method, stage] of [["getBinding", "session.binding"], ["createBinding", "session.initialize-or-restore"], ["persistBinding", "checkpoint.write"], ["promptSeedStep", "history.seed.step"]]) {
+  for (const [method, stage] of [
+    ["getBinding", "session.binding"],
+    ["createBinding", "session.initialize-or-restore"],
+    ["persistBinding", "checkpoint.write"],
+    ["ompTryAdoptFork", "session.fork"],
+    ["promptSeedStep", "history.seed.step"],
+  ]) {
     const original = Reflect.get(runtime, method) as (...args: unknown[]) => Promise<unknown>;
     Reflect.set(runtime, method, (...args: unknown[]) => diagnostics.measure(stage, () => original.apply(runtime, args)));
   }
