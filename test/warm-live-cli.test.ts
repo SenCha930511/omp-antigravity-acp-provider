@@ -44,12 +44,14 @@ test("only an independently verified rewind transcript enables this server build
   const script = path.resolve("scripts/verify-warm-rewind-live.ts");
   const evidence = path.join(home, "antigravity-acp-provider", "warm-rewind-verified.json");
   const args = ["--live", "--agy", path.resolve(privateMarker)];
-  const pass = cli(home, script, args, "none");
-  assert.equal(pass.status, 0, pass.err);
-  assert.equal(pass.err, "");
-  assert.deepEqual(JSON.parse(readFileSync(evidence, "utf8")), {
-    version: 1, agentName: "Antigravity ACP Server", agentVersion: "1.5.32",
-  });
+  for (const catalog of ["none", "neon-only"]) {
+    const pass = cli(home, script, args, catalog);
+    assert.equal(pass.status, 0, pass.err);
+    assert.equal(pass.err, "");
+    assert.deepEqual(JSON.parse(readFileSync(evidence, "utf8")), {
+      version: 1, agentName: "Antigravity ACP Server", agentVersion: "1.5.32",
+    });
+  }
   // The peer reports success, but its final grandchild inherited the wrong
   // cut. A final answer alone or the first successful hop cannot enable it.
   const failed = cli(home, script, args, "wrong-ancestor");
@@ -57,6 +59,17 @@ test("only an independently verified rewind transcript enables this server build
   assert.deepEqual(JSON.parse(failed.err), { scenario: "chain-ancestor", result: "failed", stage: "transcript" });
   assert.equal(existsSync(evidence), false);
 });
+
+for (const fault of ["wrong-marker", "repeated"]) {
+  test(`a ${fault} tool permission cannot enable rewind`, t => {
+    const home = mkdtempSync(path.join(os.tmpdir(), "omp-test-permission-"));
+    t.after(() => rmSync(home, { recursive: true, force: true }));
+    const result = cli(home, path.resolve("scripts/verify-warm-rewind-live.ts"), ["--live"], fault);
+    assert.equal(result.status, 1);
+    assert.deepEqual(JSON.parse(result.err), { scenario: "tool", result: "failed", stage: "activity" });
+    assert.equal(existsSync(path.join(home, "antigravity-acp-provider", "warm-rewind-verified.json")), false);
+  });
+}
 
 for (const gate of ["fork", "rewind"]) {
   const script = path.resolve(`scripts/verify-warm-${gate}-live.ts`);

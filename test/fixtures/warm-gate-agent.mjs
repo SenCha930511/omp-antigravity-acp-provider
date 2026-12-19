@@ -11,7 +11,8 @@ const emit = (sessionId, update) => send({ method: "session/update", params: { s
 const chunk = (sessionUpdate, text, messageId) => ({ sessionUpdate, content: { type: "text", text }, messageId });
 const select = (id, currentValue, values = [currentValue]) => ({ id, name: id, type: "select", currentValue,
   options: values.map(value => ({ name: value, value })) });
-const state = session => ({ configOptions: [select("model", "gemini-3.8-flash"), select("mode", "default"),
+const model = process.env.OFFLINE_FAULT === "neon-only" ? "gemini-4-neon" : "gemini-3.8-flash";
+const state = session => ({ configOptions: [select("model", model), select("mode", "default"),
   select("thought_level", session.effort, ["low", "high"])] });
 
 async function callTool(server, marker) {
@@ -23,7 +24,8 @@ async function callTool(server, marker) {
   return JSON.parse(data.slice(6)).result.content[0].text;
 }
 
-for await (const line of createInterface({ input: process.stdin })) {
+const frames = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
+for await (const line of frames) {
   const { id, method, params } = JSON.parse(line);
   const { sessionId, mcpServers } = params;
   const session = sessions.get(sessionId);
@@ -81,8 +83,26 @@ for await (const line of createInterface({ input: process.stdin })) {
       } else {
         let receipt = null;
         if (text.includes("Call omp_rewind_receipt")) {
+          const toolCallId = randomUUID();
+          const permission = async (value) => {
+            const request = randomUUID();
+            send({ id: request, method: "session/request_permission", params: {
+              sessionId, toolCall: { toolCallId, title: "pi-bridge: omp_rewind_receipt", rawInput: { marker: value } },
+              options: [{ kind: "allow_always", optionId: "always", name: "Always" },
+                { kind: "allow_once", optionId: "once", name: "Once" }],
+            } });
+            const reply = JSON.parse((await frames.next()).value);
+            return reply.id === request && reply.result?.outcome?.optionId === "once";
+          };
+          if (process.env.OFFLINE_FAULT !== "none") {
+            if (!await permission(process.env.OFFLINE_FAULT === "wrong-marker" ? "wrong" : marker) ||
+                (process.env.OFFLINE_FAULT === "repeated" && !await permission(marker))) {
+              respond(id, { stopReason: "cancelled" });
+              break;
+            }
+          }
           receipt = await callTool(session.mcpServers[0], marker);
-          updates.push({ sessionUpdate: "tool_call", toolCallId: randomUUID(), title: "omp_rewind_receipt",
+          updates.push({ sessionUpdate: "tool_call", toolCallId, title: "omp_rewind_receipt",
             status: "completed", rawInput: { marker }, rawOutput: receipt });
         }
         const answer = { ack: marker, base: session.turns[0]?.marker ?? marker, slots: [session.slot], receipt };

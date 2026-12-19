@@ -103,16 +103,25 @@ await runWarmLive("rewind", async gate => {
     permitted = tool;
     let result: Transcript;
     try {
-      result = await gate.prompt(client, branch.id, text, undefined, tool);
+      result = await gate.prompt(client, branch.id, text, undefined, tool ? marker : undefined);
     } finally {
       permitted = false;
     }
     const body = result.assistant.trim();
     const json = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(body)?.[1] ?? body;
-    assert.deepEqual(JSON.parse(json), { ack: marker, base: branch.turns[0]?.marker ?? marker,
-      slots: [branch.slot], receipt: tool ? receipt : null });
+    const answer = JSON.parse(json);
+    assert.equal(answer.ack, marker);
+    stage("history");
+    assert.equal(answer.base, branch.turns[0]?.marker ?? marker);
+    stage("policy");
+    assert.deepEqual(answer.slots, [branch.slot]);
+    stage("receipt");
+    assert.equal(answer.receipt, tool ? receipt : null);
+    assert.equal(Object.keys(answer).length, 4);
+    stage("usage");
     assert.ok(result.used > 0); // A fresh server usage event for this exact target, not cached billing data.
     const turn = { marker, assistant: body, anchor: gate.anchor(result), ...(tool && { receipt }) };
+    stage("tools");
     checkTools(result, [turn]);
     branch.turns.push(turn);
     return turn;

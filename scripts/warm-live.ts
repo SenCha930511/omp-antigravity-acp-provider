@@ -9,6 +9,7 @@ import { parseArgs } from "node:util";
 import type { InitializeResponse, McpServer, SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import { writeJsonAtomic } from "../extension/fs-atomic.ts";
 import { resolveAdapterStateDir } from "../extension/state-path.ts";
+import { choices, selector } from "../extension/selectors.ts";
 import { isCanonicalForkMessageId, sessionRoutingRequest, supportsReplaceableSystemPrompt,
   supportsTargetedSessionFork, WARM_REWIND_EVIDENCE } from "../extension/tool-routing.ts";
 import type { TierConnection } from "../extension/tier-connection.ts";
@@ -21,7 +22,8 @@ export type RewindScenario = "zero-v2" | "thinking" | "partial" | "completed-v1"
   "tool" | "multi-turn" | "resume" | "cross-process" | "chain-cut" | "chain-ancestor";
 type Scenario = "fork" | "rewind" | "zero-v1" | RewindScenario;
 type Stage = "arguments" | "initialize" | "capabilities" | "new" | "configure" | "prompt" | "cancel" |
-  "fork" | "unload" | "resume" | "replay" | "transcript" | "tools" | "cleanup" | "evidence";
+  "fork" | "unload" | "resume" | "replay" | "transcript" | "tools" | "cleanup" | "evidence" |
+  "answer" | "usage" | "anchor" | "stop" | "activity" | "policy" | "history" | "receipt";
 interface Progress { scenario: Scenario; stage: Stage }
 interface Resource { close(): Promise<void> }
 interface WarmGate {
@@ -35,7 +37,7 @@ interface WarmGate {
   connection: TierConnection;
   reconnect(): Promise<TierConnection>;
   configure(client: TierConnection, id: string, effort?: "high" | "low"): Promise<void>;
-  prompt(client: TierConnection, id: string, text: string, cancel?: Cancellation, tool?: boolean): Promise<Transcript>;
+  prompt(client: TierConnection, id: string, text: string, cancel?: Cancellation, receiptMarker?: string): Promise<Transcript>;
   anchor(turn: Transcript): string;
   unload(client: TierConnection, id: string): Promise<void>;
   reader(): Promise<(id: string, mcpServers?: McpServer[]) => Promise<Transcript>>;
@@ -44,7 +46,7 @@ interface WarmGate {
 export async function runWarmLive(name: "fork" | "rewind", verify: (gate: WarmGate) => Promise<void>) {
   const progress: Progress = { scenario: name, stage: "arguments" };
   const usage = `Usage: bun scripts/verify-warm-${name}-live.ts --live [--agy /absolute/path/to/agy]${name === "fork" ? " [--cancel-after-ms 100]" : ""}
-Requires a signed-in official agy ACP >= 1.5.31 and Gemini Flash. Consumes quota and creates ACP sessions.
+Requires a signed-in official agy ACP >= 1.5.31 and Gemini 3.8 Flash or Gemini 4 Neon. Consumes quota and creates ACP sessions.
 Uses a temporary workspace and synthetic data. ACP session history may remain in the agy profile.${name === "rewind" ? "\nRuns a synthetic local MCP tool. Clears prior verification for this OMP profile and records the server version only on a complete pass." : ""}`;
   try {
     const { values } = parseArgs({ options: {
@@ -98,7 +100,7 @@ Uses a temporary workspace and synthetic data. ACP session history may remain in
 }
 
 // Observe the unfiltered ACP stream, including muted tool and thought traffic.
-function observe(id: string, onChunk?: (kind: "thinking" | "partial", text: string) => void) {
+function observe(id: string, onChunk?: (kind: "thinking" | "partial", text: string) => void, receiptMarker?: string) {
   const result: Transcript = { user: "", assistant: "", thoughts: "", modelActivity: false, unexpected: false,
     anchor: undefined, used: 0, tools: new Map() };
   const onUpdate = ({ sessionId, update }: SessionNotification) => {
@@ -146,10 +148,21 @@ function observe(id: string, onChunk?: (kind: "thinking" | "partial", text: stri
         result.unexpected = true;
     }
   };
-  return { result, handlers: { onUpdate, onPermission: async () => {
+  const onPermission: NonNullable<AntigravityConnectionHandlers["onPermission"]> = async request => {
+    const { title, rawInput } = request.toolCall;
+    const once = request.options.find(option => option.kind === "allow_once");
+    // Only this prompt exposes the isolated receipt bridge. Never approve
+    // another call, a different session, or an enduring permission.
+    if (receiptMarker && !result.unexpected && request.sessionId === id && once &&
+        title?.includes("pi-bridge") && title.endsWith("omp_rewind_receipt") &&
+        rawInput && typeof rawInput === "object" && "marker" in rawInput && rawInput.marker === receiptMarker) {
+      receiptMarker = undefined;
+      return { outcome: { outcome: "selected", optionId: once.optionId } };
+    }
     result.unexpected = true;
-    return { outcome: { outcome: "cancelled" as const } };
-  } } };
+    return { outcome: { outcome: "cancelled" } };
+  };
+  return { result, handlers: { onUpdate, onPermission } };
 }
 
 export interface Transcript {
@@ -194,12 +207,18 @@ async function createGate(command: string, cwd: string, delay: number, progress:
     assert.equal(next.agent.version, agent.version);
     return next.connection;
   }
+  let model: string | undefined;
   async function configure(client: TierConnection, id: string, effort: "high" | "low" = "low") {
     stage("configure");
     await client.setMode(id, "default");
-    await client.setModel(id, thoughtRoute("gemini-3.8-flash", effort));
+    if (!model) {
+      const offered = choices(selector(client.getSessionState(id), "model"));
+      model = ["gemini-3.8-flash", "gemini-4-neon"].find(candidate => offered.some(choice => choice.value === candidate));
+      assert.ok(model);
+    }
+    await client.setModel(id, thoughtRoute(model, effort));
   }
-  async function prompt(client: TierConnection, sessionId: string, text: string, cancel?: Cancellation, tool = false) {
+  async function prompt(client: TierConnection, sessionId: string, text: string, cancel?: Cancellation, receiptMarker?: string) {
     stage(cancel ? "cancel" : "prompt");
     const generation = client.process.generation;
     const controller = new AbortController();
@@ -207,7 +226,7 @@ async function createGate(command: string, cwd: string, delay: number, progress:
     const { result, handlers } = observe(sessionId, (kind, body) => {
       if ((cancel === "thinking" && kind === "thinking" && body.trim()) ||
         (typeof cancel === "object" && kind === "partial" && body.includes(cancel.partial))) controller.abort();
-    });
+    }, receiptMarker);
     client.setHandlers(handlers);
     const pending = client.promptWithoutUsageDeltas({ sessionId, prompt: [{ type: "text", text }] },
       AbortSignal.any([controller.signal, deadline]));
@@ -215,13 +234,16 @@ async function createGate(command: string, cwd: string, delay: number, progress:
     try {
       const response = await pending;
       assert.ok(!deadline.aborted && client.process.alive && !client.closing && client.process.generation === generation);
-      assert.ok(!result.unexpected && (tool || !result.tools.size));
+      stage("activity");
+      assert.ok(!result.unexpected && (receiptMarker || !result.tools.size));
+      stage(cancel ? "cancel" : "stop");
       if (cancel) {
         assert.ok(controller.signal.aborted && response.stopReason === "cancelled");
         if (cancel === "zero") assert.ok(!result.modelActivity);
         if (cancel === "thinking") assert.ok(result.thoughts.trim() && !result.assistant.trim());
       } else {
         assert.equal(response.stopReason, "end_turn");
+        stage("answer");
         assert.ok(result.assistant.trim());
       }
       const cached = response.usage?.cachedReadTokens;
@@ -234,6 +256,7 @@ async function createGate(command: string, cwd: string, delay: number, progress:
     }
   }
   function anchor(turn: Transcript) {
+    stage("anchor");
     assert.ok(isCanonicalForkMessageId(turn.anchor));
     return turn.anchor;
   }
