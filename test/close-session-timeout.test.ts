@@ -8,6 +8,7 @@ import { TierConnection } from "../extension/runtime.mjs";
 type CloseCapability = {} | true | false | undefined;
 
 interface CloseFixture {
+  process: { shared: false };
   initialize: () => Promise<unknown>;
   operationTimeoutMs: number;
   protocolFailure: Promise<never>;
@@ -20,6 +21,7 @@ interface CloseFixture {
 
 function fixture(capability: CloseCapability, close: () => Promise<unknown>, operationTimeoutMs = 1_000): CloseFixture {
   const connection = Object.create(TierConnection.prototype) as CloseFixture;
+  connection.process = { shared: false };
   connection.initialize = async () => ({ agentCapabilities: { sessionCapabilities: { close: capability } } });
   connection.operationTimeoutMs = operationTimeoutMs;
   connection.protocolFailure = Promise.withResolvers<never>().promise;

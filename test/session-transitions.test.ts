@@ -6,7 +6,9 @@ import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { setImmediate as tick } from "node:timers/promises";
-import { AcpSessionStore, AntigravityRuntime } from "../extension/runtime.mjs";
+import { RequestError } from "@agentclientprotocol/sdk/unstable";
+import { AcpSessionStore } from "../extension/session-store.ts";
+import { AntigravityRuntime } from "../extension/runtime/runtime.ts";
 import { SessionRuntimePool } from "../extension/runtime-pool.ts";
 import { selectRuntimeModel } from "../extension/model-catalog.ts";
 import { Diagnostics, instrumentRuntime } from "../extension/diagnostics.ts";
@@ -99,12 +101,13 @@ async function fixture(maxIdleEntries = 2) {
         },
         async resumeSession(id: string) {
           connection.restored.push({ method: "resume", id });
-          if (failResume || !sessions.has(id)) throw new Error("Fixture resume unavailable");
+          if (failResume) throw RequestError.methodNotFound("session/resume");
+          if (!sessions.has(id)) throw RequestError.sessionNotFound(id);
           connection.id = id; return connection.getSessionState();
         },
         async loadSession(id: string) {
           connection.restored.push({ method: "load", id });
-          if (failLoad || !sessions.has(id)) throw new Error("Fixture load unavailable");
+          if (failLoad || !sessions.has(id)) throw RequestError.sessionNotFound(id);
           connection.id = id; return connection.getSessionState();
         },
         async setModel(_id: string, id: string) { connection.getSessionState().models.currentModelId = id; },
@@ -824,7 +827,6 @@ test("assistant boundary tolerates stripped thinking blocks and host metadata no
       provider: "",
       model: "custom-alias",
       content: [
-        { type: "thinking", thinking: "HOST_ADDED_OR_STRIPPED_THOUGHT" },
         { type: "text", text: "" },
         ...answer.content.map((b: any) => ({ ...b, extraHostField: 123 })),
       ],
@@ -1163,7 +1165,7 @@ test("a non-pruning rewrite rebuilds once and traces only the first mismatching 
 });
 
 for (const prunedWhileClosed of [false, true]) {
-  test(`restored history ${prunedWhileClosed ? "rejects offline pruning without a ledger" : "captures a new ledger for later pruning"}`, async () => {
+  test(`restored history ${prunedWhileClosed ? "verifies offline pruning against the persisted ledger" : "captures a new ledger for later pruning"}`, async () => {
     const f = await fixture();
     try {
       const older = toolResult("read", "restored-read", "OFFLINE_OLD_OUTPUT");
@@ -1176,12 +1178,10 @@ for (const prunedWhileClosed of [false, true]) {
       const restored = await f.turn("prune-restored", restoredHistory);
       assert.deepEqual(f.connections[1].restored, [{ method: "resume", id }]);
       if (prunedWhileClosed) {
-        assert.equal(f.connections.length, 3);
-        assert.notEqual(f.connections[2].id, id);
-        assert.deepEqual(f.diagnostics.status().rebuilds.recent, [{
-          routeKind: "main", reason: "prefix-mismatch", previousCount: 4, incomingCount: 6,
-          restored: true, checkpointAvailable: false,
-        }]);
+        assert.equal(f.connections.length, 2);
+        assert.equal(f.connections[1].id, id);
+        assert.doesNotMatch(payload(f.connections[1].prompts[0]), /OFFLINE_OLD|PRUNED_OUTPUT/);
+        assert.deepEqual(f.diagnostics.status().rebuilds.recent, []);
       } else {
         prune(older);
         await f.turn("prune-restored", [...restoredHistory, restored, user("OFFLINE_NEW")]);

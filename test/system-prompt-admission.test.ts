@@ -14,7 +14,7 @@ import { AcpSessionStore } from "../extension/session-store.ts";
 import type { AntigravityAcpConnection, AntigravityConnectionOptions } from "../extension/runtime/acp/connection.ts";
 import type { PermissionMode } from "../extension/runtime/config.ts";
 import type { AntigravityModel } from "../extension/runtime/models.ts";
-import { AntigravityRuntime } from "../extension/runtime/runtime.ts";
+import { AntigravityRuntime, PERMISSION_RESULT_KIND, PERMISSION_TOOL_NAME, type OmpStreamOptions } from "../extension/runtime/runtime.ts";
 import type { RelayDelivery } from "../extension/runtime/tools/delivery.ts";
 import type { ToolRelay } from "../extension/runtime/tools/relay.ts";
 
@@ -54,9 +54,18 @@ interface ServerSession {
 
 // Substitute only the ACP server/transport. Runtime admission, the session
 // store (including atomic replacement), and the MCP tool bridge are real.
-async function fixture(t: TestContext, { relay = false } = {}) {
+async function fixture(t: TestContext, { relay = false, relayThresholdMs, verified = false }: {
+  relay?: boolean; relayThresholdMs?: number; verified?: boolean;
+} = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-system-prompt-admission-"));
   const store = new AcpSessionStore(path.join(root, "sessions.json"));
+  const handshake = verified ? {
+    ...initialize, agentInfo: { name: "Antigravity ACP Server", version: "1.5.32" },
+    agentCapabilities: { ...initialize.agentCapabilities, sessionCapabilities: { resume: {}, fork: {} } },
+  } : initialize;
+  if (verified) await fs.writeFile(path.join(root, "warm-rewind-verified.json"), JSON.stringify({
+    version: 1, agentName: handshake.agentInfo!.name, agentVersion: handshake.agentInfo!.version,
+  }));
   const diagnostics = new Diagnostics(path.join(root, "diagnostics.json"), true);
   const sessions = new Map<string, ServerSession>();
   const created: string[] = [];
@@ -94,12 +103,15 @@ async function fixture(t: TestContext, { relay = false } = {}) {
     model?: (state: ServerSession) => Promise<void>;
     silentA?: boolean;
     readOnPrompt?: boolean;
+    afterRead?: () => Promise<void>;
+    permissionAfterNotice?: boolean;
   } = {};
 
   function connection(options: AntigravityConnectionOptions) {
     const exit = Promise.withResolvers<{ code: number }>();
     const transportAbort = new AbortController();
     const clients = new Set<Client>();
+    const toolSettled = Promise.withResolvers<void>();
     let state: ServerSession;
     let servers: McpServer[] = [];
     let instructions = "";
@@ -112,7 +124,7 @@ async function fixture(t: TestContext, { relay = false } = {}) {
       process: { alive: true, exited: exit.promise },
       get closing() { return !peer.process.alive; },
       toolRouting: { channel: "system-append", nativeTools: "prefer" },
-      initialize: async () => initialize,
+      initialize: async () => handshake,
       setOmpSystemInstructions(text: string) { instructions = text; },
       setOmpDeferSystemPromptToResume() {}, // Slot 1 is covered by the wire suite.
       getSessionState: sessionState,
@@ -145,7 +157,7 @@ async function fixture(t: TestContext, { relay = false } = {}) {
         await control.model?.(state);
         state.modelId = nextModel;
       },
-      holdPromptWatchdog() { return () => {}; },
+      holdPromptWatchdog() { return toolSettled.resolve; },
       async prompt(request: PromptRequest) {
         requests.push(request);
         assert.equal(request.sessionId, state.id);
@@ -167,6 +179,20 @@ async function fixture(t: TestContext, { relay = false } = {}) {
             const result = await client.callTool({ name: "omp_read", arguments: {} }, undefined, { signal: transportAbort.signal });
             assert.notEqual(result.isError, true, JSON.stringify(result.content));
             answer = JSON.stringify(result.content);
+            await control.afterRead?.();
+            if (control.permissionAfterNotice) {
+              assert.match(answer, /Tool still running/);
+              // The first tool was relayed. A later permission continuation
+              // advances the committed prefix past that still-undelivered result.
+              await toolSettled.promise;
+              await tick();
+              const reply = await options.handlers?.onPermission?.({
+                sessionId: state.id, toolCall: { toolCallId: "permission-after-read", title: "Fixture permission" },
+                options: [{ name: "Deny", kind: "reject_once", optionId: "deny" }],
+              });
+              assert.equal(reply?.outcome.outcome, "selected");
+              answer = "FINISHED_A";
+            }
           } finally {
             clients.delete(client);
             await client.close();
@@ -189,7 +215,7 @@ async function fixture(t: TestContext, { relay = false } = {}) {
 
   const runtimes: AntigravityRuntime[] = [];
   function create() {
-    const runtime = new AntigravityRuntime(connection, "yolo", store);
+    const runtime = new AntigravityRuntime(connection, "yolo", store, relayThresholdMs);
     runtimes.push(runtime);
     instrumentRuntime(runtime, diagnostics);
     return runtime;
@@ -207,10 +233,11 @@ async function fixture(t: TestContext, { relay = false } = {}) {
     await Promise.all(runtimes.map(value => value.close()));
     await fs.rm(root, { recursive: true, force: true });
   });
-  async function run(messages: Message[], options: { policy?: string; signal?: AbortSignal; switchModel?: boolean; tools?: boolean; on?: AntigravityRuntime } = {}) {
+  async function run(messages: Message[], options: { policy?: string; signal?: AbortSignal; switchModel?: boolean; tools?: boolean; on?: AntigravityRuntime;
+    navigation?: OmpStreamOptions["ompNavigation"] } = {}) {
     const stream = (options.on ?? runtime).stream(options.switchModel ? otherModel : model,
       { messages, tools: options.tools ? [read] : [], systemPrompt: options.policy ?? oldPolicy },
-      { sessionId: "chat", signal: options.signal }).stream;
+      { sessionId: "chat", signal: options.signal, ompNavigation: options.navigation }).stream;
     for await (const event of stream) {
       if (event.type === "done") return event.message;
       if (event.type === "error") throw new Error(event.error.errorMessage);
@@ -258,7 +285,7 @@ function runSteer(t: TestContext) {
 }
 
 for (const point of ["before", "after"] as const) {
-  test(`a warm hot-replace failure ${point} atomic replacement ${point === "before" ? "keeps" : "clears"} the queued duplicate proof`, { timeout: 4000 }, async t => {
+  test(`a warm hot-replace failure ${point} atomic replacement preserves completed A's queued duplicate proof`, { timeout: 4000 }, async t => {
     const f = await fixture(t);
     // Silent A needs no assistant message in B's queued transcript, so B and
     // A's duplicate can enter the queue before A finishes its terminal write.
@@ -281,28 +308,24 @@ for (const point of ["before", "after"] as const) {
     assert.deepEqual(f.resumed.at(-1), { id, instructions: newPolicy });
     assert.equal(f.prompts.length, 1, "B must not send any prompt before its in-flight checkpoint is saved");
     assert.equal((await f.checkpoint())?.ompInFlight, point === "after");
-    const exact = f.run(messages);
-    const rewritten = point === "before" ? f.run(pruned(messages)) : undefined;
+    const exact = assert.rejects(f.run(messages), /already processed/i);
+    const rewritten = assert.rejects(f.run(pruned(messages)), /already processed/i);
     await tick();
     write.release();
     await assert.rejects(failed, /Injected checkpoint write failure/);
-    if (rewritten) {
-      await Promise.all([assert.rejects(exact, /already processed/i), assert.rejects(rewritten, /already processed/i)]);
-      assert.equal(f.prompts.length, 1, "neither queued duplicate may send a prompt when A's proof survived");
-      assert.deepEqual(await f.checkpoint(), clean, "the pre-replace failure must preserve A's exact clean checkpoint");
-      await f.assertWarmRetry(next, id);
-    } else {
-      assert.equal((await exact).stopReason, "stop", "the dirty row cannot reject A using obsolete proof");
-      assert.equal(f.prompts.length, 2, "only the initial A and its admitted waiter may send a prompt");
-      assert.equal(f.created.length, 2, "the admitted waiter must cold-rebuild the dirty row");
-      assert.notEqual((await f.checkpoint())?.acpSessionId, id);
-      assert.equal((await f.checkpoint())?.ompInFlight, false);
-    }
+    await Promise.all([exact, rewritten]);
+    assert.equal(f.prompts.length, 1, "neither queued duplicate may send a prompt when A's proof survived");
+    const recovered = await f.checkpoint();
+    assert.equal(recovered?.acpSessionId, id);
+    assert.equal(recovered?.ompInFlight, false);
+    assert.equal(recovered?.historyFingerprint, clean.historyFingerprint);
+    if (point === "before") assert.deepEqual(recovered, clean, "no new checkpoint was ever installed");
+    await f.assertWarmRetry(next, id);
     assert.equal(clean.ompCheckpointVersion, 2);
   });
 }
 
-test("retrying Turn B after its in-flight write replaced the clean row starts a fresh ACP session", { timeout: 4000 }, async t => {
+test("a write failure after rename undoes only the undispatched marker and retries on the original session", { timeout: 4000 }, async t => {
   const f = await fixture(t);
   const { clean, next } = await f.firstTurn();
   const write = f.blockSave(record => record.ompInFlight === true, "after", new Error("Injected post-replace failure"));
@@ -310,17 +333,12 @@ test("retrying Turn B after its in-flight write replaced the clean row starts a 
   await reached(write.entered, failed, "B's replaced in-flight row");
   write.release();
   await assert.rejects(failed, /Injected post-replace failure/);
-  const dirty = await f.checkpoint();
-  assert.equal(dirty?.acpSessionId, clean.acpSessionId);
-  assert.equal(dirty?.ompInFlight, true, "a reported write failure must not fabricate a clean row");
+  const restored = await f.checkpoint();
+  assert.equal(restored?.acpSessionId, clean.acpSessionId);
+  assert.equal(restored?.ompInFlight, false);
+  assert.equal(restored?.expectedAssistantFingerprint, clean.expectedAssistantFingerprint);
   assert.equal(f.prompts.length, 1, "failed B must not send a prompt");
-
-  await f.run(next, { policy: newPolicy });
-  assert.equal(f.created.length, 2);
-  assert.notEqual(f.created[1], clean.acpSessionId);
-  const recovered = await f.checkpoint();
-  assert.equal(recovered?.acpSessionId, f.created[1]);
-  assert.equal(recovered?.ompInFlight, false);
+  await f.assertWarmRetry(next, clean.acpSessionId);
 });
 
 test("a pruned duplicate queued behind hot replacement's blocked checkpoint does not interrupt its owner", { timeout: 4000 }, async t => {
@@ -345,6 +363,49 @@ test("a pruned duplicate queued behind hot replacement's blocked checkpoint does
   assert.deepEqual(f.created, [clean.acpSessionId]);
   assert.equal(f.prompts.length, 2, "there must be no second prompt for B");
   assert.equal((await f.checkpoint())?.ompInFlight, false);
+});
+
+for (const interleave of [false, true]) test(`menu Retry keeps its MCP admission through the terminal write (intervening request=${interleave})`, { timeout: 4000 }, async t => {
+  const f = await fixture(t);
+  const { next } = await f.firstTurn({ tools: true });
+  await f.run(next, { tools: true });
+  await tick();
+  const before = f.prompts.length;
+  const withdrawn = f.prompts.at(-1)!.id;
+  let claimed = false;
+  const navigation = {
+    epoch: 1, isCurrent: () => true, identity: () => "unknown" as const,
+    claimRewind() { if (claimed) return false; claimed = true; return true; },
+  };
+  const options = { tools: true, navigation };
+  const afterRead = f.gate();
+  f.control.readOnPrompt = true;
+  f.control.afterRead = afterRead.hold;
+  const partial = await f.run(next, options);
+  assert.equal(partial.stopReason, "toolUse");
+  const call = partial.content.find(block => block.type === "toolCall");
+  assert.ok(call);
+  const advanced = [...next, partial, toolResult(call.id, "MCP_RETURNED_RESULT")];
+  const terminal = f.blockSave(record => !record.ompInFlight && record.messageCount >= advanced.length, "before");
+  const completion = f.run(advanced, options);
+  await reached(afterRead.entered, completion, "MCP result accepted by ACP");
+  const active = assert.rejects(f.run(pruned(next), options), /already in progress|duplicate/i);
+  await tick();
+  afterRead.release();
+  await reached(terminal.entered, completion, "the terminal checkpoint");
+  const intervening = interleave ? f.run([user("DIFFERENT_REQUEST")], options) : undefined;
+  const queued = assert.rejects(f.run(pruned(next), options), /already processed|duplicate/i);
+  await tick();
+  terminal.release();
+  const [answer, , , other] = await Promise.all([completion, active, queued, intervening]);
+  assert.match(JSON.stringify(answer.content), /MCP_RETURNED_RESULT/);
+  assert.notEqual(f.prompts[before]?.id, withdrawn, "the retry must not continue from the withdrawn ACP answer");
+  if (interleave) assert.equal(other?.stopReason, "stop");
+  const expected = before + 1 + Number(interleave);
+  assert.equal(f.prompts.length, expected, "neither duplicate may dispatch");
+  const appended = await f.run([...advanced, answer, user("AFTER_RETRY")], options);
+  assert.equal(appended.stopReason, "stop");
+  assert.equal(f.prompts.length, expected + 1, "normal append must still be admitted");
 });
 
 test("a pruned tool continuation resumes the already dispatched prompt under the replacement instructions", { timeout: 4000 }, async t => {
@@ -473,15 +534,11 @@ for (const cause of ["process exit", "runtime shutdown"] as const) {
     const { clean, next } = await f.firstTurn();
     const rename = fs.rename.bind(fs);
     const checkpoint = f.gate();
+    const rollback = f.gate();
+    const writes = [checkpoint, rollback];
     t.mock.method(fs, "rename", async (from: string, to: string) => {
-      if (to === f.store.file) await checkpoint.hold();
+      if (to === f.store.file) await writes.shift()?.hold();
       return rename(from, to);
-    });
-    const retirement = f.gate();
-    const remove = f.store.removeIfMatches.bind(f.store);
-    t.mock.method(f.store, "removeIfMatches", async (id: string, acpId: string) => {
-      await retirement.hold();
-      return remove(id, acpId);
     });
     const pending = f.run(next, { policy: newPolicy });
     await reached(checkpoint.entered, pending, "the real in-flight registry rename");
@@ -500,25 +557,135 @@ for (const cause of ["process exit", "runtime shutdown"] as const) {
       await assert.rejects(tryCompetingLease, /already open in another ACP runtime/);
       checkpoint.release();
       await Promise.race([
-        retirement.entered,
-        released.promise.then(() => assert.fail("the first owner unlocked before retiring its dirty row")),
+        rollback.entered,
+        released.promise.then(() => assert.fail("the first owner unlocked before rolling back its undispatched marker")),
       ]);
       await assert.rejects(tryCompetingLease, /already open in another ACP runtime/);
     } finally {
       checkpoint.release();
-      retirement.release();
+      rollback.release();
       await Promise.allSettled([pending, shutdown]);
     }
     await assert.rejects(pending, /clos|dispos/i);
     await released.promise;
     assert.equal(f.prompts.length, 1, "the exiting owner must not send a late prompt");
-    assert.equal(await f.checkpoint(), undefined, "cleanup must retire the in-flight registry row before release");
+    const restored = await f.checkpoint();
+    assert.equal(restored?.ompInFlight, false);
+    assert.equal(restored?.historyFingerprint, clean.historyFingerprint);
+    assert.equal(restored?.acpSessionId, clean.acpSessionId);
 
     const secondRuntime = f.create();
     assert.equal((await f.run(next, { policy: newPolicy, on: secondRuntime })).stopReason, "stop");
     const secondCheckpoint = await f.checkpoint();
-    assert.notEqual(secondCheckpoint?.acpSessionId, clean.acpSessionId);
+    assert.equal(secondCheckpoint?.acpSessionId, clean.acpSessionId);
     assert.equal(secondCheckpoint?.ompInFlight, false);
+  });
+}
+
+async function parkRelay(t: TestContext) {
+  const f = await fixture(t, { relay: true, relayThresholdMs: 10, verified: true });
+  f.control.readOnPrompt = true;
+  f.control.permissionAfterNotice = true;
+  const options = { tools: true };
+  const request = [user("TURN_B")];
+  const partial = await f.run(request, options);
+  const call = partial.content.find(block => block.type === "toolCall");
+  assert.ok(call);
+  const advanced = [...request, partial, toolResult(call.id, "PENDING_A_ONLY")];
+  const permission = await f.run(advanced, options);
+  const ask = permission.content.find(block => block.type === "toolCall");
+  assert.ok(ask && ask.name === PERMISSION_TOOL_NAME);
+  const denial: ToolResultMessage = {
+    ...toolResult(ask.id, "Denied"), toolName: PERMISSION_TOOL_NAME,
+    details: { kind: PERMISSION_RESULT_KIND, requestId: ask.id, cancelled: false, optionId: "deny" },
+  };
+  const history = [...advanced, permission, denial];
+  const final = await f.run(history, options);
+  assert.equal(final.stopReason, "stop");
+  const original = await f.checkpoint();
+  assert.ok(original);
+  assert.equal(original.ompPendingDeliveries?.[0]?.callId, call.id);
+  const alternate = await f.run([user("OTHER_BRANCH")], options);
+  assert.equal(alternate.stopReason, "stop");
+  const active = await f.checkpoint();
+  assert.ok(active && active.acpSessionId !== original.acpSessionId);
+  assert.doesNotMatch(JSON.stringify(f.requests.at(-1)?.prompt), /PENDING_A_ONLY|<tool_result/);
+  const parked = active.ompDirectory?.parked.find(branch => branch.acpSessionId === original.acpSessionId);
+  assert.equal(parked?.ompPendingDeliveries?.[0]?.callId, call.id);
+  assert.doesNotMatch(await fs.readFile(f.store.file, "utf8"), /PENDING_A_ONLY/);
+  return { f, original, history: [...history, final] };
+}
+
+for (const restart of [false, true]) {
+  test(`a parked relay result survives a branch switch${restart ? " and restart" : ""} and is delivered once`, { timeout: 4000 }, async t => {
+    const { f, original, history } = await parkRelay(t);
+    if (restart) await f.runtime.close();
+    const options = { tools: true, on: restart ? f.create() : f.runtime };
+    const next = [...history, user("BACK_TO_A")];
+    const back = await f.run(next, options);
+    assert.equal(back.stopReason, "stop");
+    const request = f.requests.at(-1)!;
+    assert.equal(request.sessionId, original.acpSessionId);
+    const prompt = JSON.stringify(request.prompt);
+    assert.match(prompt, /<tool_result/);
+    assert.equal(prompt.split("PENDING_A_ONLY").length - 1, 1);
+    assert.equal((await f.checkpoint())?.ompPendingDeliveries, undefined);
+    await f.run([...next, back, user("FOLLOWING")], options);
+    assert.doesNotMatch(JSON.stringify(f.requests.at(-1)?.prompt), /PENDING_A_ONLY|<tool_result/);
+  });
+}
+
+for (const [toolName, restart] of [["read", false], [PERMISSION_TOOL_NAME, false], [PERMISSION_TOOL_NAME, true]] as const) {
+  test(`verified pruning of ${toolName} preserves a parked delivery (restart=${restart})`, { timeout: 4000 }, async t => {
+    const { f, original, history } = await parkRelay(t);
+    if (restart) await f.runtime.close();
+    const options = { tools: true, on: restart ? f.create() : f.runtime };
+    const rewritten: Message[] = history.map(message => message.role === "toolResult" && message.toolName === toolName
+      ? { ...message, content: [{ type: "text", text: "[Pruned]" }], prunedAt: 4 } : message);
+    const next = [...rewritten, user("BACK_TO_A")];
+    const answer = await f.run(next, options);
+    assert.equal(f.requests.at(-1)?.sessionId, original.acpSessionId);
+    assert.equal(JSON.stringify(f.requests.at(-1)?.prompt).split("PENDING_A_ONLY").length - 1, 1);
+    assert.equal((await f.checkpoint())?.ompPendingDeliveries, undefined);
+    await f.run([...next, answer, user("FOLLOWING")], options);
+    assert.doesNotMatch(JSON.stringify(f.requests.at(-1)?.prompt), /PENDING_A_ONLY/);
+  });
+}
+
+test("a failed branch publication leaves the original delivery available for retry", { timeout: 4000 }, async t => {
+  const { f, original, history } = await parkRelay(t);
+  const next = [...history, user("BACK_TO_A")];
+  const before = f.prompts.length;
+  const publish = f.blockSave(row => row.acpSessionId === original.acpSessionId && !row.ompInFlight,
+    "before", new Error("Injected branch publication failure"));
+  const failed = f.run(next, { tools: true });
+  await reached(publish.entered, failed, "publication of the branch owed a result");
+  publish.release();
+  await assert.rejects(failed, /Injected branch publication failure/);
+  assert.equal(f.prompts.length, before);
+  const parked = (await f.checkpoint())?.ompDirectory?.parked.find(branch => branch.acpSessionId === original.acpSessionId);
+  assert.ok(parked?.ompPendingDeliveries?.length);
+  await f.run(next, { tools: true });
+  assert.equal(f.requests.at(-1)?.sessionId, original.acpSessionId);
+  assert.equal(JSON.stringify(f.requests.at(-1)?.prompt).split("PENDING_A_ONLY").length - 1, 1);
+  assert.equal((await f.checkpoint())?.ompPendingDeliveries, undefined);
+});
+
+for (const state of ["pruned", "missing"] as const) {
+  test(`a ${state} result after restart cannot silently resume its branch or rerun the tool`, { timeout: 4000 }, async t => {
+    const { f, original, history } = await parkRelay(t);
+    await f.runtime.close();
+    const trimmed: Message[] = history.flatMap<Message>(message => {
+      if (message.role !== "toolResult" || message.toolName !== "read") return [message];
+      if (state === "missing") return [];
+      const pruned = { ...message, content: [{ type: "text" as const, text: "[Pruned]" }], prunedAt: 4 };
+      return [pruned];
+    });
+    const before = f.prompts.length;
+    await assert.rejects(f.run([...trimmed, user("BACK_TO_A")], { tools: true, on: f.create() }), /delivery|tool/i);
+    assert.equal(f.prompts.length, before);
+    const parked = (await f.checkpoint())?.ompDirectory?.parked.find(branch => branch.acpSessionId === original.acpSessionId);
+    assert.ok(parked?.ompPendingDeliveries?.length);
   });
 }
 

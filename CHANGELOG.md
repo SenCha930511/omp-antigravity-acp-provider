@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Restore saved conversation branches and replay only missing history after edits or menu Retry, including after partial answers, on explicitly verified Antigravity ACP builds. Keep pending tool results with their original branch across restarts.
+
+- Keep long conversations warm when you cancel before any output and edit the last request on compatible Antigravity ACP servers. Cold replay errors now explain why the adapter had to rebuild and why a warm fork was unavailable.
+
 ## 0.4.4 — 2026-12-16
 
 - Re-apply OMP system instructions after a completed server-side compaction on warm sessions without a cold history rebuild. The adapter tracks `compaction_update` revisions, resumes replaceable-prompt sessions via `session/resume`, falls back to the `urn:omp:antigravity-acp:instructions` message on legacy or refused-resume sessions and `/btw` shadows, and preserves pending refreshes across concurrent completions and pre-dispatch rollbacks. Added in [#95](https://github.com/SenCha930511/omp-antigravity-acp-provider/pull/95).

@@ -1,21 +1,7 @@
 // Read-only local CPU benchmark. Synthetic history only; no models or files of user data.
-import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
-import { transformSync } from "esbuild";
-import { createHistoryFingerprintMemo } from "../extension/runtime/binding.ts";
-
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const source = fs.readFileSync(path.join(root, "extension/runtime/runtime.ts"), "utf8");
-const start = source.indexOf("function messagesFingerprint(");
-const end = source.indexOf("function findToolResult(", start);
-assert.ok(start > 0 && end > start);
-const code = transformSync(source.slice(start, end), { loader: "ts", target: "node22" }).code;
-const baseline = Function("createHash", "createHistoryFingerprintMemo",
-  "const ompMessageFingerprintMemo = createHistoryFingerprintMemo();" + code +
-  ";return { messagesFingerprint, messageFingerprint };")(createHash, createHistoryFingerprintMemo);
+import * as baseline from "../extension/runtime/history-boundary.ts";
 
 function payload(m: any) {
   if (m.role === "user") return { role: m.role, content: m.content };
@@ -141,7 +127,7 @@ for (const messages of [fixture(128_000), fixture(1_048_576), fixture(8_388_608)
   }));
   console.log(JSON.stringify({ node: process.version, bun: process.versions.bun ?? null,
     jsonBytes: Buffer.byteLength(JSON.stringify(messages)), messages: count, samples: 9, results }));
-  const cold: Record<string, number[]> = { baseline: [], verifiedMemo: [] };
+  const cold: Record<"baseline" | "verifiedMemo", number[]> = { baseline: [], verifiedMemo: [] };
   for (let sample = 0; sample < 9; sample++) for (const name of (sample % 2 ? ["verifiedMemo", "baseline"] : ["baseline", "verifiedMemo"]) as Array<keyof typeof cold>) {
     const cloned = structuredClone(messages); // Outside timing; simulate a host rebuilding objects.
     const begin = performance.now(); candidates[name](cloned, count); cold[name].push(performance.now() - begin);
