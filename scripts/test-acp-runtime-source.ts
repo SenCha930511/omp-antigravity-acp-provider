@@ -260,7 +260,7 @@ for (const version of ["1.4.5", "1.0.0"]) {
   assert.equal(plan.managedVersion, undefined);
 }
 
-// A CLI without a usable `acp --version` is never selected.
+// A CLI without any usable version probe is never selected.
 for (const script of ["exit 1", "echo prerelease"]) {
   stubAgy(script);
   setManagedVersion("1.4.5");
@@ -271,6 +271,84 @@ for (const script of ["exit 1", "echo prerelease"]) {
   assert.equal(plan.installManaged, true);
   assert.deepEqual(plan.target, { kind: "direct", value: { command: managedBinary(), args: [] } });
   assert.equal(env.AGY_ACP_BIN, undefined);
+}
+
+// Antigravity 1.6.1 rejects `agy acp --version` but serves ACP: the fallback
+// verifies `acp --help` and takes the top-level `--version`. The old
+// `acp --version` path still wins first when it works.
+{
+  removeAgy();
+  stubAgy(`case "$1 $2" in
+  "acp --version") echo "acp: unknown option --version" >&2; exit 2 ;;
+  "acp --help") exit 0 ;;
+  "--version ") echo "agy 1.6.1" ;;
+esac`);
+  setManagedVersion("1.0.0");
+  const env = freshEnv();
+  const stateDir = freshStateDir();
+  const plan = await planFor(stateDir, { env });
+  assert.equal(plan.source, "cli");
+  assert.equal(plan.cliVersion, "1.6.1");
+  assert.equal(plan.managedVersion, "1.0.0");
+  assert.equal(env.AGY_ACP_BIN, undefined);
+  const script = fs.readFileSync(wrapperPath(stateDir), "utf8");
+  assert.match(script, /acp --app_data_dir=antigravity-acp/);
+}
+
+// `acp --help` failing proves the CLI has no ACP subcommand even though the
+// top-level `--version` reports a valid version: never selected.
+{
+  removeAgy();
+  stubAgy(`case "$1 $2" in
+  "acp --version") exit 2 ;;
+  "acp --help") echo "unknown command acp" >&2; exit 1 ;;
+  "--version ") echo "agy 1.6.1" ;;
+esac`);
+  setManagedVersion("1.4.5");
+  const env = freshEnv();
+  const stateDir = freshStateDir();
+  const plan = await planFor(stateDir, { env });
+  assert.equal(plan.source, "managed");
+  assert.equal(plan.installManaged, true);
+  assertPlanUntouched(stateDir, env, "acp-less CLI with valid top-level version");
+}
+
+// A fallback whose top-level `--version` fails or prints no semver is
+// rejected even when `acp --help` succeeds.
+for (const versionProbe of [`exit 1`, `echo prerelease`]) {
+  removeAgy();
+  stubAgy(`case "$1 $2" in
+  "acp --version") exit 2 ;;
+  "acp --help") exit 0 ;;
+  "--version ") ${versionProbe} ;;
+esac`);
+  setManagedVersion("1.4.5");
+  const env = freshEnv();
+  const stateDir = freshStateDir();
+  const plan = await planFor(stateDir, { env });
+  assert.equal(plan.source, "managed");
+  assert.equal(plan.installManaged, true);
+  assertPlanUntouched(stateDir, env, `unparseable fallback version (${versionProbe})`);
+}
+
+// A pre-aborted signal cancels the whole probe including the fallback, so an
+// aborting caller never selects the CLI through the new path.
+{
+  removeAgy();
+  stubAgy(`case "$1 $2" in
+  "acp --version") exit 2 ;;
+  "acp --help") exit 0 ;;
+  "--version ") echo "agy 1.6.1" ;;
+esac`);
+  setManagedVersion("1.4.5");
+  const env = freshEnv();
+  const stateDir = freshStateDir();
+  const controller = new AbortController();
+  controller.abort();
+  const plan = await planFor(stateDir, { env, signal: controller.signal });
+  assert.equal(plan.source, "managed");
+  assert.equal(plan.installManaged, true);
+  assertPlanUntouched(stateDir, env, "aborted probe");
 }
 
 // No CLI on PATH keeps the managed runtime.

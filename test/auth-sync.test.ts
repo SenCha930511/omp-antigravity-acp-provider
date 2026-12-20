@@ -174,7 +174,7 @@ test("keychain classification separates confirmed absence from failures", async 
   assert.equal(await present.remove(), true);
 });
 
-test("macOS keychain accepts the CLI account and removes both accounts", async () => {
+test("macOS keychain accepts the CLI account and removes all accounts", async () => {
   const calls: string[][] = [];
   const present = new Set(["antigravity"]);
   const kc = createKeychain(async args => {
@@ -186,8 +186,9 @@ test("macOS keychain accepts the CLI account and removes both accounts", async (
   }, "darwin");
 
   assert.equal(await kc.present(), true);
-  assert.deepEqual(calls.slice(0, 2), [
+  assert.deepEqual(calls.slice(0, 3), [
     ["find-generic-password", "-s", "gemini", "-a", "antigravity-acp"],
+    ["find-generic-password", "-s", "gemini", "-a", "antigravity-unified"],
     ["find-generic-password", "-s", "gemini", "-a", "antigravity"],
   ]);
 
@@ -195,6 +196,7 @@ test("macOS keychain accepts the CLI account and removes both accounts", async (
   assert.equal(await kc.remove(), true);
   assert.deepEqual(calls, [
     ["delete-generic-password", "-s", "gemini", "-a", "antigravity-acp"],
+    ["delete-generic-password", "-s", "gemini", "-a", "antigravity-unified"],
     ["delete-generic-password", "-s", "gemini", "-a", "antigravity"],
   ]);
   assert.equal(present.size, 0);
@@ -216,7 +218,7 @@ test("authReady accepts a Windows CLI-only Credential Manager login", async () =
     return args[0] === "/list:LegacyGeneric:target=gemini:antigravity"
       ? "\r\nCurrently stored credentials for LegacyGeneric:target=gemini:antigravity:\r\n\r\n" +
         "    Target: LegacyGeneric:target=gemini:antigravity\r\n    Type: Generic \r\n    User: antigravity\r\n\r\n"
-      : "\r\nCurrently stored credentials for LegacyGeneric:target=gemini:antigravity-acp:\r\n\r\n* NONE *\r\n";
+      : `\r\nCurrently stored credentials for ${args[0]!.slice("/list:".length)}:\r\n\r\n* NONE *\r\n`;
   });
   keychain.applicable = windows.applicable;
   keychain.present = windows.present;
@@ -227,6 +229,7 @@ test("authReady accepts a Windows CLI-only Credential Manager login", async () =
     });
     assert.deepEqual(calls, [
       ["/list:LegacyGeneric:target=gemini:antigravity-acp"],
+      ["/list:LegacyGeneric:target=gemini:antigravity-unified"],
       ["/list:LegacyGeneric:target=gemini:antigravity"],
     ]);
   } finally {
@@ -279,7 +282,7 @@ test("a Windows Credential Manager query that stores nothing is not a login", as
 test("a Windows Credential Manager query error is unknown, not an absence", async () => {
   const empty = async (args: string[]) =>
     `\r\nCurrently stored credentials for LegacyGeneric:${args[0]!.slice("/list:LegacyGeneric:".length)}:\r\n\r\n* NONE *\r\n`;
-  for (const failingQuery of [0, 1]) {
+  for (const failingQuery of [0, 1, 2]) {
     let query = 0;
     const kc = createKeychain(async () => undefined, "win32", async args => {
       if (query++ === failingQuery) throw new Error("cmdkey is unavailable");
@@ -291,7 +294,7 @@ test("a Windows Credential Manager query error is unknown, not an absence", asyn
 });
 
 test("Windows Credential Manager entries are removed durably", async () => {
-  const stored = new Set(["antigravity-acp", "antigravity"]);
+  const stored = new Set(["antigravity-acp", "antigravity-unified", "antigravity"]);
   const calls: string[][] = [];
   const kc = createKeychain(async () => {
     throw new Error("macOS security must not run on Windows");
@@ -314,9 +317,81 @@ test("Windows Credential Manager entries are removed durably", async () => {
   assert.deepEqual(calls, [
     ["/list:LegacyGeneric:target=gemini:antigravity-acp"],
     ["/delete:LegacyGeneric:target=gemini:antigravity-acp"],
+    ["/delete:LegacyGeneric:target=gemini:antigravity-unified"],
     ["/delete:LegacyGeneric:target=gemini:antigravity"],
   ]);
   assert.equal(await kc.present(), false);
+  assert.equal(stored.size, 0);
+});
+
+// Detection must accept a unified-only Credential Manager login, and logout
+// must remove it without depending on a legacy credential being present.
+test("authReady accepts a Windows unified-only Credential Manager login", async () => {
+  const originalApplicable = keychain.applicable;
+  const originalPresent = keychain.present;
+  const originalRemove = keychain.remove;
+  const savedApiKey = process.env.GEMINI_API_KEY;
+  delete process.env.GEMINI_API_KEY;
+  const calls: string[][] = [];
+  const unifiedTarget = "target=gemini:antigravity-unified";
+  const windows = createKeychain(async () => {
+    throw new Error("macOS security must not run on Windows");
+  }, "win32", async args => {
+    calls.push(args);
+    const target = args[0]!.slice("/list:LegacyGeneric:".length);
+    if (target !== unifiedTarget) return `\r\nCurrently stored credentials for LegacyGeneric:${target}:\r\n\r\n* NONE *\r\n`;
+    return "\r\nCurrently stored credentials for LegacyGeneric:target=gemini:antigravity-unified:\r\n\r\n" +
+      "    Target: LegacyGeneric:target=gemini:antigravity-unified\r\n    Type: Generic \r\n    User: antigravity\r\n\r\n";
+  });
+  keychain.applicable = windows.applicable;
+  keychain.present = windows.present;
+  keychain.remove = windows.remove;
+  try {
+    await withTempGeminiHome(async () => {
+      assert.equal(await authReady(), true, "a unified-only agy 1.6.x login must be a complete local login");
+    });
+    assert.deepEqual(calls, [
+      ["/list:LegacyGeneric:target=gemini:antigravity-acp"],
+      ["/list:LegacyGeneric:target=gemini:antigravity-unified"],
+    ]);
+  } finally {
+    keychain.applicable = originalApplicable;
+    keychain.present = originalPresent;
+    keychain.remove = originalRemove;
+    if (savedApiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = savedApiKey;
+  }
+});
+
+test("a Windows logout removes the stored unified credential", async () => {
+  const stored = new Set(["antigravity-unified"]);
+  const calls: string[][] = [];
+  const kc = createKeychain(async () => {
+    throw new Error("macOS security must not run on Windows");
+  }, "win32", async args => {
+    calls.push(args);
+    const query = args[0]!;
+    if (query.startsWith("/delete:LegacyGeneric:target=gemini:")) {
+      const account = query.slice("/delete:LegacyGeneric:target=gemini:".length);
+      if (!stored.delete(account)) throw new Error("credential not found");
+      return "";
+    }
+    const account = query.slice("/list:LegacyGeneric:target=gemini:".length);
+    if (!stored.has(account)) return "* NONE *\r\n";
+    const target = `target=gemini:${account}`;
+    return `Currently stored credentials for LegacyGeneric:${target}:\r\n    Target: LegacyGeneric:${target}\r\n`;
+  });
+  assert.equal(await kc.present(), true);
+  assert.equal(await kc.remove(), true);
+  assert.deepEqual(calls, [
+    ["/list:LegacyGeneric:target=gemini:antigravity-acp"],
+    ["/list:LegacyGeneric:target=gemini:antigravity-unified"],
+    ["/delete:LegacyGeneric:target=gemini:antigravity-acp"],
+    ["/delete:LegacyGeneric:target=gemini:antigravity-unified"],
+    ["/delete:LegacyGeneric:target=gemini:antigravity"],
+  ]);
+  assert.equal(await kc.present(), false);
+  assert.ok(stored.has("antigravity-unified") === false, "the unified entry must not survive logout");
   assert.equal(stored.size, 0);
 });
 

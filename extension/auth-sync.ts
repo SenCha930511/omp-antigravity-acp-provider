@@ -40,10 +40,9 @@ function isConfirmedMissing(error: unknown): boolean {
 }
 
 export const KEYCHAIN_SERVICE = "gemini";
-// The managed runtime stores the token under `antigravity-acp`; the agy CLI
-// stores it under `antigravity`. Both are local logins, and logout must clear
-// whichever entry the active channel wrote.
-export const KEYCHAIN_ACCOUNTS = [KEYCHAIN_ACCOUNT, "antigravity"] as const;
+// Keep the managed account, the unified agy account, and its legacy account
+// covered by both readiness detection and logout.
+export const KEYCHAIN_ACCOUNTS = [KEYCHAIN_ACCOUNT, "antigravity-unified", "antigravity"] as const;
 
 export interface CmdKeyExecOptions {
   timeout: number;
@@ -131,8 +130,8 @@ export function createKeychain(
     // CLI, so a `find-generic-password -w` would pop the macOS keychain
     // password dialog. Attribute-only lookups stay prompt-free.
     present,
-    // Both accounts are cleared so a
-    // later channel switch cannot revive the previous login.
+    // All accounts are cleared so a later channel switch cannot revive a
+    // previous login.
     remove,
   };
 }
