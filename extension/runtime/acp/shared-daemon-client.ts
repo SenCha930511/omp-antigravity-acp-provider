@@ -371,6 +371,10 @@ async function ensureDaemonConnected(
 			await forceStopPidTree(current.upstreamPid, current.upstreamStartId, signal);
 			signal.throwIfAborted();
 			removeStaleMetadata(metadataPath, current);
+		} else if (process.platform !== "win32") {
+			// A daemon that crashed between bind() and writing metadata leaves an
+			// orphaned socket that would otherwise wedge future binds with EADDRINUSE.
+			removeDaemonSocket(path.join(resolveDaemonDir(daemonOptions.stateDir), `${key}.sock`));
 		}
 		try { fs.rmSync(errorPath, { force: true }); } catch { /* Ignore missing file. */ }
 
@@ -411,30 +415,41 @@ async function ensureDaemonConnected(
 		});
 		child.unref();
 
-		const deadline = Date.now() + SPAWN_READY_TIMEOUT_MS;
-		while (Date.now() < deadline) {
-			if (signal.aborted) throw new Error("Shared ACP daemon startup aborted");
-			if (spawnFailure) throw new Error(`Failed to spawn shared ACP daemon: ${spawnFailure.message}`);
-			const errDetail = readStartupError(errorPath);
-			if (errDetail) throw new Error(errDetail);
-			const fresh = readMetadata(metadataPath);
-			if (fresh && fresh.key === key && (!child.pid || fresh.pid === child.pid) && isPidAlive(fresh.pid)) {
-				try {
-					const connected = await connectAndAuthenticate(fresh, signal);
-					return { connected, key };
-				} catch {
-					signal.throwIfAborted();
-					// Daemon may still be finishing bind/chmod; retry until deadline.
+		let readyConnected: ConnectedSocket | undefined;
+		try {
+			const deadline = Date.now() + SPAWN_READY_TIMEOUT_MS;
+			while (Date.now() < deadline) {
+				if (signal.aborted) throw new Error("Shared ACP daemon startup aborted");
+				if (spawnFailure) throw new Error(`Failed to spawn shared ACP daemon: ${spawnFailure.message}`);
+				const errDetail = readStartupError(errorPath);
+				if (errDetail) throw new Error(errDetail);
+				const fresh = readMetadata(metadataPath);
+				if (fresh && fresh.key === key && (!child.pid || fresh.pid === child.pid) && isPidAlive(fresh.pid)) {
+					try {
+						readyConnected = await connectAndAuthenticate(fresh, signal);
+						return { connected: readyConnected, key };
+					} catch {
+						signal.throwIfAborted();
+						// Daemon may still be finishing bind/chmod; retry until deadline.
+					}
+				}
+				if (child.pid && !isPidAlive(child.pid)) {
+					const detail = readStartupError(errorPath);
+					throw new Error(detail || "Shared ACP daemon exited before becoming ready");
+				}
+				await delay(30, signal);
+			}
+			const detail = readStartupError(errorPath);
+			throw new Error(detail || "Timed out waiting for shared ACP daemon to become ready");
+		} finally {
+			if (!readyConnected && child.pid && isPidAlive(child.pid)) {
+				await signalProcessTree(child.pid, "SIGTERM");
+				if (!(await waitForPidExit(child.pid, 500))) {
+					await signalProcessTree(child.pid, "SIGKILL");
+					await waitForPidExit(child.pid, 500);
 				}
 			}
-			if (child.pid && !isPidAlive(child.pid)) {
-				const detail = readStartupError(errorPath);
-				throw new Error(detail || "Shared ACP daemon exited before becoming ready");
-			}
-			await delay(30, signal);
 		}
-		const detail = readStartupError(errorPath);
-		throw new Error(detail || "Timed out waiting for shared ACP daemon to become ready");
 	} finally {
 		releaseLock();
 	}
@@ -662,6 +677,13 @@ export class SharedDaemonTransport implements AntigravityTransport {
 		this.connectAbort.abort();
 		this.pendingWrites = [];
 		if (this.fallbackProcess) {
+			const writer = this.fallbackWriter;
+			this.fallbackWriter = undefined;
+			if (writer) {
+				try { await writer.close().catch(() => undefined); } finally {
+					try { writer.releaseLock(); } catch { /* Already released. */ }
+				}
+			}
 			await this.fallbackProcess.close();
 			this.closeInput();
 			this.finish(0, null, this.fallbackProcess.stderrTail);
@@ -710,6 +732,11 @@ export class SharedDaemonTransport implements AntigravityTransport {
 				this.closeInput();
 				this.finish(this.closedByCaller ? 0 : 1, null, this.stderr);
 			});
+			if (connected.socket.destroyed) {
+				this.closeInput();
+				this.finish(this.closedByCaller ? 0 : 1, null, this.stderr);
+				return;
+			}
 
 			for (const chunk of this.pendingWrites.splice(0)) {
 				if (connected.socket.destroyed || !connected.socket.writable) break;

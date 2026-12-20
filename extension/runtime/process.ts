@@ -7,6 +7,7 @@ import { resolveAntigravityAcpLaunch } from "./acp/antigravity.ts";
 import { redactTail } from "./acp/errors.ts";
 import { applyAcpProxyEnvironment } from "./acp/proxy.ts";
 import { applyCredentialStorageEnvironment, type CredentialStorageOptions } from "./acp/credential-storage.ts";
+import { BoundedStderrTail } from "./acp/stderr-tail.ts";
 import { runtimeAssetPath } from "./asset.ts";
 const STDERR_LIMIT = 16 * 1024;
 // Longer than supervisor.mjs's 750 ms agent-tree escalation window.
@@ -187,7 +188,7 @@ export class AntigravityProcess implements AntigravityTransport {
 	readonly input: ReadableStream<Uint8Array>;
 	readonly output: WritableStream<Uint8Array>;
 	readonly exited: Promise<ProcessExit>;
-	private stderr = "";
+	private readonly stderr = new BoundedStderrTail(STDERR_LIMIT);
 	private ignoredStdoutNoise = 0;
 	private settled = false;
 	private closing?: Promise<void>;
@@ -217,13 +218,13 @@ export class AntigravityProcess implements AntigravityTransport {
 		this.child = child;
 		child.stderr.setEncoding("utf8");
 		child.stderr.on("data", (chunk: string) => {
-			this.stderr = (this.stderr + chunk).slice(-STDERR_LIMIT);
+			this.stderr.push(chunk);
 		});
 		child.once("error", (cause) => {
 			this.finish(resolveExit, null, null, `spawn failed: ${cause.message}`);
 		});
 		child.once("exit", (code, signal) => {
-			this.finish(resolveExit, code, signal, this.stderr);
+			this.finish(resolveExit, code, signal, this.stderr.text);
 		});
 
 		this.input = Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>;
@@ -235,7 +236,7 @@ export class AntigravityProcess implements AntigravityTransport {
 	}
 
 	get stderrTail(): string {
-		return redactTail(this.stderr);
+		return redactTail(this.stderr.text);
 	}
 
 	get ignoredStdoutNoiseLines(): number {

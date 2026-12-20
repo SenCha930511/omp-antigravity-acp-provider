@@ -47,10 +47,12 @@ export async function processStartIds(pids: readonly number[]): Promise<Map<numb
 		}));
 		return identities;
 	}
+	const validPids = pids.filter((pid) => Number.isSafeInteger(pid) && pid > 0);
+	if (validPids.length === 0) return identities;
 	try {
 		const { stdout } = await execute(powershell, [
 			"-NoProfile", "-NonInteractive", "-Command",
-			`Get-Process -Id ${pids.join(",")} -ErrorAction SilentlyContinue | ForEach-Object { try { "$($_.Id) $($_.StartTime.ToFileTimeUtc())" } catch { } }`,
+			`Get-Process -Id ${validPids.join(",")} -ErrorAction SilentlyContinue | ForEach-Object { try { "$($_.Id) $($_.StartTime.ToFileTimeUtc())" } catch { } }`,
 		], { windowsHide: true, timeout: START_ID_TIMEOUT_MS });
 		for (const line of stdout.split(/\r?\n/u)) {
 			const match = /^(\d+)\s+(\d+)$/u.exec(line.trim());

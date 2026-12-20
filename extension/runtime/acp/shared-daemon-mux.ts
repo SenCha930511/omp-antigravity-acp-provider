@@ -393,8 +393,11 @@ export class AcpMuxServer {
 			this.pendingServerReqs.set(key, { origServerId, method });
 			env.id = clientSrvId;
 			if (!this.sendToClient(owner, JSON.stringify(env))) {
-				this.pendingServerReqs.delete(key);
-				this.writeUpstream(buildOrphanServerResponse(origServerId, method));
+				// sendToClient calls disconnectClient on failure, which may have
+				// already emitted the orphan response for this pending server request.
+				if (this.pendingServerReqs.delete(key)) {
+					this.writeUpstream(buildOrphanServerResponse(origServerId, method));
+				}
 			}
 			return;
 		}
@@ -505,12 +508,14 @@ export class AcpMuxServer {
 			prebound: false,
 			prevOwner: undefined,
 		});
-		this.writeUpstream(JSON.stringify({
+		if (!this.writeUpstream(JSON.stringify({
 			jsonrpc: "2.0",
 			id: upId,
 			method: "session/close",
 			params: { sessionId },
-		}));
+		}))) {
+			this.pendingClientReqs.delete(upKey);
+		}
 	}
 
 	private decrementPromptCount(client: MuxClientState, sessionId: string): void {
