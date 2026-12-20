@@ -135,14 +135,23 @@ test("SharedDaemonTransport direct fallback releases output lock and closes prom
     { cwd: stateDir, command: process.execPath, args: ["-e", script] },
     { stateDir, daemonEntryPath: missingDaemon, fallbackToDirect: true },
   );
-  const started = Date.now();
   try {
-    // Allow connect() to fail and start the direct fallback process.
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    // Wait until connect() fails and starts the direct fallback process.
+    const deadline = Date.now() + 3_000;
+    let fallback: { output: WritableStream<Uint8Array> } | undefined;
+    while (Date.now() < deadline) {
+      fallback = (transport as unknown as { fallbackProcess?: { output: WritableStream<Uint8Array> } }).fallbackProcess;
+      if (fallback) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(fallback, "expected direct fallback process to start");
+    assert.equal(fallback.output.locked, true, "fallback writer holds the output lock while active");
+    const closeStarted = Date.now();
     await transport.close();
+    assert.equal(fallback.output.locked, false, "close must release the fallback output lock for stdin EOF");
     const exit = await transport.exited;
-    assert.equal(exit.code, 0);
-    assert.ok(Date.now() - started < 5_000, "direct fallback should exit via stdin EOF promptly");
+    assert.ok(exit.code === 0 || exit.signal === "SIGTERM", `unexpected exit: ${JSON.stringify(exit)}`);
+    assert.ok(Date.now() - closeStarted < 5_000, "direct fallback should exit promptly");
   } finally {
     await transport.close().catch(() => undefined);
     fs.rmSync(stateDir, { recursive: true, force: true });

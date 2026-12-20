@@ -699,7 +699,7 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
   ): Promise<PromptResponse> {
     this.activePrompts++;
     const id = request.sessionId;
-    this.activePromptsBySession.set(id, (this.activePromptsBySession.get(id) ?? 0) + 1);
+    this.activePromptsBySession?.set(id, (this.activePromptsBySession.get(id) ?? 0) + 1);
     // A previous turn that threw before its capture was consumed must not leak
     // that evidence into this turn's failure classification.
     this.noticeFilter?.consumeCaptured(id);
@@ -809,9 +809,9 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
       } finally {
         this.noticeFilter?.forget(id);
         this.activePrompts--;
-        const remaining = (this.activePromptsBySession.get(id) ?? 1) - 1;
-        if (remaining <= 0) this.activePromptsBySession.delete(id);
-        else this.activePromptsBySession.set(id, remaining);
+        const remaining = (this.activePromptsBySession?.get(id) ?? 1) - 1;
+        if (remaining <= 0) this.activePromptsBySession?.delete(id);
+        else this.activePromptsBySession?.set(id, remaining);
         try { await this.cleanup?.touch(id); } catch { /* Keep accounting optional. */ }
       }
     }

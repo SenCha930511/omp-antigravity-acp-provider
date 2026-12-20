@@ -20,7 +20,7 @@ import type { DiagnosticsStatus } from "./diagnostics.ts";
 
 export interface ManagedUpdateCommandResult {
   mode: "check" | "update";
-  channel: RuntimeLaunchSource | "missing";
+  channel: RuntimeLaunchSource | "user-bin" | "path" | "missing";
   installedVersion?: string;
   approvedVersion?: string;
   latestVersion?: string;
