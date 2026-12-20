@@ -1,4 +1,4 @@
-import { describeCredentialStorage } from "./runtime.mjs";
+import { describeCredentialStorage, usableApiKey } from "./runtime.mjs";
 import { saveAdapterPermissionMode, updateAdapterConfig, type AdapterPermissionMode } from "./adapter-config.ts";
 import { antigravityAccountEmail, authReady, formatLogoutSummary, inspectAcpAuth, keychain, ompCredentialSummary, type CommandAuthCoordinator, type OmpCommandContext } from "./auth-sync.ts";
 import { parseNativeToolMode, type NativeToolMode } from "./tool-routing.ts";
@@ -351,6 +351,14 @@ function formatCleanup(status: CleanupStatusView, removed: number): string {
   return section("ACP session cleanup", fields);
 }
 
+async function resolveOmpApiKey(ctx: OmpCommandContext | undefined, sessionId?: string): Promise<string | undefined> {
+  try {
+    return usableApiKey(await ctx?.modelRegistry?.authStorage?.getApiKey?.("antigravity-acp-provider", sessionId));
+  } catch {
+    return undefined;
+  }
+}
+
 export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
   const sessionIdOf = (ctx: OmpCommandContext | undefined): string | undefined => ctx?.sessionManager?.getSessionId?.();
 
@@ -528,9 +536,18 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
       const permissionMode = deps.getPermissionMode();
       const omp = ompCredentialSummary(ctx);
       const accountEmail = await antigravityAccountEmail();
+      const sessionId = sessionIdOf(ctx);
+      const ompApiKey = await resolveOmpApiKey(ctx, sessionId);
       const googleAccount = accountEmail
-        ?? (auth.keyring === true ? "signed in · system keyring entry; email unavailable"
-          : (await keychain.present()) === true ? "signed in · keychain token; email unavailable"
+        ?? (auth.status === "gcp-adc" ? "signed in · gcloud Application Default Credentials"
+          : auth.status === "api-key-env" ? "signed in · GEMINI_API_KEY"
+          : auth.keyring === true ? "signed in · system keyring entry; email unavailable"
+          : auth.status === "oauth-refreshable" ? "signed in · token file; email unavailable"
+          : (await keychain.present()) === true
+            ? (process.platform === "win32"
+              ? "signed in · Windows Credential Manager; email unavailable"
+              : "signed in · keychain token; email unavailable")
+          : ompApiKey ? "signed in · OMP API key"
           : "not signed in");
       const marker = omp.present === undefined ? "unknown; host did not expose the credential store"
         : omp.present ? `present · ${omp.record} · authorized ${omp.authorizedAt ?? "unknown time"}${omp.email && omp.email !== accountEmail ? ` · account ${omp.email}` : ""}`
@@ -593,7 +610,8 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
     if (command === "refresh") {
       if (value !== undefined) throw new Error("Usage: /antigravity-acp refresh");
       await deps.syncFollowedPermissions?.();
-      const refreshed = await deps.catalog.refresh(deps.getContextSettings());
+      const apiKey = await resolveOmpApiKey(ctx, sessionIdOf(ctx));
+      const refreshed = await deps.catalog.refresh(deps.getContextSettings(), apiKey);
       deps.onModelsUpdated(refreshed);
       const fields: DisplayField[] = [["Models", refreshed.length ? refreshed.map(model => model.id).join(", ") : "none advertised"]];
       // Only a successful catalog makes the selector meaningful; a config
@@ -656,7 +674,8 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
       const thinking = [...deps.connections].map(connection => connection.confirmedThinking).filter((value): value is { model: string; effort: string } => Boolean(value));
       const stopped = snapshot.processes.filter(process => process.alive === false).length;
       const ignoredNoise = snapshot.processes.reduce((total, process) => total + (process.ignoredStdoutNoiseLines ?? 0), 0);
-      const ready = await authReady(deps.authRuntimeSource);
+      const ompApiKey = await resolveOmpApiKey(ctx, sessionId);
+      const ready = Boolean(ompApiKey) || await authReady(deps.authRuntimeSource);
       const login = ready ? "ready" : `not ready · ${(await inspectAcpAuth()).status}`;
       const sharedEnabled = deps.isSharedDaemonEnabled?.() === true;
       const sharedDaemons = deps.inspectSharedDaemons ? await deps.inspectSharedDaemons().catch(() => []) : [];

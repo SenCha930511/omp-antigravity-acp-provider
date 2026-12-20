@@ -123,9 +123,8 @@ const defaultConnectionFactory = (options: ConstructorParameters<typeof TierConn
 // in-place rotation or atomic replacement must also retire the old identity.
 function adcFileIdentity(env: NodeJS.ProcessEnv, home: string) {
   const explicit = env.GOOGLE_APPLICATION_CREDENTIALS?.trim();
-  const config = process.platform === "win32" && env.APPDATA
-    ? path.join(env.APPDATA, "gcloud")
-    : env.CLOUDSDK_CONFIG?.trim() || path.join(home, ".config", "gcloud");
+  const config = env.CLOUDSDK_CONFIG?.trim()
+    || (process.platform === "win32" && env.APPDATA ? path.join(env.APPDATA, "gcloud") : path.join(home, ".config", "gcloud"));
   const file = explicit || path.join(config, "application_default_credentials.json");
   const resolved = path.resolve(file === "~" || file.startsWith("~/") || file.startsWith("~\\")
     ? path.join(home, file.slice(2)) : file);

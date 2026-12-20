@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createAntigravityArgumentCompletions, createAntigravityCommandHandler, type CommandControllerDeps, type RuntimeBundleView } from "../extension/commands.ts";
-import { keychain, secretService, type OmpCommandContext } from "../extension/auth-sync.ts";
+import { createKeychain, keychain, secretService, type OmpCommandContext } from "../extension/auth-sync.ts";
 import { SessionCleanup } from "../extension/session-cleanup.ts";
 import type { TierConnection } from "../extension/tier-connection.ts";
 
@@ -719,4 +719,82 @@ test("context set completions walk the target and setting-key positions", () => 
   assert.deepEqual(items("context set default maxT").map(item => item.label), ["maxTokens", "maxTransferBytes"]);
   assert.equal(complete("context set default usageMode "), null);
   assert.equal(complete("context settypo default "), null);
+});
+
+test("Windows createKeychain.present checks the requested managed account", async () => {
+  const seen: string[][] = [];
+  const winKeychain = createKeychain(
+    async () => { throw new Error("macOS security must not run on win32"); },
+    "win32",
+    async (args) => {
+      seen.push(args);
+      return "Currently stored credentials for target=gemini:antigravity-acp\n    Target: LegacyGeneric:target=gemini:antigravity-acp\n";
+    },
+  );
+  assert.equal(await winKeychain.present("antigravity-acp"), true);
+  assert.deepEqual(seen, [["/list:LegacyGeneric:target=gemini:antigravity-acp"]]);
+});
+
+test("refresh, status and account honor OMP-stored Gemini API keys", async t => {
+  const fixture = makeHandler();
+  const savedHome = process.env.GEMINI_HOME;
+  const savedKey = process.env.GEMINI_API_KEY;
+  const origKeychain = keychain.present;
+  process.env.GEMINI_HOME = fixture.state;
+  delete process.env.GEMINI_API_KEY;
+  keychain.present = async () => false;
+  t.after(() => {
+    keychain.present = origKeychain;
+    if (savedHome === undefined) delete process.env.GEMINI_HOME; else process.env.GEMINI_HOME = savedHome;
+    if (savedKey === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = savedKey;
+    fs.rmSync(fixture.state, { recursive: true, force: true });
+  });
+  let receivedKey: string | undefined;
+  fixture.deps.catalog = {
+    refresh: async (_settings: unknown, apiKey?: string) => { receivedKey = apiKey; return []; },
+    currentModels: [],
+  } as unknown as CommandControllerDeps["catalog"];
+  fixture.ctx.modelRegistry = {
+    authStorage: {
+      getApiKey: async () => "omp-stored-secret-key",
+    },
+  };
+  await fixture.handler("refresh", fixture.ctx);
+  assert.equal(receivedKey, "omp-stored-secret-key");
+
+  await fixture.handler("status", fixture.ctx);
+  assert.match(fixture.notices.at(-1)!, /Login:\s+ready/);
+
+  await fixture.handler("account", fixture.ctx);
+  assert.match(fixture.notices.at(-1)!, /Google account:\s+signed in · OMP API key/);
+});
+
+test("account accurately labels GEMINI_API_KEY and GCP ADC instead of not signed in", async t => {
+  const fixture = makeHandler();
+  const savedHome = process.env.GEMINI_HOME;
+  const savedKey = process.env.GEMINI_API_KEY;
+  const savedProject = process.env.GOOGLE_CLOUD_PROJECT;
+  const savedAdc = process.env.GOOGLE_APPLICATION_CREDENTIALS;
+  const origKeychain = keychain.present;
+  process.env.GEMINI_HOME = path.join(fixture.state, "gemini");
+  keychain.present = async () => false;
+  t.after(() => {
+    keychain.present = origKeychain;
+    if (savedHome === undefined) delete process.env.GEMINI_HOME; else process.env.GEMINI_HOME = savedHome;
+    if (savedKey === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = savedKey;
+    if (savedProject === undefined) delete process.env.GOOGLE_CLOUD_PROJECT; else process.env.GOOGLE_CLOUD_PROJECT = savedProject;
+    if (savedAdc === undefined) delete process.env.GOOGLE_APPLICATION_CREDENTIALS; else process.env.GOOGLE_APPLICATION_CREDENTIALS = savedAdc;
+    fs.rmSync(fixture.state, { recursive: true, force: true });
+  });
+  process.env.GEMINI_API_KEY = "env-secret-key";
+  await fixture.handler("account", fixture.ctx);
+  assert.match(fixture.notices.at(-1)!, /Google account:\s+signed in · GEMINI_API_KEY/);
+
+  delete process.env.GEMINI_API_KEY;
+  const adcFile = path.join(fixture.state, "adc.json");
+  fs.writeFileSync(adcFile, "{}");
+  process.env.GOOGLE_CLOUD_PROJECT = "proj-1";
+  process.env.GOOGLE_APPLICATION_CREDENTIALS = adcFile;
+  await fixture.handler("account", fixture.ctx);
+  assert.match(fixture.notices.at(-1)!, /Google account:\s+signed in · gcloud Application Default Credentials/);
 });
