@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import type { RequestPermissionRequest, RequestPermissionResponse } from "@agentclientprotocol/sdk";
 import type { Usage } from "@earendil-works/pi-ai";
-import { AcpFailure, acpFailureHint, classifyAcpFailure } from "./acp-errors.ts";
+import { AcpFailure, acpFailureHint, classifyAcpFailure, isAcpFailure } from "./acp-errors.ts";
 import { thoughtRoute } from "./model-catalog.ts";
 import { authenticateForCredential, sessionModes, usageFromPrompt, type TierConnection } from "./runtime.mjs";
 import type { AcpNewSessionResponse } from "./runtime/acp/session-state.ts";
@@ -438,7 +438,7 @@ export async function generateAcpImage(request: ImageRequest, options: ImageOpti
         const failure = classifyAcpFailure(new Error(detail));
         // Only expose the recognized cause, not notice text that may quote
         // secrets or content from the prompt.
-        if (failure instanceof AcpFailure) {
+        if (isAcpFailure(failure)) {
           throw new AcpFailure(failure.code, `Antigravity image generation failed: ${acpFailureHint(failure.code)}.`);
         }
       }

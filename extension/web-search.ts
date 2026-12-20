@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { AcpFailure, acpFailureHint, classifyAcpFailure } from "./acp-errors.ts";
+import { AcpFailure, acpFailureHint, classifyAcpFailure, isAcpFailure } from "./acp-errors.ts";
 import { thoughtRoute } from "./model-catalog.ts";
 import { choices, selector } from "./selectors.ts";
 import { authenticateForCredential, sessionModes, sharedDaemonCredentialFingerprint, type TierConnection } from "./runtime.mjs";
@@ -604,7 +604,7 @@ export async function runWebSearch(params: WebSearchParams, deps: SearchDeps) {
     const detail = notice?.refusedDetail ?? notice?.terminal ?? (!calls.size ? notice?.apiDetail : undefined);
     if (detail) {
       const failure = classifyAcpFailure(new Error(detail));
-      if (failure instanceof AcpFailure) {
+      if (isAcpFailure(failure)) {
         throw new AcpFailure(failure.code, `Antigravity web search failed: ${acpFailureHint(failure.code)}.`);
       }
     }

@@ -1,4 +1,4 @@
-import { AcpFailure, acpFailureHint, classifyAcpFailure, type AcpFailureContext } from "../acp-errors.ts";
+import { AcpFailure, acpFailureHint, classifyAcpFailure, isAcpFailure, type AcpFailureContext } from "../acp-errors.ts";
 import { isFixedTerminalNotice } from "../agent-notices.ts";
 import { ToolRelay, resolveRelayConfig, relayControlTool, projectedMcpName, TOOL_RELAY_CONTROL_NAME } from "./tools/relay.ts";
 import { RelayDelivery, hasUndeliveredRelay, relayNoticeCallId, type DeliveryBatch, type DeliveryDecision, type DeliveryEntry } from "./tools/delivery.ts";
@@ -3231,7 +3231,7 @@ class AcpAuthReplay extends Error {
 
 function isProcessReplayFailure(error: unknown): boolean {
 	const classified = classifyAcpFailure(error);
-	if (classified instanceof AcpFailure && classified.code === "auth") return true;
+	if (isAcpFailure(classified) && classified.code === "auth") return true;
 	// A long-lived agy process can lose a previously selected model key after a
 	// background fetchAvailableModels refresh (e.g. "unknown model key ...").
 	// Replaying once on a fresh process reloads the model catalog cleanly.
@@ -3274,7 +3274,7 @@ function captureFailure(
 	const detail = capture.refusedDetail ?? capture.apiDetail ?? (fixedTerminal ? "" : capture.terminal ?? "");
 	if (detail) {
 		const classified = classifyAcpFailure(new Error(detail), context);
-		if (classified instanceof AcpFailure) {
+		if (isAcpFailure(classified)) {
 			if (!seed) return classified;
 			// API detail can quote the transcript. Emit only a recognized cause
 			// that the stream writer can still classify without the raw detail.
@@ -3284,12 +3284,12 @@ function captureFailure(
 	}
 	if (fixedTerminal) {
 		const classified = classifyAcpFailure(new Error(fixedTerminal), context);
-		const code = classified instanceof AcpFailure ? classified.code : "server";
+		const code = isAcpFailure(classified) ? classified.code : "server";
 		const message = seed
 			? `Antigravity ended history seed step ${seed.stepIndex}/${seed.stepCount} with its own error banner (${fixedTerminal})`
 			: `Antigravity ended the turn with its own error banner (${fixedTerminal})${hadOutput ? "" : " and produced no output"}`;
 		return new AcpFailure(code, message,
-			classified instanceof AcpFailure && classified.requiresCompaction ? { requiresCompaction: true } : undefined);
+			isAcpFailure(classified) && classified.requiresCompaction ? { requiresCompaction: true } : undefined);
 	}
 	if (seed) {
 		return new AcpFailure("server", `Antigravity ended history seed step ${seed.stepIndex}/${seed.stepCount} with its own error banner`);

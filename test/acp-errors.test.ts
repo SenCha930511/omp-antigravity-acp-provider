@@ -6,6 +6,7 @@ import { cloakText, turnsAway } from "../extension/prompt-cloak.ts";
 import { cleanOmpSystemInstructions } from "../extension/tool-routing.ts";
 import { ColdRebuildSeedOverflowError } from "../extension/runtime/prompt.ts";
 import { PiEventWriter } from "../extension/runtime/stream/pi-events.ts";
+import { PiEventWriter as BundledPiEventWriter } from "../extension/runtime.mjs";
 import { usageFromPrompt } from "../extension/usage.ts";
 import { contextOverflow } from "../extension/usage-accounting.ts";
 
@@ -298,4 +299,23 @@ test("agy 1.5.27 quota, credits, model, and 404 banners classify cleanly even wh
   assert.ok(notFound instanceof AcpFailure);
   assert.equal(notFound.code, "server");
   assert.match(notFound.message, /server error/i);
+});
+
+test("AcpFailure identity survives across the runtime.mjs bundle boundary", async () => {
+  const writer = new BundledPiEventWriter({ id: "fixture" });
+  writer.fail(new AcpFailure("protocol", "code 429 context detail", { requiresCompaction: true }));
+  const message = await writer.stream.result() as { stopReason: string; errorMessage?: string; errorRequiresCompaction?: boolean };
+  assert.equal(message.stopReason, "error");
+  assert.equal(message.errorRequiresCompaction, true);
+  assert.doesNotMatch(message.errorMessage ?? "", /quota exceeded/iu);
+});
+
+test("wrapped JSON-RPC protocol errors classify specific upstream failures while keeping ambiguous ones protocol", () => {
+  assert.equal((classifyAcpFailure(new AntigravityAcpError("protocol", "Antigravity ACP error -32001: 503 service unavailable")) as AcpFailure).code, "server");
+  assert.equal((classifyAcpFailure(new AntigravityAcpError("protocol", "Antigravity ACP error -32001: RESOURCE_EXHAUSTED (code 429)")) as AcpFailure).code, "quota");
+  assert.equal((classifyAcpFailure(new AntigravityAcpError("protocol", "Antigravity ACP error -32001: RESOURCE_EXHAUSTED (code 429)"), { promptFingerprinted: true }) as AcpFailure).code, "prompt_rejected");
+  assert.equal((classifyAcpFailure(new AntigravityAcpError("protocol", "Antigravity ACP error -32001: authentication required")) as AcpFailure).code, "auth");
+  assert.equal((classifyAcpFailure(new AntigravityAcpError("protocol", "Antigravity ACP error -32001: unknown model key foo")) as AcpFailure).code, "model");
+  assert.equal((classifyAcpFailure(new AntigravityAcpError("protocol", "Antigravity ACP error -32001: request timed out")) as AcpFailure).code, "timeout");
+  assert.equal((classifyAcpFailure(new AntigravityAcpError("protocol", "malformed frame")) as AcpFailure).code, "protocol");
 });
