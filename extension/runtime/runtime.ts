@@ -49,7 +49,7 @@ import {
 } from "@earendil-works/pi-ai";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { createHash } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -96,11 +96,10 @@ import { PiEventWriter } from "./stream/pi-events.ts";
 import { usageFromPrompt, type PromptUsageResult } from "../usage.ts";
 import { RuntimeMetrics } from "./status.ts";
 
-const QUOTA_WORKDIR = join(tmpdir(), "omp-antigravity-acp-quota");
-
-function quotaWorkingDirectory(): string {
-	try { mkdirSync(QUOTA_WORKDIR, { recursive: true, mode: 0o700 }); } catch { /* The ACP server reports an unusable cwd. */ }
-	return QUOTA_WORKDIR;
+function createQuotaWorkingDirectory(): string {
+	const dir = mkdtempSync(join(tmpdir(), "omp-antigravity-acp-quota-"));
+	try { chmodSync(dir, 0o700); } catch { /* Best effort on Windows. */ }
+	return dir;
 }
 
 const ompMessageFingerprintMemo = createHistoryFingerprintMemo();
@@ -735,7 +734,7 @@ export class AntigravityRuntime {
 	async quota(apiKey: string | undefined, signal?: AbortSignal): Promise<AntigravityQuotaSnapshot> {
 		this.assertActive();
 		if (signal?.aborted) throw abortError();
-		const owner = apiKey === undefined ? "managed" : `key:${createHash("sha256").update(apiKey).digest("hex")}`;
+		const owner = sharedDaemonCredentialFingerprint(apiKey);
 		if (this.quotaCacheOwner === owner && this.quotaCache && Date.now() - this.quotaCache.at < 60_000) return this.quotaCache;
 		const epoch = this.bindingEpoch;
 		let request = [...this.quotaInFlights].find(candidate => candidate.epoch === epoch && candidate.owner === owner && !candidate.controller.signal.aborted);
@@ -781,19 +780,25 @@ export class AntigravityRuntime {
 		this.assertEpoch(epoch);
 		let sessionId: string | undefined;
 		let text = "";
-		const quotaCwd = quotaWorkingDirectory();
+		const quotaCwd = createQuotaWorkingDirectory();
 		const quotaOptions = { cwd: quotaCwd, ompPurpose: "quota" as const };
-		const connection = this.createConnection({
-			...quotaOptions,
-			sharedDaemonCredential: sharedDaemonCredentialFingerprint(apiKey),
-			promptIdleTimeoutMs: 30_000,
-			handlers: {
-				onUpdate: ({ sessionId: id, update }) => {
-					if (id === sessionId && update.sessionUpdate === "agent_message_chunk" && update.content.type === "text") text += update.content.text;
+		let connection: ReturnType<typeof this.createConnection>;
+		try {
+			connection = this.createConnection({
+				...quotaOptions,
+				sharedDaemonCredential: sharedDaemonCredentialFingerprint(apiKey),
+				promptIdleTimeoutMs: 30_000,
+				handlers: {
+					onUpdate: ({ sessionId: id, update }) => {
+						if (id === sessionId && update.sessionUpdate === "agent_message_chunk" && update.content.type === "text") text += update.content.text;
+					},
+					onPermission: async () => ({ outcome: { outcome: "cancelled" } }),
 				},
-				onPermission: async () => ({ outcome: { outcome: "cancelled" } }),
-			},
-		});
+			});
+		} catch (error) {
+			try { rmSync(quotaCwd, { recursive: true, force: true }); } catch { /* Best effort cleanup. */ }
+			throw error;
+		}
 		try {
 			const initialize = await connection.initialize(signal);
 			this.assertEpoch(epoch);
@@ -832,7 +837,11 @@ export class AntigravityRuntime {
 				} finally {
 					// Cancellation can race with the refresh delay's abort rejection.
 					// Never let that rejection skip closing the short-lived connection.
-					await connection.close();
+					try {
+						await connection.close();
+					} finally {
+						try { rmSync(quotaCwd, { recursive: true, force: true }); } catch { /* Best effort cleanup. */ }
+					}
 				}
 			}
 		}
@@ -1326,6 +1335,8 @@ export class AntigravityRuntime {
 				binding.permission = undefined;
 				clearTimeout(pending.timer);
 				binding.ompFallbackContextTokens = estimateContextTokens(context);
+				(binding.connection as AntigravityAcpConnection & OmpRoutedConnection).setOmpContextWindow?.(binding.session.sessionId, model.contextWindow);
+				this.ompSyncTools(binding, tools);
 				if (
 					!result.cancelled &&
 					result.optionId &&
@@ -1336,8 +1347,6 @@ export class AntigravityRuntime {
 					pending.resolve({ outcome: { outcome: "cancelled" } });
 				}
 				}, () => this.invalidateBinding(binding));
-				(binding.connection as AntigravityAcpConnection & OmpRoutedConnection).setOmpContextWindow?.(binding.session.sessionId, model.contextWindow);
-				this.ompSyncTools(binding, tools);
 				await this.awaitContinuation(binding, options.signal);
 				return true;
 			}
@@ -1384,13 +1393,13 @@ export class AntigravityRuntime {
 					this.ompCaptureHistory(binding, context.messages, true);
 					binding.ompFallbackContextTokens = estimateContextTokens(context);
 				}
+				(binding.connection as AntigravityAcpConnection & OmpRoutedConnection).setOmpContextWindow?.(binding.session.sessionId, model.contextWindow);
+				this.ompSyncTools(binding, tools);
 				for (const { pending, message } of results) {
 					binding.pendingTools.delete(pending.invocation.id);
 					pending.resolve(toMcpToolResult(message as ToolResultMessage));
 				}
 				}, () => this.invalidateBinding(binding));
-				(binding.connection as AntigravityAcpConnection & OmpRoutedConnection).setOmpContextWindow?.(binding.session.sessionId, model.contextWindow);
-				this.ompSyncTools(binding, tools);
 				await this.awaitContinuation(binding, options.signal);
 				return true;
 			}
@@ -2287,10 +2296,18 @@ export class AntigravityRuntime {
               releaseLease = async (wait = false) => {
                 if (connection.process.alive) {
                   if (wait) {
-                    await Promise.race([
-                      connection.process.exited,
-                      new Promise(resolve => setTimeout(resolve, 2000)),
-                    ]).catch(() => {});
+                    let waitTimer: ReturnType<typeof setTimeout> | undefined;
+                    try {
+                      await Promise.race([
+                        connection.process.exited,
+                        new Promise<void>((resolve) => {
+                          waitTimer = setTimeout(resolve, 2000);
+                          waitTimer.unref?.();
+                        }),
+                      ]).catch(() => {});
+                    } finally {
+                      if (waitTimer) clearTimeout(waitTimer);
+                    }
                   } else {
                     void connection.process.exited.then(releaseOwned).catch(() => {});
                     return;
@@ -2510,7 +2527,7 @@ export class AntigravityRuntime {
 				void relayBridge?.close().catch(() => undefined);
 				const current = this.bindings.get(key);
 				if (current) void current.then((value) => {
-					if (value === createdBinding && this.bindings.get(key) === current && !createdBinding.ompInvalidated) this.bindings.delete(key);
+					if (value === createdBinding && this.bindings.get(key) === current && (!createdBinding.ompInvalidated || !createdBinding.ompDropPromise)) this.bindings.delete(key);
 				}).catch(() => undefined);
 			}).catch(() => undefined);
 			return createdBinding;
@@ -2662,7 +2679,7 @@ export class AntigravityRuntime {
 	): Promise<RequestPermissionResponse> {
 		if (binding?.ompSeedGuard && request.sessionId === binding.session.sessionId) binding.ompSeedGuard.rejectTool();
 		if (!this.ompHasPermissionLoop(binding) ||
-			!binding.writer || binding.writer.finished || binding.permission || binding.abortRequested ||
+			!binding.writer || binding.writer.finished || binding.permission || binding.pendingTools.size > 0 || binding.abortRequested ||
 			request.sessionId !== binding.session.sessionId) {
 			return Promise.resolve({ outcome: { outcome: "cancelled" } });
 		}
@@ -3002,7 +3019,7 @@ function canonicalJson(value: unknown): string {
 	if (value && typeof value === "object") {
 		return `{${Object.entries(value as Record<string, unknown>)
 			.filter(([, child]) => child !== undefined)
-			.sort(([left], [right]) => left.localeCompare(right))
+			.sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
 			.map(([key, child]) => `${JSON.stringify(key)}:${canonicalJson(child)}`)
 			.join(",")}}`;
 	}
