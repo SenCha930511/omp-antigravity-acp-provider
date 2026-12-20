@@ -65,6 +65,7 @@ const AUTHORIZATION_HEADER = /\b(authorization\s*:\s*)(Bearer|Basic)(\s+)\S+/gi;
 const BASIC_TOKEN = /\b(Basic\s+)\S+/gi;
 const COOKIE_HEADER = /\b(cookie\s*:\s*)[^\r\n]+/gi;
 const GOOGLE_TOKEN = /\b(?:ya29\.[A-Za-z0-9._-]+|1\/\/[A-Za-z0-9._-]+)/g;
+const API_KEY_TOKEN = /\b(?:AIza|sk-|npm_|gh[opurs]_)[A-Za-z0-9_-]{12,}/g;
 
 export function redactSensitiveText(text: string | undefined | null): string {
   if (!text) return "";
@@ -77,5 +78,6 @@ export function redactSensitiveText(text: string | undefined | null): string {
     .replace(BARE_OAUTH_PAIR, `$1$2${MASK}`)
     .replace(BEARER_TOKEN, `$1${MASK}`)
     .replace(BASIC_TOKEN, `$1${MASK}`)
-    .replace(GOOGLE_TOKEN, MASK);
+    .replace(GOOGLE_TOKEN, MASK)
+    .replace(API_KEY_TOKEN, MASK);
 }

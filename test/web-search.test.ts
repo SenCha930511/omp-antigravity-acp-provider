@@ -9,7 +9,7 @@ import type { OmpCommandContext } from "../extension/auth-sync.ts";
 import { registerOmpAdapter } from "../extension/index.ts";
 import { TierConnection } from "../extension/runtime.mjs";
 import { createWarmRolePool, type WarmRoleEntry } from "../extension/warm-role-pool.ts";
-import { runWebSearch } from "../extension/web-search.ts";
+import { isNonPublicHost, runWebSearch } from "../extension/web-search.ts";
 
 const fixture = fileURLToPath(new URL("../../test/fixtures/web-search-acp.mjs", import.meta.url));
 
@@ -602,4 +602,24 @@ test("web search fences checkout and return across invalidation during startup",
   assert.ok(fresh, "the custom credential identifies the retained connection");
   assert.equal(fresh.cwd, f.records[0].cwd);
   assert.equal(f.pool.put(fresh), true);
+});
+
+test("isNonPublicHost rejects IPv4-mapped IPv6 and CGNAT addresses while allowing public hosts", () => {
+  for (const host of [
+    "127.0.0.1",
+    "10.0.0.1",
+    "100.64.0.1",
+    "100.127.255.254",
+    "169.254.169.254",
+    "[::ffff:7f00:1]",
+    "[::ffff:a9fe:a9fe]",
+    "::ffff:127.0.0.1",
+    "[0:0:0:0:0:0:0:1]",
+    "[::1]",
+  ]) {
+    assert.equal(isNonPublicHost(host), true, `expected ${host} to be non-public`);
+  }
+  for (const host of ["example.org", "8.8.8.8", "100.63.255.254", "100.128.0.1", "[::ffff:0808:0808]"]) {
+    assert.equal(isNonPublicHost(host), false, `expected ${host} to be public`);
+  }
 });

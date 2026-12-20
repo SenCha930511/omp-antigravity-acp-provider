@@ -48,6 +48,10 @@ test("masks camelCase, hyphenated, header and bare token shapes", () => {
   assert.equal(redactSensitiveText('{"authorization":"Bearer ya29.secret"}'), '{"authorization":"***"}');
   assert.equal(redactSensitiveText("upstream returned ya29.a0ARrdaM-9x"), "upstream returned ***");
   assert.equal(redactSensitiveText("refresh 1//0g-abc_DEF"), "refresh ***");
+  assert.equal(redactSensitiveText("key AIzaSyDUMMYKEY1234567890"), "key ***");
+  assert.equal(redactSensitiveText("tok sk-antigravity123456"), "tok ***");
+  assert.equal(redactSensitiveText("npm npm_1234567890abcdef"), "npm ***");
+  assert.equal(redactSensitiveText("gh ghp_1234567890abcdef"), "gh ***");
 });
 
 test("keeps diagnostics with ambiguous keys intact", () => {

@@ -119,6 +119,16 @@ test("redactTail keeps the newest output and still masks secrets", () => {
   assert.doesNotMatch(tail, /BEGIN/u);
 });
 
+test("redactTail masks JSON Authorization headers, quoted Bearer values, and secondary cookies", () => {
+  const jsonHeader = redactTail('{"Authorization":"Bearer my-secret-123456"}');
+  assert.doesNotMatch(jsonHeader, /my-secret-123456/u);
+  const quotedBearer = redactTail('Authorization: "Bearer another-secret-654321"');
+  assert.doesNotMatch(quotedBearer, /another-secret-654321/u);
+  const cookies = redactTail("Cookie: session=abc123; csrf=xyz789\nnext line");
+  assert.doesNotMatch(cookies, /abc123|xyz789/u);
+  assert.match(cookies, /next line$/u);
+});
+
 test("OAuth token refresh EOF is a transport failure with proxy guidance", () => {
   const failure = classify("oauth2.googleapis.com/token: EOF");
   assert.equal(failure.code, "transport");

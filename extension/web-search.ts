@@ -1,5 +1,4 @@
 import type { SessionUpdate } from "@agentclientprotocol/sdk";
-import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -7,7 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { AcpFailure, acpFailureHint, classifyAcpFailure } from "./acp-errors.ts";
 import { thoughtRoute } from "./model-catalog.ts";
 import { choices, selector } from "./selectors.ts";
-import { authenticateForCredential, sessionModes, type TierConnection } from "./runtime.mjs";
+import { authenticateForCredential, sessionModes, sharedDaemonCredentialFingerprint, type TierConnection } from "./runtime.mjs";
 import type { AcpNewSessionResponse } from "./runtime/acp/session-state.ts";
 import type { WarmRoleEntry, WarmRolePool } from "./warm-role-pool.ts";
 
@@ -113,14 +112,31 @@ function publicSourceUrl(value: unknown): URL | undefined {
   } catch { return undefined; }
 }
 
-function isNonPublicHost(hostname: string): boolean {
+function isNonPublicIpv4(a: number, b: number): boolean {
+  return a === 0 || a === 10 || a === 127 || (a === 100 && b >= 64 && b <= 127)
+    || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+}
+
+export function isNonPublicHost(hostname: string): boolean {
   const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
   if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) return true;
-  if (host === "::1" || host === "::" || /^f[cd][0-9a-f]{2}:/i.test(host) || /^fe[89ab][0-9a-f]:/i.test(host)) return true;
+  if (
+    host === "::1" || host === "::"
+    || host === "0:0:0:0:0:0:0:1" || host === "0:0:0:0:0:0:0:0"
+    || /^f[cd][0-9a-f]{2}:/i.test(host) || /^fe[89ab][0-9a-f]:/i.test(host)
+  ) return true;
+  const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(host);
+  if (mappedHex) {
+    const hi = Number.parseInt(mappedHex[1]!, 16);
+    return isNonPublicIpv4(hi >> 8, hi & 0xff);
+  }
+  const mappedDotted = /^::ffff:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/i.exec(host);
+  if (mappedDotted) {
+    return isNonPublicIpv4(Number(mappedDotted[1]), Number(mappedDotted[2]));
+  }
   const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
   if (!ipv4) return false;
-  const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
-  return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+  return isNonPublicIpv4(Number(ipv4[1]), Number(ipv4[2]));
 }
 
 function isGroundingRedirect(url: URL): boolean {
@@ -135,12 +151,16 @@ async function defaultResolveRedirect(url: URL, signal: AbortSignal): Promise<UR
   const combined = AbortSignal.any([signal, timeout]);
   try {
     const response = await fetch(url, { method: "HEAD", redirect: "manual", signal: combined });
-    if (response.status < 300 || response.status >= 400) return undefined;
-    const location = response.headers.get("location");
-    if (!location) return undefined;
-    const resolved = publicSourceUrl(new URL(location, url).href);
-    if (!resolved || isGroundingRedirect(resolved) || isNonPublicHost(resolved.hostname)) return undefined;
-    return resolved;
+    try {
+      if (response.status < 300 || response.status >= 400) return undefined;
+      const location = response.headers.get("location");
+      if (!location) return undefined;
+      const resolved = publicSourceUrl(new URL(location, url).href);
+      if (!resolved || isGroundingRedirect(resolved) || isNonPublicHost(resolved.hostname)) return undefined;
+      return resolved;
+    } finally {
+      await response.body?.cancel().catch(() => undefined);
+    }
   } catch {
     return undefined;
   }
@@ -315,7 +335,7 @@ function pickFastSearchModel(session: AcpNewSessionResponse): string | undefined
 }
 
 function credentialKeyOf(apiKey?: string): string {
-  return apiKey ? `key:${createHash("sha256").update(apiKey).digest("hex")}` : "managed";
+  return sharedDaemonCredentialFingerprint(apiKey);
 }
 
 async function searchResult(
@@ -362,13 +382,16 @@ async function searchResult(
   }
 
   const redirectInputs: URL[] = [];
+  const seenRedirects = new Set<string>();
   const addRedirect = (url: URL | undefined) => {
-    if (url && isGroundingRedirect(url) && redirectInputs.length < MAX_REDIRECTS) redirectInputs.push(url);
+    if (!url || !isGroundingRedirect(url) || seenRedirects.has(url.href) || seenRedirects.size >= MAX_REDIRECTS) return;
+    seenRedirects.add(url.href);
+    redirectInputs.push(url);
   };
   for (const url of rawCandidates) addRedirect(url);
   for (const list of [structuredSources, structuredCitations]) {
     for (const value of list ?? []) {
-      if (redirectInputs.length >= MAX_REDIRECTS) break;
+      if (seenRedirects.size >= MAX_REDIRECTS) break;
       addRedirect(publicSourceUrl(record(value)?.url));
     }
   }
@@ -636,7 +659,7 @@ export async function runWebSearch(params: WebSearchParams, deps: SearchDeps) {
             keepWarm = deps.reuse.put({ connection, cwd: connCwd, credentialKey, generation: poolGeneration });
           }
         } finally {
-          if (!keepWarm) await connection.close();
+          if (!keepWarm) await connection.close().catch(() => undefined);
         }
       }
     } finally {

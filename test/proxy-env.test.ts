@@ -32,6 +32,23 @@ test("inherits exclusion entries into the missing case", () => {
   assert.equal(lower.NO_PROXY, "corp.example.com,localhost,127.0.0.1,::1");
 });
 
+test("merges distinct NO_PROXY and no_proxy lists and ignores an empty upper-case value", () => {
+  const both = ensureLoopbackBypass({
+    HTTP_PROXY: "http://p:1",
+    NO_PROXY: "corp.example.com",
+    no_proxy: "internal.example.org,corp.example.com",
+  });
+  assert.equal(both.NO_PROXY, "corp.example.com,internal.example.org,localhost,127.0.0.1,::1");
+  assert.equal(both.no_proxy, "corp.example.com,internal.example.org,localhost,127.0.0.1,::1");
+  const emptyUpper = ensureLoopbackBypass({
+    HTTP_PROXY: "http://p:1",
+    NO_PROXY: "",
+    no_proxy: "internal.example.org",
+  });
+  assert.equal(emptyUpper.NO_PROXY, "internal.example.org,localhost,127.0.0.1,::1");
+  assert.equal(emptyUpper.no_proxy, "internal.example.org,localhost,127.0.0.1,::1");
+});
+
 test("returns the same env object when no proxy variables exist", () => {
   const env = { PATH: "/usr/bin", NO_PROXY: "corp.example.com" };
   assert.equal(ensureLoopbackBypass(env), env);
