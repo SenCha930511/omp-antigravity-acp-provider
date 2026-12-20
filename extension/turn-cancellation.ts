@@ -47,11 +47,13 @@ interface PendingTurn {
 // absolute maxMs cap, gives up. idleMs 0 restores the legacy immediate
 // reconstruction behavior.
 export function steerTimings(env: NodeJS.ProcessEnv = process.env): SteerTimings {
-  const idleMs = Number(env.OMP_ACP_STEER_GRACE_MS ?? 60_000);
+  const rawIdle = env.OMP_ACP_STEER_GRACE_MS;
+  const idleMs = rawIdle === undefined || rawIdle.trim() === "" ? 60_000 : Number(rawIdle);
   if (!Number.isSafeInteger(idleMs) || idleMs < 0 || idleMs > 600_000) {
     throw new Error("OMP_ACP_STEER_GRACE_MS must be an integer between 0 and 600000");
   }
-  const maxMs = Number(env.OMP_ACP_STEER_GRACE_MAX_MS ?? 300_000);
+  const rawMax = env.OMP_ACP_STEER_GRACE_MAX_MS;
+  const maxMs = rawMax === undefined || rawMax.trim() === "" ? 300_000 : Number(rawMax);
   if (!Number.isSafeInteger(maxMs) || maxMs < 0 || maxMs > 3_600_000 || (maxMs > 0 && maxMs < 100)) {
     throw new Error("OMP_ACP_STEER_GRACE_MAX_MS must be 0 or an integer between 100 and 3600000");
   }

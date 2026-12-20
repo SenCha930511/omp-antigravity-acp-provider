@@ -225,14 +225,27 @@ function readApprovalMode(file: string): OmpApprovalMode | undefined {
 function approvalModeArg(argv: readonly string[]): OmpApprovalMode | undefined {
   const terminator = argv.indexOf("--");
   if (terminator !== -1) argv = argv.slice(0, terminator);
-  if (argv.includes("--auto-approve")) return "yolo";
+  let matched: OmpApprovalMode | undefined;
   for (let index = 0; index < argv.length; index++) {
     const arg = argv[index]!;
-    const value = arg === "--approval-mode" ? argv[index + 1]
-      : arg.startsWith("--approval-mode=") ? arg.slice("--approval-mode=".length) : undefined;
-    if (value !== undefined) return OMP_APPROVAL_MODES.has(value as OmpApprovalMode) ? value as OmpApprovalMode : undefined;
+    if (arg === "--auto-approve") {
+      matched = "yolo";
+      continue;
+    }
+    let value: string | undefined;
+    if (arg === "--approval-mode") {
+      if (index + 1 < argv.length) {
+        value = argv[index + 1];
+        index++;
+      }
+    } else if (arg.startsWith("--approval-mode=")) {
+      value = arg.slice("--approval-mode=".length);
+    }
+    if (value !== undefined && OMP_APPROVAL_MODES.has(value as OmpApprovalMode)) {
+      matched = value as OmpApprovalMode;
+    }
   }
-  return undefined;
+  return matched;
 }
 
 function configOverlayArgs(argv: readonly string[], cwd: string): string[] {

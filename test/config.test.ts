@@ -97,6 +97,8 @@ test("OMP approval mode loads CLI config overlays in order", async t => {
   await t.test("explicit approval flags override overlays", () => {
     assert.equal(readOmpApprovalMode(agent, project, ["omp", "--approval-mode", "write", "--config=a.yml"]), "write");
     assert.equal(readOmpApprovalMode(agent, project, ["omp", "--config=a.yml", "--auto-approve"]), "yolo");
+    assert.equal(readOmpApprovalMode(agent, project, ["omp", "--auto-approve", "--approval-mode", "always-ask"]), "always-ask");
+    assert.equal(readOmpApprovalMode(agent, project, ["omp", "--approval-mode", "write", "--approval-mode=always-ask"]), "always-ask");
   });
 
   await t.test("missing and unreadable overlays leave earlier settings intact", () => {

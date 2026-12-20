@@ -283,6 +283,10 @@ export class TranscriptRouting {
     return this.byTranscript.get(transcriptId)?.owner;
   }
 
+  resolve(transcriptId: string): string {
+    return this.byTranscript.get(transcriptId)?.id ?? transcriptId;
+  }
+
   take(transcriptId: string, file?: string): string {
     if (transcriptId.includes(":side:")) return transcriptId;
     const attempt = this.pending.get(transcriptId);

@@ -848,13 +848,17 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     return turn;
   }
 
+  async function stopQuotaProbe(): Promise<void> {
+    const probe = managedQuota?.probe;
+    probe?.controller.abort();
+    await probe?.promise;
+  }
+
   // Logout, policy changes and a full shutdown all land here: a standby must
   // never outlive the pool it would serve.
   async function closePool() {
     await stopWarmup();
-    const probe = managedQuota?.probe;
-    probe?.controller.abort();
-    await probe?.promise;
+    await stopQuotaProbe();
     lifecycle.clearAllServerManagedMarks();
     await lifecycle.closeAll();
     await runtimes.closeAll();
@@ -897,7 +901,8 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
   const notifyAcpCompactions = async (ctx: OmpCommandContext) => {
     const transcriptId = ctx?.sessionManager?.getSessionId?.();
     if (!transcriptId) return;
-    const saved = await sessionStore.get(ownerRoutingId(transcriptId) ?? transcriptId).catch(() => undefined);
+    const routedId = routing.resolve(transcriptId);
+    const saved = await sessionStore.get(ownerRoutingId(routedId) ?? routedId).catch(() => undefined);
     if (!saved) return;
     for (const connection of connections) {
       for (const notice of connection.takeCompactionNotices?.(saved.acpSessionId) ?? []) {
@@ -1117,6 +1122,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     acquireRuntimeForSessionAsync: acquireRuntimeChecked,
     peekRuntimeForSession: sessionId => runtimes.peek(sessionId),
     getSavedSessionCount: savedSessionCount,
+    resolveSessionId: id => routing.resolve(id),
     getPermissionMode: () => permissionMode,
     getPermissionPreference: () => permissionPreference,
     getAllRuntimes: () => runtimes.values(),
@@ -1352,7 +1358,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       stopObservingSessionStore();
       lifecycle.clearAllServerManagedMarks();
       if (sharedEngines.get(stateDir) === engine) sharedEngines.delete(stateDir);
-      await closeRoleTurns();
+      await Promise.allSettled([closeRoleTurns(), stopQuotaProbe()]);
     },
   };
   const stopObservingSessionStore = registerSessionStoreMutationObserver(stateDir, {

@@ -90,6 +90,7 @@ export interface CommandControllerDeps {
   acquireRuntimeForSessionAsync?: (sessionId?: string) => Promise<{ value: RuntimeBundleView; release: () => void }>;
   peekRuntimeForSession: (sessionId?: string) => RuntimeBundleView | undefined;
   getSavedSessionCount: () => number;
+  resolveSessionId?: (sessionId: string) => string;
   getPermissionMode: () => string;
   getPermissionPreference?: () => string;
   syncFollowedPermissions?: (cwd?: string) => Promise<void> | void;
@@ -360,7 +361,10 @@ async function resolveOmpApiKey(ctx: OmpCommandContext | undefined, sessionId?: 
 }
 
 export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
-  const sessionIdOf = (ctx: OmpCommandContext | undefined): string | undefined => ctx?.sessionManager?.getSessionId?.();
+  const sessionIdOf = (ctx: OmpCommandContext | undefined): string | undefined => {
+    const raw = ctx?.sessionManager?.getSessionId?.();
+    return raw && deps.resolveSessionId ? deps.resolveSessionId(raw) : raw;
+  };
 
   return async function handleCommand(args: string, ctx: OmpCommandContext): Promise<void> {
     deps.auth.watchOmpCredentials(ctx);
@@ -450,8 +454,8 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
       const next = { ...deps.getToolPolicy(), nativeTools: mode };
       saveToolPolicy(deps.toolPolicyPath, next);
       updateAdapterConfig(deps.configPath, { nativeTools: mode });
-      await deps.closeAllRuntimes();
       deps.setToolPolicy(next);
+      await deps.closeAllRuntimes();
       ctx.ui.notify(`Native tools: ${mode}. ACP connections will be recreated on the next request with the new policy.`, "info");
       return;
     }

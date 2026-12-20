@@ -110,7 +110,7 @@ export class AcpSessionStore {
       const sink = this.sink();
       if (sink) {
         sink.noteStoreRetired(`sid:${record.piSessionId}`, record.acpSessionId);
-        void sink.flushStoreNotes?.();
+        void sink.flushStoreNotes?.().catch(() => undefined);
       }
       return undefined;
     });

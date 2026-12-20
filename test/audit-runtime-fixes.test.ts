@@ -12,6 +12,13 @@ import { computeSharedDaemonKey } from "../extension/runtime/acp/shared-daemon-p
 import { BoundedStderrTail } from "../extension/runtime/acp/stderr-tail.ts";
 import { ACP_STEP_TEXT_BYTES, buildPromptParts } from "../extension/runtime/prompt.ts";
 import { AntigravityRuntime } from "../extension/runtime/runtime.ts";
+import { restoreOmpToolDescriptions } from "../extension/tool-catalog.ts";
+import { cleanOmpSystemInstructions } from "../extension/tool-routing.ts";
+import { TranscriptRouting } from "../extension/transcript-routing.ts";
+import { steerTimings } from "../extension/turn-cancellation.ts";
+import { TierConnection } from "../extension/tier-connection.ts";
+import { AgentNoticeFilter } from "../extension/agent-notices.ts";
+import type { Tool } from "@earendil-works/pi-ai";
 
 test("canonicalJson uses locale-independent code-unit key ordering and verifies bundled manifest", () => {
   const sample = {
@@ -157,5 +164,82 @@ test("supervisor shuts down cleanly on early agent exit without hanging on broke
   assert.equal(code, 0);
   assert.equal(signal, null);
   assert.equal(Buffer.concat(out).toString("utf8"), "hi\n");
+});
+
+test("steerTimings treats empty environment variables as unset defaults", () => {
+  assert.deepEqual(
+    steerTimings({ OMP_ACP_STEER_GRACE_MS: "", OMP_ACP_STEER_GRACE_MAX_MS: "  " }),
+    { idleMs: 60_000, maxMs: 300_000 },
+  );
+});
+
+test("cleanOmpSystemInstructions does not treat inline backtick code spans as unclosed fences", () => {
+  const input = [
+    "```inline``` example on one line",
+    "## MCP Tool Routes",
+    "drop me",
+    "## Keep Heading",
+    "keep me",
+  ].join("\n");
+  const cleaned = cleanOmpSystemInstructions(input);
+  assert.doesNotMatch(cleaned, /drop me/u);
+  assert.match(cleaned, /keep me/u);
+});
+
+test("restoreOmpToolDescriptions tolerates undefined tool description", () => {
+  const instructions = [
+    "namespace functions {",
+    "// Read a file.",
+    "type read = (_: { file_path: string }) => any;",
+    "}",
+  ].join("\n");
+  const tools = [{ name: "read", label: "read", parameters: { type: "object", properties: { file_path: { type: "string" } } } }] as unknown as Tool[];
+  const restored = restoreOmpToolDescriptions(tools, instructions);
+  assert.equal(restored[0]!.description, "Read a file.");
+});
+
+test("TranscriptRouting.resolve returns the rotated routing id without mutating state", () => {
+  const routing = new TranscriptRouting();
+  const oldOwner = { id: "old" } as never;
+  const newOwner = { id: "new" } as never;
+  const attempt = routing.noteStream("old-route", oldOwner);
+  assert.equal(routing.take("transcript-1", "/tmp/a.jsonl"), "transcript-1");
+  void attempt;
+  routing.noteStream("transcript-1", oldOwner);
+  routing.take("transcript-1", "/tmp/a.jsonl");
+  routing.noteStream("rotated-route", newOwner, oldOwner);
+  assert.equal(routing.resolve("transcript-1"), "transcript-1");
+  assert.equal(routing.take("transcript-1", "/tmp/a.jsonl"), "rotated-route");
+  assert.equal(routing.resolve("transcript-1"), "rotated-route");
+});
+
+test("TierConnection does not flush held AgentNoticeFilter text into a steer-muted turn", async () => {
+  const emitted: string[] = [];
+  const conn = Object.create(TierConnection.prototype) as unknown as {
+    steerMuted: Set<string>;
+    steerActivity: Map<string, Set<() => void>>;
+    noticeFilter: AgentNoticeFilter;
+    noticeClosed: Set<string>;
+    noticeHandler: (notification: unknown) => Promise<void>;
+    emitHeldNotice: (sessionId: string, force?: boolean) => Promise<void>;
+    promptWithContinuations: (req: { sessionId: string; prompt: unknown[] }, signal?: AbortSignal, userSignal?: AbortSignal) => Promise<{ stopReason: string }>;
+    promptForModel: (req: unknown) => Promise<{ stopReason: string }>;
+    maxContinuations: number;
+  };
+  conn.steerMuted = new Set(["s1"]);
+  conn.steerActivity = new Map();
+  conn.noticeFilter = new AgentNoticeFilter();
+  conn.noticeClosed = new Set();
+  conn.noticeHandler = async (n) => { emitted.push(JSON.stringify(n)); };
+  conn.noticeFilter.accept("s1", "⚠");
+  await conn.emitHeldNotice("s1", true);
+  assert.deepEqual(emitted, []);
+
+  // Also verify promptWithContinuations stops when userSignal is aborted.
+  let calls = 0;
+  conn.maxContinuations = 3;
+  conn.promptForModel = async () => { calls++; return { stopReason: "max_tokens" }; };
+  await conn.promptWithContinuations({ sessionId: "s1", prompt: [] }, undefined, AbortSignal.abort());
+  assert.equal(calls, 1);
 });
 

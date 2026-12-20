@@ -98,6 +98,7 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
   confirmedThinking: { model: string; effort: string } | undefined;
   debugToolUpdates: boolean;
   activePrompts = 0;
+  private readonly activePromptsBySession = new Map<string, number>();
   usageQueryCount = 0;
   usageQueryMs = 0;
   usageMode: "auto" | "off" = "auto";
@@ -231,6 +232,14 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
         }
         return;
       }
+      if (this.steerMuted.has(notification.sessionId)) {
+        // The turn cannot be cancelled and is draining towards its natural
+        // end: the update proves it is alive and extends the steering grace,
+        // while output-mutating updates stay frozen so the checkpointed
+        // fingerprint still matches what OMP retained at the boundary.
+        for (const listener of [...this.steerActivity.get(notification.sessionId) ?? []]) listener();
+        if (STEER_FROZEN_UPDATES.has(update.sessionUpdate ?? "")) return;
+      }
       let forward = notification;
       if (update.sessionUpdate === "agent_message_chunk" && update.content?.type === "text" && typeof update.content.text === "string") {
         const retriesBefore = this.noticeFilter.retryNotices;
@@ -244,14 +253,6 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
       } else if (update.sessionUpdate !== "agent_message_chunk" ||
         update.content?.type !== "text" || typeof update.content.text !== "string") {
         await this.emitHeldNotice(notification.sessionId);
-      }
-      if (this.steerMuted.has(notification.sessionId)) {
-        // The turn cannot be cancelled and is draining towards its natural
-        // end: the update proves it is alive and extends the steering grace,
-        // while output-mutating updates stay frozen so the checkpointed
-        // fingerprint still matches what OMP retained at the boundary.
-        for (const listener of [...this.steerActivity.get(notification.sessionId) ?? []]) listener();
-        if (STEER_FROZEN_UPDATES.has(update.sessionUpdate ?? "")) return;
       }
       if (showAcpUpdate(forward, this.debugToolUpdates)) await handlers.onUpdate?.(forward);
       else if (isToolUpdate) handlers.onHiddenToolAttempt?.(notification.sessionId);
@@ -497,6 +498,10 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
   }
   private async emitHeldNotice(sessionId: string, force = false): Promise<void> {
     if (!force && this.noticeClosed?.has(sessionId)) return;
+    if (this.steerMuted?.has(sessionId)) {
+      if (force) this.noticeFilter?.flush(sessionId);
+      return;
+    }
     const retriesBefore = this.noticeFilter?.retryNotices;
     const held = this.noticeFilter?.flush(sessionId);
     if (this.noticeFilter?.retryNotices !== retriesBefore) await this.ompHandlers.onActivity?.(sessionId);
@@ -511,7 +516,7 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
   async retireForReplacement(key: string, id: string) {
     await this.retryOwnership();
     const unloaded = !Object.keys(this.getSessionState(id)).length;
-    if (!this.activePrompts) this.dropSessionState(id);
+    if ((this.activePromptsBySession?.get(id) ?? 0) === 0) this.dropSessionState(id);
     if (unloaded) {
       const token = this.cleanupLeases?.get(id);
       if (token) {
@@ -576,7 +581,12 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
   }
 
   async promptWithoutUsageDeltas(request: Parameters<AntigravityAcpConnection["prompt"]>[0], signal?: AbortSignal) {
-    return super.prompt(request, signal);
+    try {
+      return await super.prompt(request, signal);
+    } finally {
+      try { await this.emitHeldNotice(request.sessionId, true); } catch { /* Best effort flush. */ }
+      this.noticeFilter?.forget(request.sessionId);
+    }
   }
 
   private readUsage(sessionId: string, signal?: AbortSignal): Promise<SessionUsage | undefined> {
@@ -662,9 +672,13 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
     return super.prompt(request, signal);
   }
 
-  private async promptWithContinuations(request: Parameters<AntigravityAcpConnection["prompt"]>[0], signal?: AbortSignal) {
+  private async promptWithContinuations(
+    request: Parameters<AntigravityAcpConnection["prompt"]>[0],
+    signal?: AbortSignal,
+    userSignal?: AbortSignal,
+  ) {
     let response = await this.promptForModel(request, signal);
-    for (let count = 0; count < this.maxContinuations && !signal?.aborted; count++) {
+    for (let count = 0; count < this.maxContinuations && !signal?.aborted && !userSignal?.aborted && !this.steerMuted?.has(request.sessionId); count++) {
       if (response.stopReason !== "max_tokens" && response.stopReason !== "max_turn_requests") break;
       if (this.noticeFilter.consumeOutputLimitNotice(request.sessionId)) break;
       const continued = await this.promptForModel({ sessionId: request.sessionId, prompt: [{ type: "text", text: CONTINUATION_PROMPT }] }, signal);
@@ -685,6 +699,7 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
   ): Promise<PromptResponse> {
     this.activePrompts++;
     const id = request.sessionId;
+    this.activePromptsBySession.set(id, (this.activePromptsBySession.get(id) ?? 0) + 1);
     // A previous turn that threw before its capture was consumed must not leak
     // that evidence into this turn's failure classification.
     this.noticeFilter?.consumeCaptured(id);
@@ -728,7 +743,7 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
       const dbCursor = dbPath === undefined ? undefined : peekMaxModelStepIdx(dbPath);
       const started = performance.now();
       this.firstOutput?.set(id, started);
-      const response = await this.promptWithContinuations(request, deferred?.signal ?? signal);
+      const response = await this.promptWithContinuations(request, deferred?.signal ?? signal, signal);
       this.diagnostics?.record("acp.prompt", performance.now() - started);
       if (abortedAt !== undefined && ["cancelled", "end_turn"].includes(response.stopReason)) this.diagnostics?.record("acp.cancel-confirmation", performance.now() - abortedAt);
       // Observe completion before issuing optional supplemental billing requests.
@@ -794,6 +809,9 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
       } finally {
         this.noticeFilter?.forget(id);
         this.activePrompts--;
+        const remaining = (this.activePromptsBySession.get(id) ?? 1) - 1;
+        if (remaining <= 0) this.activePromptsBySession.delete(id);
+        else this.activePromptsBySession.set(id, remaining);
         try { await this.cleanup?.touch(id); } catch { /* Keep accounting optional. */ }
       }
     }
