@@ -273,6 +273,24 @@ for (const script of ["exit 1", "echo prerelease"]) {
   assert.equal(env.AGY_ACP_BIN, undefined);
 }
 
+// agy 1.6.1 rejects `acp --version`; a CLI whose `acp --help` succeeds is still
+// selected with the top-level `--version`, and one without `acp` is not.
+for (const [acpHelpExit, expected] of [[0, "cli"], [1, "managed"]] as const) {
+  stubAgy(`if [ "$1" = "acp" ] && [ "$2" = "--version" ]; then
+  echo 'Error: flags provided but not defined: -version' >&2
+  exit 1
+fi
+if [ "$1" = "acp" ] && [ "$2" = "--help" ]; then exit ${acpHelpExit}; fi
+if [ "$1" = "--version" ]; then echo 1.6.1; exit 0; fi
+exit 2`);
+  setManagedVersion("1.4.5");
+  const env = freshEnv();
+  const stateDir = freshStateDir();
+  const plan = await planFor(stateDir, { env });
+  assert.equal(plan.source, expected);
+  if (expected === "cli") assert.equal(plan.cliVersion, "1.6.1");
+}
+
 // No CLI on PATH keeps the managed runtime.
 {
   removeAgy();

@@ -421,13 +421,11 @@ async function probeAgyCli(
   env: NodeJS.ProcessEnv,
   signal?: AbortSignal,
 ): Promise<AgyCli | undefined> {
-  try {
-    // `acp --version` both proves the subcommand exists and reports the
-    // bundled server version; a CLI without it must not be selected.
-    const launch = resolveCommandProbe(file, ["acp", "--version"]);
-    const probeEnv: NodeJS.ProcessEnv = env.AGY_CLI_DISABLE_AUTO_UPDATE !== undefined
-      ? env
-      : { ...env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
+  const probeEnv: NodeJS.ProcessEnv = env.AGY_CLI_DISABLE_AUTO_UPDATE !== undefined
+    ? env
+    : { ...env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
+  const run = async (args: string[]): Promise<string> => {
+    const launch = resolveCommandProbe(file, args);
     const { stdout } = await execFileAsync(launch.command, launch.args, {
       encoding: "utf8",
       env: probeEnv,
@@ -436,6 +434,21 @@ async function probeAgyCli(
       windowsVerbatimArguments: process.platform === "win32" && isWindowsBatchFile(file),
       ...(signal ? { signal } : {}),
     });
+    return stdout;
+  };
+  try {
+    // `acp --version` both proves the subcommand exists and reports the
+    // bundled server version; a CLI without it must not be selected.
+    // agy 1.6.1 rejects `acp --version` as an undefined flag; there
+    // `acp --help` proves the subcommand and the top-level `--version`
+    // reports the CLI version.
+    let stdout: string;
+    try {
+      stdout = await run(["acp", "--version"]);
+    } catch {
+      await run(["acp", "--help"]);
+      stdout = await run(["--version"]);
+    }
     const version = /\d+\.\d+\.\d+/.exec(stdout)?.[0];
     return version ? { path: file, version, stamp: binaryStamp(file) } : undefined;
   } catch {

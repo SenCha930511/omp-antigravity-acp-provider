@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Keep selecting the `agy` CLI runtime after agy 1.6.1, which rejects `agy acp --version`. The probe now falls back to `agy acp --help` plus the top-level `agy --version`, so a CLI update no longer silently switches the adapter to the managed runtime, which ignores the CLI's Google Cloud (ADC) login and opens a personal Google OAuth consent at `session/new`.
+
 ## 0.4.4 — 2026-12-16
 
 - Re-apply OMP system instructions after a completed server-side compaction on warm sessions without a cold history rebuild. The adapter tracks `compaction_update` revisions, resumes replaceable-prompt sessions via `session/resume`, falls back to the `urn:omp:antigravity-acp:instructions` message on legacy or refused-resume sessions and `/btw` shadows, and preserves pending refreshes across concurrent completions and pre-dispatch rollbacks. Added in [#95](https://github.com/SenCha930511/omp-antigravity-acp-provider/pull/95).
