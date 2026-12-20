@@ -661,7 +661,7 @@ test("argument completions list every subcommand and stay in sync with the handl
   const all = items("");
   const labels = all.map(item => item.label);
   assert.deepEqual(labels,
-    ["status", "account", "login", "logout", "usage", "context", "cleanup", "native-tools", "shared-daemon", "permissions", "refresh"]);
+    ["status", "account", "login", "logout", "usage", "context", "cleanup", "native-tools", "shared-daemon", "permissions", "refresh", "update", "doctor"]);
   for (const item of all) {
     assert.equal(item.value, `${item.label} `);
     assert.ok(item.description.length > 0);
@@ -797,4 +797,86 @@ test("account accurately labels GEMINI_API_KEY and GCP ADC instead of not signed
   process.env.GOOGLE_APPLICATION_CREDENTIALS = adcFile;
   await fixture.handler("account", fixture.ctx);
   assert.match(fixture.notices.at(-1)!, /Google account:\s+signed in · gcloud Application Default Credentials/);
+});
+
+test("update and update check report status and reject invalid arguments", async t => {
+  const fixture = makeHandler();
+  t.after(() => fs.rmSync(fixture.state, { recursive: true, force: true }));
+  const calls: boolean[] = [];
+  fixture.deps.updateManagedRuntime = async ({ checkOnly, onProgress }) => {
+    calls.push(checkOnly);
+    if (!checkOnly) onProgress("Verified signed runtime manifest.");
+    return checkOnly
+      ? {
+        mode: "check",
+        channel: "managed",
+        installedVersion: "1.3.0",
+        approvedVersion: "1.4.5",
+        latestVersion: "1.5.0",
+        updateAvailable: true,
+        approvalPending: true,
+        message: "Managed runtime 1.4.5 is available.",
+      }
+      : {
+        mode: "update",
+        channel: "managed",
+        installedVersion: "1.4.5",
+        changed: true,
+        message: "Managed Antigravity ACP runtime updated to 1.4.5.",
+      };
+  };
+  await fixture.handler("update check", fixture.ctx);
+  assert.match(fixture.notices.at(-1)!, /Antigravity ACP runtime check/);
+  assert.match(fixture.notices.at(-1)!, /Update available:\s+yes/);
+  assert.match(fixture.notices.at(-1)!, /Approval pending:\s+yes/);
+
+  await fixture.handler("update", fixture.ctx);
+  assert.ok(fixture.notices.some(n => n.includes("Verified signed runtime manifest.")));
+  assert.match(fixture.notices.at(-1)!, /Antigravity ACP runtime update/);
+  assert.match(fixture.notices.at(-1)!, /Changed:\s+yes/);
+
+  await assert.rejects(fixture.handler("update force", fixture.ctx), /Usage: \/antigravity-acp update \[check\]/);
+  await assert.rejects(fixture.handler("update check extra", fixture.ctx), /Usage: \/antigravity-acp update \[check\]/);
+  assert.deepEqual(calls, [true, false]);
+  assert.equal(fixture.runtimeCreates(), 0);
+
+  const complete = createAntigravityArgumentCompletions({ catalog: { currentModels: [] } });
+  assert.deepEqual(complete("update ")?.map(item => item.value), ["update check "]);
+});
+
+test("doctor produces a read-only diagnostic report without starting a runtime", async t => {
+  const fixture = makeHandler();
+  t.after(() => fs.rmSync(fixture.state, { recursive: true, force: true }));
+  fixture.deps.inspectLaunchPlan = async () => ({
+    source: "cli",
+    cliPath: "/usr/local/bin/agy",
+    cliVersion: "1.5.30",
+    quota: { kind: "cli", cliPath: "/usr/local/bin/agy" },
+    installManaged: false,
+  });
+  fixture.deps.getRuntimeSourcePreference = () => "auto";
+  fixture.deps.isWarmupEnabled = () => true;
+  fixture.deps.getLastToolAudit = () => ({
+    offered: ["read", "broken_tool"],
+    available: ["read"],
+    omitted: [{ name: "broken_tool", reason: "schema omitted (unsupported)" }],
+  });
+  fixture.deps.getDiagnosticsStatus = () => ({
+    enabled: true,
+    samples: 2,
+    capacity: 128,
+    stages: { "runtime.prepare": { count: 2, medianMs: 12.5, maxMs: 20 } },
+    rebuilds: { count: 1, capacity: 32, byReason: { "main:prefix-mismatch": 1 }, recent: [] },
+  });
+  await fixture.handler("doctor", fixture.ctx);
+  const report = fixture.notices.at(-1)!;
+  assert.match(report, /^Antigravity ACP doctor \(read-only\)/);
+  assert.match(report, /Channel:\s+cli/);
+  assert.match(report, /CLI version:\s+1\.5\.30/);
+  assert.match(report, /Omitted broken_tool:\s+schema omitted \(unsupported\)/);
+  assert.match(report, /runtime\.prepare:\s+2 calls · median 12\.5 ms · max 20 ms/);
+  assert.match(report, /Rebuilds:\s+main:prefix-mismatch=1/);
+  assert.equal(fixture.runtimeCreates(), 0);
+
+  await assert.rejects(fixture.handler("doctor extra", fixture.ctx), /Usage: \/antigravity-acp doctor/);
 });

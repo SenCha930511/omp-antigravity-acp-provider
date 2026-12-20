@@ -68,9 +68,11 @@ import {
   SessionCleanup,
   TierConnection,
   Type,
+  checkAntigravityAcpUpdate,
   clearAntigravityCredentials,
   createAntigravityProvider,
   isAntigravityLoggedOut,
+  inspectRuntimeSetup,
   inspectSharedDaemons,
   loadConfig,
   planToolProjection,
@@ -80,6 +82,7 @@ import {
   resolveAntigravityCliTokenPath,
   sharedDaemonCredentialFingerprint,
   stopSharedDaemons,
+  updateAntigravityAcpRuntime,
   usableApiKey,
   type OmpStreamOptions,
 } from "./runtime.mjs";
@@ -392,7 +395,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     });
     readiness ??= launchPlan.then(async plan => {
       if (!plan) throw new Error("ACP runtime launch plan is not ready.");
-      selectedLaunchPlan = await prepareManagedRuntime(plan);
+      selectedLaunchPlan = await prepareManagedRuntime(plan, { configPath });
     }).catch((error: unknown) => {
       readiness = undefined;
       launchPlan = undefined;
@@ -1135,6 +1138,57 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       await closePool();
     },
     inspectSharedDaemons: () => inspectSharedDaemons(stateDir),
+    inspectLaunchPlan: () => inspectRuntimeLaunchPlan(stateDir),
+    getRuntimeSetup: () => inspectRuntimeSetup({ configPath }),
+    getRuntimeSourcePreference: () => adapterConfig.runtimeSource,
+    getLastToolAudit: () => lastToolAudit,
+    getDiagnosticsStatus: () => diagnostics.status(),
+    isWarmupEnabled: () => warmupEnabled,
+    async updateManagedRuntime({ checkOnly, onProgress }) {
+      const plan = await inspectRuntimeLaunchPlan(stateDir).catch(() => undefined);
+      if (plan && plan.source !== "managed") {
+        return {
+          mode: checkOnly ? "check" : "update",
+          channel: plan.source,
+          ...(plan.cliVersion ? { installedVersion: plan.cliVersion } : {}),
+          message: `The active runtime is managed externally (${plan.source}). Update it with its own installer; no managed runtime was downloaded.`,
+        };
+      }
+      if (checkOnly) {
+        const status = await checkAntigravityAcpUpdate(true);
+        return {
+          mode: "check",
+          channel: status.managed ? "managed" : (status.launch?.source ?? "missing"),
+          ...(status.installedVersion ? { installedVersion: status.installedVersion } : {}),
+          approvedVersion: status.approvedVersion,
+          latestVersion: status.latestVersion,
+          updateAvailable: status.updateAvailable,
+          approvalPending: status.approvalPending,
+          message: status.updateAvailable
+            ? `Managed runtime ${status.approvedVersion} is available. Run /antigravity-acp update to install it.`
+            : "Managed runtime is up to date with the signed manifest.",
+        };
+      }
+      if (roleTurns.size > 0 || runtimes.values().some(bundle => bundle.isBusy())) {
+        throw new Error("Wait for active Antigravity requests to finish before updating the managed runtime.");
+      }
+      const updated = await updateAntigravityAcpRuntime(onProgress, { configPath });
+      if (updated.changed) {
+        await closePool();
+        readiness = undefined;
+        launchPlan = undefined;
+        selectedLaunchPlan = undefined;
+      }
+      return {
+        mode: "update",
+        channel: "managed",
+        installedVersion: updated.version,
+        changed: updated.changed,
+        message: updated.changed
+          ? `Managed Antigravity ACP runtime updated to ${updated.version}. Subsequent turns will launch the updated binary.`
+          : `Managed Antigravity ACP runtime ${updated.version} is already installed and verified.`,
+      };
+    },
     onModelsUpdated: models => {
       initialModels = models;
       registerAllHostProviders();

@@ -20,7 +20,16 @@ export { sessionModes } from "./acp/session-state.ts";
 export { describeCredentialStorage } from "./acp/credential-storage.ts";
 export { FALLBACK_MODELS, projectModels } from "./models.ts";
 export { AcpSessionStore, registerSessionStoreMutationObserver, SESSION_STORE_TTL_MS } from "../session-store.ts";
-export { ensureAntigravityAcpReady, ensureManagedRuntime, prepareManagedRuntime } from "./managed.ts";
+export {
+  checkAntigravityAcpUpdate,
+  ensureAntigravityAcpReady,
+  ensureManagedRuntime,
+  inspectRuntimeSetup,
+  prepareManagedRuntime,
+  updateAntigravityAcpRuntime,
+  type RuntimeSetupStatus,
+  type RuntimeUpdateStatus,
+} from "./managed.ts";
 export { planToolProjection, PiMcpBridge } from "./tools/bridge.ts";
 export { PiEventWriter } from "./stream/pi-events.ts";
 export { usageFromPrompt } from "../usage.ts";

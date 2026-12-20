@@ -189,7 +189,7 @@ Create or edit `~/.omp/agent/antigravity-acp-provider/config.json`:
 }
 ```
 
-`permissions` accepts `default`, `auto_edit`, `yolo`, or `follow`. `runtimeSource` accepts `auto`, `cli`, or `managed`. `nativeTools` accepts `prefer`, `disabled`, or `search`. `usageMode` accepts `auto` or `off`. `debugToolUpdates` and `diagnostics` are config-only booleans; `sharedDaemon` is a boolean configured here or via `/antigravity-acp shared-daemon on|off` (and overridden by `OMP_ACP_SHARED_DAEMON`). Missing fields use these defaults: `permissions: "follow"`, `runtimeSource: "auto"`, `nativeTools: "disabled"`, `debugToolUpdates: false`, `usageMode: "off"`, `diagnostics: false`, and `sharedDaemon: false`.
+`permissions` accepts `default`, `auto_edit`, `yolo`, or `follow`. `runtimeSource` accepts `auto`, `cli`, or `managed`. `nativeTools` accepts `prefer`, `disabled`, or `search`. `usageMode` accepts `auto` or `off`. `debugToolUpdates` and `diagnostics` are config-only booleans (`diagnostics` stage latencies and rebuild reasons appear in `/antigravity-acp doctor`); `sharedDaemon` is a boolean configured here or via `/antigravity-acp shared-daemon on|off` (and overridden by `OMP_ACP_SHARED_DAEMON`). Missing fields use these defaults: `permissions: "follow"`, `runtimeSource: "auto"`, `nativeTools: "disabled"`, `debugToolUpdates: false`, `usageMode: "off"`, `diagnostics: false`, and `sharedDaemon: false`.
 
 `follow` re-evaluates OMP's effective approval mode during turns, session switches, permission prompts, and the `status`, `login`, `refresh`, `account`, and `permissions follow` commands. Explicit OMP CLI `--approval-mode` and `--auto-approve` flags take precedence, followed by `--config` overlays (last one wins), project `.omp` settings, and the active agent config. The adapter maps `yolo` to `yolo`, `write` to `auto_edit`, and both ask modes to `default`.
 
@@ -270,6 +270,8 @@ Use the `/antigravity-acp ` prefix once, followed by a row below. For example, `
 | `login` | Start a fresh Google authorization. |
 | `logout` | Clear Antigravity credentials, saved sessions and the OMP marker. |
 | `refresh` | Discover and cache advertised models, then list the refreshed IDs. |
+| `update` `[check]` | Check for or install/repair the signed managed ACP runtime (no-op for externally managed `cli`/`env` runtimes). |
+| `doctor` | Read-only diagnostic report covering runtime source/version, auth readiness, policies, shared daemon, tool omission audit, cleanup, and optional `diagnostics` stats without spawning ACP. |
 | `usage` | Show configured → effective supplemental-query mode (`OMP_ACP_USAGE=off` forces `off`) and only populated per-connection context, compaction and accounting details. |
 | `usage auto` | Query supplemental usage after each reply. Context occupancy updates remain enabled. |
 | `usage off` | Skip supplemental queries without disabling context occupancy updates. |
