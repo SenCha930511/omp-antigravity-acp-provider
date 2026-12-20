@@ -4,7 +4,8 @@ import { AcpFailure, classifyAcpFailure } from "../extension/acp-errors.ts";
 import { AntigravityAcpError, redactTail } from "../extension/runtime/acp/errors.ts";
 import { cloakText, turnsAway } from "../extension/prompt-cloak.ts";
 import { cleanOmpSystemInstructions } from "../extension/tool-routing.ts";
-import { ColdRebuildSeedOverflowError } from "../extension/runtime/prompt.ts";
+import { buildPromptParts, ColdRebuildSeedOverflowError } from "../extension/runtime/prompt.ts";
+import type { ColdRebuildAttribution } from "../extension/runtime/rebuild-diagnostic.ts";
 import { PiEventWriter } from "../extension/runtime/stream/pi-events.ts";
 import { usageFromPrompt } from "../extension/usage.ts";
 import { contextOverflow } from "../extension/usage-accounting.ts";
@@ -225,22 +226,66 @@ for (const steps of [7, 64, 429, 500]) {
     writer.fail(new ColdRebuildSeedOverflowError(steps, 6));
     const message = await writer.stream.result() as typeof writer.message;
     assert.equal(message.stopReason, "error");
-    const text = message.errorMessage!;
-    assert.ok(text.includes(`${steps} hidden history seed steps (safe limit is 6)`), text);
-    assert.match(text, /\/compact\b/);
-    assert.match(text, /\/shake\b/);
-    assert.match(text, /\/new\b/);
-    assert.doesNotMatch(text, /\/fresh\b/);
-    if (steps <= 64) {
-      assert.ok(text.includes(`context set default maxColdSeedSteps ${steps}`), text);
-      assert.match(text, /OMP_ACP_MAX_COLD_SEED_STEPS/);
-    } else {
-      assert.match(text, /highest configurable limit is 64 steps/);
-      assert.doesNotMatch(text, /context set default maxColdSeedSteps/);
-    }
+    const guidance = steps <= 64
+      ? `You can also raise the limit with /antigravity-acp context set default maxColdSeedSteps ${steps} (or set it for the current model). ` +
+        `If OMP_ACP_MAX_COLD_SEED_STEPS is set, change it to ${steps} instead.`
+      : "The highest configurable limit is 64 steps.";
+    assert.equal(message.errorMessage,
+      `Maximum context length exceeded: cold ACP session rebuild requires ${steps} hidden history seed steps (safe limit is 6). ` +
+      `Shorten the conversation with /compact or /shake, or start a new conversation with /new. ${guidance} ` +
+      "No history or current request was sent or silently truncated.");
     assert.equal(message.errorRequiresCompaction, true);
   });
 }
+
+test("cold prompt overflow explains the rebuild and why warm fork was unavailable", t => {
+  const previous = process.env.OMP_ACP_MAX_COLD_SEED_STEPS;
+  delete process.env.OMP_ACP_MAX_COLD_SEED_STEPS;
+  t.after(() => {
+    if (previous !== undefined) process.env.OMP_ACP_MAX_COLD_SEED_STEPS = previous;
+  });
+  // Each of these two 150 kB history records fits alone, but they cannot share a step.
+  const history = { role: "user", content: "私".repeat(50_000) };
+  const messages = [history, history, { role: "user", content: "private-current-request" }];
+  assert.throws(() => buildPromptParts({ messages }, true, undefined, {
+    policy: { maxColdSeedSteps: 0 },
+    coldRebuild: { reason: "prefix-mismatch", forkFallback: "rpc-failed" },
+  }), {
+    code: "context",
+    requiresCompaction: true,
+    requiredSteps: 1,
+    maxColdSeedSteps: 0,
+    rebuildReason: "prefix-mismatch",
+    forkFallback: "rpc-failed",
+    message: /^Maximum context length exceeded: cold ACP session rebuild \(reason: prefix-mismatch; warm fork unavailable: rpc-failed\) requires 1 hidden history seed steps .*\/antigravity-acp context set default maxColdSeedSteps 1/,
+  });
+});
+
+test("cold start overflow explains the missing session to OMP without a fork fallback", async () => {
+  const writer = new PiEventWriter({ id: "fixture" });
+  writer.fail(new ColdRebuildSeedOverflowError(7, 6, { reason: "no-saved-session" }));
+  const message = await writer.stream.result() as typeof writer.message;
+  assert.equal(message.errorRequiresCompaction, true);
+  assert.match(message.errorMessage!,
+    /^Maximum context length exceeded: cold ACP session rebuild \(reason: no-saved-session\) requires 7 hidden history seed steps/);
+});
+
+test("cold rebuild overflow validates attribution before exposing either field", () => {
+  for (const reason of ["/private/history", "rewind", "constructor", { session: "private-session" }]) {
+    const error = new ColdRebuildSeedOverflowError(7, 6, { reason, forkFallback: "unsupported" } as ColdRebuildAttribution);
+    assert.equal(error.rebuildReason, undefined);
+    assert.equal(error.forkFallback, undefined);
+    assert.match(error.message, /^Maximum context length exceeded: cold ACP session rebuild requires /);
+  }
+  for (const forkFallback of ["private-session", "__proto__", { digest: "private-digest" }]) {
+    const error = new ColdRebuildSeedOverflowError(7, 6, {
+      reason: "prefix-mismatch", forkFallback,
+    } as ColdRebuildAttribution);
+    assert.equal(error.rebuildReason, "prefix-mismatch");
+    assert.equal(error.forkFallback, undefined);
+    assert.match(error.message, /^Maximum context length exceeded: cold ACP session rebuild \(reason: prefix-mismatch\) requires /);
+  }
+});
 
 test("an aborted cold rebuild does not request compaction", async () => {
   const writer = new PiEventWriter({ id: "fixture" });

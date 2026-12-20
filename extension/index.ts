@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import { resolveAdapterStateDir } from "./state-path.ts";
 import { applyApiCostEstimate } from "./pricing.ts";
 import { fetchCliQuota } from "./usage-accounting.ts";
 import { createQuotaUsageProvider, type QuotaSnapshotWithIdentity } from "./quota-usage.ts";
@@ -39,7 +40,7 @@ import { OmpSessionLifecycle, type OmpProviderSessionState } from "./omp-session
 import { DEFAULT_USAGE_MODE, loadContextSettings, type ContextSettings } from "./context-settings.ts";
 import { PARTNER_FALLBACK_MODELS, projectCatalog, selectRuntimeModel, type PublicCatalogModel } from "./model-catalog.ts";
 import { TranscriptRouting, type RoutingAttempt } from "./transcript-routing.ts";
-import { attachHostBinding, type AdapterEngine, type HostBinding, type OmpHostApi } from "./host-binding.ts";
+import { attachHostBinding, streamNavigationSource, type AdapterEngine, type HostBinding, type OmpHostApi } from "./host-binding.ts";
 import { generateAcpImage, IMAGE_MODEL, type ImageOptions, type ImageRequest } from "./image-role.ts";
 import { loadToolPolicy } from "./tool-policy.ts";
 import type { NativeToolMode } from "./tool-routing.ts";
@@ -84,18 +85,7 @@ import {
   type OmpStreamOptions,
 } from "./runtime.mjs";
 
-export { keychain, logoutFollow };
-
-export function resolveAdapterStateDir(env: NodeJS.ProcessEnv = process.env, home = os.homedir()): string {
-  // OMP sets this to the active named profile's agent directory during CLI
-  // bootstrap; it also honors an explicit default-profile override.
-  const configured = env.PI_CODING_AGENT_DIR?.trim();
-  const agentDir = configured ? configured === "~" ? home
-    : configured.startsWith("~/") || configured.startsWith("~\\") ? path.join(home, configured.slice(2))
-    : path.resolve(configured)
-    : path.join(home, env.PI_CONFIG_DIR || ".omp", "agent");
-  return path.join(agentDir, "antigravity-acp-provider");
-}
+export { keychain, logoutFollow, resolveAdapterStateDir };
 
 // Offline catalog used before the first ACP discovery. Keep the newest
 // families here so a fresh install or an auth gap still exposes them; the
@@ -745,7 +735,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     const live = runtimes.peek(id);
     if (live) return live.runtime.hasWarmServerManagedContext(id, modelId, cwd, wireMode, scope);
     return retained?.catalogModelId === modelId && retained.cwd === cwd && retained.wireMode === wireMode;
-  });
+  }, (id, scope) => runtimes.peek(id)?.runtime.invalidateNavigation(id, scope));
   const runtimes = new SessionRuntimePool(() => {
     // A delayed spawn on a leased bundle must use the policy it was created for.
     const bundleAutoApprove = currentPermissionProfile().autoApproveProcess;
@@ -1165,7 +1155,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     streamSimple(
       model: { id: string },
       context: { tools?: Tool[]; systemPrompt?: string | string[]; messages: Message[] },
-      options?: Omit<OmpStreamOptions, "ompSessionContinuity"> & { providerSessionState?: Map<string, OmpProviderSessionState> },
+      options?: Omit<OmpStreamOptions, "ompSessionContinuity" | "ompNavigation"> & { providerSessionState?: Map<string, OmpProviderSessionState> },
     ) {
       const instructions = Array.isArray(context.systemPrompt) ? context.systemPrompt.join("\n\n") : context.systemPrompt;
       const inputTools = toolDeclarations(restoreOmpToolDescriptions(context.tools ?? [], instructions));
@@ -1212,11 +1202,14 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       const ticket = lifecycle.capture(routingId, options?.providerSessionState,
         previous => { replacedOwner = previous; }, { foreground });
       const routingAttempt: RoutingAttempt | undefined = routing.noteStream(routingId, ticket.scope, replacedOwner);
+      const ompNavigation = lifecycle.captureNavigation(ticket, routedContext, streamNavigationSource(activeHosts, routing, routingAttempt));
+      const ompSessionContinuity = lifecycle.continuity(ticket);
       let routingFailed = false;
       void (async () => {
         try {
           if (options?.signal?.aborted) throw new Error("ACP request cancelled before startup");
           await lifecycle.ready(ticket);
+          if (ompNavigation && !ompNavigation.isCurrent()) throw new Error("OMP request superseded by navigation before ACP startup");
           await requireAcpAuth(options?.apiKey);
           await diagnostics.measure("runtime.prepare", prepareRuntime);
           if (options?.signal?.aborted) throw new Error("ACP request cancelled during startup");
@@ -1240,7 +1233,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
             lifecycle.attach(ticket, lease.value);
             await runtime.setPermissionMode(currentPermissionProfile().wireMode);
             const stream = provider.streamSimple(selectRuntimeModel(original, options?.reasoning), routedContext, {
-              ...options, sessionId: routingId, ompSessionContinuity: lifecycle.continuity(ticket),
+              ...options, sessionId: routingId, ompSessionContinuity, ompNavigation,
             });
             for await (const event of stream) {
               const message = "message" in event ? event.message : "partial" in event ? event.partial : undefined;

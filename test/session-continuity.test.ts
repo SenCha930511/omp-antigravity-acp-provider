@@ -597,7 +597,7 @@ test("a failed warm follow-up does not replace the completed prefix used to reje
   } finally { await f.close(); }
 });
 
-test("a failed write that replaced the saved checkpoint cannot leave an old queue admission proof", async () => {
+test("a failed intervening checkpoint cannot erase the original request's overlapping admission", async () => {
   const f = fixture();
   try {
     const r = f.create(), completion = f.blockCompletion();
@@ -623,14 +623,12 @@ test("a failed write that replaced the saved checkpoint cannot leave an old queu
     assert.equal(f.reply(await owner)?.stopReason, "stop");
     assert.match((await followUp).find(e => e.type === "error")?.error.errorMessage ?? "", /failure after checkpoint replacement/);
     assert.equal(restored.prompts.length, 0);
-    assert.equal(f.reply(await waiter)?.stopReason, "stop");
-    assert.equal(f.connections.length, 3);
-    assert.deepEqual(f.connections[2].resumed, []);
-    assert.equal(f.connections[2].prompts.length, 1);
+    assertDuplicate(await waiter);
+    assert.equal(f.connections.length, 2);
   } finally { await f.close(); }
 });
 
-test("a queued request can dispatch after a failed restore retires the completed checkpoint", async () => {
+test("an uncertain restore cannot erase a completed admission or silently dispatch on a new session", async () => {
   const f = fixture();
   try {
     const r = f.create(), gate = f.blockCompletion();
@@ -647,13 +645,11 @@ test("a queued request can dispatch after a failed restore retires the completed
     gate.release.resolve();
 
     assert.equal(f.reply(await owner)?.stopReason, "stop");
-    assert.match((await intervening).find(e => e.type === "error")?.error.errorMessage ?? "", /synthetic new-session failure/);
-    assert.equal(f.reply(await waiter)?.stopReason, "stop");
-    assert.equal(f.connections.length, 3);
+    assert.match((await intervening).find(e => e.type === "error")?.error.errorMessage ?? "", /synthetic resume failure/);
+    assert.match((await waiter).find(e => e.type === "error")?.error.errorMessage ?? "", /already processed/);
+    assert.equal(f.connections.length, 2);
     assert.equal(f.connections[1].prompts.length, 0);
-    assert.equal(f.connections[2].prompts.length, 1);
-    assert.deepEqual(f.connections[2].resumed, []);
-    assert.notEqual(f.saved.get("chat").acpSessionId, connection.id);
+    assert.equal(f.saved.get("chat").acpSessionId, connection.id);
   } finally { await f.close(); }
 });
 

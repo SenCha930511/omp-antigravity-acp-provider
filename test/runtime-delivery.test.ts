@@ -7,7 +7,9 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { setImmediate as tick } from "node:timers/promises";
 import { AntigravityRuntime, authenticateForCredential } from "../extension/runtime.mjs";
-import { hasUndeliveredRelay } from "../extension/runtime/tools/delivery.ts";
+import type { AssistantMessage, Context, ToolResultMessage } from "@earendil-works/pi-ai";
+import { emptyUsage } from "../extension/runtime/stream/usage.ts";
+import { pendingDeliveryProofs, RetainedDelivery } from "../extension/runtime/tools/delivery.ts";
 
 const model = { id: "gemini-3.8-flash", name: "Flash", api: "antigravity-acp-provider", provider: "antigravity-acp-provider",
   contextWindow: 524288, maxTokens: 32000, reasoning: false, input: ["text"],
@@ -50,15 +52,12 @@ function fixture() {
       async newSession() { connection.id = randomUUID(); return { sessionId: connection.id, modes, models }; },
       getSessionState() { return { modes, models }; },
       consumeNoticeCapture() { const value = capture; capture = undefined; return value; },
-      async prompt(request: any, signal?: AbortSignal) {
+      async prompt(request: unknown) {
         connection.prompts.push(structuredClone(request));
         const action = actions.shift() ?? "answer";
         if (action === "throw-quota") throw await bundleQuotaError();
         if (action === "throw") throw new Error("dispatch failed");
-        if (action === "abort") {
-          signal?.abort();
-          throw new DOMException("Aborted", "AbortError");
-        }
+        if (action === "abort") return { stopReason: "cancelled" };
         if (action === "quota-notice") return { stopReason: "end_turn" };
         if (action === "refusal") return { stopReason: "refusal" };
         options.handlers.onUpdate({ sessionId: connection.id,
@@ -154,6 +153,73 @@ test("a quota notice after a decided batch leaves the relay obligation open", as
   } finally {
     await f.close();
   }
+});
+
+for (const mismatch of ["tool", "error", "payload", "pruned"] as const) {
+  test(`a result with mismatched ${mismatch} data cannot discharge an open delivery by id alone`, async () => {
+    const f = fixture();
+    try {
+      const first = await f.run([user("FIRST_ASK")]);
+      await seedSettledRelay(f.binding(), "call-1");
+      const unrelated = { role: "toolResult", toolName: mismatch === "tool" ? "edit" : "read",
+        toolCallId: "call-1", isError: mismatch === "error", timestamp: 2,
+        content: [{ type: "text", text: mismatch === "payload" ? "OTHER_RESULT" : "RESULT_ONE" }],
+        ...(mismatch === "pruned" ? { prunedAt: 3 } : {}) };
+      const next = await f.run([user("FIRST_ASK"), first.message, unrelated, user("NEXT_ASK")]);
+      assert.equal(next.error, undefined);
+      assert.match(promptText(f.connections.at(-1)), /<tool_result[^>]*>\\nRESULT_ONE\\n<[/]tool_result>/);
+    } finally {
+      await f.close();
+    }
+  });
+}
+
+const entry = (text: string) => ({ callId: "shared-id", toolName: "read",
+  result: { content: [{ type: "text" as const, text }] } });
+const resultOf = (message: ToolResultMessage) => ({ content: message.content, isError: message.isError });
+
+test("identical visible history and call ids do not transfer cached results between branch owners", () => {
+  const cache = new RetainedDelivery();
+  const checkpoint = { acpSessionId: "A", historyFingerprint: "same", messageCount: 1 };
+  const context = { messages: [{ role: "user", content: "same", timestamp: 1 }] } satisfies Context;
+  cache.retain("route", checkpoint, 1, [entry("A_ONLY")]);
+  const other = { ...checkpoint, acpSessionId: "B" };
+  cache.retain("route", other, 1, [entry("B_ONLY")]);
+  assert.deepEqual(cache.restore("route", checkpoint, 1, context, resultOf), [entry("A_ONLY")]);
+  assert.deepEqual(cache.restore("route", other, 1, context, resultOf), [entry("B_ONLY")]);
+  assert.deepEqual(cache.restore("other-route", checkpoint, 1, context, resultOf), []);
+  assert.deepEqual(cache.restore("route", checkpoint, 2, context, resultOf), []);
+  assert.deepEqual(cache.restore("route", { ...checkpoint, historyFingerprint: "new" }, 1, context, resultOf), []);
+  const owed = { ...checkpoint, ompPendingDeliveries: pendingDeliveryProofs([entry("A_ONLY")]) };
+  assert.equal(cache.restore("route", { ...owed, acpSessionId: "B" }, 1, context, resultOf), undefined);
+  cache.release("route", "A");
+  assert.equal(cache.restore("route", owed, 1, context, resultOf), undefined);
+  assert.deepEqual(cache.restore("route", other, 1, context, resultOf), [entry("B_ONLY")]);
+});
+
+test("recovery requires every result in its original tool batch, including error and image content", () => {
+  const start = { role: "user", content: "two reads", timestamp: 1 } as const;
+  const call = { type: "toolCall" as const, id: "shared-id", name: "read", arguments: {} };
+  const calls: AssistantMessage = { role: "assistant", provider: model.provider, api: model.api, model: model.id,
+    usage: emptyUsage(), stopReason: "toolUse", timestamp: 2, content: [call, { ...call, id: "image" }] };
+  const first = { role: "toolResult", toolName: "read", toolCallId: "shared-id", isError: false, timestamp: 2,
+    content: [{ type: "text", text: "A_ONLY" }] } satisfies ToolResultMessage;
+  const image = { ...first, toolCallId: "image", isError: true,
+    content: [{ type: "image", mimeType: "image/png", data: "AQ==" }] } satisfies ToolResultMessage;
+  const checkpoint = { acpSessionId: "A", historyFingerprint: "same", messageCount: 4,
+    ompPendingDeliveries: pendingDeliveryProofs([entry("A_ONLY"),
+      { callId: "image", toolName: "read", result: { content: image.content, isError: true } }]) };
+  const cache = new RetainedDelivery();
+  const restore = (...messages: Context["messages"]) => cache.restore("route", checkpoint, 1, { messages }, resultOf);
+  assert.deepEqual(restore(start, calls, first, image)?.map(value => value.result), [resultOf(first), resultOf(image)]);
+  assert.equal(restore(start, calls, first), undefined);
+  assert.equal(restore(start, first, calls, image), undefined);
+  assert.equal(restore(start, calls, first, start, image), undefined);
+  assert.equal(restore(start, calls, first, image, image), undefined);
+  assert.equal(restore(start, calls, first, { ...image, isError: false }), undefined);
+  assert.equal(restore(start, calls, first, { ...image, content: [{ ...image.content[0], data: "Ag==" }] }), undefined);
+  const pruned = { ...image, prunedAt: 4 };
+  assert.equal(restore(start, calls, first, pruned), undefined);
 });
 
 test("a completed turn commits the decided batch", async () => {
