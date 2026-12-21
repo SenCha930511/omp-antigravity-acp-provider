@@ -1,52 +1,47 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { normalizeAssistantForBoundary } from "../extension/runtime/history-boundary.ts";
+import { normalizeHistoryContent, visibleAssistantFingerprint } from "../extension/runtime/history-boundary.ts";
 
-const normalize = (message: unknown) => normalizeAssistantForBoundary(message as Parameters<typeof normalizeAssistantForBoundary>[0]);
+const text = { type: "text", text: "answer", textSignature: "signature" };
+const thought = { type: "thinking", thinking: "private", thinkingSignature: "proof", itemId: "id",
+  summary: false, narration: true, redacted: false };
+const call = { type: "toolCall", id: "call", name: "task", arguments: { count: 3 }, thoughtSignature: "proof",
+  namespace: "ns", customWireName: "wire", rawBlock: "raw", argumentsError: "detail", providerMetadata: { raw: true } };
+const image = { type: "image", data: "abc", mimeType: "image/png", detail: "high" };
 
-test("assistant boundary accepts string content and preserves real tool calls", () => {
-  const text = normalize({ role: "assistant", content: "PLAIN_TEXT" });
-  assert.equal(text.role, "assistant");
-  assert.deepEqual(text.content, [{ type: "text", text: "PLAIN_TEXT" }]);
-  assert.equal(text.provider, "antigravity-acp-provider");
-  assert.equal(text.model, "");
-
-  const withTool = normalize({ role: "assistant", content: [
-    { type: "thinking", thinking: "discard historical thought" },
-    { type: "text", text: "ANSWER" },
-    { type: "toolCall", id: "call-1", name: "task", arguments: { count: 3, retries: [1, 2] } },
-  ] });
-  assert.deepEqual(withTool.content, [
-    { type: "text", text: "ANSWER" },
-    { type: "toolCall", id: "call-1", name: "task", arguments: { count: 3, retries: [1, 2] } },
-  ]);
+test("only reviewed fields survive projection, in order, without changing the host blocks", () => {
+  const original = [thought, text, call, image];
+  const decorated = original.map(block => Object.freeze({ ...block, presentation: 42 }));
+  assert.deepEqual(normalizeHistoryContent(decorated), original);
+  assert.equal(normalizeHistoryContent(original), original);
+  assert.deepEqual(normalizeHistoryContent("plain"), [{ type: "text", text: "plain" }]);
+  assert.equal(normalizeHistoryContent(decorated)?.[2]?.type, "toolCall");
 });
 
-test("assistant boundary drops invalid tool calls instead of fabricating them", () => {
-  for (const content of [
-    undefined,
-    [{ type: "toolCall", id: 12, name: "task", arguments: {} }],
-    [{ type: "toolCall", id: "call-1", name: "task", arguments: { invalid: Number.NaN } }],
-    [{ type: "toolCall", id: "call-1", name: "task", arguments: null }],
-  ]) {
-    const result = normalize({ role: "assistant", content });
-    assert.deepEqual(result.content, [{ type: "text", text: "" }]);
+test("visible proof discards only thinking and unsigned empty text, and needs a substantive answer", () => {
+  const empty = { type: "text", text: "" };
+  const expected = visibleAssistantFingerprint([text, call]);
+  assert.ok(expected);
+  assert.equal(visibleAssistantFingerprint([thought, empty, text, call]), expected);
+  assert.notEqual(visibleAssistantFingerprint([{ ...empty, textSignature: "signed" }, text, call]), expected);
+  assert.ok(visibleAssistantFingerprint([call]));
+  for (const content of [[], [empty], [thought], [thought, { ...empty, text: " \t" }], [image], [text, { type: "future" }]]) {
+    assert.equal(visibleAssistantFingerprint(content), undefined);
   }
 });
 
-test("assistant boundary accepts repeated object aliases but rejects cycles", () => {
+test("one malformed block invalidates the entire content without reading accessors", () => {
+  const cycle: Record<string, unknown> = {};
+  cycle.self = cycle;
+  let reads = 0;
+  const getter = { get value() { reads++; return 1; } };
+  for (const content of [undefined, Array(1), new Proxy([text], {}), [text, { type: "future" }],
+    [text, { ...call, id: 12 }], [text, { ...call, providerMetadata: { invalid: NaN } }],
+    [text, { type: "thinking", get thinking() { reads++; return "secret"; } }],
+    ...[cycle, null, { invalid: NaN }, { value: undefined }, { nested: Array(1) }, getter].map(args => [text, { ...call, arguments: args }]),
+  ]) assert.equal(normalizeHistoryContent(content), undefined);
+  assert.equal(reads, 0);
   const shared = { nested: [1, 2] };
-  const aliased = normalize({ role: "assistant", content: [
-    { type: "toolCall", id: "call-alias", name: "task", arguments: { left: shared, right: shared } },
-  ] });
-  assert.deepEqual(aliased.content, [
-    { type: "toolCall", id: "call-alias", name: "task", arguments: { left: shared, right: shared } },
-  ]);
-
-  const cyclic: Record<string, unknown> = { value: 1 };
-  cyclic.self = cyclic;
-  const rejected = normalize({ role: "assistant", content: [
-    { type: "toolCall", id: "call-cycle", name: "task", arguments: cyclic },
-  ] });
-  assert.deepEqual(rejected.content, [{ type: "text", text: "" }]);
+  const aliased = [{ ...call, arguments: { left: shared, right: shared } }];
+  assert.deepEqual(normalizeHistoryContent(aliased), aliased);
 });

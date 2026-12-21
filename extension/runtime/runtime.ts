@@ -8,7 +8,8 @@ import { drainCancelledTurn, isSteerAbort, steerMode } from "../turn-cancellatio
 import { createStructuredFingerprintMemo } from "./binding.ts";
 import {
 	canonicalJson, contextImageCount, matchHistory, messageFingerprint, messagesFingerprint, mintTurnAnchor,
-	normalizeAssistantForBoundary, OMP_PROVIDER_IMAGE_BUDGET, planRecovery, readBoundaryId,
+	assistantMatcher, historyInputError, normalizeHistoryContent, visibleAssistantFingerprint,
+	OMP_PROVIDER_IMAGE_BUDGET, planRecovery, readBoundaryId,
 	matchHistoryRewrite, type HistoryBoundary, type HistoryMatch,
 } from "./history-boundary.ts";
 import { captureImageHistoryCheckpoint, matchesImageHistoryCheckpoint, type ImageHistoryCheckpoint } from "./image-history.ts";
@@ -643,15 +644,14 @@ export class AntigravityRuntime {
               images: binding.initialize.agentCapabilities?.promptCapabilities?.image === true,
             });
           }
-          private ompAssistantMatches(binding: Pick<Binding, "expectedAssistantFingerprint" | "ompExpectedAssistantNormalized">, message: Context["messages"][number] | undefined): boolean {
-            if (!message || message.role !== "assistant" || !binding.expectedAssistantFingerprint) return false;
-            if (this.ompMessageFingerprint(message) === binding.expectedAssistantFingerprint) return true;
-            // Older checkpoints predate the normalized fingerprint. Without a
-            // trusted expected value, never compare a message with itself.
-            if (!binding.ompExpectedAssistantNormalized || (Array.isArray(message.content) &&
-              message.content.some(block => block.type === "thinking"))) return false;
-            return this.ompMessageFingerprint(normalizeAssistantForBoundary(message)) === binding.ompExpectedAssistantNormalized;
-          }
+	private ompAssistantMatches(binding: Binding, message: Context["messages"][number] | undefined): boolean {
+		if (message?.role !== "assistant" || !binding.expectedAssistantFingerprint) return false;
+		// Empty and interrupted turns have their own state, not a visible proof.
+		if (binding.ompExpectedAssistantHasOutput === false || binding.ompCancelledCheckpoint) {
+			return this.ompMessageFingerprint(message) === binding.expectedAssistantFingerprint;
+		}
+		return assistantMatcher(message)?.(binding.expectedAssistantFingerprint, binding.ompExpectedAssistantNormalized) ?? false;
+	}
 
 	private readonly bindings = new Map<string, Promise<Binding>>();
 	private readonly authReplayedWriters = new WeakSet<PiEventWriter>();
@@ -797,9 +797,14 @@ export class AntigravityRuntime {
 			const requestedAccountId = this.selectAccountForRequest(rotationHint, rotationTried);
 			const requestOptions: OmpStreamOptions = { ...options, accountId: requestedAccountId };
 			const route = resolveSessionRoute(options.sessionId, options.parentSessionId);
-			const dispatch = route.kind === "shadow"
-				? this.runShadow(route, model, resolvedContext, requestOptions, writer)
-				: this.runQueued(model, resolvedContext, requestOptions, writer);
+			// Report positions in the caller's transcript. Only the runtime's
+			// continuation coordinates use the collapsed system message.
+			const invalid = historyInputError(context.messages);
+			const dispatch = invalid
+				? this.rejectInvalidHistory(invalid, route, resolvedContext, requestOptions)
+				: route.kind === "shadow"
+					? this.runShadow(route, model, resolvedContext, requestOptions, writer)
+					: this.runQueued(model, resolvedContext, requestOptions, writer);
 			const replayAcrossAccounts = async (firstError: unknown): Promise<void> => {
 				let error: unknown = firstError;
 				const bound = (this.accountStore?.list().length ?? 1) + 1;
@@ -1286,8 +1291,8 @@ export class AntigravityRuntime {
 		const { base } = evidence;
 		const messages = context.messages;
 		if (messages.length !== base.messageCount + 2 || messages.at(-1)?.role !== "user") return fallback("suffix-mismatch");
-		if (!this.ompAssistantMatches({ expectedAssistantFingerprint: base.expectedAssistantFingerprint,
-			ompExpectedAssistantNormalized: base.expectedAssistantNormalized }, messages[base.messageCount])) return fallback("assistant-mismatch");
+		const matches = assistantMatcher(messages[base.messageCount]!);
+		if (!matches?.(base.expectedAssistantFingerprint, base.expectedAssistantNormalized)) return fallback("assistant-mismatch");
 
 		// A v2 fork installs the incoming policy, so compare against that policy
 		// while proving every non-system message against the pre-cancel boundary.
@@ -1807,7 +1812,7 @@ export class AntigravityRuntime {
 					const boundary = context.messages[binding.pendingContextCount];
 					if (boundary?.role === "assistant") {
 						binding.ompUnabsorbedToolBoundaryFingerprint = this.ompMessageFingerprint(boundary);
-						binding.ompUnabsorbedToolBoundaryNormalized = this.ompMessageFingerprint(normalizeAssistantForBoundary(boundary));
+						binding.ompUnabsorbedToolBoundaryNormalized = visibleAssistantFingerprint(boundary.content);
 					}
 				}
 				await claimContinuation(binding, async () => {
@@ -1839,6 +1844,23 @@ export class AntigravityRuntime {
 			}
 		}
 		return queue;
+	}
+
+	private async rejectInvalidHistory(
+		error: AntigravityAcpError, route: SessionRoute, context: Context, options: OmpStreamOptions,
+	): Promise<never> {
+		if (route.kind === "shadow") throw error;
+		this.assertNavigation(options.ompNavigation);
+		const key = options.sessionId ? `sid:${options.sessionId}` : this.findContinuationKey(context);
+		const waiting = key && this.ompFindLiveBinding(key);
+		// Only the owner of this particular parked result can fail its wait.
+		// An unrelated bad request must not interrupt the ongoing turn.
+		if (waiting && context.messages.some((m, i) => i >= waiting.pendingContextCount && m.role === "toolResult" &&
+			(m.toolName === PERMISSION_TOOL_NAME && m.toolCallId === waiting.permission?.id ||
+				waiting.pendingTools.get(m.toolCallId)?.invocation.name === m.toolName))) {
+			await claimContinuation(waiting, async () => { throw error; }, () => this.invalidateBinding(waiting));
+		}
+		throw error;
 	}
 
 	private async runQueued(
@@ -2343,7 +2365,7 @@ export class AntigravityRuntime {
             } else if (!binding.ompUnabsorbedToolBoundary) {
               binding.expectedAssistantFingerprint = this.ompMessageFingerprint(activeWriter.message.content.length
                 ? activeWriter.message : { ...activeWriter.message, content: [{ type: 'text', text: '' }] });
-              binding.ompExpectedAssistantNormalized = this.ompMessageFingerprint(normalizeAssistantForBoundary(activeWriter.message));
+              binding.ompExpectedAssistantNormalized = visibleAssistantFingerprint(activeWriter.message.content);
               binding.ompExpectedAssistantHasOutput = activeWriter.message.content.some(block => block.type !== 'text' || block.text.length > 0);
             }
             binding.ompInFlight = false;
@@ -2432,7 +2454,7 @@ export class AntigravityRuntime {
 					binding.ompPrunedCheckpoint = binding.ompPendingPrunedCheckpoint;
 					binding.ompImageCheckpoint = binding.ompPendingImageCheckpoint;
 					binding.expectedAssistantFingerprint = this.ompMessageFingerprint((binding.writer ?? writer).message);
-					binding.ompExpectedAssistantNormalized = this.ompMessageFingerprint(normalizeAssistantForBoundary((binding.writer ?? writer).message));
+					binding.ompExpectedAssistantNormalized = visibleAssistantFingerprint((binding.writer ?? writer).message.content);
 					binding.ompCancelledCheckpoint = true;
 					this.clearServerManagedContext(binding);
 					binding.ompCancelledHadOutput = (binding.writer ?? writer).message.content.length > 0;
@@ -4004,9 +4026,11 @@ interface SideLayout {
 }
 
 function shadowMessageFingerprint(message: SideMessage): string {
+	const content = message.role === "system" ? message.content : normalizeHistoryContent(message.content);
+	if (content === undefined) throw new AntigravityAcpError("invalid_input", "Invalid side history content");
 	const value = message.role === "toolResult"
-		? { role: message.role, toolCallId: message.toolCallId, toolName: message.toolName, content: message.content, isError: message.isError }
-		: { role: message.role, content: message.content };
+		? { role: message.role, toolCallId: message.toolCallId, toolName: message.toolName, content, isError: message.isError }
+		: { role: message.role, content };
 	return createHash("sha256").update(canonicalJson(value)).digest("hex");
 }
 

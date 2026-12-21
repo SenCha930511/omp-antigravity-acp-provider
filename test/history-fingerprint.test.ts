@@ -31,12 +31,37 @@ test("per-runtime system/tool memo matches original digests through TypeBox and 
   await runtime.close();
 });
 
+test("in-place host timing and presentation edits do not change the answer or absorbed prefix", () => {
+  const thought: any = { type: "thinking", thinking: long };
+  const answer: any = { role: "assistant", provider: "acp", model: "flash", content: [thought, { type: "text", text: "done" }] };
+  const input: any = { role: "user", content: [{ type: "image", data: "abc", mimeType: "image/png" }] };
+  const digest = () => [messageFingerprint(answer), messagesFingerprint([input, answer])];
+  const original = digest();
+  for (const duration of [0, 123, undefined]) {
+    if (duration === undefined) delete thought.duration;
+    else thought.duration = duration;
+    answer.content[1].uiLabel = "new";
+    input.content[0].preview = true;
+    const snapshot = structuredClone([input, answer]);
+    assert.deepEqual(digest(), original);
+    assert.deepEqual([input, answer], snapshot);
+  }
+  let before = original;
+  for (const change of [() => thought.thinking += "edit", () => answer.content.reverse(), () => input.content[0].data = "def"]) {
+    change();
+    const updated = digest();
+    assert.notEqual(updated[1], before[1]);
+    assert.equal(updated[1], messagesFingerprint(structuredClone([input, answer])));
+    before = updated;
+  }
+});
+
 test("history fingerprints preserve exact digests after nested historical mutations", () => {
   const messages: any[] = [
     { role: "system", content: long, sections: [{ name: "rules" }], toolsAdded: ["read"] },
     { role: "user", content: [{ type: "text", text: long }] },
     { role: "assistant", provider: "acp", model: "flash", content: [{ type: "thinking", thinking: long },
-      { type: "toolCall", id: "call", name: "read", arguments: { values: [1, 2], optional: undefined } }] },
+      { type: "toolCall", id: "call", name: "read", arguments: { values: [1, 2], optional: null } }] },
     { role: "toolResult", toolCallId: "call", toolName: "read", isError: false, content: [{ type: "text", text: long }] },
   ];
   const check = () => assert.equal(messagesFingerprint(messages), messagesFingerprint(messages.map(m => ({ ...m }))));
@@ -68,19 +93,10 @@ test("memo validates before reuse, ignores unselected metadata, and skips small 
   assert.equal(digest(), "4");
 });
 
-test("unsupported or changed shapes fall back without stale hashes", () => {
+test("unreviewed fields do not enter the digest even if they are not serializable", () => {
   const message: any = { role: "user", content: [{ type: "text", text: long }] };
-  const check = () => assert.equal(messageFingerprint(message), messageFingerprint({ ...message }));
-  check();
-  Object.defineProperty(message.content, "map", { configurable: true, value: () => ["custom-map"] });
-  check();
-  delete message.content.map;
-  delete message.content[0]; // sparse array uses the upstream empty-segment encoding
-  check();
-  message.content = [{ type: "text", text: long, nested: new Date(0) }]; check();
-  message.content[0].nested = new Proxy({ text: "value" }, {}); check();
-  message.content[0].nested = Object.fromEntries(Array.from({ length: 200 }, (_, i) => [i, i])); check();
-  message.content = [{ type: "text", text: long }]; check();
-  Object.setPrototypeOf(message.content[0], { inherited: true }); check();
-  Object.defineProperty(message.content[0], "text", { enumerable: true, get: () => long + "getter" }); check();
+  const before = messageFingerprint(message);
+  message.content[0].display = message;
+  assert.equal(messageFingerprint(message), before);
+  assert.equal(messageFingerprint({ ...message, content: long }), before);
 });

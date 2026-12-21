@@ -138,6 +138,7 @@ async function fixture(maxIdleEntries = 2) {
             if (action === "tools" || action === "tools-cap" || action === "tools-max") {
               const binding = [...runtime.resolvedBindings].find((b: any) => b.session.sessionId === connection.id);
               const result = await Promise.race([runtime.requestPiTool(binding, { id: "pending-read", name: "read", arguments: {} }), closed.promise]);
+              connection.toolResult = result;
               // A drained steer cancels the parked call; a long agent loop can then
               // end its own turn by budget instead of a clean end_turn.
               if (action !== "tools" && result?.isError) return { stopReason: action === "tools-cap" ? "max_turn_requests" : "max_tokens" };
@@ -543,6 +544,22 @@ test("foreign ACP notifications and permission requests cannot write into the cu
   } finally { await f.close(); }
 });
 
+test("an unsupported continuation fails the waiting ACP tool without delivering or repeating it", { timeout: 4000 }, async () => {
+  const f = await fixture();
+  try {
+    f.actions.push("tools");
+    const first = user("TOOL"), partial = await f.turn("invalid", [first]);
+    assert.equal(partial.stopReason, "toolUse");
+    const bad = { ...toolResult("read", "pending-read", "result"), content: [{ type: "unknown", text: "PRIVATE" }] };
+    await assert.rejects(f.turn("invalid", [first, partial, bad]), /message.*block/i);
+    assert.equal(f.connections[0].toolResult?.isError, true);
+    assert.doesNotMatch(JSON.stringify(f.connections[0].toolResult), /PRIVATE/);
+    assert.equal(f.connections.flatMap(c => c.prompts).length, 1);
+    assert.equal(f.connections[0].activePrompts, 0);
+    assert.equal(await f.store.get("invalid"), undefined);
+  } finally { await f.close(); }
+});
+
 test("switching model while an ACP tool is parked cannot continue silently on the previous model", { timeout: 4000 }, async () => {
   const f = await fixture();
   try {
@@ -813,6 +830,24 @@ test("retry after an isolated toolsAdded/toolsRemoved system delta reuses the fi
     assert.equal((await f.store.get("retry-tool-delta"))!.acpSessionId, connection.id);
     assert.match(current(connection.prompts[1]), /OMP retry request/);
     assert.match(current(connection.prompts[1]), /REQ_RETRY_WITH_TOOL_DELTA/);
+  } finally { await f.close(); }
+});
+
+test("live assistant reuse ignores timing but never a new text signature", async () => {
+  const f = await fixture();
+  try {
+    f.actions.push("presentation");
+    const first = user("TIMED_FIRST");
+    const reply = await f.turn("timed", [first]);
+    const thought = reply.content.find((b: any) => b.type === "thinking");
+    thought.duration = 0;
+    const second = user("TIMED_SECOND");
+    const answer = await f.turn("timed", [first, reply, second]);
+    assert.equal(f.connections.length, 1, "timed history must stay on the original ACP session");
+    assert.doesNotMatch(payload(f.connections[0].prompts[1]), /TIMED_FIRST/);
+    answer.content[0].textSignature = "changed";
+    await f.turn("timed", [first, reply, second, answer, user("TIMED_THIRD")]);
+    assert.equal(f.diagnostics.status().rebuilds.byReason["main:assistant-mismatch"], 1);
   } finally { await f.close(); }
 });
 
