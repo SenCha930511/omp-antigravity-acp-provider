@@ -51,6 +51,10 @@ export interface OmpSourceScan {
 export async function findSources(root: string): Promise<OmpSourceScan> {
   let entries = 0, complete = true;
   const sources = new Map<string, string>();
+  // Once an ID is ambiguous it must stay absent even if a third journal with
+  // the same header appears; otherwise the scan could name a move target
+  // again and authorize deletion based on an arbitrary copy.
+  const ambiguous = new Set<string>();
   async function visit(dir: string, depth: number): Promise<void> {
     if (depth > 4) throw new Error("OMP source scan depth exceeded");
     for (const item of await fs.readdir(dir, { withFileTypes: true })) {
@@ -67,10 +71,11 @@ export async function findSources(root: string): Promise<OmpSourceScan> {
         // for every other one, so it only marks the scan incomplete.
         try {
           const id = await sourceId(file);
-          if (sources.has(id)) {
+          if (sources.has(id) || ambiguous.has(id)) {
             // A backup copy makes this ID ambiguous; neither file may be used
             // as proof that the tracked session moved.
             sources.delete(id);
+            ambiguous.add(id);
             complete = false;
           } else {
             sources.set(id, file);

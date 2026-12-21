@@ -38,6 +38,14 @@ const RATE_RULES: readonly RateRule[] = [
     rates: { input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0 },
   },
   {
+    match: "gemini-4-carbon",
+    rates: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
+  },
+  {
+    match: "gemini-4-neon",
+    rates: { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 3.75 },
+  },
+  {
     match: "gemini-3.8-flash",
     // Flash retains its published current rate, then the announced 2027 rate.
     rates: at => {
@@ -55,6 +63,21 @@ const RATE_RULES: readonly RateRule[] = [
     // Orchestrator (Argon) mixes Argon planning with Hydrogen execution. A
     // single token rate cannot be exact; use the Argon planner rate as a
     // conservative API-equivalent estimate.
+    rates: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 0 },
+  },
+  {
+    match: "gemini-pro-orchestrator",
+    // Orchestrator Carbon — planner rate estimate.
+    rates: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
+  },
+  {
+    match: "gemini-pro-orchestrator-neon",
+    // Orchestrator Neon — planner rate estimate.
+    rates: { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 3.75 },
+  },
+  {
+    match: "gemini-pro-orchestrator-argon",
+    // Orchestrator Argon — planner rate estimate.
     rates: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 0 },
   },
   {
@@ -94,6 +117,7 @@ export function applyApiCostEstimate(
   usage: {
     input?: unknown;
     output?: unknown;
+    reasoning?: unknown;
     cacheRead?: unknown;
     cacheWrite?: unknown;
     cost?: unknown;
@@ -103,9 +127,12 @@ export function applyApiCostEstimate(
   const rates = officialApiCost(modelId, at);
   if (!rates || !usage) return;
   const tokens = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
+  // pi-ai's Usage contract defines reasoning as a subset of output, so the
+  // reported output count already includes it. Adding it again bills it twice.
+  const outputTokens = tokens(usage.output);
   const cost = {
     input: rates.input * tokens(usage.input) / 1_000_000,
-    output: rates.output * tokens(usage.output) / 1_000_000,
+    output: rates.output * outputTokens / 1_000_000,
     cacheRead: rates.cacheRead * tokens(usage.cacheRead) / 1_000_000,
     cacheWrite: rates.cacheWrite * tokens(usage.cacheWrite) / 1_000_000,
     total: 0,

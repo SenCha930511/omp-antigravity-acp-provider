@@ -1,22 +1,50 @@
-import { AcpFailure, classifyAcpFailure, type AcpFailureContext } from "../acp-errors.ts";
+import { AcpFailure, acpFailureHint, classifyAcpFailure, type AcpFailureContext } from "../acp-errors.ts";
+import { isFixedTerminalNotice } from "../agent-notices.ts";
 import { ToolRelay, resolveRelayConfig, relayControlTool, projectedMcpName, TOOL_RELAY_CONTROL_NAME } from "./tools/relay.ts";
-import { RelayDelivery, hasUndeliveredRelay, relayNoticeCallId, type DeliveryBatch, type DeliveryDecision, type DeliveryEntry } from "./tools/delivery.ts";
+import { RelayDelivery, RetainedDelivery, pendingDeliveryProofs, hasUndeliveredRelay, relayNoticeCallId,
+	type DeliveryBatch, type DeliveryDecision, type DeliveryEntry } from "./tools/delivery.ts";
 import { claimContinuation } from "../continuation-claim.ts";
 import { drainCancelledTurn, isSteerAbort, steerMode } from "../turn-cancellation.ts";
-import { createHistoryFingerprintMemo, createStructuredFingerprintMemo } from "./binding.ts";
+import { createStructuredFingerprintMemo } from "./binding.ts";
+import {
+	canonicalJson, contextImageCount, matchHistory, messageFingerprint, messagesFingerprint, mintTurnAnchor,
+	normalizeAssistantForBoundary, OMP_PROVIDER_IMAGE_BUDGET, planRecovery, readBoundaryId,
+	matchHistoryRewrite, type HistoryBoundary, type HistoryMatch,
+} from "./history-boundary.ts";
 import { captureImageHistoryCheckpoint, matchesImageHistoryCheckpoint, type ImageHistoryCheckpoint } from "./image-history.ts";
-import { HistorySeedError, HistorySeedGuard } from "./history-seed.ts";
-import { cleanOmpSystemInstructions, ompToolGuidance, type NativeToolMode, type SessionRoutingKind } from "../tool-routing.ts";
+import {
+	capturePrunedHistoryCheckpoint,
+	matchPrunedHistoryCheckpoint,
+	type PrefixMismatchInfo,
+	type PrunedHistoryCheckpoint,
+} from "./pruned-history.ts";
+import {
+	projectRebuildDiagnosticEvent, type MainRebuildReason, type RebuildDiagnosticEvent,
+	type ColdStartReason, type ColdRebuildAttribution, type ForkFallbackReason, type RecoveryObservation,
+} from "./rebuild-diagnostic.ts";
+export type { MainRebuildReason, RebuildDiagnosticEvent, RebuildMismatchSummary } from "./rebuild-diagnostic.ts";
+import { HistorySeedError, HistorySeedGuard, resolveSeedTimeouts, type HistorySeedFailureCode, type HistorySeedRouteKind, type HistorySeedTimeouts } from "./history-seed.ts";
+import {
+	cleanOmpSystemInstructions,
+	ompToolGuidance,
+	supportsReplaceableSystemPrompt,
+	isCanonicalForkMessageId,
+	supportsTargetedSessionFork,
+	supportsVerifiedRewind,
+	type NativeToolMode,
+	type SessionRoutingKind,
+} from "../tool-routing.ts";
 import { cloakText, turnsAway } from "../prompt-cloak.ts";
 import type {
 	ContentBlock,
 	InitializeResponse,
+	McpServer,
 	PromptCapabilities,
 	PromptResponse,
 	RequestPermissionRequest,
 	RequestPermissionResponse,
 	SessionNotification,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import {
 	collapseSystemMessages,
 	getCurrentSystemPrompt,
@@ -26,8 +54,6 @@ import {
 	type SimpleStreamOptions,
 	type ThinkingLevel,
 	type ToolResultMessage,
-	type TextContent,
-	type ToolCall,
 } from "@earendil-works/pi-ai";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { createHash } from "node:crypto";
@@ -40,15 +66,18 @@ import {
 	inspectAntigravityAuth,
 	type AntigravityAuthHealth,
 } from "./acp/antigravity.ts";
-import { AntigravityAcpConnection, type AntigravityConnectionOptions } from "./acp/connection.ts";
+import { AcpForkSetupError, AntigravityAcpConnection, classifyRecoveryFailure, type AntigravityConnectionOptions } from "./acp/connection.ts";
 import { abortError, AntigravityAcpError, errorMessage } from "./acp/errors.ts";
-import { parseUsageQuota, quotaExhaustion, type AntigravityQuotaSnapshot } from "../usage-accounting.ts";
-import { AcpSessionStore } from "../session-store.ts";
+import { contextOverflow, parseUsageQuota, quotaExhaustion, type AntigravityQuotaSnapshot } from "../usage-accounting.ts";
+import { AcpSessionStore, invalidateHistory, nextDirectory, type SavedBranchCheckpoint, type SavedBranchHistory,
+	type SavedForkEvidence, type SavedSessionRecord } from "../session-store.ts";
+import type { NavigationEvidence, OmpProviderSessionState, ServerManagedSessionMark } from "../omp-session-lifecycle.ts";
 import { sessionModels, sessionModes, type AcpModelInfo, type AcpNewSessionResponse, type SessionState } from "./acp/session-state.ts";
 import {
 	MANAGED_AUTH_MARKER,
 	PERMISSION_RESULT_KIND,
 	PERMISSION_TOOL_NAME,
+	sharedDaemonCredentialFingerprint,
 	usableApiKey,
 } from "./constants.ts";
 export { MANAGED_AUTH_MARKER, PERMISSION_RESULT_KIND, PERMISSION_TOOL_NAME, usableApiKey } from "./constants.ts";
@@ -65,9 +94,12 @@ import {
 } from "./tools/bridge.ts";
 import type { PermissionMode } from "./config.ts";
 import { type AntigravityModel, resolveAcpModelId } from "./models.ts";
-import { type PromptParts, type TransferBlock, buildPromptParts, currentSystemInstructions, stableSystemInstructions, estimateContextTokens } from "./prompt.ts";
-import { isJsonObject } from "./stream/json.ts";
-import { resolveSessionRoute, type SessionRoute } from "./routing.ts";
+import {
+	buildPromptParts,
+	currentSystemInstructions, estimateContextTokens, stableSystemInstructions,
+	type PromptParts, type TransferBlock,
+} from "./prompt.ts";
+import { isCompactionSummaryRoutingId, resolveSessionRoute, type SessionRoute } from "./routing.ts";
 import { PiEventWriter } from "./stream/pi-events.ts";
 import { usageFromPrompt, type PromptUsageResult } from "../usage.ts";
 import { RuntimeMetrics } from "./status.ts";
@@ -78,8 +110,6 @@ function quotaWorkingDirectory(): string {
 	try { mkdirSync(QUOTA_WORKDIR, { recursive: true, mode: 0o700 }); } catch { /* The ACP server reports an unusable cwd. */ }
 	return QUOTA_WORKDIR;
 }
-
-const ompMessageFingerprintMemo = createHistoryFingerprintMemo();
 
 interface OmpQuotaRequest {
 	epoch: number;
@@ -92,10 +122,6 @@ interface OmpQuotaRequest {
 const PERMISSION_TIMEOUT_MS = 120_000;
 const TOOL_BATCH_MS = 100;
 
-// OMP's per-provider image budget floor (session/provider-image-budget.ts).
-// This adapter's provider name is not in the table, so it gets the floor.
-const OMP_PROVIDER_IMAGE_BUDGET = 5;
-
 // OMP passes its routing identity beside the Pi stream options. The complete Pi
 // option object stays intact; only these adapter-only fields are read here.
 export interface OmpStreamOptions extends Omit<SimpleStreamOptions, "reasoning"> {
@@ -104,6 +130,9 @@ export interface OmpStreamOptions extends Omit<SimpleStreamOptions, "reasoning">
 	parentSessionId?: string;
 	/** OMP prompt cache key; carried through unchanged. */
 	promptCacheKey?: string;
+	/** Lifecycle operations for this request's owning provider state. */
+	ompSessionContinuity?: OmpSessionContinuity;
+	ompNavigation?: NavigationEvidence;
 }
 
 interface PendingPermission {
@@ -131,17 +160,84 @@ export type ShadowCheckpoint =
 		fingerprints: readonly string[];
 		/** Leading main-history messages; the trailing ephemeral scaffold is excluded. */
 		absorbed: number;
+		mainCheckpoint?: PrunedHistoryCheckpoint;
 		modelId: string;
 		mode: PermissionMode;
 		instructions: string;
 	}
 	| { kind: "uncertain"; reason: ShadowRebuildReason };
 
+export interface OmpModelPromptEvidence {
+	finalOutput?: "none" | "identified" | "unidentified";
+	messageId: string | undefined;
+	continuedPhysicalPrompt: boolean;
+	anchorInvalidated: boolean;
+	sawMutedOrHiddenActivity: boolean;
+}
+
+type CancelledBase = Extract<SavedForkEvidence, { kind: "cancelled-base" }>;
+type ForkRebase = Pick<CommittedBaselineView, "ompPrunedCheckpoint" | "ompImageCheckpoint">;
+interface PendingForkTurn extends OmpModelPromptEvidence {
+	base?: CancelledBase;
+	rebase?: ForkRebase;
+	cancellationUnsafe: boolean;
+	explicitAbort: boolean;
+}
+
+type ActiveMainTurnOutcome =
+	| { kind: "handled" }
+	| { kind: "queue"; invalidatedReason?: MainRebuildReason; invalidatedForkFallback?: ForkFallbackReason };
+
+interface ForkBaseProof {
+	readonly evidence: CancelledBase;
+	readonly prefix: Context["messages"];
+	readonly prefixFingerprint: string;
+	readonly conversationFingerprint: string;
+	readonly matchKind: "exact" | "system-delta" | "rebase";
+	readonly includeSystemPrompt: boolean;
+	readonly unseenStart: number;
+}
+
+type ForkFallback = { kind: "fallback"; reason: ForkFallbackReason; firstMismatch?: PrefixMismatchInfo };
+type MainForkDecision = { kind: "not-applicable" } | ForkFallback | { kind: "eligible"; proof: ForkBaseProof };
+type MainForkOutcome = { kind: "adopted"; unseenStart: number } | (ForkFallback & { excludeSource?: boolean });
+type Persistence = { persisted: boolean; retained: boolean };
+
+// Each queued request holds a cursor at its arrival. Only completions after
+// that cursor can block it, even if other requests finish before its turn.
+interface AdmissionCursor {
+	completion?: { identity: AdmissionIdentity; next: AdmissionCursor };
+}
+
 interface Binding {
+	ompRecord?: SavedSessionRecord;
+	ompHistory?: SavedBranchHistory;
+	ompVerifiedRewind?: boolean;
+	ompNavigation?: NavigationEvidence;
+	ompAdmission?: AdmissionIdentity;
+	ompRestoredPlan?: { match: HistoryMatch; remaining: readonly HistoryMatch[] };
+	ompRecoveryFallback?: RecoveryObservation["fallback"];
+	ompExecuting?: boolean;
  ompFallbackContextTokens?: number; ompInFlight: boolean; ompInvalidated: boolean; ompCompactionInvalidated?: boolean; ompSeeding?: boolean; ompSeedGuard?: HistorySeedGuard; ompImageCheckpoint?: ImageHistoryCheckpoint; ompDropPromise?: Promise<void>; ompExpectedAssistantHasOutput: boolean; ompExpectedAssistantNormalized?: string; ompUnabsorbedToolBoundary?: boolean; ompUnabsorbedToolBoundaryFingerprint?: string; ompUnabsorbedToolBoundaryNormalized?: string; ompConversationFingerprint?: string; ompReleaseLease?: (wait?: boolean) => Promise<void>; pendingConversationFingerprint?: string; relay: ToolRelay; delivery: RelayDelivery; relayBridge?: PiMcpBridge; relayFingerprint: string;
+	ompPendingImageCheckpoint?: ImageHistoryCheckpoint;
+	ompPrunedCheckpoint?: PrunedHistoryCheckpoint;
+	ompPendingPrunedCheckpoint?: PrunedHistoryCheckpoint;
 	ompTerminalStopReason?: PromptResponse["stopReason"];
+	boundaryUsageRev: number;
+	lastToolBoundaryUsageSource: "server" | "none";
+	lastCommittedContextTokensSource?: PromptUsageResult["contextTokensSource"];
+	ompCatalogModelId?: string;
+	serverManagedObserver?: OmpSessionContinuity;
 	ompCancelledCheckpoint?: boolean;
 	ompCancelledHadOutput?: boolean;
+	ompForkEvidence?: SavedForkEvidence;
+	ompForkBaseRebase?: ForkRebase;
+	ompForkUnconfirmed?: true;
+	ompPendingForkTurn?: PendingForkTurn;
+	ompForkInvalidation?: Promise<boolean>;
+	ompSavingForkEvidence?: boolean;
+	ompForkPreparing?: boolean;
+	ompCompactedCandidates?: Set<string>;
 	key: string;
 	route: SessionRoute;
 	/** Present only for a shadow binding. */
@@ -152,8 +248,19 @@ interface Binding {
 	session: AcpNewSessionResponse;
 	mode: PermissionMode;
 	instructionsFingerprint: string | undefined;
+	ompReplaceableSystemPrompt: boolean;
+	ompHotReplacingInstructions: boolean;
+	ompRestoredInstructionDelta: boolean;
+	ompCompactionCompletedRev: number;
+	ompCompactionAppliedRev: number;
+	ompToolsRefreshPending: boolean;
+	/** Owner of main-turn cleanup, including a checkpoint write before the prompt is active. */
+	ompAdmissionCompletion?: Promise<void>;
+	mcpServers: readonly McpServer[];
 	needsReconstruction: boolean;
 	modelId: string;
+	/** Model that established the committed boundary, independent of the current ACP selection. */
+	ompCompletedModelId?: string;
 	messageCount: number;
 	historyFingerprint: string;
 	expectedAssistantFingerprint: string | undefined;
@@ -172,33 +279,130 @@ interface Binding {
 	restored: boolean;
 }
 
+interface CommittedBaselineView {
+	readonly ompCompletedModelId?: string;
+	readonly messageCount: number;
+	readonly historyFingerprint: string;
+	readonly ompConversationFingerprint?: string;
+	readonly instructionsFingerprint: string | undefined;
+	readonly expectedAssistantFingerprint: string | undefined;
+	readonly ompCancelledCheckpoint?: boolean;
+	readonly ompPrunedCheckpoint?: PrunedHistoryCheckpoint;
+	readonly ompImageCheckpoint?: ImageHistoryCheckpoint;
+	readonly needsReconstruction: boolean;
+	readonly ompInvalidated: boolean;
+}
+
+function branchAt(record: SavedSessionRecord, id: string): { checkpoint: SavedBranchCheckpoint; history: SavedBranchHistory } | undefined {
+	const directory = record.ompDirectory;
+	if (!directory) return undefined;
+	if (id === record.acpSessionId) return { checkpoint: record, history: directory.active };
+	const parked = directory.parked.find(branch => branch.acpSessionId === id);
+	return parked && { checkpoint: parked, history: parked.history };
+}
+
+interface AdmissionIdentity extends CommittedBaselineView {
+	readonly routingId: string;
+	readonly navigationEpoch: number;
+	readonly modelId: string;
+}
+
+interface CompletedTurnAdmission extends CommittedBaselineView {
+	readonly admission?: AdmissionIdentity;
+	readonly acpSessionId: string;
+	readonly ompCheckpointVersion: 1 | 2;
+	readonly ompCompletedModelId: string;
+	readonly expectedAssistantFingerprint: string;
+	readonly ompCancelledCheckpoint: false;
+	readonly needsReconstruction: false;
+	readonly ompInvalidated: false;
+}
+
+interface HistoryRebaseMatch {
+	readonly matched: boolean;
+	readonly firstMismatch?: PrefixMismatchInfo;
+}
+
+interface PrefixRebaseEvaluation {
+	readonly prefix: Context["messages"];
+	readonly prefixFingerprint: string;
+	readonly systemDeltaAccepted: boolean;
+	readonly rebase: HistoryRebaseMatch;
+}
+
+const NO_HISTORY_REBASE: HistoryRebaseMatch = { matched: false };
+
+type HotReplaceOutcome =
+	| { status: "replaced"; session: AcpNewSessionResponse; rebased: boolean }
+	| { status: "skipped"; reason: MainRebuildReason; firstMismatch?: PrefixMismatchInfo }
+	| { status: "mode-failed" }
+	| { status: "failed" };
+
+function checkpointVersion(binding: Binding): 1 | 2 {
+	return binding.ompReplaceableSystemPrompt ? 2 : 1;
+}
+
+function isConnectionUsable(connection: AntigravityAcpConnection): boolean {
+	return connection.process.alive && !connection.closing;
+}
+
 // TierConnection computes routing metadata for the owned connection's session
 // methods. The owned base connection forwards it through standard ACP requests.
-interface OmpRoutedConnection {
+export interface OmpRoutedConnection {
+	forkSession?: AntigravityAcpConnection["forkSession"];
+	closeSupersededSession?: AntigravityAcpConnection["closeSupersededSession"];
+	protectSupersededSharedSession?: (sessionId: string) => Promise<void>;
+	releaseSupersededSharedLease?: (sessionId: string) => Promise<void>;
+	hasCleanupRegistry?: () => boolean;
 	toolRouting?: { nativeTools: NativeToolMode; channel: "pending" | "system-append" | "legacy-prompt" };
 	setOmpSystemInstructions?: (text: string) => void;
+	setOmpDeferSystemPromptToResume?: (defer: boolean) => void;
 	setOmpSessionKind?: (kind: SessionRoutingKind) => void;
 	setOmpProjectedToolNames?: (names: readonly string[]) => void;
 	setOmpContextWindow?: (sessionId: string, contextWindow: number) => void;
+	getContextUsageRevision?: (sessionId: string) => number;
+	getFreshContextTokens?: (sessionId: string, sinceRev: number) => number | undefined;
+	promptWithMinUsageRev?: (
+		request: Parameters<AntigravityAcpConnection["prompt"]>[0],
+		signal: AbortSignal | undefined,
+		minUsageRev: () => number,
+		evidence?: OmpModelPromptEvidence,
+	) => Promise<PromptResponse>;
+}
+
+export interface OmpSessionContinuity {
+	readonly scope: OmpProviderSessionState;
+	setServerManagedMark(sessionId: string, mark: ServerManagedSessionMark): void;
+	clearServerManagedMark(sessionId: string): void;
+}
+
+interface BindingInstructions {
+	readonly text: string;
+	readonly fingerprint: string;
+}
+
+type SeedUsage = PromptUsageResult | undefined;
+
+interface SeedStepMeta {
+	readonly routeKind: HistorySeedRouteKind;
+	readonly stepIndex: number;
+	readonly stepCount: number;
+	readonly stepBytes: number;
+}
+
+function seedStepBytes(step: readonly ContentBlock[]): number {
+	let bytes = 0;
+	for (const block of step) {
+		if (block.type === "text") bytes += Buffer.byteLength(block.text, "utf8");
+		else if (block.type === "resource" && "text" in block.resource && typeof block.resource.text === "string") {
+			bytes += Buffer.byteLength(block.resource.text, "utf8");
+		}
+	}
+	return bytes;
 }
 
 function contextControlMembership(names: readonly string[]): string {
 	return ["context_notes", "new_context"].filter(name => names.includes(name)).join(",");
-}
-
-function normalizeBoundaryContentBlock(block: unknown): Array<TextContent | ToolCall> {
-	if (typeof block !== "object" || block === null) return [];
-	const type = Reflect.get(block, "type");
-	if (type === "text") {
-		const text = Reflect.get(block, "text");
-		return typeof text === "string" && text.length > 0 ? [{ type: "text", text }] : [];
-	}
-	if (type === "toolCall") {
-		const id = Reflect.get(block, "id"), name = Reflect.get(block, "name"), args = Reflect.get(block, "arguments");
-		if (typeof id !== "string" || typeof name !== "string" || !isJsonObject(args)) return [];
-		return [{ type: "toolCall", id, name, arguments: args }];
-	}
-	return [];
 }
 
 function ompRoutingChannel(connection: AntigravityAcpConnection): OmpRoutedConnection["toolRouting"] {
@@ -285,56 +489,87 @@ export class AntigravityRuntime {
           private readonly ompToolsMemo = createStructuredFingerprintMemo();
           private ompMessagesFingerprint(messages: Context["messages"]): string { return messagesFingerprint(messages, this.ompSystemMemo); }
           private ompMessageFingerprint(message: Context["messages"][number]): string { return messageFingerprint(message, this.ompSystemMemo); }
-          // OMP drops the oldest image blocks when its provider image budget is
-          // exceeded. That one-way rewrite changes the history fingerprint but
-          // not what the warm ACP session already holds, so only a proven
-          // eviction may rebase it. The checkpoint is in-memory, per binding,
-          // and stores digests/positions only.
-          private ompRebaseImageHistory(binding: Binding, context: Context): void {
-            const checkpoint = binding.ompImageCheckpoint;
-            if (!checkpoint || binding.needsReconstruction || binding.ompInvalidated) return;
-            // A rebase must never stand in for an instruction or policy change.
-            if (binding.instructionsFingerprint === undefined ||
-              binding.instructionsFingerprint !== instructionFingerprint(context)) return;
-            // OMP only clamps when its provider image budget is exceeded, and
-            // an unknown provider such as this adapter gets the conservative
-            // floor. A shorter image history under that floor is a user edit,
-            // not an eviction, and must rebuild.
-            if (this.ompContextImageCount(context.messages) > OMP_PROVIDER_IMAGE_BUDGET) return;
-            const active = Boolean(binding.turnCompletion) || Boolean(binding.permission) || binding.pendingTools.size > 0;
-            const count = active ? binding.pendingContextCount : binding.messageCount;
-            if (count === 0 || context.messages.length < count) return;
-            const prefix = context.messages.slice(0, count);
-            const current = this.ompMessagesFingerprint(prefix);
-            if (current === (active ? binding.pendingContextFingerprint : binding.historyFingerprint)) return;
-            if (!matchesImageHistoryCheckpoint(checkpoint, prefix, message => this.ompMessageFingerprint(message))) return;
-            // Only the adapter checkpoint moves; the sent context is unchanged.
-            const conversation = this.ompMessagesFingerprint(prefix.filter(message => message.role !== 'system'));
-            if (active) {
-              binding.pendingContextFingerprint = current;
-              binding.pendingConversationFingerprint = conversation;
-            } else {
-              binding.historyFingerprint = current;
-              binding.ompConversationFingerprint = conversation;
-            }
-            binding.ompImageCheckpoint = captureImageHistoryCheckpoint(prefix, message => this.ompMessageFingerprint(message));
-          }
-          // Best-effort count of the images OMP's clamp can see. Any exotic
-          // shape reports "over budget" so the caller rebuilds conservatively.
-          private ompContextImageCount(messages: Context["messages"]): number {
-            try {
-              let count = 0;
-              for (const message of messages) {
-                if (message.role === "assistant" || !Array.isArray(message.content)) continue;
-                for (const block of message.content) {
-                  if (block !== null && typeof block === "object" && Reflect.get(block, "type") === "image") count++;
-                }
-              }
-              return count;
-            } catch {
-              return Number.POSITIVE_INFINITY;
-            }
-          }
+	private ompCaptureHistory(binding: Binding, messages: Context["messages"], active: boolean): void {
+		const fingerprint = (message: Context["messages"][number]) => this.ompMessageFingerprint(message);
+		const pruned = capturePrunedHistoryCheckpoint(messages, fingerprint);
+		const images = captureImageHistoryCheckpoint(messages, fingerprint);
+		if (active) {
+			binding.ompPendingPrunedCheckpoint = pruned;
+			binding.ompPendingImageCheckpoint = images;
+		} else {
+			binding.ompPrunedCheckpoint = pruned;
+			binding.ompImageCheckpoint = images;
+		}
+	}
+
+	// Prove that the ACP session has already absorbed this prefix without
+	// replacing its checkpoints until the caller is admitted.
+	private ompMatchRebaseHistory(
+		baseline: Binding | CommittedBaselineView,
+		context: Context,
+		prefix: Context["messages"],
+		current: string,
+		active: boolean,
+		allowInstructionDelta = false,
+	): HistoryRebaseMatch {
+		const pending = active && "pendingContextCount" in baseline ? baseline : undefined;
+		const pruned = pending ? pending.ompPendingPrunedCheckpoint : baseline.ompPrunedCheckpoint;
+		const images = pending ? pending.ompPendingImageCheckpoint : baseline.ompImageCheckpoint;
+		const count = pending ? pending.pendingContextCount : baseline.messageCount;
+		const accepted = pending ? pending.pendingContextFingerprint : baseline.historyFingerprint;
+		if ((!pruned?.hasToolResults && !images) || count === 0 || prefix.length !== count ||
+			current === accepted || baseline.needsReconstruction || baseline.ompInvalidated ||
+			(!allowInstructionDelta && (baseline.instructionsFingerprint === undefined || baseline.instructionsFingerprint !== instructionFingerprint(context)))) {
+			return NO_HISTORY_REBASE;
+		}
+		const fingerprint = (message: Context["messages"][number]) => this.ompMessageFingerprint(message);
+		return matchHistoryRewrite(pruned, images, prefix, fingerprint, () => contextImageCount(context.messages));
+	}
+
+	private ompCommitRebaseHistory(binding: Binding, prefix: Context["messages"], current: string, active: boolean): void {
+		const conversation = this.ompMessagesFingerprint(prefix.filter(message => message.role !== "system"));
+		if (active) {
+			binding.pendingContextFingerprint = current;
+			binding.pendingConversationFingerprint = conversation;
+		} else {
+			binding.historyFingerprint = current;
+			binding.ompConversationFingerprint = conversation;
+		}
+		// A rebase only moves the fingerprints. Keep the image checkpoint on the
+		// history the ACP session actually absorbed so an older queued view can
+		// still rebase back; the pruned checkpoint follows the accepted prefix.
+		const pruned = capturePrunedHistoryCheckpoint(prefix, message => this.ompMessageFingerprint(message));
+		if (active) binding.ompPendingPrunedCheckpoint = pruned; else binding.ompPrunedCheckpoint = pruned;
+	}
+
+	private ompRebaseHistory(
+		binding: Binding, context: Context, prefix: Context["messages"], current: string, active: boolean,
+	): PrefixMismatchInfo | undefined {
+		const match = this.ompMatchRebaseHistory(binding, context, prefix, current, active);
+		if (match.matched) this.ompCommitRebaseHistory(binding, prefix, current, active);
+		return match.firstMismatch;
+	}
+
+	private ompMatchesSystemDelta(
+		context: Context, prefix: Context["messages"], instructions: string | undefined, conversation: string | undefined,
+	): boolean {
+		return instructions !== undefined && conversation !== undefined && prefix.some(message => message.role === "system") &&
+			instructions === instructionFingerprint(context) &&
+			this.ompMessagesFingerprint(prefix.filter(message => message.role !== "system")) === conversation;
+	}
+
+	private ompEvaluateCommittedPrefix(baseline: CommittedBaselineView, context: Context): PrefixRebaseEvaluation {
+		const messages = context.messages;
+		const prefix = messages.length <= baseline.messageCount ? messages : messages.slice(0, baseline.messageCount);
+		const prefixFingerprint = this.ompMessagesFingerprint(prefix);
+		const systemDeltaAccepted = !baseline.needsReconstruction && prefix.length === baseline.messageCount &&
+			prefixFingerprint !== baseline.historyFingerprint &&
+			this.ompMatchesSystemDelta(context, prefix, baseline.instructionsFingerprint, baseline.ompConversationFingerprint);
+		const rebase = systemDeltaAccepted
+			? NO_HISTORY_REBASE
+			: this.ompMatchRebaseHistory(baseline, context, prefix, prefixFingerprint, false);
+		return { prefix, prefixFingerprint, systemDeltaAccepted, rebase };
+	}
           private ompToolsFingerprint(tools: NonNullable<Context["tools"]>): string { return this.ompToolsMemo(tools, () => piToolFingerprint(tools)); }
           private ompRelayConfig() {
             const base = resolveRelayConfig();
@@ -346,15 +581,19 @@ export class AntigravityRuntime {
             if (!this.ompRelayConfig().enabled) return undefined;
             return tools.find(tool => projectedMcpName(tool.name) === TOOL_RELAY_CONTROL_NAME)?.name;
           }
+          private ompTurnTools(route: SessionRoute, tools: Context["tools"]): NonNullable<Context["tools"]> {
+            return isCompactionSummaryRoutingId(route.routingId) ? [] : tools ?? [];
+          }
           private ompCanSyncTools(binding: Binding, tools: NonNullable<Context["tools"]>): boolean {
             if (binding.relayFingerprint !== this.ompRelayConfig().fingerprint) return false;
-            const nextFp = this.ompToolsFingerprint(tools);
-            if (binding.toolFingerprint === nextFp) return true;
             if (binding.initialize.agentCapabilities?.mcpCapabilities?.http === true) {
-              if (binding.bridge === undefined && tools.length > 0) return false;
-              const previous = contextControlMembership(binding.bridge?.projectedToolNames ?? []);
-              const next = contextControlMembership(planProjectedToolNames(tools));
-              return previous === next;
+              // A parked continuation can sync the projection without registering
+              // a server. Check the actual descriptor even on a fingerprint hit.
+              const registered = binding.bridge !== undefined && binding.mcpServers.some(server => server.name === "pi-bridge");
+              if (registered && binding.toolFingerprint === this.ompToolsFingerprint(tools)) return true;
+              const next = planProjectedToolNames(tools);
+              if (next.length > 0 && !registered) return false;
+              return contextControlMembership(binding.bridge?.projectedToolNames ?? []) === contextControlMembership(next);
             }
             return true;
           }
@@ -371,59 +610,59 @@ export class AntigravityRuntime {
                 ? planToolProjection(tools)
                 : tools.filter((tool) => tool.name !== PERMISSION_TOOL_NAME).map((tool) => ({ name: tool.name, reason: "Agent did not advertise MCP over HTTP" }));
             }
+            const routed = binding.connection as AntigravityAcpConnection & OmpRoutedConnection;
+            routed.setOmpProjectedToolNames?.(binding.bridge?.projectedToolNames ?? []);
             binding.toolFingerprint = nextFp;
             binding.relayFingerprint = this.ompRelayConfig().fingerprint;
+            // A first-turn tool/permission yield has no committed messages yet.
+            if (binding.messageCount > 0 || binding.turnCompletion) binding.ompToolsRefreshPending = true;
           }
-          private ompDeliveryDecision(binding: Binding, context: Context): DeliveryDecision | undefined {
+          private ompDeliveryDecision(binding: Binding, context: Context, unseenStart: number, prefixVerified = false): DeliveryDecision | undefined {
             if (binding.delivery.open().length === 0) return undefined;
             const absorbed = binding.pendingContextCount;
-            const prefixIntact = context.messages.length >= absorbed &&
-              this.ompMessagesFingerprint(context.messages.slice(0, absorbed)) === binding.pendingContextFingerprint;
+            const prefixIntact = prefixVerified || (context.messages.length >= absorbed &&
+              this.ompMessagesFingerprint(context.messages.slice(0, absorbed)) === binding.pendingContextFingerprint);
             const arriving = new Set<string>();
-            for (const message of context.messages.slice(absorbed)) {
-              if (message.role === "toolResult" && typeof message.toolCallId === "string") arriving.add(message.toolCallId);
+            let newUserRequest = false;
+            // Only results in the outgoing history can replace a relay envelope.
+            // The restored connection has no pending turn, but ACP still has the committed prefix.
+            for (let i = unseenStart; i < context.messages.length; i++) {
+              const message = context.messages[i]!;
+              if (message.role === "user") newUserRequest = true;
+              if (message.role === "toolResult" && binding.delivery.matchesArrival(message, toMcpToolResult)) arriving.add(message.toolCallId);
             }
             return binding.delivery.decide({
               promptLive: binding.turnCompletion !== undefined,
               reusable: !binding.needsReconstruction && !binding.ompCompactionInvalidated && !binding.abortRequested,
               prefixIntact,
-              newUserRequest: context.messages.findLastIndex(message => message.role === "user") >= absorbed,
+              newUserRequest,
               arriving,
               images: binding.initialize.agentCapabilities?.promptCapabilities?.image === true,
             });
           }
-          private ompNormalizeAssistantForBoundary(message: Context["messages"][number]): Context["messages"][number] {
-            if (message.role !== "assistant") return message;
-            const raw: unknown = Reflect.get(message, "content");
-            const blocks = typeof raw === "string" ? [{ type: "text", text: raw }]
-              : Array.isArray(raw) ? raw : [];
-            const filtered = blocks.flatMap(normalizeBoundaryContentBlock);
-            return {
-              ...message,
-              role: "assistant",
-              provider: "antigravity-acp-provider",
-              model: "",
-              content: filtered.length ? filtered : [{ type: "text", text: "" }],
-            };
-          }
-          private ompAssistantMatches(binding: Binding, message: Context["messages"][number] | undefined): boolean {
+          private ompAssistantMatches(binding: Pick<Binding, "expectedAssistantFingerprint" | "ompExpectedAssistantNormalized">, message: Context["messages"][number] | undefined): boolean {
             if (!message || message.role !== "assistant" || !binding.expectedAssistantFingerprint) return false;
             if (this.ompMessageFingerprint(message) === binding.expectedAssistantFingerprint) return true;
             // Older checkpoints predate the normalized fingerprint. Without a
             // trusted expected value, never compare a message with itself.
-            if (!binding.ompExpectedAssistantNormalized) return false;
-            return this.ompMessageFingerprint(this.ompNormalizeAssistantForBoundary(message)) === binding.ompExpectedAssistantNormalized;
+            if (!binding.ompExpectedAssistantNormalized || (Array.isArray(message.content) &&
+              message.content.some(block => block.type === "thinking"))) return false;
+            return this.ompMessageFingerprint(normalizeAssistantForBoundary(message)) === binding.ompExpectedAssistantNormalized;
           }
 
 	private readonly bindings = new Map<string, Promise<Binding>>();
 	private readonly authReplayedWriters = new WeakSet<PiEventWriter>();
 	private readonly resolvedBindings = new Set<Binding>();
-	private readonly retainedDelivery = new Map<string, { entries: readonly DeliveryEntry[]; contextCount: number; contextFingerprint: string }>();
+	private readonly retainedDelivery = new RetainedDelivery();
+	recordRecovery?: (value: RecoveryObservation) => void;
 	private disposed = false;
 	private closePromise: Promise<void> | undefined;
 	private bindingEpoch = 0;
 	private readonly activeConnections = new Set<AntigravityAcpConnection>();
 	private readonly queues = new Map<string, Promise<void>>();
+	// A clean checkpoint can outlive its process while the queue drains.
+	private readonly ompCompletedAdmissions = new Map<string, CompletedTurnAdmission>();
+	private readonly queuedAdmissions = new Map<string, AdmissionCursor>();
 	private modeChanges = Promise.resolve();
 
 	private readonly connectionFactory: AntigravityConnectionFactory;
@@ -500,7 +739,10 @@ export class AntigravityRuntime {
 		if (this.ensureAgent) await ensureAntigravityAcpReady();
 		if (signal?.aborted) throw abortError();
 		this.assertEpoch(epoch);
-		const connection = this.createConnection({ cwd: process.cwd() });
+		const connection = this.createConnection({
+			cwd: process.cwd(),
+			sharedDaemonCredential: sharedDaemonCredentialFingerprint(apiKey),
+		});
 		try {
 			const initialize = await connection.initialize(signal);
 			this.assertEpoch(epoch);
@@ -566,6 +808,7 @@ export class AntigravityRuntime {
 		const quotaOptions = { cwd: quotaCwd, ompPurpose: "quota" as const };
 		const connection = this.createConnection({
 			...quotaOptions,
+			sharedDaemonCredential: sharedDaemonCredentialFingerprint(apiKey),
 			promptIdleTimeoutMs: 30_000,
 			handlers: {
 				onUpdate: ({ sessionId: id, update }) => {
@@ -634,7 +877,7 @@ export class AntigravityRuntime {
 			...(relay ? { env: relay.env } : {}),
 		});
 		try {
-			const initialize = await connection.initialize();
+			const initialize = await connection.initialize(signal);
 			this.assertEpoch(epoch);
 			const method = initialize.authMethods?.find((candidate) =>
 				/log\s*in\s+with\s+google|google\s+account|oauth-personal/iu.test(
@@ -694,9 +937,12 @@ export class AntigravityRuntime {
 		const epoch = this.bindingEpoch;
 		if (this.ensureAgent) await ensureAntigravityAcpReady(onProgress);
 		this.assertEpoch(epoch);
-		const connection = this.createConnection({ cwd: process.cwd() });
+		const connection = this.createConnection({
+			cwd: process.cwd(),
+			sharedDaemonCredential: sharedDaemonCredentialFingerprint(apiKey),
+		});
 		try {
-			const initialize = await connection.initialize();
+			const initialize = await connection.initialize(signal);
 			this.assertEpoch(epoch);
 			await authenticateForCredential(connection, initialize, apiKey, signal);
 			this.assertEpoch(epoch);
@@ -718,11 +964,20 @@ export class AntigravityRuntime {
 		}
 	}
 
-	async logout(): Promise<void> {
+	async logout(options: { clearSharedState?: boolean } = {}): Promise<void> {
 		this.disposed = true;
 		this.quotaCache = undefined;
 		this.quotaCacheOwner = undefined;
 		await this.closeBindings();
+		// closeBindings is intentionally best-effort for shutdown, but logout
+		// must not clear credentials while a surviving server can rewrite them.
+		if ([...this.activeConnections].some(connection => connection.process.alive)) {
+			throw new AntigravityAcpError(
+				"process_exit",
+				"Antigravity ACP is still running; credentials were not removed. Close it and retry logout.",
+			);
+		}
+		if (options.clearSharedState === false) return;
 		await this.sessionStore?.clear();
 		clearAntigravityCredentials();
 	}
@@ -733,6 +988,9 @@ export class AntigravityRuntime {
 			this.permissionMode = mode;
 			await Promise.all([...this.resolvedBindings].map(async (binding) => {
 				if (binding.mode === mode && this.confirmedMode(binding) === mode) return;
+				// The fork publication barrier checks both the source and candidate
+				// after draining modeChanges. Never invalidate the disk owner here.
+				if (binding.ompForkPreparing) return;
 				// A side channel cannot update its policy in place; it rebuilds on
 				// the next question instead of prompting under a stale mode.
 				if (binding.route.kind === "shadow") { await this.invalidateBinding(binding); return; }
@@ -798,7 +1056,16 @@ export class AntigravityRuntime {
 	}
 
 	private async closeBindings(): Promise<void> {
- for (const request of this.quotaInFlights) request.controller.abort(); const closingTurns = [...this.resolvedBindings].flatMap(binding => binding.turnCompletion ? [binding.turnCompletion] : []);
+		for (const request of this.quotaInFlights) request.controller.abort();
+		// A main queue owns the lease before its prompt becomes active. Include
+		// queues whose binding has already been removed by a child exit.
+		const closingTurns = [...this.queues.values()];
+		for (const binding of this.resolvedBindings) {
+			if (binding.ompForkInvalidation) await binding.ompForkInvalidation;
+		}
+		for (const binding of this.resolvedBindings) {
+			if (binding.route.kind === "shadow" && binding.turnCompletion) closingTurns.push(binding.turnCompletion);
+		}
  const ephemeralBindings = [...this.resolvedBindings].filter(binding => !binding.piSessionId);
  await Promise.allSettled(ephemeralBindings.map(async binding => await this.discardBindingSession(binding)));
 		this.bindingEpoch += 1;
@@ -810,6 +1077,8 @@ export class AntigravityRuntime {
 		}
 		this.resolvedBindings.clear();
 		this.retainedDelivery.clear();
+		this.ompCompletedAdmissions.clear();
+		this.queuedAdmissions.clear();
 		// Includes authentication/discovery and sessions still initializing, not just warm bindings.
 		await Promise.allSettled([...this.activeConnections].map((connection) => connection.close()));
 		await Promise.allSettled(
@@ -827,93 +1096,520 @@ export class AntigravityRuntime {
 		try { await this.sessionStore?.flush?.(); } finally { this.ompSystemMemo.clear(); this.ompToolsMemo.clear(); }
 	}
 
-	private async runQueued(
-		model: AntigravityModel,
-		context: Context,
-		options: OmpStreamOptions,
-		writer: PiEventWriter,
-	): Promise<void> {
-		this.assertActive();
-		const epoch = this.bindingEpoch;
-		if (this.ensureAgent) await ensureAntigravityAcpReady();
-		await this.modeChanges;
-		this.assertEpoch(epoch);
-		const mainRoute: SessionRoute = { kind: "main", routingId: options.sessionId ?? "" };
-		const persistent = Boolean(options.sessionId);
-		const key = options.sessionId
-			? `sid:${options.sessionId}`
-			: (this.findContinuationKey(context) ?? `ephemeral:${crypto.randomUUID()}`);
-		const tools = context.tools ?? [];
-		const instructions = currentSystemInstructions(context);
-		const retained = this.retainedDelivery.get(key);
-		if (retained && (context.messages.length < retained.contextCount ||
-			this.ompMessagesFingerprint(context.messages.slice(0, retained.contextCount)) !== retained.contextFingerprint)) {
-			this.retainedDelivery.delete(key);
-		}
-		const acpModelId = resolveAcpModelId(model, options.reasoning);
-		let binding = await this.getBinding(key, mainRoute, model, acpModelId, options.apiKey, writer, tools, instructions, options.signal);
-		if (binding.ompCompactionInvalidated) {
-			await this.invalidateBinding(binding);
-			binding = await this.getBinding(key, mainRoute, model, acpModelId, options.apiKey, writer, tools, instructions, options.signal);
-		}
-		await this.modeChanges;
-		this.assertEpoch(epoch);
-		// Check before continuation early returns as well as before fresh prompts.
-		const ompContinuation = Boolean(binding.turnCompletion) && (binding.permission !== undefined || binding.pendingTools.size > 0);
-		if (binding.cwd !== process.cwd() ||
-			(binding.turnCompletion && binding.modelId !== acpModelId) ||
-			binding.mode !== this.permissionMode || this.confirmedMode(binding) !== this.permissionMode ||
-			(!ompContinuation && !this.ompCanSyncTools(binding, tools))) {
-			await this.invalidateBinding(binding);
-			binding = await this.getBinding(key, mainRoute, model, acpModelId, options.apiKey, writer, tools, instructions, options.signal);
-		}
-		if (!ompContinuation) this.ompSyncTools(binding, tools);
+	private classifyPreEnqueueRebuild(
+		binding: Binding, acpModelId: string, tools: NonNullable<Context["tools"]>, ompContinuation: boolean,
+	): MainRebuildReason | undefined {
+		if (binding.ompCompactionInvalidated) return "compaction-invalidated";
+		if (binding.cwd !== process.cwd()) return "cwd-changed";
+		if (binding.turnCompletion && binding.modelId !== acpModelId) return "model-changed";
+		if (binding.mode !== this.permissionMode || this.confirmedMode(binding) !== this.permissionMode) return "mode-changed";
+		if (!ompContinuation && !this.ompCanSyncTools(binding, tools)) return "tools-incompatible";
+	}
 
-		// Rebase a proven image eviction before any prefix comparison below can
-		// mistake it for a user edit and destroy the warm session.
-		this.ompRebaseImageHistory(binding, context);
+	private classifyMainRebuild(
+		binding: Binding, context: Context, tools: NonNullable<Context["tools"]>, ompRetryResend: boolean, prefixFingerprint: string,
+	): MainRebuildReason | undefined {
+		if (binding.ompCompactionInvalidated) return "compaction-invalidated";
+		if (binding.cwd !== process.cwd()) return "cwd-changed";
+		if (binding.mode !== this.permissionMode || this.confirmedMode(binding) !== this.permissionMode) return "mode-changed";
+		if (!this.ompCanSyncTools(binding, tools)) return "tools-incompatible";
+		if (binding.needsReconstruction) return "needs-reconstruction";
+		if (binding.instructionsFingerprint !== undefined && binding.instructionsFingerprint !== instructionFingerprint(context)) return "instructions-changed";
+		return this.classifyHistoryBoundary(binding, context, ompRetryResend, prefixFingerprint === binding.historyFingerprint);
+	}
 
-		// A new/edited user request is not a tool-result continuation of the
-		// previous ACP prompt. Never let old pending results swallow it.
-		if (binding.turnCompletion || binding.permission || binding.pendingTools.size > 0) {
-			const ompPrefixMessages = context.messages.slice(0, binding.pendingContextCount);
-			const ompPrefixFingerprint = this.ompMessagesFingerprint(ompPrefixMessages);
-			const ompConversationPrefixFingerprint = this.ompMessagesFingerprint(ompPrefixMessages.filter(message => message.role !== 'system'));
-			const ompNewUser = context.messages.findLastIndex(message => message.role === 'user') >= binding.pendingContextCount;
-			const ompPrefixChanged = ompPrefixFingerprint !== binding.pendingContextFingerprint;
-			const ompConversationPrefixChanged = binding.pendingConversationFingerprint === undefined ? ompPrefixChanged : ompConversationPrefixFingerprint !== binding.pendingConversationFingerprint;
-			if (ompNewUser || ompConversationPrefixChanged) {
-				const prefixMatches = context.messages.length >= binding.pendingContextCount &&
-					(!ompPrefixChanged || (binding.pendingConversationFingerprint !== undefined &&
-						ompConversationPrefixFingerprint === binding.pendingConversationFingerprint &&
-						binding.instructionsFingerprint !== undefined && binding.instructionsFingerprint === instructionFingerprint(context)));
-				// Queue mode can safely wait only for a streaming turn with no
-				// parked tool/permission; those need the existing steer drain.
-				const ompQueueSteer = steerMode() === 'queue' &&
-					Boolean(binding.turnCompletion) && !binding.permission && binding.pendingTools.size === 0 && !binding.ompSeeding;
-				if (ompQueueSteer) {
-					if (prefixMatches) binding.connection.muteSteerChunks?.(binding.session.sessionId);
-				} else {
-					const drained = prefixMatches && await drainCancelledTurn(binding, () => abortTurn(binding), options.signal);
-					if (!drained || !binding.connection.process.alive || binding.needsReconstruction ||
-						!binding.ompTerminalStopReason || !['cancelled', 'end_turn', 'max_turn_requests', 'max_tokens'].includes(binding.ompTerminalStopReason)) {
-						await this.invalidateBinding(binding);
+	private classifyHistoryBoundary(binding: Binding, context: Context, retryResend: boolean, prefixMatches: boolean): MainRebuildReason | undefined {
+		const next = context.messages[binding.messageCount];
+		if (binding.expectedAssistantFingerprint && next?.role === "assistant" && !this.ompAssistantMatches(binding, next)) return "assistant-mismatch";
+		if ((binding.ompExpectedAssistantHasOutput || binding.ompCancelledCheckpoint && binding.ompCancelledHadOutput) &&
+			next?.role !== "assistant" && !retryResend) return "assistant-missing";
+		if (context.messages.length < binding.messageCount) return "history-shortened";
+		if (!prefixMatches) return "prefix-mismatch";
+	}
+
+	private ompEvaluateForkRecovery(
+		binding: Binding, context: Context, reason: MainRebuildReason, setup: BindingInstructions,
+	): MainForkDecision {
+		const skip = { kind: "not-applicable" } as const;
+		if (!binding.piSessionId || !binding.ompCancelledCheckpoint || isCompactionSummaryRoutingId(binding.route.routingId)) return skip;
+		const fallback = (reason: ForkFallbackReason): ForkFallback => ({ kind: "fallback", reason });
+		if (reason === "instructions-changed" && !binding.ompReplaceableSystemPrompt) {
+			return fallback(binding.ompCancelledHadOutput ? "had-output" : "policy-incompatible");
+		}
+		if (reason !== "prefix-mismatch" && reason !== "history-shortened" && reason !== "assistant-missing") return skip;
+		if (binding.ompCancelledHadOutput) return fallback("had-output");
+		if (reason === "history-shortened") return fallback("suffix-mismatch");
+		if (reason === "assistant-missing") return fallback("assistant-mismatch");
+		if (binding.ompCompactionCompletedRev > binding.ompCompactionAppliedRev) return fallback("compaction-pending");
+		if (binding.delivery.open().length) return fallback("open-delivery");
+		const routed = binding.connection as AntigravityAcpConnection & OmpRoutedConnection;
+		const transport = routed.process;
+		if (!supportsTargetedSessionFork(binding.initialize) || !routed.forkSession ||
+			(transport.shared && routed.hasCleanupRegistry?.() && (!routed.protectSupersededSharedSession ||
+				!("upstreamPid" in transport) || typeof transport.upstreamPid !== "number" ||
+				!Number.isSafeInteger(transport.upstreamPid) || transport.upstreamPid <= 1))) {
+			return fallback("unsupported");
+		}
+		const evidence = binding.ompForkEvidence;
+		if (evidence?.kind !== "cancelled-base") return fallback("no-checkpoint");
+		const { base } = evidence;
+		const messages = context.messages;
+		if (messages.length !== base.messageCount + 2 || messages.at(-1)?.role !== "user") return fallback("suffix-mismatch");
+		if (!this.ompAssistantMatches({ expectedAssistantFingerprint: base.expectedAssistantFingerprint,
+			ompExpectedAssistantNormalized: base.expectedAssistantNormalized }, messages[base.messageCount])) return fallback("assistant-mismatch");
+
+		// A v2 fork installs the incoming policy, so compare against that policy
+		// while proving every non-system message against the pre-cancel boundary.
+		const baseline: CommittedBaselineView = {
+			...binding.ompForkBaseRebase, messageCount: base.messageCount, historyFingerprint: base.historyFingerprint,
+			ompConversationFingerprint: base.conversationFingerprint, expectedAssistantFingerprint: base.expectedAssistantFingerprint,
+			instructionsFingerprint: binding.ompReplaceableSystemPrompt ? setup.fingerprint : binding.instructionsFingerprint,
+			needsReconstruction: binding.needsReconstruction, ompInvalidated: binding.ompInvalidated,
+		};
+		const { prefix, prefixFingerprint, systemDeltaAccepted, rebase } = this.ompEvaluateCommittedPrefix(baseline, context);
+		const exact = prefixFingerprint === base.historyFingerprint;
+		if (!exact && !systemDeltaAccepted && !rebase.matched) {
+			return { kind: "fallback", reason: "prefix-mismatch", firstMismatch: rebase.firstMismatch };
+		}
+		return { kind: "eligible", proof: {
+			evidence, prefix, prefixFingerprint, includeSystemPrompt: binding.ompReplaceableSystemPrompt,
+			matchKind: exact ? "exact" : systemDeltaAccepted ? "system-delta" : "rebase",
+			conversationFingerprint: rebase.matched ? this.ompMessagesFingerprint(prefix.filter(m => m.role !== "system")) : base.conversationFingerprint,
+			unseenStart: base.messageCount + 1,
+		} };
+	}
+
+	private ompAnchorProof(match: HistoryMatch & { messageId: string }, context: Context, includeSystemPrompt: boolean): ForkBaseProof {
+		const base = match.boundary;
+		const prefix = context.messages.slice(0, base.messageCount);
+		return {
+			prefix, includeSystemPrompt, unseenStart: match.unseenStart,
+			evidence: { kind: "cancelled-base", messageId: match.messageId, base },
+			prefixFingerprint: match.matchedBy === "exact" ? base.historyFingerprint : this.ompMessagesFingerprint(prefix),
+			conversationFingerprint: match.matchedBy === "rewrite"
+				? this.ompMessagesFingerprint(prefix.filter(message => message.role !== "system")) : base.conversationFingerprint,
+			matchKind: match.matchedBy === "rewrite" ? "rebase" : match.matchedBy,
+		};
+	}
+
+	private async ompTryAdoptFork(
+		binding: Binding, source: string, proof: ForkBaseProof, mcpServers: McpServer[], signal?: AbortSignal,
+	): Promise<AcpNewSessionResponse> {
+		return binding.connection.forkSession({ sessionId: source, cwd: binding.cwd, mcpServers,
+			messageId: proof.evidence.messageId, includeSystemPrompt: proof.includeSystemPrompt }, signal);
+	}
+
+	private async ompUnload(connection: AntigravityAcpConnection, id: string): Promise<void> {
+		if (await connection.closeSupersededSession?.(id)) await connection.releaseUnloadedSession?.(id);
+	}
+
+	private async ompSwitchBranch(
+		binding: Binding, match: HistoryMatch | undefined, proof: ForkBaseProof | undefined, model: AntigravityModel,
+		context: Context, tools: NonNullable<Context["tools"]>, setup: BindingInstructions, signal: AbortSignal | undefined, epoch: number,
+	): Promise<MainForkOutcome> {
+		const connection = binding.connection as AntigravityAcpConnection & OmpRoutedConnection;
+		const parent = binding.session.sessionId;
+		const source = match?.acpSessionId ?? parent;
+		const revision = binding.ompCompactionCompletedRev;
+		const owner = this.bindings.get(binding.key);
+		const assertOwner = () => {
+			this.assertEpoch(epoch);
+			this.assertNavigation(binding.ompNavigation);
+			if (signal?.aborted) throw abortError();
+			if (!owner || this.bindings.get(binding.key) !== owner || binding.ompInvalidated || !isConnectionUsable(connection)) {
+				throw new AntigravityAcpError("protocol", "ACP recovery lost the source session");
+			}
+		};
+		const branch = binding.ompRecord && branchAt(binding.ompRecord, source);
+		const deliveries = !proof && branch
+			? this.retainedDelivery.restore(binding.key, branch.checkpoint, branch.history.generation, context, toMcpToolResult) : [];
+		if (!deliveries) throw new AntigravityAcpError("protocol", "Cannot verify the pending tool delivery for this ACP session");
+		const resources = await this.ompCreateTools(binding.initialize, tools, () => binding);
+		resources.delivery.adopt(deliveries);
+		let candidate: string | undefined;
+		let temporary = false;
+		const compacted = () => binding.ompCompactionCompletedRev !== revision ||
+			binding.ompCompactedCandidates?.has(source) || (candidate && binding.ompCompactedCandidates?.has(candidate));
+		const protectedIds: string[] = [];
+		let published = false;
+		let uncertain = false;
+		binding.ompForkPreparing = true;
+		binding.ompHotReplacingInstructions = true;
+		try {
+			assertOwner();
+			connection.setOmpProjectedToolNames?.(resources.bridge?.projectedToolNames ?? []);
+			if (binding.ompReplaceableSystemPrompt) connection.setOmpSystemInstructions?.(setup.text);
+			let session: AcpNewSessionResponse | undefined;
+			try {
+				if (source !== parent) {
+					const restored = await this.ompResumeBranch(connection, binding.initialize, source, binding.cwd,
+						proof ? [] : resources.mcpServers, signal, !!proof);
+					if (!restored) return { kind: "fallback", reason: "rpc-failed", excludeSource: true };
+					session = restored.session;
+					if (!proof && restored.loaded && branch?.checkpoint.ompInstructionsFingerprint !== setup.fingerprint) {
+						await this.ompUnload(connection, source);
+						return { kind: "fallback", reason: "policy-incompatible" };
 					}
-					if (drained && prefixMatches) {
-						this.ompSyncTools(binding, tools);
-						binding.historyFingerprint = this.ompMessagesFingerprint(context.messages.slice(0, binding.messageCount));
-						binding.ompImageCheckpoint = captureImageHistoryCheckpoint(context.messages.slice(0, binding.messageCount), message => this.ompMessageFingerprint(message));
+					temporary = Boolean(proof);
+					if (!temporary) candidate = source;
+					assertOwner();
+					if (compacted()) return { kind: "fallback", reason: "compaction-pending" };
+				}
+				if (proof) {
+					session = await this.ompTryAdoptFork(binding, source, proof, resources.mcpServers, signal);
+					if (!session.sessionId || session.sessionId === parent || session.sessionId === source ||
+						(binding.ompRecord && branchAt(binding.ompRecord, session.sessionId))) {
+						throw new AntigravityAcpError("protocol", "Conflicting ACP fork identity");
 					}
-					binding = await this.getBinding(key, mainRoute, model, acpModelId, options.apiKey, writer, tools, instructions, options.signal);
+					candidate = session.sessionId;
+				}
+				assertOwner();
+				if (compacted()) return { kind: "fallback", reason: "compaction-pending" };
+				if (!session || !supportsMode(session, binding.mode)) return { kind: "fallback", reason: "mode-failed" };
+				if (sessionModes(session)?.currentModeId !== binding.mode) await connection.setMode(session.sessionId, binding.mode, signal);
+			} catch (error) {
+				if (error instanceof AcpForkSetupError) candidate = error.childSessionId;
+				assertOwner();
+				const failure = classifyRecoveryFailure(error);
+				if (failure === "uncertain") throw error;
+				if (failure === "unsupported" && proof && !candidate) return { kind: "fallback", reason: "unsupported" };
+				return { kind: "fallback", reason: compacted() ? "compaction-pending" : "rpc-failed" };
+			}
+			if (connection.process.shared && connection.hasCleanupRegistry?.()) {
+				for (const id of temporary ? [parent, source] : [parent]) {
+					await connection.protectSupersededSharedSession!(id);
+					protectedIds.push(id);
+				}
+			}
+			for (;;) {
+				const pending = this.modeChanges;
+				await pending;
+				if (pending === this.modeChanges) break;
+			}
+			assertOwner();
+			this.assertDispatchReady(binding);
+			if (compacted()) return { kind: "fallback", reason: "compaction-pending" };
+			if (sessionModes(connection.getSessionState(session.sessionId))?.currentModeId !== binding.mode) {
+				return { kind: "fallback", reason: "mode-failed" };
+			}
+			const base = proof?.evidence.base ?? match!.boundary;
+			const inherited = match?.boundary;
+			const legacyBase = inherited ? undefined : binding.ompForkBaseRebase;
+			const pruned = proof && (proof.matchKind !== "exact" || (!inherited && !legacyBase))
+				? capturePrunedHistoryCheckpoint(proof.prefix, message => this.ompMessageFingerprint(message))
+				: inherited?.pruned ?? legacyBase?.ompPrunedCheckpoint;
+			const images = inherited?.images ?? legacyBase?.ompImageCheckpoint;
+			const history: SavedBranchHistory = proof ? {
+				generation: 0, lastUsed: Date.now(), boundaryId: inherited?.boundaryId, pruned, images,
+				anchors: match && branch ? branch.history.anchors.filter(a => a.messageCount <= base.messageCount) : [],
+			} : branch!.history;
+			const target: Binding = {
+				...binding, ...resources, session, writer: undefined, ompCompletedModelId: base.acpModelId,
+				modelId: sessionModels(connection.getSessionState(session.sessionId))?.currentModelId ?? "",
+				messageCount: base.messageCount, historyFingerprint: proof?.prefixFingerprint ?? base.historyFingerprint,
+				ompConversationFingerprint: proof?.conversationFingerprint ?? base.conversationFingerprint,
+				expectedAssistantFingerprint: base.expectedAssistantFingerprint, ompExpectedAssistantNormalized: base.expectedAssistantNormalized,
+				ompExpectedAssistantHasOutput: true, ompCancelledCheckpoint: false, ompCancelledHadOutput: false,
+				ompToolsRefreshPending: false, ompRestoredInstructionDelta: false, instructionsFingerprint: setup.fingerprint,
+				ompForkUnconfirmed: proof ? true : branch!.checkpoint.ompForkUnconfirmed,
+				ompForkEvidence: proof ? { kind: "completed", messageId: proof.evidence.messageId } : history.legacy,
+				ompForkBaseRebase: undefined, ompPrunedCheckpoint: pruned, ompImageCheckpoint: images, ompHistory: history,
+				ompCompactionAppliedRev: 0, ompCompactionCompletedRev: 0, ompCatalogModelId: undefined, ompUnabsorbedToolBoundary: false,
+				pendingContextCount: base.messageCount, pendingContextFingerprint: proof?.prefixFingerprint ?? base.historyFingerprint,
+				lastCommittedContextTokensSource: undefined, lastToolBoundaryUsageSource: "none", boundaryUsageRev: 0,
+			};
+			const oldTools = [binding.bridge, binding.relayBridge];
+			try {
+				await this.ompPublishBranch(target);
+			} catch (error) {
+				uncertain = target.ompInvalidated || target.ompRecord?.acpSessionId === target.session.sessionId;
+				throw error;
+			}
+			published = true;
+			this.clearServerManagedContext(binding);
+			const invalidated = binding.ompInvalidated;
+			const changed = compacted();
+			const compactedIds = binding.ompCompactedCandidates;
+			Object.assign(binding, target, { ompInvalidated: invalidated, ompCompactedCandidates: compactedIds });
+			connection.setOmpContextWindow?.(session.sessionId, model.contextWindow);
+			await Promise.allSettled(oldTools.map(bridge => bridge?.close()));
+			await this.ompUnload(connection, parent);
+			assertOwner();
+			if (changed || binding.ompCompactionCompletedRev > 0) {
+				this.ompInvalidateForkEvidence(binding);
+				throw new AntigravityAcpError("protocol", "ACP history changed during publication");
+			}
+			this.assertDispatchReady(binding);
+			return { kind: "adopted", unseenStart: base.messageCount + 1 };
+		} finally {
+			binding.ompForkPreparing = false;
+			binding.ompHotReplacingInstructions = false;
+			const compactedIds = binding.ompCompactedCandidates;
+			binding.ompCompactedCandidates = undefined;
+			if (temporary) await this.ompUnload(connection, source);
+			if (!published) {
+				await Promise.allSettled([resources.bridge?.close(), resources.relayBridge?.close()]);
+				if (!uncertain) {
+					if (protectedIds.includes(parent)) await connection.releaseSupersededSharedLease?.(parent).catch(() => {});
+					if (candidate) {
+						if (proof) {
+							await connection.closeSupersededSession?.(candidate);
+							await connection.discardSession?.(candidate);
+						} else await this.ompUnload(connection, candidate);
+					}
+				}
+			}
+			for (const id of compactedIds ?? []) {
+				if (id !== binding.session.sessionId && binding.ompRecord && branchAt(binding.ompRecord, id)) {
+					await this.sessionStore!.clearForkEvidenceIfMatches(binding.piSessionId!, id);
+					binding.ompRecord = await this.ompReadDirectory(binding.piSessionId!);
 				}
 			}
 		}
+	}
 
-		if (binding.turnCompletion && !binding.abortRequested &&
-			context.messages.length === binding.pendingContextCount &&
-			this.ompMessagesFingerprint(context.messages) === binding.pendingContextFingerprint) {
-			throw new AntigravityAcpError('invalid_input', 'ACP request/continuation is already in progress for this session');
+	private async ompPublishBranch(candidate: Binding): Promise<void> {
+		const result = await this.persistBinding(candidate);
+		if (!result.persisted || !result.retained) throw new AntigravityAcpError("protocol", "ACP branch checkpoint was not retained");
+	}
+
+	private async ompTryHotReplaceInstructions(
+		binding: Binding,
+		context: Context,
+		prefix: Context["messages"],
+		prefixFingerprint: string,
+		instructions: BindingInstructions | undefined,
+		signal: AbortSignal | undefined,
+		epoch: number,
+		onBeforeResume: () => void,
+	): Promise<HotReplaceOutcome> {
+		if (!isConnectionUsable(binding.connection) || binding.ompInvalidated) {
+			throw new AntigravityAcpError("protocol", "ACP session closed before instruction replacement");
 		}
+		const conversationMatches = prefixFingerprint === binding.historyFingerprint ||
+			(binding.ompConversationFingerprint !== undefined && prefix.some(message => message.role === "system") &&
+				this.ompMessagesFingerprint(prefix.filter(message => message.role !== "system")) === binding.ompConversationFingerprint);
+		const rebase = conversationMatches ? NO_HISTORY_REBASE :
+			this.ompMatchRebaseHistory(binding, context, prefix, prefixFingerprint, false, true);
+		const prefixMatches = conversationMatches || rebase.matched;
+		const retry = prefixMatches && binding.messageCount > 0 && context.messages.length === binding.messageCount;
+		const reason = this.classifyHistoryBoundary(binding, context, retry, prefixMatches);
+		if (reason) return { status: "skipped", reason, firstMismatch: rebase.firstMismatch };
+		const routed = binding.connection as AntigravityAcpConnection & OmpRoutedConnection;
+		if (instructions) routed.setOmpSystemInstructions?.(instructions.text);
+		routed.setOmpProjectedToolNames?.(binding.bridge?.projectedToolNames ?? []);
+		onBeforeResume();
+		binding.ompHotReplacingInstructions = true;
+		let resumedSuccessfully = false;
+		try {
+			const resumed = await binding.connection.resumeSession(
+				binding.session.sessionId,
+				binding.cwd,
+				[...binding.mcpServers],
+				signal,
+			);
+			resumedSuccessfully = true;
+			this.assertEpoch(epoch);
+			if (!isConnectionUsable(binding.connection) || binding.ompInvalidated) {
+				throw new AntigravityAcpError("protocol", "ACP session closed during instruction replacement");
+			}
+			await this.modeChanges;
+			this.assertEpoch(epoch);
+			const resumedSession: AcpNewSessionResponse = { sessionId: binding.session.sessionId, ...resumed };
+			const mode = this.permissionMode;
+			if (!supportsMode(resumedSession, mode)) return { status: "mode-failed" };
+			if (sessionModes(resumedSession)?.currentModeId !== mode) {
+				await binding.connection.setMode(binding.session.sessionId, mode, signal);
+			}
+			this.assertEpoch(epoch);
+			if (this.confirmedMode(binding) !== mode || mode !== this.permissionMode || binding.ompInvalidated) return { status: "mode-failed" };
+			binding.modelId = sessionModels(binding.connection.getSessionState(binding.session.sessionId))?.currentModelId ?? binding.modelId;
+			return { status: "replaced", session: resumedSession, rebased: rebase.matched };
+		} catch (error) {
+			// A closed transport cannot reject the resume definitively. Keep the
+			// clean checkpoint for a fresh connection rather than rebuilding here.
+			if (this.disposed || signal?.aborted || isAbort(error) || epoch !== this.bindingEpoch ||
+				binding.ompInvalidated || !isConnectionUsable(binding.connection)) throw error;
+			if (resumedSuccessfully || this.confirmedMode(binding) !== this.permissionMode || binding.mode !== this.permissionMode) {
+				return { status: "mode-failed" };
+			}
+			return { status: "failed" };
+		} finally {
+			binding.ompHotReplacingInstructions = false;
+		}
+	}
+
+	private recordMainRebuild(
+		binding: Binding, reason: MainRebuildReason, incomingCount: number, firstMismatch?: PrefixMismatchInfo, forkFallback?: ForkFallbackReason,
+	): void {
+		const previousCount = binding.messageCount || binding.pendingContextCount;
+		if (!previousCount && !binding.restored) return;
+		this.recordRebuild({
+			routeKind: "main", reason, previousCount, incomingCount, restored: binding.restored,
+			...(forkFallback ? { forkFallback } : {}),
+			...(reason === "prefix-mismatch" ? { checkpointAvailable: Boolean(binding.ompPrunedCheckpoint), firstMismatch } : {}),
+		});
+	}
+
+	private recordRebuild(event: RebuildDiagnosticEvent): void {
+		if (process.env.OMP_ACP_TRACE !== "1") return;
+		try {
+			const projected = projectRebuildDiagnosticEvent(event);
+			if (projected) console.error("[ACP rebuild]", JSON.stringify(projected));
+		} catch { /* Trace output must not interrupt reconstruction. */ }
+	}
+
+	private ompFindLiveBinding(key: string): Binding | undefined {
+		for (const binding of this.resolvedBindings) {
+			if (binding.route.kind === "main" && binding.key === key && !binding.ompInvalidated) return binding;
+		}
+	}
+
+	invalidateNavigation(sessionId: string, scope: OmpProviderSessionState): void {
+		const binding = this.ompFindLiveBinding(`sid:${sessionId}`);
+		if (binding?.serverManagedObserver?.scope === scope) {
+			this.clearServerManagedContext(binding);
+			binding.serverManagedObserver = undefined;
+		}
+	}
+
+	private assertNavigation(navigation?: NavigationEvidence): void {
+		if (navigation && !navigation.isCurrent()) throw abortError("OMP navigation superseded this request");
+	}
+
+	private ompSameAdmission(
+		admission: AdmissionIdentity | undefined, context: Context, options: OmpStreamOptions, modelId: string,
+	): boolean {
+		if (!admission || admission.modelId !== modelId || admission.navigationEpoch !== (options.ompNavigation?.epoch ?? 0) ||
+			admission.messageCount !== context.messages.length || admission.routingId !== options.sessionId) return false;
+		const evaluation = this.ompEvaluateCommittedPrefix(admission, context);
+		return evaluation.prefixFingerprint === admission.historyFingerprint || evaluation.systemDeltaAccepted || evaluation.rebase.matched;
+	}
+
+	hasWarmServerManagedContext(
+		sessionId: string, catalogModelId: string, cwd: string, wireMode: PermissionMode,
+		scope?: OmpProviderSessionState,
+	): boolean {
+		const binding = this.ompFindLiveBinding(`sid:${sessionId}`);
+		if (this.disposed || !binding?.connection.process.alive || binding.needsReconstruction ||
+			binding.ompCompactionInvalidated || binding.ompCancelledCheckpoint ||
+			binding.ompCatalogModelId !== catalogModelId || binding.cwd !== cwd ||
+			binding.mode !== wireMode || this.confirmedMode(binding) !== wireMode) return false;
+		if (scope && binding.serverManagedObserver?.scope !== scope) return false;
+		if (binding.permission || binding.pendingTools.size > 0) return binding.lastToolBoundaryUsageSource === "server";
+		return !binding.ompInFlight && binding.messageCount > 0 && binding.lastCommittedContextTokensSource === "server";
+	}
+
+	private startUsageBoundary(binding: Binding): void {
+		const routed = binding.connection as AntigravityAcpConnection & OmpRoutedConnection;
+		binding.boundaryUsageRev = routed.getContextUsageRevision?.(binding.session.sessionId) ?? 0;
+		binding.lastToolBoundaryUsageSource = "none";
+	}
+
+	private yieldToolBoundary(binding: Binding): void {
+		const writer = binding.writer;
+		if (!writer || writer.finished) return;
+		const routed = binding.connection as AntigravityAcpConnection & OmpRoutedConnection;
+		const tokens = routed.getFreshContextTokens?.(binding.session.sessionId, binding.boundaryUsageRev);
+		if (tokens !== undefined && Number.isSafeInteger(tokens) && tokens > 0) {
+			writer.noteServerContextTokens(tokens);
+			binding.lastToolBoundaryUsageSource = "server";
+		}
+		writer.done("toolUse");
+	}
+
+	private clearServerManagedContext(binding: Binding): void {
+		const { serverManagedObserver: observer, piSessionId } = binding;
+		binding.lastCommittedContextTokensSource = undefined;
+		binding.lastToolBoundaryUsageSource = "none";
+		if (observer && piSessionId) observer.clearServerManagedMark(piSessionId);
+	}
+
+	private ompSelectAdmissionBaseline(
+		live: Binding | undefined, snapshot: CompletedTurnAdmission | undefined,
+	): CommittedBaselineView | undefined {
+		if (!live) return snapshot;
+		// A restore of the same clean checkpoint has no rewrite proofs of its
+		// own. Use the transient proof only for admission, not for dispatch.
+		if (snapshot && live.restored && !live.ompCancelledCheckpoint && !live.needsReconstruction &&
+			live.ompCompletedModelId === snapshot.ompCompletedModelId &&
+			live.session.sessionId === snapshot.acpSessionId && live.messageCount === snapshot.messageCount &&
+			live.historyFingerprint === snapshot.historyFingerprint) return snapshot;
+		return live;
+	}
+
+	private async ompHandleActiveMainTurn(
+		binding: Binding, model: AntigravityModel, context: Context, options: OmpStreamOptions,
+		writer: PiEventWriter, acpModelId: string,
+	): Promise<ActiveMainTurnOutcome> {
+		const queue = { kind: "queue" } as const;
+		if (binding.ompInvalidated) return queue;
+		const promptLive = Boolean(binding.turnCompletion && binding.ompTerminalStopReason === undefined);
+		const hasContinuation = binding.permission !== undefined || binding.pendingTools.size > 0;
+		if (!promptLive && !hasContinuation) return queue;
+
+		// A duplicate has not supplied a continuation result. Reject it before
+		// rebasing the pending prefix or treating the missing result as a steer.
+		if (promptLive && !binding.abortRequested && this.ompSameAdmission(binding.ompAdmission, context, options, acpModelId)) {
+			throw new AntigravityAcpError("invalid_input", "ACP request/continuation is already in progress for this session");
+		}
+		if (promptLive && !binding.abortRequested && (binding.ompAdmission?.navigationEpoch ?? 0) === (options.ompNavigation?.epoch ?? 0) &&
+			binding.modelId === acpModelId && context.messages.length === binding.pendingContextCount) {
+			const activeFingerprint = this.ompMessagesFingerprint(context.messages);
+			if (activeFingerprint === binding.pendingContextFingerprint ||
+				this.ompMatchRebaseHistory(binding, context, context.messages, activeFingerprint, true).matched ||
+				this.ompMatchesSystemDelta(context, context.messages, binding.instructionsFingerprint, binding.pendingConversationFingerprint)) {
+				throw new AntigravityAcpError("invalid_input", "ACP request/continuation is already in progress for this session");
+			}
+		}
+		const tools = this.ompTurnTools(binding.route, context.tools);
+		const pendingTurn = binding.ompPendingForkTurn;
+		const settling = promptLive && pendingTurn?.explicitAbort && !hasContinuation && !binding.ompSeeding &&
+			!binding.needsReconstruction && (binding.ompVerifiedRewind || this.ompSafeCancelledBase(binding));
+		const preEnqueueRebuild = this.classifyPreEnqueueRebuild(binding, settling ? binding.modelId : acpModelId,
+			tools, Boolean(binding.turnCompletion) && hasContinuation);
+		const invalidate = async (reason: MainRebuildReason, forkFallback?: ForkFallbackReason): Promise<ActiveMainTurnOutcome> => {
+			this.recordMainRebuild(binding, reason, context.messages.length, undefined, forkFallback);
+			await this.invalidateBinding(binding);
+			return { kind: "queue", invalidatedReason: reason, invalidatedForkFallback: forkFallback };
+		};
+		if (preEnqueueRebuild) return invalidate(preEnqueueRebuild);
+		if (settling) return queue;
+
+		// A new or edited user request cannot resume the previous ACP prompt.
+		const pendingPrefix = context.messages.slice(0, binding.pendingContextCount);
+		const pendingFingerprint = this.ompMessagesFingerprint(pendingPrefix);
+		this.ompRebaseHistory(binding, context, pendingPrefix, pendingFingerprint, true);
+		const conversationFingerprint = this.ompMessagesFingerprint(pendingPrefix.filter(message => message.role !== "system"));
+		const newUser = context.messages.findLastIndex(message => message.role === "user") >= binding.pendingContextCount;
+		const prefixChanged = pendingFingerprint !== binding.pendingContextFingerprint;
+		const conversationChanged = binding.pendingConversationFingerprint === undefined
+			? prefixChanged : conversationFingerprint !== binding.pendingConversationFingerprint;
+		if (newUser || conversationChanged) {
+			const prefixMatches = context.messages.length >= binding.pendingContextCount &&
+				(!prefixChanged || (conversationFingerprint === binding.pendingConversationFingerprint &&
+					binding.instructionsFingerprint !== undefined && binding.instructionsFingerprint === instructionFingerprint(context)));
+			// Only a streaming turn without parked tools or permissions can
+			// finish normally in queue mode. Drain other steers before queuing.
+			if (steerMode() === "queue" && promptLive && !hasContinuation && !binding.ompSeeding) {
+				if (prefixMatches) binding.connection.muteSteerChunks?.(binding.session.sessionId);
+			} else {
+				const drained = prefixMatches && await drainCancelledTurn(binding, () => abortTurn(binding), options.signal);
+				if (!drained || !binding.connection.process.alive || binding.needsReconstruction ||
+					!binding.ompTerminalStopReason || !["cancelled", "end_turn", "max_turn_requests", "max_tokens"].includes(binding.ompTerminalStopReason)) {
+					const reason = context.messages.length < binding.pendingContextCount ? "history-shortened" : "prefix-mismatch";
+					const fallback = pendingTurn?.explicitAbort
+						? binding.writer?.message.content.length ? "had-output" : "no-checkpoint" : undefined;
+					return invalidate(prefixMatches ? "needs-reconstruction" : reason, prefixMatches ? undefined : fallback);
+				} else {
+					this.ompSyncTools(binding, tools);
+					const prefix = context.messages.slice(0, binding.messageCount);
+					this.ompCommitRebaseHistory(binding, prefix, this.ompMessagesFingerprint(prefix), false);
+				}
+				return queue;
+			}
+		}
+
 		// A permission tool result resumes the still-running ACP prompt rather than
 		// starting a second Antigravity turn.
 		if (binding.permission) {
@@ -921,19 +1617,22 @@ export class AntigravityRuntime {
 			const result = findPermissionResult(context, pending.id);
 			if (!result) {
 				cancelPermission(binding);
-				await this.invalidateBinding(binding);
-				binding = await this.getBinding(key, mainRoute, model, acpModelId, options.apiKey, writer, tools, instructions, options.signal);
+				return invalidate("needs-reconstruction");
 			} else {
 				await claimContinuation(binding, async () => {
+				const continuationTurn = binding.turnCompletion;
+				await this.noteContinuationInstructions(binding, context);
+				if (!continuationTurn || binding.turnCompletion !== continuationTurn || binding.abortRequested ||
+					options.signal?.aborted || !binding.connection.process.alive) throw abortError();
 				binding.writer = writer;
-				const continuationTurn = binding.turnCompletion; await this.noteContinuationInstructions(binding, context); if (!continuationTurn || binding.turnCompletion !== continuationTurn || binding.abortRequested || options.signal?.aborted || !binding.connection.process.alive) throw abortError();
+				this.startUsageBoundary(binding);
 				binding.ompUnabsorbedToolBoundary = false;
 				binding.ompUnabsorbedToolBoundaryFingerprint = undefined;
 				binding.ompUnabsorbedToolBoundaryNormalized = undefined;
 				binding.pendingContextCount = context.messages.length;
 				binding.pendingContextFingerprint = this.ompMessagesFingerprint(context.messages);
 			binding.pendingConversationFingerprint = this.ompMessagesFingerprint(context.messages.filter(message => message.role !== 'system'));
-				binding.ompImageCheckpoint = captureImageHistoryCheckpoint(context.messages, message => this.ompMessageFingerprint(message));
+				this.ompCaptureHistory(binding, context.messages, true);
 				binding.permission = undefined;
 				clearTimeout(pending.timer);
 				binding.ompFallbackContextTokens = estimateContextTokens(context);
@@ -947,9 +1646,10 @@ export class AntigravityRuntime {
 					pending.resolve({ outcome: { outcome: "cancelled" } });
 				}
 				}, () => this.invalidateBinding(binding));
+				(binding.connection as AntigravityAcpConnection & OmpRoutedConnection).setOmpContextWindow?.(binding.session.sessionId, model.contextWindow);
 				this.ompSyncTools(binding, tools);
 				await this.awaitContinuation(binding, options.signal);
-				return;
+				return { kind: "handled" };
 			}
 		}
 
@@ -960,12 +1660,12 @@ export class AntigravityRuntime {
 			}));
 			if (results.some((result) => result.message === undefined)) {
 				cancelPiTools(binding, "Pi continued without returning every requested tool result");
-				await this.invalidateBinding(binding);
-				binding = await this.getBinding(key, mainRoute, model, acpModelId, options.apiKey, writer, tools, instructions, options.signal);
+				return invalidate("needs-reconstruction");
 			} else if (!binding.turnCompletion) {
 				cancelPiTools(binding, "The previous ACP turn ended before the relayed tool result arrived; the result will be replayed as history in a new continuation");
 				binding.pendingTools.clear();
 				binding.needsReconstruction = true;
+				this.clearServerManagedContext(binding);
 			} else {
 				const undelivered = hasUndeliveredRelay(binding.delivery, results.map(({ pending }) => pending.invocation.id));
 				if (undelivered) {
@@ -973,12 +1673,16 @@ export class AntigravityRuntime {
 					const boundary = context.messages[binding.pendingContextCount];
 					if (boundary?.role === "assistant") {
 						binding.ompUnabsorbedToolBoundaryFingerprint = this.ompMessageFingerprint(boundary);
-						binding.ompUnabsorbedToolBoundaryNormalized = this.ompMessageFingerprint(this.ompNormalizeAssistantForBoundary(boundary));
+						binding.ompUnabsorbedToolBoundaryNormalized = this.ompMessageFingerprint(normalizeAssistantForBoundary(boundary));
 					}
 				}
 				await claimContinuation(binding, async () => {
+				const continuationTurn = binding.turnCompletion;
+				await this.noteContinuationInstructions(binding, context);
+				if (!continuationTurn || binding.turnCompletion !== continuationTurn || binding.abortRequested ||
+					options.signal?.aborted || !binding.connection.process.alive) throw abortError();
 				binding.writer = writer;
-				const continuationTurn = binding.turnCompletion; await this.noteContinuationInstructions(binding, context); if (!continuationTurn || binding.turnCompletion !== continuationTurn || binding.abortRequested || options.signal?.aborted || !binding.connection.process.alive) throw abortError();
+				this.startUsageBoundary(binding);
 				if (!undelivered) {
 					binding.ompUnabsorbedToolBoundary = false;
 					binding.ompUnabsorbedToolBoundaryFingerprint = undefined;
@@ -986,7 +1690,7 @@ export class AntigravityRuntime {
 					binding.pendingContextCount = context.messages.length;
 					binding.pendingContextFingerprint = this.ompMessagesFingerprint(context.messages);
 					binding.pendingConversationFingerprint = this.ompMessagesFingerprint(context.messages.filter(message => message.role !== 'system'));
-					binding.ompImageCheckpoint = captureImageHistoryCheckpoint(context.messages, message => this.ompMessageFingerprint(message));
+					this.ompCaptureHistory(binding, context.messages, true);
 					binding.ompFallbackContextTokens = estimateContextTokens(context);
 				}
 				for (const { pending, message } of results) {
@@ -994,83 +1698,321 @@ export class AntigravityRuntime {
 					pending.resolve(toMcpToolResult(message as ToolResultMessage));
 				}
 				}, () => this.invalidateBinding(binding));
+				(binding.connection as AntigravityAcpConnection & OmpRoutedConnection).setOmpContextWindow?.(binding.session.sessionId, model.contextWindow);
 				this.ompSyncTools(binding, tools);
 				await this.awaitContinuation(binding, options.signal);
-				return;
+				return { kind: "handled" };
 			}
 		}
+		return queue;
+	}
 
-		const ompQueuedBehindTurn = this.queues.has(key);
-		const previous = this.queues.get(key) ?? Promise.resolve();
-		let release!: () => void;
-		const queue = new Promise<void>((resolve) => { release = resolve; });
+	private async runQueued(
+		model: AntigravityModel, context: Context, options: OmpStreamOptions, writer: PiEventWriter,
+	): Promise<void> {
+		this.assertActive();
+		const epoch = this.bindingEpoch;
+		if (this.ensureAgent) await ensureAntigravityAcpReady();
+		const key = options.sessionId
+			? `sid:${options.sessionId}`
+			: (this.findContinuationKey(context) ?? `ephemeral:${crypto.randomUUID()}`);
+		const acpModelId = resolveAcpModelId(model, options.reasoning);
+
+		// Once a prompt returns, its checkpoint may still be saving. Requests
+		// arriving in that window must queue instead of updating the binding.
+		let coldRebuild: ColdRebuildAttribution | undefined;
+		this.assertNavigation(options.ompNavigation);
+		const active = this.ompFindLiveBinding(key);
+		if (active && ((active.turnCompletion && active.ompTerminalStopReason === undefined) ||
+			active.permission || active.pendingTools.size > 0)) {
+			await this.modeChanges;
+			this.assertEpoch(epoch);
+			const outcome = await this.ompHandleActiveMainTurn(active, model, context, options, writer, acpModelId);
+			if (outcome.kind === "handled") return;
+			if (outcome.invalidatedReason) coldRebuild = { reason: outcome.invalidatedReason, forkFallback: outcome.invalidatedForkFallback };
+		}
+
+		const previous = this.queues.get(key);
+		let cursor = this.queuedAdmissions.get(key);
+		if (previous && !cursor) this.queuedAdmissions.set(key, cursor = {});
+		const { promise: queue, resolve: release } = Promise.withResolvers<void>();
 		this.queues.set(key, queue);
-		await previous;
+		try {
+			await previous;
+			await this.modeChanges;
+			this.assertEpoch(epoch);
+			const liveBinding = this.ompFindLiveBinding(key);
+			if (liveBinding?.ompForkInvalidation) {
+				await liveBinding.ompForkInvalidation;
+				liveBinding.ompForkInvalidation = undefined;
+				this.assertEpoch(epoch);
+			}
+			this.assertNavigation(options.ompNavigation);
+			const completed = previous ? this.ompCompletedAdmissions.get(key) : undefined;
+			const target = this.ompSelectAdmissionBaseline(liveBinding, completed);
+			const evaluation = target && this.ompEvaluateCommittedPrefix(target, context);
+			const duplicate = previous && target && evaluation && target.ompCompletedModelId === acpModelId && !target.ompCancelledCheckpoint &&
+				target.expectedAssistantFingerprint && context.messages.length === target.messageCount &&
+				(evaluation.prefixFingerprint === target.historyFingerprint || evaluation.systemDeltaAccepted || evaluation.rebase.matched);
+			const sameEpoch = (completed?.admission?.navigationEpoch ?? liveBinding?.ompAdmission?.navigationEpoch ?? 0) === (options.ompNavigation?.epoch ?? 0);
+			while (cursor?.completion && !this.ompSameAdmission(cursor.completion.identity, context, options, acpModelId)) {
+				cursor = cursor.completion.next;
+			}
+			if (cursor?.completion || this.ompSameAdmission(completed?.admission, context, options, acpModelId) || (duplicate && sameEpoch)) {
+				throw new AntigravityAcpError("invalid_input", "ACP request was already processed by the preceding turn; refusing duplicate dispatch");
+			}
+			const rewind = options.ompNavigation?.claimRewind() ?? false;
+			if (duplicate && !rewind) throw new AntigravityAcpError("invalid_input", "ACP request was already processed by the preceding turn; refusing duplicate dispatch");
+			let binding: Binding;
+			if (liveBinding) {
+				this.assertActive();
+				(liveBinding.connection as AntigravityAcpConnection & OmpRoutedConnection).setOmpContextWindow?.(liveBinding.session.sessionId, model.contextWindow);
+				binding = liveBinding;
+			} else {
+				const mainRoute: SessionRoute = { kind: "main", routingId: options.sessionId ?? "" };
+				binding = await this.getBinding(key, mainRoute, model, acpModelId, writer, this.ompTurnTools(mainRoute, context.tools),
+					{ text: currentSystemInstructions(context), fingerprint: instructionFingerprint(context) }, options,
+					reason => { coldRebuild ??= { reason }; }, { context, rewind });
+			}
+			// Reuse the proof only on the synchronous path that evaluated this
+			// exact binding. A restore or snapshot requires a fresh evaluation.
+			const resolvedEvaluation = liveBinding && target === liveBinding && evaluation
+				? evaluation
+				: this.ompEvaluateCommittedPrefix(binding, context);
+			await this.runAdmittedMainTurn(binding, resolvedEvaluation, model, context, options, writer, epoch, acpModelId, queue, rewind, coldRebuild);
+		} finally {
+			release();
+			if (this.queues.get(key) === queue) {
+				this.queues.delete(key);
+				this.queuedAdmissions.delete(key);
+				this.ompCompletedAdmissions.delete(key);
+			}
+		}
+	}
+
+	private async runAdmittedMainTurn(
+		binding: Binding, evaluation: PrefixRebaseEvaluation, model: AntigravityModel, context: Context,
+		options: OmpStreamOptions, writer: PiEventWriter, epoch: number, acpModelId: string,
+		admissionCompletion: Promise<void>, rewind: boolean,
+		coldRebuild?: ColdRebuildAttribution,
+	): Promise<void> {
+		const { key, route } = binding;
+		const persistent = Boolean(options.sessionId);
+		const sessionKind = isCompactionSummaryRoutingId(route.routingId) ? "ephemeral" : "main";
+		const tools = this.ompTurnTools(route, context.tools);
+		const instructions = currentSystemInstructions(context);
+		const setup = { text: instructions, fingerprint: instructionFingerprint(context) };
+		const { prefix, prefixFingerprint } = evaluation;
 
 		let ompDispatched = false;
-		let completeTurn: (() => void) | undefined;
+		let ompInFlightPersisted = false;
+		let beforeDispatch: SavedSessionRecord | undefined;
+		let markerAttempted = false;
+		const retainedEnd = context.messages.findLastIndex(message => message.role === "user");
+		const restoredPlan = binding.ompRestoredPlan;
+		let match = restoredPlan?.match;
+		binding.ompRestoredPlan = undefined;
+		let recovery: RecoveryObservation["route"] = binding.messageCount === 0 ? "cold" : binding.restored ? "resume" : "continue";
+		binding.restored = false;
+		binding.ompNavigation = options.ompNavigation;
+		let forkAttempted = false;
+		let forkStart: number | undefined;
+		let slotMutatedBeforeDispatch = binding.ompRestoredInstructionDelta;
+		let pendingHotReplace: Extract<HotReplaceOutcome, { status: "replaced" }> | undefined;
+		let verifiedDeliveryPrefix: string | undefined;
+		binding.ompTerminalStopReason = undefined;
+		binding.ompAdmissionCompletion = admissionCompletion;
 		let onTurnAbort: (() => void) | undefined;
 		let deliveryBatch: DeliveryBatch | undefined;
 		let deliveryOwner: Binding | undefined;
+		let previousPrefix: Partial<Pick<Binding, "historyFingerprint" | "ompConversationFingerprint" | "ompPrunedCheckpoint" |
+			"ompImageCheckpoint" | "ompRestoredInstructionDelta" | "ompCompactionAppliedRev" | "ompToolsRefreshPending">> | undefined;
 		try {
-			await this.modeChanges;
-			this.assertEpoch(epoch);
-			// A queued caller may hold an obsolete binding after shutdown/mode changes.
-			binding = await this.getBinding(key, mainRoute, model, acpModelId, options.apiKey, writer, tools, instructions, options.signal);
-			if (ompQueuedBehindTurn && binding.modelId === acpModelId && !binding.ompCancelledCheckpoint && binding.expectedAssistantFingerprint &&
-				context.messages.length === binding.messageCount &&
-				this.ompMessagesFingerprint(context.messages) === binding.historyFingerprint) {
-				throw new AntigravityAcpError('invalid_input', 'ACP request was already processed by the preceding turn; refusing duplicate dispatch');
+			// Admission is complete. Only this turn owns binding and relay cleanup.
+			if (evaluation.systemDeltaAccepted || evaluation.rebase.matched) {
+				previousPrefix = {
+					historyFingerprint: binding.historyFingerprint,
+					ompConversationFingerprint: binding.ompConversationFingerprint,
+					ompPrunedCheckpoint: binding.ompPrunedCheckpoint,
+					ompImageCheckpoint: binding.ompImageCheckpoint,
+				};
+				if (evaluation.systemDeltaAccepted) {
+					binding.historyFingerprint = prefixFingerprint;
+					this.ompCaptureHistory(binding, prefix, false);
+				} else {
+					this.ompCommitRebaseHistory(binding, prefix, prefixFingerprint, false);
+				}
 			}
-			if (this.ompCanSyncTools(binding, tools)) this.ompSyncTools(binding, tools);
-			if (!binding.needsReconstruction && context.messages.length >= binding.messageCount &&
-				this.ompMessagesFingerprint(context.messages.slice(0, binding.messageCount)) !== binding.historyFingerprint &&
-				context.messages.slice(0, binding.messageCount).some(message => message.role === 'system') &&
-				binding.instructionsFingerprint !== undefined && binding.instructionsFingerprint === instructionFingerprint(context) &&
-				binding.ompConversationFingerprint !== undefined &&
-				this.ompMessagesFingerprint(context.messages.slice(0, binding.messageCount).filter(message => message.role !== 'system')) === binding.ompConversationFingerprint) {
-				binding.historyFingerprint = this.ompMessagesFingerprint(context.messages.slice(0, binding.messageCount));
-				binding.ompImageCheckpoint = captureImageHistoryCheckpoint(context.messages.slice(0, binding.messageCount), message => this.ompMessageFingerprint(message));
+			let ompRetryResend = !rewind && binding.messageCount > 0 && context.messages.length === binding.messageCount &&
+				prefixFingerprint === binding.historyFingerprint;
+			let rebuild = this.classifyMainRebuild(binding, context, tools, ompRetryResend, prefixFingerprint);
+			let firstMismatch = evaluation.rebase.firstMismatch;
+			const record = binding.ompRecord;
+			const history = binding.ompHistory;
+			let matches: readonly HistoryMatch[] = [];
+			const strictPrefix = !!history?.boundaryId && retainedEnd > binding.messageCount + 1 &&
+				context.messages[binding.messageCount]?.role === "assistant" &&
+				context.messages.findLastIndex((message, i) => i < retainedEnd && message.role === "user") > binding.messageCount;
+			const inspect = record?.ompDirectory && !ompRetryResend && retainedEnd > 0 &&
+				!binding.needsReconstruction && !binding.ompCompactionInvalidated && !binding.ompInvalidated &&
+				((binding.ompVerifiedRewind && (!!rebuild || rewind || match?.kind === "anchor")) || strictPrefix ||
+					(history?.boundaryId && retainedEnd === binding.messageCount + 1 &&
+						(record.ompDirectory.parked.length > 0 || readBoundaryId(context.messages[binding.messageCount]!) !== history.boundaryId)));
+			let mustSwitch = false;
+			if (inspect) {
+				matches = (restoredPlan?.remaining ?? this.ompMatches(record, context, setup, options.ompNavigation))
+					.filter(item => branchAt(record, item.acpSessionId)?.checkpoint.ompCheckpointVersion === checkpointVersion(binding));
+				const current = matches.find(m => m.kind === "head" && m.acpSessionId === binding.session.sessionId);
+				if (current) match = current;
+				else if (history?.boundaryId || rewind || match?.kind === "anchor") {
+					mustSwitch = true;
+					rebuild ??= "prefix-mismatch";
+				}
+				// Live evidence controls which operations are allowed, not whether
+				// two otherwise identical answers belong to different branches.
+				if (!binding.ompVerifiedRewind) matches = [];
 			}
-			// Only after accepting a non-textual system/tool delta can an
-			// identical resend be recognized against the updated checkpoint.
-			const ompRetryResend = binding.messageCount > 0 &&
-				context.messages.length === binding.messageCount &&
-				this.ompMessagesFingerprint(context.messages) === binding.historyFingerprint;
-			if (
-				binding.needsReconstruction || binding.cwd !== process.cwd() ||
-				(binding.instructionsFingerprint !== undefined && binding.instructionsFingerprint !== instructionFingerprint(context)) ||
-				(binding.expectedAssistantFingerprint && context.messages[binding.messageCount]?.role === 'assistant' &&
-					!this.ompAssistantMatches(binding, context.messages[binding.messageCount])) ||
-				((binding.ompExpectedAssistantHasOutput || (binding.ompCancelledCheckpoint && binding.ompCancelledHadOutput)) &&
-					context.messages[binding.messageCount]?.role !== 'assistant' && !ompRetryResend) || binding.mode !== this.permissionMode ||
-				this.confirmedMode(binding) !== this.permissionMode ||
-				!this.ompCanSyncTools(binding, tools) ||
-				context.messages.length < binding.messageCount ||
-				this.ompMessagesFingerprint(context.messages.slice(0, binding.messageCount)) !==
-					binding.historyFingerprint
-			) {
-				if (context.messages.length < binding.messageCount) this.retainedDelivery.delete(key);
-				await this.dropBinding(key, binding, true);
-				binding = await this.getBinding(key, mainRoute, model, acpModelId, options.apiKey, writer, tools, instructions, options.signal);
+			if (rewind && binding.messageCount > 0 && retainedEnd <= binding.messageCount) rebuild = "history-shortened";
+			// Replacing instructions can repair policy drift, never a rejected
+			// branch identity or an incomplete history.
+			const policyEdit = !mustSwitch && rebuild === "instructions-changed";
+			if (rebuild === undefined || policyEdit) this.ompSyncTools(binding, tools);
+			// Only consume the completions covered by this plan. More can arrive
+			// during resume, model selection or the in-flight checkpoint write.
+			let compactionRevAtPlan = binding.ompCompactionCompletedRev;
+			const compactionPending = compactionRevAtPlan > binding.ompCompactionAppliedRev;
+			const compactionRefresh = !policyEdit && rebuild === undefined && compactionPending && setup.text.length > 0;
+			const toolsRefresh = !policyEdit && rebuild === undefined && binding.ompToolsRefreshPending && binding.messageCount > 0;
+			const canResumeSession = binding.route.kind === "main" && supportsResumeCapability(binding.initialize);
+			const canHotReplacePolicy = binding.ompReplaceableSystemPrompt && canResumeSession;
+			const shouldRefreshPolicy = (policyEdit || compactionRefresh) && canHotReplacePolicy;
+			// A policy resume already refreshes the bridge. Otherwise tools can
+			// resume independently, even when compaction needs a prompt resource.
+			const shouldRefreshToolsOnly = toolsRefresh && canResumeSession && !shouldRefreshPolicy;
+			if (shouldRefreshPolicy || shouldRefreshToolsOnly) {
+				const outcome = await this.ompTryHotReplaceInstructions(
+					binding, context, prefix, prefixFingerprint, shouldRefreshPolicy ? setup : undefined, options.signal, epoch,
+					() => {
+						slotMutatedBeforeDispatch = true;
+						// The hot-replace precheck proved this prefix even if its
+						// normalized system message no longer hashes to the old value.
+						if (binding.pendingContextCount === prefix.length) verifiedDeliveryPrefix = prefixFingerprint;
+					},
+				);
+				this.assertEpoch(epoch);
+				if (options.signal?.aborted) throw abortError();
+				if (slotMutatedBeforeDispatch && (!isConnectionUsable(binding.connection) || binding.ompInvalidated)) {
+					throw new AntigravityAcpError("protocol", "ACP session closed during instruction replacement");
+				}
+				if (outcome.status === "replaced") {
+					pendingHotReplace = outcome;
+					binding.session = outcome.session;
+					ompRetryResend = binding.messageCount > 0 && context.messages.length === binding.messageCount;
+					rebuild = undefined;
+				} else if (outcome.status === "skipped") {
+					rebuild = outcome.reason;
+					firstMismatch = outcome.firstMismatch;
+				} else if (outcome.status === "mode-failed") {
+					rebuild = policyEdit ? "instructions-changed" : "mode-changed";
+				}
+				if (!policyEdit) slotMutatedBeforeDispatch = binding.ompRestoredInstructionDelta;
 			}
+			// A refused refresh leaves the warm bridge usable. Only a successful
+			// policy replacement can stand in for the post-compaction resource.
+			const reapplyInstructions = compactionRefresh && !rebuild && (!shouldRefreshPolicy || !pendingHotReplace);
+			let forkFallback: ForkFallbackReason | undefined;
+			if (rebuild) {
+				const decision = this.ompEvaluateForkRecovery(binding, context, rebuild, setup);
+				const loaded = binding.session.sessionId;
+				const canResume = canResumeSession || !!binding.initialize.agentCapabilities?.loadSession;
+				const shared = binding.connection.process;
+				const safe = !shared.shared || !(binding.connection as OmpRoutedConnection).hasCleanupRegistry?.() ||
+					("upstreamPid" in shared && typeof shared.upstreamPid === "number" && Number.isSafeInteger(shared.upstreamPid) && shared.upstreamPid > 1);
+				if (!safe || compactionPending) matches = [];
+				if (binding.delivery.open().length !== binding.delivery.settledOpen().length) {
+					throw new AntigravityAcpError("protocol", "Cannot switch ACP sessions while a tool delivery is unresolved");
+				}
+				if (binding.delivery.open().length && binding.ompRecord && binding.ompVerifiedRewind) {
+					this.retainDelivery(binding);
+					if (!(await this.persistBinding(binding)).retained) throw new AntigravityAcpError("protocol", "Cannot park uncommitted tool deliveries");
+				}
+				let legacy = decision.kind === "eligible" && (!binding.ompVerifiedRewind || !history?.anchors.length) ? decision.proof : undefined;
+				while (matches.length || legacy) {
+					const plan = planRecovery(matches, retainedEnd, loaded, canResume, true);
+					if (plan.kind === "continue" || (plan.kind === "cold" && !legacy)) break;
+					const selected = plan.kind === "cold" ? undefined : plan.match;
+					const proof = plan.kind === "fork" ? this.ompAnchorProof(plan.match, context, binding.ompReplaceableSystemPrompt)
+						: plan.kind === "cold" ? legacy : undefined;
+					legacy = undefined;
+					forkAttempted = true;
+					const outcome = await this.ompSwitchBranch(binding, selected, proof, model, context, tools, setup, options.signal, epoch);
+					if (outcome.kind === "adopted") {
+						rebuild = undefined;
+						previousPrefix = undefined;
+						slotMutatedBeforeDispatch = true;
+						forkStart = outcome.unseenStart;
+						compactionRevAtPlan = binding.ompCompactionCompletedRev;
+						recovery = proof ? "fork" : "resume";
+						match = selected;
+						ompRetryResend = false;
+						break;
+					}
+					forkAttempted = false;
+					forkFallback = outcome.reason;
+					if (outcome.reason === "unsupported") break;
+					matches = matches.filter(item => item !== selected &&
+						(!(outcome.excludeSource || outcome.reason === "compaction-pending") || item.acpSessionId !== selected?.acpSessionId));
+					if (selected) binding.ompRecoveryFallback = outcome.reason === "rpc-failed" ? "anchor-rejected" : outcome.reason;
+				}
+				if (!forkFallback && decision.kind === "fallback") {
+					forkFallback = decision.reason;
+					firstMismatch = decision.firstMismatch ?? firstMismatch;
+				}
+			}
+			if (rebuild) {
+				if (rebuild === "prefix-mismatch" && !firstMismatch && binding.ompPrunedCheckpoint) {
+					const proof = matchPrunedHistoryCheckpoint(binding.ompPrunedCheckpoint, prefix,
+						message => this.ompMessageFingerprint(message), { allowSystemDelta: true });
+					if (proof.kind === "mismatch") firstMismatch = proof.firstMismatch;
+				}
+				this.recordMainRebuild(binding, rebuild, context.messages.length, firstMismatch, forkFallback);
+				coldRebuild ??= { reason: rebuild, forkFallback };
+				recovery = "cold";
+				match = undefined;
+				if (verifiedDeliveryPrefix !== undefined) this.retainDelivery(binding, verifiedDeliveryPrefix);
+				previousPrefix = undefined;
+				verifiedDeliveryPrefix = undefined;
+				slotMutatedBeforeDispatch = false;
+				ompRetryResend = false;
+				const fallback = binding.ompRecoveryFallback;
+				await this.dropBinding(key, binding, !binding.ompRecord?.ompDirectory);
+				binding = await this.getBinding(key, route, model, acpModelId, writer, tools, setup, options, undefined, { context, rewind, cold: true });
+				binding.ompRecoveryFallback = fallback;
+				binding.ompAdmissionCompletion = admissionCompletion;
+			}
+			const observer = persistent && !isCompactionSummaryRoutingId(route.routingId)
+				? options.ompSessionContinuity : undefined;
 			binding.writer = writer;
 			if (binding.modelId !== acpModelId) {
 				try {
 					await binding.connection.setModel(binding.session.sessionId, acpModelId, options.signal);
 				} catch (error) {
-					await this.invalidateBinding(binding);
+					if (!slotMutatedBeforeDispatch) await this.invalidateBinding(binding);
 					throw error;
 				}
 				binding.modelId = acpModelId;
 				(binding.connection as AntigravityAcpConnection & OmpRoutedConnection).setOmpContextWindow?.(binding.session.sessionId, model.contextWindow);
 			}
+			if (binding.ompCatalogModelId !== undefined && binding.ompCatalogModelId !== model.id) {
+				this.clearServerManagedContext(binding);
+				binding.ompCatalogModelId = undefined;
+			}
 
 			const fresh = binding.messageCount === 0;
-			let unseenStart = binding.messageCount;
+			let unseenStart = forkStart ?? binding.messageCount;
 			const expected = context.messages[unseenStart];
 			if (
-				!fresh &&
+				forkStart === undefined && !fresh &&
 				expected?.role === "assistant" &&
 				this.ompAssistantMatches(binding, expected)
 			) {
@@ -1087,26 +2029,83 @@ export class AntigravityRuntime {
 			const sessionGuidance = sessionAppend
 				? undefined
 				: ompToolGuidance(binding.initialize, routing?.nativeTools ?? "prefer", bridgeConfigured,
-					"main", binding.bridge?.projectedToolNames ?? []);
-			const deliveryDecision = this.ompDeliveryDecision(binding, context);
+					sessionKind, binding.bridge?.projectedToolNames ?? []);
+			const verifiedHead = match?.kind === "head" && match.acpSessionId === binding.session.sessionId &&
+				match.generation === binding.ompHistory?.generation && match.boundary.messageCount === binding.pendingContextCount;
+			const deliveryDecision = this.ompDeliveryDecision(binding, context, unseenStart,
+				verifiedDeliveryPrefix !== undefined || verifiedHead || (!rebuild &&
+					binding.pendingContextCount === binding.messageCount && prefix.length === binding.messageCount &&
+					(evaluation.systemDeltaAccepted || evaluation.rebase.matched ||
+						(binding.ompRestoredInstructionDelta && prefixFingerprint === binding.historyFingerprint))));
 			deliveryBatch = deliveryDecision?.batch;
 			deliveryOwner = binding;
+			if (options.signal?.aborted) throw abortError();
 			const parts = adaptPromptToCapabilities(
-				buildPromptParts(context, fresh, unseenStart, { contextWindow: model.contextWindow, maxTokens: model.maxTokens, policy: model.ompContextPolicy, sessionRouting: sessionAppend, sessionGuidance, deliveryBlocks: deliveryBatch?.blocks }, ompRetryResend),
+				buildPromptParts(context, fresh, unseenStart, {
+					contextWindow: model.contextWindow, maxTokens: model.maxTokens, policy: model.ompContextPolicy,
+					sessionRouting: sessionAppend, sessionGuidance, reapplyInstructions, promptKind: sessionKind, deliveryBlocks: deliveryBatch?.blocks,
+					coldRebuild,
+					historyReplay: unseenStart < retainedEnd && (recovery === "fork" || strictPrefix || (fresh &&
+						binding.ompRecord?.ompDirectory?.parked.some(b => b.ompPendingDeliveries?.length)))
+						? { start: unseenStart, end: retainedEnd } : undefined,
+				}, ompRetryResend),
 				binding.initialize,
 			);
 			await this.modeChanges;
 			this.assertEpoch(epoch);
-			if (!binding.connection.process.alive) {
-				await this.invalidateBinding(binding);
-				throw new AntigravityAcpError("protocol", "ACP session closed before prompt dispatch");
+			try {
+				this.assertDispatchReady(binding);
+			} catch (error) {
+				if (!slotMutatedBeforeDispatch && !binding.ompDropPromise) await this.invalidateBinding(binding);
+				throw error;
 			}
-			if (binding.mode !== this.permissionMode || this.confirmedMode(binding) !== this.permissionMode) {
-				await this.invalidateBinding(binding);
-				throw new AntigravityAcpError("protocol", "Permission mode changed before prompting; retry the turn");
+			if (options.signal?.aborted) throw abortError();
+			const forkTurn = persistent && sessionKind === "main"
+				? this.ompBeginForkTurn(binding, context, unseenStart, ompRetryResend, Boolean(parts.seedSteps?.length))
+				: undefined;
+			binding.ompPendingForkTurn = forkTurn;
+			this.assertNavigation(options.ompNavigation);
+			beforeDispatch = binding.ompRecord;
+			binding.ompInFlight = true;
+			markerAttempted = true;
+			const marker = await this.persistBinding(binding);
+			if (this.requiresDirectory(binding) && !marker.retained) throw new AntigravityAcpError("protocol", "ACP in-flight checkpoint was not retained");
+			ompInFlightPersisted = marker.retained;
+			// setPermissionMode sees an idle binding until the turn is published.
+			// A later change may be chained while we wait for the current one.
+			for (;;) {
+				const pending = this.modeChanges;
+				await pending;
+				if (this.modeChanges === pending) break;
 			}
-			binding.ompTerminalStopReason = undefined;
-			binding.instructionsFingerprint = instructionFingerprint(context);
+			this.assertEpoch(epoch);
+			this.assertDispatchReady(binding);
+			if (options.signal?.aborted) throw abortError();
+
+			this.assertNavigation(options.ompNavigation);
+			if (forkStart !== undefined && (forkTurn?.anchorInvalidated || binding.ompCompactionCompletedRev !== compactionRevAtPlan)) {
+				throw new AntigravityAcpError("protocol", "ACP history changed before prompt dispatch");
+			}
+			// Publish the admitted instructions, history and active turn together.
+			if (!rebuild && (compactionPending || binding.ompToolsRefreshPending || binding.ompRestoredInstructionDelta)) {
+				previousPrefix = {
+					...previousPrefix,
+					ompRestoredInstructionDelta: binding.ompRestoredInstructionDelta,
+					ompCompactionAppliedRev: binding.ompCompactionAppliedRev,
+					ompToolsRefreshPending: binding.ompToolsRefreshPending,
+				};
+				if (compactionPending) binding.ompCompactionAppliedRev = Math.max(binding.ompCompactionAppliedRev, compactionRevAtPlan);
+				binding.ompToolsRefreshPending = false;
+			}
+			binding.ompRestoredInstructionDelta = false;
+			if (pendingHotReplace && binding.historyFingerprint !== prefixFingerprint) {
+				if (pendingHotReplace.rebased) this.ompCommitRebaseHistory(binding, prefix, prefixFingerprint, false);
+				else {
+					binding.historyFingerprint = prefixFingerprint;
+					this.ompCaptureHistory(binding, prefix, false);
+				}
+			}
+			binding.instructionsFingerprint = setup.fingerprint;
 			binding.ompFallbackContextTokens = parts.estimatedContextTokens;
 			binding.needsReconstruction = false;
 			binding.ompUnabsorbedToolBoundary = false;
@@ -1115,118 +2114,94 @@ export class AntigravityRuntime {
 			binding.pendingContextCount = context.messages.length;
 			binding.pendingContextFingerprint = this.ompMessagesFingerprint(context.messages);
 			binding.pendingConversationFingerprint = this.ompMessagesFingerprint(context.messages.filter(message => message.role !== 'system'));
-			binding.ompImageCheckpoint = captureImageHistoryCheckpoint(context.messages, message => this.ompMessageFingerprint(message));
+			this.ompCaptureHistory(binding, context.messages, true);
+			binding.ompAdmission = {
+				routingId: route.routingId, navigationEpoch: options.ompNavigation?.epoch ?? 0, modelId: acpModelId,
+				messageCount: binding.pendingContextCount, historyFingerprint: binding.pendingContextFingerprint,
+				ompConversationFingerprint: binding.pendingConversationFingerprint, instructionsFingerprint: setup.fingerprint,
+				ompPrunedCheckpoint: binding.ompPendingPrunedCheckpoint, ompImageCheckpoint: binding.ompPendingImageCheckpoint,
+				expectedAssistantFingerprint: undefined, needsReconstruction: false, ompInvalidated: false,
+			};
 			binding.relay.beginTurn();
-			binding.turnCompletion = new Promise<void>((resolve) => {
-				completeTurn = resolve;
-			});
+			binding.ompExecuting = true;
+			binding.turnCompletion = admissionCompletion;
+			if (persistent && sessionKind === "main" && this.recordRecovery) {
+				let replayedMessages = 0;
+				for (let i = unseenStart; i < retainedEnd; i++) if (context.messages[i]!.role !== "system") replayedMessages++;
+				this.recordRecovery({
+					route: recovery, matchedBy: match?.matchedBy, replayedMessages,
+					historySeedSteps: parts.historySeedSteps ?? 0, fallback: binding.ompRecoveryFallback ?? coldRebuild?.forkFallback ??
+						(coldRebuild && !rebuild ? coldRebuild.reason as ColdStartReason : undefined),
+				});
+			}
+			binding.ompRecoveryFallback = undefined;
 			if (options.signal) {
 				const turnSignal = options.signal;
 				const promptBinding = binding;
 				onTurnAbort = () => {
 					if (steerMode() === 'queue' && isSteerAbort(turnSignal) && !promptBinding.ompSeeding) {
 						promptBinding.connection.muteSteerChunks?.(promptBinding.session.sessionId);
-					} else abortTurn(promptBinding);
+					} else {
+						if (forkTurn) forkTurn.explicitAbort = true;
+						abortTurn(promptBinding);
+					}
 				};
 				turnSignal.addEventListener("abort", onTurnAbort, { once: true });
 				if (turnSignal.aborted) onTurnAbort();
 			}
-			if (options.signal?.aborted) throw abortError();
-            binding.ompInFlight = true;
-            await this.persistBinding(binding);
-            this.assertEpoch(epoch);
-            if (binding.ompInvalidated || !binding.connection.process.alive) throw new AntigravityAcpError('protocol', 'ACP session closed before prompt dispatch');
-            if (options.signal?.aborted) throw abortError();
-            ompDispatched = true;
+			ompDispatched = true;
+			previousPrefix = undefined;
+			binding.serverManagedObserver = observer;
+			binding.lastCommittedContextTokensSource = undefined;
+			binding.ompCatalogModelId = model.id;
 
-            let ompSeedUsage: PromptUsageResult | undefined;
-            if (parts.seedSteps?.length) {
-              const savedWriter = binding.writer;
-              binding.writer = undefined;
-              binding.ompSeeding = true;
-              try {
-                for (const seedPrompt of parts.seedSteps) {
-                  if (options.signal?.aborted || binding.abortRequested) throw abortError();
-                  // One guard per hidden step: bounded ACK capture, a fixed
-                  // deadline, and an immediate stop on tools/permissions.
-                  const guard = new HistorySeedGuard(options.signal);
-                  binding.ompSeedGuard = guard;
-                  try {
-                    const seedResponse = await guard.run((seedSignal) => binding.connection.prompt(
-                      { sessionId: binding.session.sessionId, prompt: seedPrompt },
-                      seedSignal,
-                    ));
-                    if (binding.ompInvalidated) throw new AntigravityAcpError('protocol', 'ACP session ownership was lost');
-                    if (binding.abortRequested || seedResponse.stopReason === 'cancelled' || options.signal?.aborted) throw abortError();
-                    // Quota notices keep their existing handling and are checked
-                    // before the acknowledgement, which they never carry. agy
-                    // banners the filter already dropped still count as quota
-                    // evidence. A capture that only records a transient
-                    // `⚠ API error` retry is not a failure when the step still
-                    // acknowledged OK; a terminal banner, a 429 refusal or a
-                    // non-OK answer fails with its classified cause.
-                    const seedCapture = binding.connection.consumeNoticeCapture?.(binding.session.sessionId);
-                    const seedEvidence = seedCapture
-                      ? [seedCapture.terminal, seedCapture.apiDetail, seedCapture.refusedDetail].filter(Boolean).join("\n")
-                      : "";
-                    const seedQuota = quotaExhaustion(seedEvidence ? `${guard.text}\n${seedEvidence}` : guard.text);
-                    if (seedQuota) await this.ompThrowQuota(binding, seedQuota);
-                    if (seedCapture && (seedCapture.terminal !== undefined || seedCapture.refusedDetail !== undefined || guard.text.trim() !== "OK")) {
-                      throw captureFailure(seedCapture, writer.failureContext);
-                    }
-                    if (seedResponse.stopReason !== 'end_turn') throw new AntigravityAcpError('protocol', `ACP seed step stopped early with ${seedResponse.stopReason}`);
-                    guard.assertAcknowledged();
-                    const seedUsage = usageFromPrompt(seedResponse);
-                    ompSeedUsage = ompSeedUsage ? mergeUsage(ompSeedUsage, seedUsage) : seedUsage;
-                  } catch (error) {
-                    // A parent cancellation stays a cancellation, never a
-                    // protocol failure, so the caller can retry cleanly.
-                    if (options.signal?.aborted || binding.abortRequested) throw abortError();
-                    if (error instanceof HistorySeedError) throw new AntigravityAcpError('protocol', error.message, { cause: error });
-                    throw error;
-                  } finally {
-                    guard.dispose();
-                    binding.ompSeedGuard = undefined;
-                  }
-                }
-                binding.ompSeeding = false;
-              } finally {
-                binding.writer = savedWriter;
-              }
-            }
-            const response = await binding.connection.prompt(
-				{ sessionId: binding.session.sessionId, prompt: parts.prompt },
-				options.signal,
-			);
+			const ompSeedUsage = parts.seedSteps?.length
+				? await this.runSeedSteps(binding, parts.seedSteps, "main", writer.failureContext, options.signal)
+				: undefined;
+			const routed = binding.connection as AntigravityAcpConnection & OmpRoutedConnection;
+			const request = { sessionId: binding.session.sessionId, prompt: parts.prompt };
+			this.assertNavigation(options.ompNavigation);
+			this.startUsageBoundary(binding);
+			const response = routed.promptWithMinUsageRev
+				? await routed.promptWithMinUsageRev(request, options.signal, () => binding.boundaryUsageRev, forkTurn)
+				: await binding.connection.prompt(request, options.signal);
 			if (onTurnAbort) options.signal?.removeEventListener("abort", onTurnAbort);
 			const activeWriter = binding.writer ?? writer;
 			if (binding.ompInvalidated) throw new AntigravityAcpError('protocol', 'ACP session ownership was lost');
 			binding.ompTerminalStopReason = response.stopReason;
-			if (binding.abortRequested) throw abortError();
-			const usage = usageFromPrompt(response, binding.ompFallbackContextTokens);
-			if (ompSeedUsage) mergeUsage(usage, ompSeedUsage);
+			if (binding.abortRequested || response.stopReason === "cancelled") throw abortError();
+			const promptUsage = usageFromPrompt(response, binding.ompFallbackContextTokens);
+			const usage = ompSeedUsage ? mergeUsage(promptUsage, ompSeedUsage) : promptUsage;
 			activeWriter.message.usage = usage;
 			this.metrics.record(response, usage);
 			const noticeCapture = binding.connection.consumeNoticeCapture?.(binding.session.sessionId);
 			const turnText = activeWriter.message.content.map(block => block.type === "text" ? block.text : "").join("");
-			const noticeEvidence = noticeCapture
-				? [noticeCapture.terminal, noticeCapture.apiDetail, noticeCapture.refusedDetail].filter(Boolean).join("\n")
-				: "";
-			const quota = response.stopReason === "cancelled" ? undefined : quotaExhaustion(noticeEvidence ? `${turnText}\n${noticeEvidence}` : turnText);
+			const substantive = hasSubstantiveOutput(activeWriter.message.content);
+			const failureCapture = !substantive || noticeCapture?.terminal !== undefined ? noticeCapture : undefined;
+			const quota = quotaFromEvidence(turnText, failureCapture);
 			if (quota) await this.ompThrowQuota(binding, quota);
-			// agy reports its own failures as dropped notice lines; an empty turn
-			// with captured failure evidence is a failed turn, not model silence.
-			if (noticeCapture && response.stopReason !== "cancelled" && activeWriter.message.content.length === 0) {
-				throw captureFailure(noticeCapture, activeWriter.failureContext);
+			const rejected = response.stopReason === "refusal" || promptUsage.totalTokens === 0;
+			const overflow = rejected ? contextOverflow(turnText) : undefined;
+			if (overflow) throw new AcpFailure("context", overflow, { requiresCompaction: true });
+			// agy reports its own failures as dropped notice lines; a terminal
+			// banner always fails the turn, and any captured detail fails a turn
+			// that produced no substantive output (while allowing a transient
+			// attempt-1 retry that recovered with a real answer).
+			if (failureCapture) {
+				throw captureFailure(failureCapture, activeWriter.failureContext, undefined, substantive);
 			}
 			// The batch is only delivered once this prompt turn actually consumed
 			// it; a throw, a quota/banner failure or a cancellation leaves the
 			// obligations open for the next turn.
-			if (deliveryBatch && deliveryOwner && response.stopReason !== "cancelled" && response.stopReason !== "refusal") deliveryOwner.delivery.commit(deliveryBatch);
+			if (deliveryBatch && deliveryOwner && response.stopReason !== "refusal") deliveryOwner.delivery.commit(deliveryBatch);
 			activeWriter.message.rawStopReason = response.stopReason;
+			const completedModelId = binding.modelId;
+			binding.ompCompletedModelId = completedModelId;
 			binding.messageCount = binding.pendingContextCount || parts.messageCount;
 			binding.historyFingerprint = binding.pendingContextFingerprint;
 			binding.ompConversationFingerprint = binding.pendingConversationFingerprint;
+			binding.ompPrunedCheckpoint = binding.ompPendingPrunedCheckpoint;
+			binding.ompImageCheckpoint = binding.ompPendingImageCheckpoint;
             if (binding.ompUnabsorbedToolBoundary && binding.ompUnabsorbedToolBoundaryFingerprint) {
               binding.expectedAssistantFingerprint = binding.ompUnabsorbedToolBoundaryFingerprint;
               binding.ompExpectedAssistantNormalized = binding.ompUnabsorbedToolBoundaryNormalized;
@@ -1234,17 +2209,46 @@ export class AntigravityRuntime {
             } else if (!binding.ompUnabsorbedToolBoundary) {
               binding.expectedAssistantFingerprint = this.ompMessageFingerprint(activeWriter.message.content.length
                 ? activeWriter.message : { ...activeWriter.message, content: [{ type: 'text', text: '' }] });
-              binding.ompExpectedAssistantNormalized = this.ompMessageFingerprint(this.ompNormalizeAssistantForBoundary(activeWriter.message));
+              binding.ompExpectedAssistantNormalized = this.ompMessageFingerprint(normalizeAssistantForBoundary(activeWriter.message));
               binding.ompExpectedAssistantHasOutput = activeWriter.message.content.some(block => block.type !== 'text' || block.text.length > 0);
             }
             binding.ompInFlight = false;
-			if (response.stopReason !== 'cancelled') binding.ompCancelledCheckpoint = false;
-			await this.persistBinding(binding);
-			if (response.stopReason === 'end_turn' || (!fresh && (response.stopReason === 'max_tokens' || response.stopReason === 'max_turn_requests'))) { await binding.connection.confirmReplacement?.(key, binding.session.sessionId); }
-			if (!persistent) { await binding.connection.discardSession?.(binding.session.sessionId); await this.dropBinding(key, binding); }
+			binding.ompCancelledCheckpoint = false;
+			binding.ompCancelledHadOutput = false;
+			const { persisted, retained } = await this.persistCompletedTurn(binding, model.id, response.stopReason, usage);
+			if (persisted && persistent && epoch === this.bindingEpoch && !binding.ompInvalidated && !binding.needsReconstruction &&
+				response.stopReason !== "refusal" &&
+				binding.messageCount > 0 && binding.expectedAssistantFingerprint) {
+				const tail = this.queuedAdmissions.get(key);
+				if (tail && binding.ompAdmission) {
+					tail.completion = { identity: binding.ompAdmission, next: {} };
+					this.queuedAdmissions.set(key, tail.completion.next);
+				}
+				this.ompCompletedAdmissions.set(key, {
+					admission: binding.ompAdmission,
+					acpSessionId: binding.session.sessionId,
+					ompCheckpointVersion: checkpointVersion(binding),
+					ompCompletedModelId: completedModelId,
+					messageCount: binding.messageCount,
+					historyFingerprint: binding.historyFingerprint,
+					ompConversationFingerprint: binding.ompConversationFingerprint,
+					instructionsFingerprint: binding.instructionsFingerprint,
+					expectedAssistantFingerprint: binding.expectedAssistantFingerprint,
+					ompPrunedCheckpoint: binding.ompPrunedCheckpoint,
+					ompImageCheckpoint: binding.ompImageCheckpoint,
+					ompCancelledCheckpoint: false,
+					needsReconstruction: false,
+					ompInvalidated: false,
+				});
+			}
+			if (persisted && retained && !binding.ompInvalidated && !binding.needsReconstruction &&
+				response.stopReason === "end_turn") {
+				await binding.connection.confirmReplacement?.(key, binding.session.sessionId);
+			}
+			// Ephemeral sessions have no resume path. Retire them before the
+			// terminal event so callers observe cleanup as soon as the stream ends.
+			if (!persistent) await this.dropBinding(key, binding);
 			switch (response.stopReason) {
-				case "cancelled":
-					throw abortError();
 				case "refusal":
 					throw new AcpFailure("refusal", "Antigravity refused the request");
 				case "max_tokens":
@@ -1255,27 +2259,51 @@ export class AntigravityRuntime {
 					activeWriter.done("stop");
 			}
 		} catch (error) {
+			// A failed pre-dispatch attempt did not supersede the last clean checkpoint.
+			// Keep the live binding from hiding the accepted prefix from queued waiters.
+			if (previousPrefix) Object.assign(binding, previousPrefix);
 			const replayWriter = binding.writer ?? writer;
 			const authReplay = ompDispatched && !binding.ompInvalidated && !binding.abortRequested && !isAbort(error) &&
-				replayWriter.message.content.length === 0 && !this.authReplayedWriters.has(writer) &&
-				isAuthExpiryFailure(error);
+				replayWriter === writer && replayWriter.message.content.length === 0 &&
+				!this.authReplayedWriters.has(writer) && isProcessReplayFailure(error);
 			if (!authReplay) binding.writer?.fail(error, isAbort(error));
-			if (isAbort(error) || binding.abortRequested) {
+			if (!ompDispatched) {
+				if (!ompInFlightPersisted) binding.ompInFlight = false;
+				if (markerAttempted && beforeDispatch?.ompDirectory && !binding.ompInvalidated) {
+					await this.ompUndoMarker(binding, beforeDispatch);
+				}
+				const discardMarkerOwner = markerAttempted && beforeDispatch?.ompDirectory &&
+					(binding.ompRecord !== beforeDispatch || binding.ompInvalidated || ompInFlightPersisted || isAbort(error));
+				if (forkAttempted || discardMarkerOwner || (slotMutatedBeforeDispatch && !ompInFlightPersisted && !binding.ompInvalidated)) {
+					// Preserve pending tool delivery independently of the store's
+					// catch-path decision about the previous checkpoint.
+					this.retainDelivery(binding, verifiedDeliveryPrefix);
+					await this.dropBinding(key, binding);
+				} else if (isAbort(error) || binding.abortRequested || ompInFlightPersisted || binding.ompInvalidated) {
+					this.retainDelivery(binding, verifiedDeliveryPrefix);
+					if (!binding.ompDropPromise) await this.invalidateBinding(binding);
+				}
+			} else if (isAbort(error) || binding.abortRequested) {
 				abortTurn(binding);
 				if (binding.connection.process.alive && !binding.ompInvalidated && !binding.needsReconstruction && !binding.ompSeeding &&
 					binding.ompTerminalStopReason !== undefined && ['cancelled', 'end_turn', 'max_turn_requests', 'max_tokens'].includes(binding.ompTerminalStopReason)) {
-					const ompWasWarm = binding.messageCount > 0;
+					const base = this.ompSafeCancelledBase(binding);
+					binding.ompForkEvidence = base;
+					binding.ompForkBaseRebase = base ? binding.ompPendingForkTurn?.rebase : undefined;
+					binding.ompCompletedModelId = binding.modelId;
 					binding.messageCount = binding.pendingContextCount;
 					binding.historyFingerprint = binding.pendingContextFingerprint;
 					binding.ompConversationFingerprint = binding.pendingConversationFingerprint;
+					binding.ompPrunedCheckpoint = binding.ompPendingPrunedCheckpoint;
+					binding.ompImageCheckpoint = binding.ompPendingImageCheckpoint;
 					binding.expectedAssistantFingerprint = this.ompMessageFingerprint((binding.writer ?? writer).message);
-					binding.ompExpectedAssistantNormalized = this.ompMessageFingerprint(this.ompNormalizeAssistantForBoundary((binding.writer ?? writer).message));
+					binding.ompExpectedAssistantNormalized = this.ompMessageFingerprint(normalizeAssistantForBoundary((binding.writer ?? writer).message));
 					binding.ompCancelledCheckpoint = true;
+					this.clearServerManagedContext(binding);
 					binding.ompCancelledHadOutput = (binding.writer ?? writer).message.content.length > 0;
 					binding.ompExpectedAssistantHasOutput = binding.ompCancelledHadOutput;
 					binding.ompInFlight = false;
 					try { await this.persistBinding(binding); } catch (checkpointError) { this.retainDelivery(binding); await this.invalidateBinding(binding); throw checkpointError; }
-					if (ompWasWarm) await binding.connection.confirmReplacement?.(key, binding.session.sessionId);
 				} else { this.retainDelivery(binding); await this.invalidateBinding(binding); }
 			} else if (authReplay) {
 				// Drop the binding (and its saved session) so the retry rebuilds on a
@@ -1287,26 +2315,37 @@ export class AntigravityRuntime {
 				await this.invalidateBinding(binding);
 				this.authReplayedWriters.add(writer);
 				throw new AcpAuthReplay();
-			} else if (ompDispatched && !binding.ompInvalidated && error instanceof AntigravityAcpError && error.code === "quota") {
-				binding.ompInFlight = false;
-				try { await this.persistBinding(binding); } catch (checkpointError) { this.retainDelivery(binding); await this.invalidateBinding(binding); throw checkpointError; }
-			} else if (ompDispatched && !binding.ompInvalidated) { this.retainDelivery(binding); await this.invalidateBinding(binding); }
-			else binding.ompInFlight = false;
-			if (!binding.connection.process.alive) { this.retainDelivery(binding); await this.dropBinding(key, binding); }
+			} else if (ompDispatched && !binding.ompInvalidated) {
+				// The prompt may have reached the server before a quota refusal.
+				// Never keep the pre-dispatch checkpoint as a resumable boundary:
+				// doing so can replay context the server already absorbed.
+				this.retainDelivery(binding); await this.invalidateBinding(binding);
+			}
 			throw error;
 		} finally {
 			if (onTurnAbort) options.signal?.removeEventListener("abort", onTurnAbort);
-			completeTurn?.();
-			binding.relay.endTurn();
+			binding.ompExecuting = false;
+			if (ompDispatched) binding.relay.endTurn();
+			binding.ompPendingForkTurn = undefined;
+			if (binding.ompForkInvalidation) await binding.ompForkInvalidation;
 			if (deliveryBatch && deliveryOwner) deliveryOwner.delivery.abandon(deliveryBatch);
 			binding.turnCompletion = undefined;
 			binding.ompFallbackContextTokens = undefined;
 			binding.abortRequested = false;
 			binding.writer = undefined;
-			release();
-			if (this.queues.get(key) === queue) this.queues.delete(key);
 			binding.ompSeeding = false;
-			if (!persistent || !binding.connection.process.alive) { if (!binding.connection.process.alive) this.retainDelivery(binding); await this.dropBinding(key, binding); }
+			binding.ompSeedGuard = undefined;
+			binding.ompPendingPrunedCheckpoint = undefined;
+			binding.ompPendingImageCheckpoint = undefined;
+			if (!persistent || !isConnectionUsable(binding.connection)) {
+				if (!binding.ompDropPromise) {
+					if (!isConnectionUsable(binding.connection)) this.retainDelivery(binding);
+					await this.dropBinding(key, binding);
+				}
+			}
+			binding.ompAdmissionCompletion = undefined;
+			binding.ompNavigation = undefined;
+			binding.ompAdmission = undefined;
 		}
 	}
 
@@ -1328,17 +2367,45 @@ export class AntigravityRuntime {
 		const tools = context.tools ?? [];
 		const instructions = currentSystemInstructions(context);
 		const acpModelId = resolveAcpModelId(model, options.reasoning);
-		const layout = sideLayout(context.messages);
 		const instructionsFingerprint = instructionFingerprint(context);
 
-		let binding = await this.getBinding(key, route, model, acpModelId, options.apiKey, writer, tools, instructions, options.signal);
+		const sideMessages: readonly SideMessage[] = context.messages;
+		const layout = sideLayout(sideMessages);
+		const setup = { text: instructions, fingerprint: instructionsFingerprint };
+		let binding = await this.getBinding(key, route, model, acpModelId, writer, tools, setup, options);
+		if (binding.turnCompletion) {
+			throw new AntigravityAcpError("invalid_input", "ACP side request is already in progress for this conversation");
+		}
 		const current = { modelId: acpModelId, mode: this.permissionMode, instructions: instructionsFingerprint };
-		const plan = binding.cwd === process.cwd()
-			? planShadowDispatch(binding.shadow, layout, current)
-			: { kind: "rebuild", reason: "rewind" } as ShadowPlan;
+		// OMP evicts the oldest images from the shared history before side turns
+		// too (composer prediction, titles). Like the main route, a proven
+		// eviction only moves the checkpoint; the ACP session already holds the
+		// pre-eviction history.
+		const shadow = binding.shadow;
+		if (shadow?.kind === "clean" && layout.mainLength >= shadow.absorbed) {
+			const saved = shadow.fingerprints.slice(0, shadow.absorbed);
+			const evicted = layout.fingerprints.slice(0, shadow.absorbed);
+			const imageCount = contextImageCount(context.messages);
+			if (!sameFingerprints(saved, evicted) && Number.isSafeInteger(imageCount) &&
+				matchesImageHistoryCheckpoint(binding.ompImageCheckpoint,
+					context.messages.slice(0, shadow.absorbed) as unknown as readonly SideMessage[], shadowMessageFingerprint,
+					{ requireMarker: imageCount > OMP_PROVIDER_IMAGE_BUDGET, acceptUnchanged: true })) {
+				binding.shadow = { ...shadow, fingerprints: [...evicted, ...shadow.fingerprints.slice(shadow.absorbed)] };
+			}
+		}
+		const plan: ShadowPlan = binding.instructionsFingerprint !== undefined && binding.instructionsFingerprint !== instructionsFingerprint
+			? { kind: "rebuild", reason: "instructions" }
+			: binding.cwd === process.cwd()
+				? planShadowDispatch(binding.shadow, layout, current, sideMessages)
+				: { kind: "rebuild", reason: "rewind" };
 		if (plan.kind === "rebuild") {
+			this.recordRebuild({
+				routeKind: "shadow", reason: plan.reason,
+				previousCount: binding.shadow?.kind === "clean" ? binding.shadow.absorbed : 0,
+				incomingCount: layout.mainLength,
+			});
 			await this.dropBinding(key, binding, true);
-			binding = await this.getBinding(key, route, model, acpModelId, options.apiKey, writer, tools, instructions, options.signal);
+			binding = await this.getBinding(key, route, model, acpModelId, writer, tools, setup, options);
 		}
 		await this.modeChanges;
 		this.assertEpoch(epoch);
@@ -1356,6 +2423,8 @@ export class AntigravityRuntime {
 		if (binding.turnCompletion) {
 			throw new AntigravityAcpError("invalid_input", "ACP side request is already in progress for this conversation");
 		}
+		const mainCheckpoint = capturePrunedHistoryCheckpoint(sideMessages.slice(0, layout.mainLength),
+			(_message, index) => layout.fingerprints[index]!);
 
 		// A shadow seed carries the whole supplied side context. Later turns drop
 		// the ephemeral scaffold the ACP session already holds and send only what
@@ -1379,27 +2448,38 @@ export class AntigravityRuntime {
 			? undefined
 			: ompToolGuidance(binding.initialize, routing?.nativeTools ?? "prefer", bridgeConfigured,
 				"ephemeral", binding.bridge?.projectedToolNames ?? []);
+		// OMP's occupancy signal describes the whole side context, not the delta
+		// bytes this turn happened to send. Compute it once and pass it through
+		// instead of estimating both the dispatch slice and the full context.
+		const estimatedContextTokens = estimateContextTokens(context);
+		const shadowCompactionRev = binding.ompCompactionCompletedRev;
+		const shadowReapply = shadowCompactionRev > binding.ompCompactionAppliedRev && instructions.length > 0;
+		if (options.signal?.aborted) throw abortError();
 		const planned = adaptPromptToCapabilities(
-			buildPromptParts(dispatchContext, fresh, unseenStart, { contextWindow: model.contextWindow, maxTokens: model.maxTokens, policy: model.ompContextPolicy, sessionRouting: sessionAppend, sessionGuidance, promptKind: "ephemeral" }, plan.kind === "retry"),
+			buildPromptParts(dispatchContext, fresh, unseenStart, {
+				contextWindow: model.contextWindow, maxTokens: model.maxTokens, policy: model.ompContextPolicy,
+				sessionRouting: sessionAppend, sessionGuidance, reapplyInstructions: shadowReapply, promptKind: "ephemeral", estimatedContextTokens,
+			}, plan.kind === "retry"),
 			binding.initialize,
 		);
-		// OMP's occupancy signal describes the whole side context, not the delta
-		// bytes this turn happened to send.
-		const parts = { ...planned, estimatedContextTokens: estimateContextTokens(context) };
+		const parts = { ...planned, estimatedContextTokens };
 
 		let completeTurn: (() => void) | undefined;
 		binding.writer = writer;
 		binding.relay.beginTurn();
+		binding.ompExecuting = true;
 		binding.turnCompletion = new Promise<void>((resolve) => { completeTurn = resolve; });
 		binding.ompInFlight = true;
 		binding.ompTerminalStopReason = undefined;
 		binding.instructionsFingerprint = instructionsFingerprint;
 		binding.ompFallbackContextTokens = parts.estimatedContextTokens;
+		const previousCompactionRev = binding.ompCompactionAppliedRev;
 		try {
 			if (options.signal?.aborted) throw abortError();
 			const seedUsage = parts.seedSteps?.length
-				? await this.promptShadowSeedSteps(binding, parts.seedSteps, options.signal)
+				? await this.runSeedSteps(binding, parts.seedSteps, "shadow", writer.failureContext, options.signal)
 				: undefined;
+			binding.ompCompactionAppliedRev = Math.max(binding.ompCompactionAppliedRev, shadowCompactionRev);
 			const response = await binding.connection.prompt(
 				{ sessionId: binding.session.sessionId, prompt: parts.prompt },
 				options.signal,
@@ -1407,19 +2487,21 @@ export class AntigravityRuntime {
 			const activeWriter = binding.writer ?? writer;
 			if (binding.ompInvalidated) throw new AntigravityAcpError("protocol", "ACP session ownership was lost");
 			binding.ompTerminalStopReason = response.stopReason;
-			const usage = usageFromPrompt(response, binding.ompFallbackContextTokens);
-			if (seedUsage) mergeUsage(usage, seedUsage);
+			const promptUsage = usageFromPrompt(response, binding.ompFallbackContextTokens);
+			const usage = seedUsage ? mergeUsage(promptUsage, seedUsage) : promptUsage;
 			activeWriter.message.usage = usage;
 			this.metrics.record(response, usage);
 			const shadowNoticeCapture = binding.connection.consumeNoticeCapture?.(binding.session.sessionId);
 			const turnText = activeWriter.message.content.map(block => block.type === "text" ? block.text : "").join("");
-			const shadowEvidence = shadowNoticeCapture
-				? [shadowNoticeCapture.terminal, shadowNoticeCapture.apiDetail, shadowNoticeCapture.refusedDetail].filter(Boolean).join("\n")
-				: "";
-			const quota = response.stopReason === "cancelled" ? undefined : quotaExhaustion(shadowEvidence ? `${turnText}\n${shadowEvidence}` : turnText);
+			const substantive = hasSubstantiveOutput(activeWriter.message.content);
+			const failureCapture = !substantive || shadowNoticeCapture?.terminal !== undefined ? shadowNoticeCapture : undefined;
+			const quota = response.stopReason === "cancelled" ? undefined : quotaFromEvidence(turnText, failureCapture);
 			if (quota) await this.ompThrowQuota(binding, quota);
-			if (shadowNoticeCapture && response.stopReason !== "cancelled" && activeWriter.message.content.length === 0) {
-				throw captureFailure(shadowNoticeCapture, activeWriter.failureContext);
+			const rejected = response.stopReason === "refusal" || promptUsage.totalTokens === 0;
+			const overflow = response.stopReason !== "cancelled" && rejected ? contextOverflow(turnText) : undefined;
+			if (overflow) throw new AcpFailure("context", overflow, { requiresCompaction: true });
+			if (failureCapture && response.stopReason !== "cancelled") {
+				throw captureFailure(failureCapture, activeWriter.failureContext, undefined, substantive);
 			}
 			activeWriter.message.rawStopReason = response.stopReason;
 			if (response.stopReason === "cancelled") throw abortError();
@@ -1429,8 +2511,11 @@ export class AntigravityRuntime {
 				kind: "clean",
 				fingerprints: layout.fingerprints,
 				absorbed: layout.mainLength,
+				mainCheckpoint,
 				...current,
 			};
+			binding.ompImageCheckpoint = captureImageHistoryCheckpoint(
+				context.messages.slice(0, layout.mainLength) as unknown as readonly SideMessage[], shadowMessageFingerprint);
 			binding.ompInFlight = false;
 			switch (response.stopReason) {
 				case "refusal":
@@ -1443,11 +2528,12 @@ export class AntigravityRuntime {
 					activeWriter.done("stop");
 			}
 		} catch (error) {
+			if (binding.ompTerminalStopReason === undefined) binding.ompCompactionAppliedRev = previousCompactionRev;
 			binding.ompInFlight = false;
 			const replayWriter = binding.writer ?? writer;
 			const authReplay = !binding.ompInvalidated && !binding.abortRequested && !isAbort(error) &&
-				replayWriter.message.content.length === 0 && !this.authReplayedWriters.has(writer) &&
-				isAuthExpiryFailure(error);
+				replayWriter === writer && replayWriter.message.content.length === 0 &&
+				!this.authReplayedWriters.has(writer) && isProcessReplayFailure(error);
 			if (!authReplay) binding.writer?.fail(error, isAbort(error));
 			if (authReplay) {
 				// A side turn has no checkpoint worth keeping: drop the expired
@@ -1466,64 +2552,96 @@ export class AntigravityRuntime {
 			throw error;
 		} finally {
 			completeTurn?.();
+			binding.ompExecuting = false;
 			binding.relay.endTurn();
 			binding.turnCompletion = undefined;
 			binding.ompFallbackContextTokens = undefined;
 			binding.abortRequested = false;
 			binding.writer = undefined;
 			binding.ompSeeding = false;
+			binding.ompSeedGuard = undefined;
 			cancelPiTools(binding, "Side turns do not execute tools");
 		}
 	}
 
-	private async promptShadowSeedSteps(
-		binding: Binding,
-		steps: ContentBlock[][],
-		signal?: AbortSignal,
-	): Promise<PromptUsageResult | undefined> {
+	private async runSeedSteps(
+		binding: Binding, steps: ContentBlock[][], routeKind: HistorySeedRouteKind,
+		failureContext: AcpFailureContext | undefined, signal?: AbortSignal,
+	): Promise<SeedUsage> {
+		const timeouts = resolveSeedTimeouts();
 		const savedWriter = binding.writer;
 		binding.writer = undefined;
 		binding.ompSeeding = true;
-		let usage: PromptUsageResult | undefined;
 		try {
-			for (const step of steps) {
+			let usage: SeedUsage;
+			for (const [index, step] of steps.entries()) {
+				this.assertNavigation(binding.ompNavigation);
 				if (signal?.aborted || binding.abortRequested) throw abortError();
-				const guard = new HistorySeedGuard(signal);
-				binding.ompSeedGuard = guard;
-				try {
-					const response = await guard.run((seedSignal) => binding.connection.prompt(
-						{ sessionId: binding.session.sessionId, prompt: step },
-						seedSignal,
-					));
-					if (binding.ompInvalidated) throw new AntigravityAcpError("protocol", "ACP session ownership was lost");
-					if (binding.abortRequested || response.stopReason === "cancelled" || signal?.aborted) throw abortError();
-					const shadowCapture = binding.connection.consumeNoticeCapture?.(binding.session.sessionId);
-					const shadowEvidence = shadowCapture
-						? [shadowCapture.terminal, shadowCapture.apiDetail, shadowCapture.refusedDetail].filter(Boolean).join("\n")
-						: "";
-					const quota = quotaExhaustion(shadowEvidence ? `${guard.text}\n${shadowEvidence}` : guard.text);
-					if (quota) await this.ompThrowQuota(binding, quota);
-					if (shadowCapture && (shadowCapture.terminal !== undefined || shadowCapture.refusedDetail !== undefined || guard.text.trim() !== "OK")) {
-						throw captureFailure(shadowCapture, savedWriter?.failureContext);
-					}
-					if (response.stopReason !== "end_turn") throw new AntigravityAcpError("protocol", `ACP seed step stopped early with ${response.stopReason}`);
-					guard.assertAcknowledged();
-					const stepUsage = usageFromPrompt(response);
-					usage = usage ? mergeUsage(usage, stepUsage) : stepUsage;
-				} catch (error) {
-					if (signal?.aborted || binding.abortRequested) throw abortError();
-					if (error instanceof HistorySeedError) throw new AntigravityAcpError("protocol", error.message, { cause: error });
-					throw error;
-				} finally {
-					guard.dispose();
-					binding.ompSeedGuard = undefined;
-				}
+				const meta = { routeKind, stepIndex: index + 1, stepCount: steps.length, stepBytes: seedStepBytes(step) };
+				const next = await this.promptSeedStep(binding, step, meta, timeouts, failureContext, signal);
+				if (next) usage = usage ? mergeUsage(usage, next) : next;
 			}
+			// On failure the outer turn handler must retire the partial session,
+			// even when a normal (fully seeded) quota failure would keep it.
+			binding.ompSeeding = false;
 			return usage;
 		} finally {
-			binding.ompSeeding = false;
-			binding.ompSeedGuard = undefined;
 			binding.writer = savedWriter;
+		}
+	}
+
+	private async promptSeedStep(
+		binding: Binding, prompt: ContentBlock[], meta: SeedStepMeta, timeouts: HistorySeedTimeouts,
+		failureContext: AcpFailureContext | undefined, signal?: AbortSignal,
+	): Promise<SeedUsage> {
+		const guard = new HistorySeedGuard(signal, { ...timeouts, ...meta });
+		const { sessionId } = binding.session;
+		let outcome: "ok" | "failed" | "aborted" = "failed";
+		let failureCode: HistorySeedFailureCode | undefined;
+		const checkEvidence = async (completed: boolean) => {
+			const capture = binding.connection.consumeNoticeCapture?.(sessionId);
+			const text = guard.text;
+			// A filtered retry must not hide a genuine quota notice's reset time.
+			const quota = quotaFromEvidence(text, capture);
+			if (quota) await this.ompThrowQuota(binding, quota);
+			if (capture && (capture.terminal !== undefined || capture.refusedDetail !== undefined || (completed && text.trim() !== "OK"))) {
+				throw captureFailure(capture, failureContext, meta);
+			}
+			const banner = extractStandaloneWarningBanner(text);
+			if (banner) {
+				throw captureFailure({ terminal: banner, apiDetail: banner }, failureContext, meta);
+			}
+		};
+		binding.ompSeedGuard = guard;
+		try {
+			let response: PromptResponse;
+			try {
+				response = await guard.run(seedSignal => binding.connection.prompt({ sessionId, prompt }, seedSignal));
+			} catch (error) {
+				if (signal?.aborted || binding.abortRequested) throw abortError();
+				await checkEvidence(false);
+				throw error;
+			}
+			if (binding.ompInvalidated) throw new AntigravityAcpError("protocol", "ACP session ownership was lost");
+			if (signal?.aborted || binding.abortRequested || response.stopReason === "cancelled") throw abortError();
+			await checkEvidence(true);
+			if (response.stopReason !== "end_turn") throw new AntigravityAcpError("protocol", `ACP seed step stopped early with ${response.stopReason}`);
+			guard.assertAcknowledged();
+			outcome = "ok";
+			return usageFromPrompt(response);
+		} catch (error) {
+			if (error instanceof HistorySeedError) {
+				failureCode = error.code;
+				throw new AntigravityAcpError("protocol", error.message, { cause: error });
+			}
+			if (isAbort(error)) outcome = "aborted";
+			throw error;
+		} finally {
+			guard.dispose();
+			binding.ompSeedGuard = undefined;
+			if (process.env.OMP_ACP_TRACE === "1") {
+				console.error("[ACP seed]", JSON.stringify({ outcome, ...guard.snapshot(), failureCode }));
+			}
 		}
 	}
 
@@ -1575,16 +2693,106 @@ export class AntigravityRuntime {
 		return undefined;
 	}
 
+	private async ompCreateTools(
+		initialize: InitializeResponse, tools: NonNullable<Context["tools"]>, owner: () => Binding | undefined,
+	) {
+		const omittedTools = initialize.agentCapabilities?.mcpCapabilities?.http === true
+			? planToolProjection(tools)
+			: tools.filter(tool => tool.name !== PERMISSION_TOOL_NAME).map(tool => ({ name: tool.name, reason: "Agent did not advertise MCP over HTTP" }));
+		const config = this.ompRelayConfig();
+		const relay = new ToolRelay(config);
+		const delivery = new RelayDelivery(relay);
+		const collision = this.ompRelayCollision(tools);
+		if (collision) throw new AntigravityAcpError("invalid_input", `Tool ${collision} collides with the relay control tool ${TOOL_RELAY_CONTROL_NAME}; rename it or disable OMP_ACP_TOOL_RELAY_MS`);
+		const mcpServers: McpServer[] = [];
+		let bridge: PiMcpBridge | undefined;
+		let relayBridge: PiMcpBridge | undefined;
+		const active = () => {
+			const binding = owner();
+			return binding?.ompExecuting && !binding.ompInvalidated && binding.relay === relay ? binding : undefined;
+		};
+		try {
+			if (tools.length && initialize.agentCapabilities?.mcpCapabilities?.http === true) {
+				bridge = new PiMcpBridge({ tools, onCall: async invocation => {
+					const binding = active();
+					if (!binding) return this.requestPiTool(undefined, invocation);
+					const result = await relay.call(invocation, () => this.requestPiTool(active(), invocation));
+					delivery.observe(invocation, relayNoticeCallId(result));
+					return result;
+				} });
+				const server = await bridge.start();
+				if (server) mcpServers.push(server);
+				if (config.enabled) {
+					relayBridge = new PiMcpBridge({ tools: [relayControlTool], onCall: async invocation => {
+						const callId = invocation.arguments.call_id;
+						if (!active() || typeof callId !== "string" || !callId) {
+							return { content: [{ type: "text", text: "No active relay call" }], isError: true };
+						}
+						const result = await relay.await(callId);
+						delivery.consume(callId, result);
+						return result;
+					} });
+					const control = await relayBridge.start();
+					if (control) mcpServers.push({ ...control, name: "pi-relay" });
+				}
+			}
+			return { bridge, relayBridge, mcpServers, relay, delivery, omittedTools,
+				relayFingerprint: config.fingerprint, toolFingerprint: this.ompToolsFingerprint(tools) };
+		} catch (error) {
+			await Promise.allSettled([bridge?.close(), relayBridge?.close()]);
+			throw error;
+		}
+	}
+
+	private async ompResumeBranch(
+		connection: AntigravityAcpConnection, initialize: InitializeResponse, id: string, cwd: string,
+		servers: McpServer[], signal: AbortSignal | undefined, temporary = false,
+	): Promise<{ session: AcpNewSessionResponse; loaded: boolean } | undefined> {
+		for (const method of ["resumeSession", "loadSession"] as const) {
+			if (method === "resumeSession" ? !supportsResumeCapability(initialize) : !initialize.agentCapabilities?.loadSession) continue;
+			try {
+				const response = await connection[method](id, cwd, servers, signal, undefined, !temporary);
+				if ("sessionId" in response && response.sessionId !== id) {
+					throw new AntigravityAcpError("protocol", "Unexpected ACP session identity during restore");
+				}
+				return { session: { ...response, sessionId: id }, loaded: method === "loadSession" };
+			} catch (error) {
+				const failure = classifyRecoveryFailure(error);
+				if (signal?.aborted || !isConnectionUsable(connection) || failure === "uncertain") throw error;
+				if (failure !== "unsupported") return undefined;
+			}
+		}
+		return undefined;
+	}
+
+	private async ompReadDirectory(id: string): Promise<SavedSessionRecord | undefined> {
+		if (typeof this.sessionStore?.readDirectory !== "function" || isCompactionSummaryRoutingId(id)) return this.sessionStore?.get(id);
+		return this.sessionStore.readDirectory(id);
+	}
+
+	private ompMatches(
+		record: SavedSessionRecord, context: Context, setup: BindingInstructions, navigation?: NavigationEvidence,
+	): readonly HistoryMatch[] {
+		const end = context.messages.findLastIndex(m => m.role === "user");
+		if (!record.ompDirectory || record.cwd !== process.cwd() || end <= 0) return [];
+		return matchHistory(record, context, end, setup.fingerprint, navigation?.identity).filter(match => {
+			const source = branchAt(record, match.acpSessionId);
+			return source && !source.checkpoint.ompInFlight && !source.history.unavailable &&
+				(source.checkpoint.ompCheckpointVersion === 2 || match.boundary.instructionsFingerprint === setup.fingerprint);
+		});
+	}
+
 	private async getBinding(
 		key: string,
 		route: SessionRoute,
 		model: AntigravityModel,
 		acpModelId: string,
-		apiKey: string | undefined,
 		writer: PiEventWriter,
 		tools: Context["tools"],
-		instructions: string,
-		signal?: AbortSignal,
+		instructions: BindingInstructions,
+		options: OmpStreamOptions,
+		onColdStart?: (reason: ColdStartReason) => void,
+		request?: { context: Context; rewind: boolean; cold?: boolean },
 	): Promise<Binding> {
 		this.assertActive();
 		const existing = this.bindings.get(key);
@@ -1594,9 +2802,9 @@ export class AntigravityRuntime {
             if (!value.ompInvalidated) return value;
             await value.ompDropPromise;
             if (this.bindings.get(key) === existing) this.bindings.delete(key);
-            return this.getBinding(key, route, model, acpModelId, apiKey, writer, tools, instructions, signal);
+            return this.getBinding(key, route, model, acpModelId, writer, tools, instructions, options, onColdStart, request);
           }
-		const created = this.createBinding(key, route, model, acpModelId, apiKey, writer, tools ?? [], instructions, signal).catch((error) => {
+		const created = this.createBinding(key, route, model, acpModelId, writer, tools ?? [], instructions, options, onColdStart, request).catch((error) => {
 			if (this.bindings.get(key) === created) this.bindings.delete(key);
 			throw error;
 		});
@@ -1609,11 +2817,12 @@ export class AntigravityRuntime {
 		route: SessionRoute,
 		model: AntigravityModel,
 		acpModelId: string,
-		apiKey: string | undefined,
 		writer: PiEventWriter,
 		tools: NonNullable<Context["tools"]>,
-		instructions: string,
-		signal?: AbortSignal,
+		instructions: BindingInstructions,
+		{ apiKey, signal, ompSessionContinuity, ompNavigation }: OmpStreamOptions,
+		onColdStart?: (reason: ColdStartReason) => void,
+		request?: { context: Context; rewind: boolean; cold?: boolean },
 	): Promise<Binding> {
 		const cwd = process.cwd();
 		let binding: Binding | undefined;
@@ -1622,19 +2831,36 @@ export class AntigravityRuntime {
 		const piSessionId = key.startsWith("sid:") ? key.slice(4) : undefined;
 		let session: AcpNewSessionResponse | undefined;
 		let restored = false;
+		let published = false;
+		const compacted = new Set<string>();
 		const epoch = this.bindingEpoch;
 		let leaseLost = false;
 		let releaseLease: (() => Promise<void>) | undefined;
 		const connection = this.createConnection({
 			cwd,
+			sharedDaemonCredential: sharedDaemonCredentialFingerprint(apiKey),
 			handlers: {
-				onUpdate: (notification) => this.consumeUpdate(binding, notification),
+				onUpdate: notification => {
+					if (!binding && notification.update.sessionUpdate === "compaction_update" && notification.update.status === "completed") {
+						compacted.add(notification.sessionId);
+					}
+					this.consumeUpdate(binding, notification);
+				},
+				onActivity: id => { if (binding && binding.session.sessionId === id) binding.ompSeedGuard?.noteActivity(); },
+				onHiddenToolAttempt: id => { if (binding && binding.session.sessionId === id) binding.ompSeedGuard?.rejectTool(); },
 				onPermission: (request) => this.requestPermission(binding, request),
             },
           });
           try {
             if (key.startsWith('sid:') && typeof this.sessionStore?.acquireSessionLease === 'function') {
-              const releaseOwnedLease = await this.sessionStore.acquireSessionLease(key.slice(4), () => { leaseLost = true; if (binding) binding.ompInvalidated = true; void connection.close().catch(() => {}); });
+              const releaseOwnedLease = await this.sessionStore.acquireSessionLease(key.slice(4), () => {
+                leaseLost = true;
+                if (binding) {
+                  binding.ompInvalidated = true;
+                  this.clearServerManagedContext(binding);
+                }
+                void connection.close().catch(() => {});
+              });
               let releaseDone: Promise<void> | undefined;
               const releaseOwned = async () => {
                 if (releaseDone) return releaseDone;
@@ -1657,90 +2883,142 @@ export class AntigravityRuntime {
               };
               this.assertEpoch(epoch);
             }
-			const initialize = await connection.initialize();
+			const initialize = await connection.initialize(signal);
 			this.assertEpoch(epoch);
 			// initialize has completed and the MCP capability is known, so the
 			// session RPCs below can carry the complete instruction through the
 			// advertised system-append channel instead of the first prompt. A side
 			// binding routes the ephemeral tool guidance, never the main one.
 			const routed = connection as AntigravityAcpConnection & OmpRoutedConnection;
-			routed.setOmpSystemInstructions?.(instructions);
-			routed.setOmpSessionKind?.(route.kind === "shadow" ? "ephemeral" : "main");
+			routed.setOmpSystemInstructions?.(instructions.text);
+			routed.setOmpSessionKind?.(route.kind === "shadow" || isCompactionSummaryRoutingId(route.routingId) ? "ephemeral" : "main");
 			await authenticateForCredential(connection, initialize, apiKey, signal);
 			this.assertEpoch(epoch);
-			const omittedTools = initialize.agentCapabilities?.mcpCapabilities?.http === true
-				? planToolProjection(tools)
-				: tools.filter((tool) => tool.name !== PERMISSION_TOOL_NAME).map((tool) => ({ name: tool.name, reason: "Agent did not advertise MCP over HTTP" }));
-			const relayConfig = this.ompRelayConfig();
-			const relay = new ToolRelay(relayConfig);
-			const delivery = new RelayDelivery(relay);
-			const relayCollision = relayConfig.enabled ? tools.find(tool => projectedMcpName(tool.name) === TOOL_RELAY_CONTROL_NAME) : undefined;
-			if (relayCollision) throw new AntigravityAcpError("invalid_input", "Tool " + relayCollision.name + " collides with the relay control tool " + TOOL_RELAY_CONTROL_NAME + "; rename it or disable OMP_ACP_TOOL_RELAY_MS");
-			let mcpServer;
-			let relayServer;
-			if (tools.length > 0 && initialize.agentCapabilities?.mcpCapabilities?.http === true) {
-				bridge = new PiMcpBridge({
-					tools,
-					onCall: async (invocation) => {
-						const result = await relay.call(invocation, () => this.requestPiTool(binding, invocation));
-						delivery.observe(invocation, relayNoticeCallId(result));
-						return result;
-					},
-				});
-				mcpServer = await bridge.start();
-				if (relayConfig.enabled) {
-					relayBridge = new PiMcpBridge({
-						tools: [relayControlTool],
-						onCall: async (invocation) => {
-							const callId = invocation.arguments.call_id;
-							if (typeof callId !== "string" || !callId) {
-								return { content: [{ type: "text", text: "call_id must be a non-empty string" }], isError: true };
-							}
-							const result = await relay.await(callId);
-							delivery.consume(callId, result);
-							return result;
-						},
-					});
-					relayServer = await relayBridge.start();
-					if (relayServer) relayServer.name = "pi-relay";
-				}
-			}
+			const toolState = await this.ompCreateTools(initialize, tools, () => binding);
+			({ bridge, relayBridge } = toolState);
+			const { mcpServers } = toolState;
 			routed.setOmpProjectedToolNames?.(bridge?.projectedToolNames ?? []);
-			const mcpServers = [];
-			if (mcpServer) mcpServers.push(mcpServer);
-			if (relayServer) mcpServers.push(relayServer);
-			let saved = piSessionId ? await this.sessionStore?.get(piSessionId) : undefined;
-            if (saved && (saved.ompCheckpointVersion !== 1 || saved.ompInFlight !== false)) {
-              await connection.retireForReplacement?.(key, saved.acpSessionId);
-              await this.ompRemoveSaved(saved.piSessionId, saved.acpSessionId);
-              saved = undefined;
-            }
-			if (saved?.cwd === cwd) {
-				if (initialize.agentCapabilities?.sessionCapabilities?.resume) {
-					try {
-						const resumed = await connection.resumeSession(saved.acpSessionId, cwd, mcpServers, signal);
-						session = { sessionId: saved.acpSessionId, ...resumed };
-						restored = true;
-					} catch {
-						// Some Antigravity builds advertise the draft method before implementing it.
+			const supportsHotReplace = route.kind === "main" && Boolean(piSessionId) && !isCompactionSummaryRoutingId(route.routingId) &&
+				supportsReplaceableSystemPrompt(initialize) &&
+				typeof routed.setOmpDeferSystemPromptToResume === "function";
+			let replaceableSystemPrompt = false;
+			const record = piSessionId ? await this.ompReadDirectory(piSessionId) : undefined;
+			const assertRestoreUnchanged = () => {
+				for (const id of compacted) {
+					if (record && (record.acpSessionId === id || branchAt(record, id))) {
+						throw new AntigravityAcpError("protocol", "ACP history changed during restore; retry the request");
 					}
 				}
-				if (!session && initialize.agentCapabilities?.loadSession === true) {
-					try {
-						const loaded = await connection.loadSession(saved.acpSessionId, cwd, mcpServers, signal);
-						session = { sessionId: saved.acpSessionId, ...loaded };
-						restored = true;
-					} catch {
-						await this.ompRemoveSaved(saved.piSessionId, saved.acpSessionId);
-					}
+			};
+			const verified = Boolean(request && this.sessionStore?.stateDir && supportsVerifiedRewind(initialize, this.sessionStore.stateDir));
+			let saved = record;
+			const coldReason: ColdStartReason = !saved ? "no-saved-session"
+				: saved.ompInFlight === true ? "in-flight-checkpoint"
+				: saved.ompCheckpointVersion !== (supportsHotReplace ? 2 : 1) ? "checkpoint-version-mismatch"
+				: saved.cwd !== cwd ? "cwd-changed" : "restore-failed";
+			let history = record?.ompDirectory?.active;
+			let selected: HistoryMatch | undefined;
+			let deliveries: readonly DeliveryEntry[] | undefined;
+			if (request?.cold || history?.unavailable || saved?.ompInFlight !== false ||
+				saved.ompCheckpointVersion !== (supportsHotReplace ? 2 : 1) || saved.cwd !== cwd) saved = undefined;
+			let remaining: readonly HistoryMatch[] = [];
+			const end = request?.context.messages.findLastIndex(m => m.role === "user") ?? -1;
+			const canAttach = supportsResumeCapability(initialize) || !!initialize.agentCapabilities?.loadSession;
+			if (verified && record?.ompDirectory && request && !request.cold && record.cwd === cwd) {
+				const { context, rewind } = request;
+				const retry = !rewind && saved && saved.messageCount === context.messages.length &&
+					this.ompMessagesFingerprint(context.messages) === saved.historyFingerprint;
+				if (!retry) {
+					remaining = this.ompMatches(record, context, instructions, ompNavigation)
+						.filter(item => branchAt(record, item.acpSessionId)?.checkpoint.ompCheckpointVersion === (supportsHotReplace ? 2 : 1));
+					if (rewind || (history?.boundaryId && !saved?.ompPendingDeliveries && end === context.messages.length - 1)) saved = undefined;
 				}
 			}
-			if (!session && saved) { await connection.retireForReplacement?.(key, saved.acpSessionId); await this.ompRemoveSaved(saved.piSessionId, saved.acpSessionId); }
-			session ??= await connection.newSession(cwd, signal, mcpServers);
+			// A definite refusal rules out attaching this source, not its siblings.
+			// Carry the filtered matches into admission so a failed source isn't retried.
+			while (saved || remaining.length) {
+				const plan = planRecovery(remaining, end, undefined, canAttach, canAttach);
+				if (record && plan.kind !== "cold") {
+					selected = plan.match;
+					const source = branchAt(record, selected.acpSessionId)!;
+					saved = { ...source.checkpoint, cwd, piSessionId: record.piSessionId };
+					history = source.history;
+				}
+				if (!saved) break;
+				const temporary = selected?.kind === "anchor";
+				if (!temporary && request && history) {
+					deliveries = this.retainedDelivery.restore(key, saved, history.generation, request.context, toMcpToolResult);
+					if (!deliveries) throw new AntigravityAcpError("protocol", "Cannot verify the pending tool delivery for this ACP session");
+				}
+				const id = saved.acpSessionId;
+				const attached = await this.ompResumeBranch(connection, initialize, id, cwd, temporary ? [] : mcpServers, signal, temporary);
+				assertRestoreUnchanged();
+				if (attached && selected && !temporary && (!supportsMode(attached.session, this.permissionMode) ||
+					(attached.loaded && saved.ompInstructionsFingerprint !== instructions.fingerprint))) {
+					await this.ompUnload(connection, id);
+				} else if (attached) {
+					session = attached.session;
+					restored = true;
+					replaceableSystemPrompt = !attached.loaded && supportsHotReplace && routed.toolRouting?.channel === "system-append";
+					break;
+				}
+				if (!selected) break;
+				remaining = remaining.filter(item => item.acpSessionId !== id);
+				saved = undefined;
+				selected = undefined;
+				deliveries = undefined;
+			}
+			if (!session) {
+				if (record && !record.ompDirectory && piSessionId) {
+					await connection.retireForReplacement?.(key, record.acpSessionId);
+					await this.ompRemoveSaved(piSessionId, record.acpSessionId);
+				}
+				selected = undefined;
+				history = undefined;
+				deliveries = undefined;
+				onColdStart?.(coldReason);
+				const createFresh = async () => {
+					const created = await connection.newSession(cwd, signal, mcpServers);
+					if (record && (record.acpSessionId === created.sessionId || branchAt(record, created.sessionId))) {
+						throw new AntigravityAcpError("protocol", "Conflicting ACP new-session identity");
+					}
+					return created;
+				};
+				if (supportsHotReplace) {
+					routed.setOmpDeferSystemPromptToResume?.(true);
+					let created: AcpNewSessionResponse;
+					try {
+						created = await createFresh();
+					} finally {
+						routed.setOmpDeferSystemPromptToResume?.(false);
+					}
+					try {
+						this.assertEpoch(epoch);
+						if (signal?.aborted) throw abortError();
+						const resumed = await connection.resumeSession(created.sessionId, cwd, mcpServers, signal);
+						this.assertEpoch(epoch);
+						if (signal?.aborted) throw abortError();
+						session = { sessionId: created.sessionId, ...resumed };
+						replaceableSystemPrompt = routed.toolRouting?.channel === "system-append";
+					} catch (error) {
+						const canFallback = () => !this.disposed && !signal?.aborted && !isAbort(error) &&
+							epoch === this.bindingEpoch && isConnectionUsable(connection);
+						if (!canFallback()) {
+							await connection.discardSession?.(created.sessionId).catch(() => {});
+							throw error;
+						}
+						await connection.discardSession?.(created.sessionId);
+						if (!canFallback()) throw error;
+						session = await createFresh();
+					}
+				} else {
+					session = await createFresh();
+				}
+			}
 			this.assertEpoch(epoch);
 			const mode = this.permissionMode;
 			if (!supportsMode(session, mode)) {
-				if (restored && saved) { await connection.retireForReplacement?.(key, saved.acpSessionId); await this.ompRemoveSaved(saved.piSessionId, saved.acpSessionId); } else await connection.discardSession?.(session.sessionId);
+				if (!restored) await connection.discardSession?.(session.sessionId);
 				throw new AntigravityAcpError("protocol", `Antigravity ${restored ? "restored" : "new"} session did not advertise permission mode '${mode}'; refusing to prompt`);
 			}
 			if (sessionModes(session)?.currentModeId !== mode) await connection.setMode(session.sessionId, mode, signal);
@@ -1749,6 +3027,8 @@ export class AntigravityRuntime {
 			}
 			const currentModel = sessionModels(session)?.currentModelId;
 			if (currentModel !== acpModelId) await connection.setModel(session.sessionId, acpModelId, signal);
+			// No await between this check and transferring notifications to binding.
+			assertRestoreUnchanged();
 			this.assertEpoch(epoch);
 			if (mode !== this.permissionMode) throw new AntigravityAcpError("protocol", "Permission mode changed during session setup; retry the turn");
 			const createdBinding: Binding = {
@@ -1756,7 +3036,10 @@ export class AntigravityRuntime {
             ompReleaseLease: releaseLease,
             ompExpectedAssistantHasOutput: restored && (saved?.ompExpectedAssistantHasOutput === true ||
               (saved?.ompExpectedAssistantHasOutput === undefined && Boolean(saved?.expectedAssistantFingerprint))),
-            relay, delivery, relayBridge, relayFingerprint: relayConfig.fingerprint,
+				...toolState,
+				ompVerifiedRewind: verified, ompNavigation, ompRecord: record, ompHistory: history,
+				ompRestoredPlan: selected && { match: selected, remaining },
+				ompPrunedCheckpoint: history?.pruned, ompImageCheckpoint: history?.images,
             pendingConversationFingerprint: this.ompMessagesFingerprint([]),
 				key,
 				route,
@@ -1765,15 +3048,32 @@ export class AntigravityRuntime {
 				initialize,
 				session,
 				mode,
-				instructionsFingerprint: restored ? saved?.ompInstructionsFingerprint : undefined,
+				instructionsFingerprint: restored
+					? (replaceableSystemPrompt ? instructions.fingerprint : saved?.ompInstructionsFingerprint)
+					: routed.toolRouting?.channel === "system-append" ? instructions.fingerprint : undefined,
+				ompReplaceableSystemPrompt: replaceableSystemPrompt,
+				mcpServers,
+				ompHotReplacingInstructions: false,
+				ompRestoredInstructionDelta: restored && replaceableSystemPrompt && saved?.ompInstructionsFingerprint !== instructions.fingerprint,
+				ompCompactionCompletedRev: 0,
+				ompCompactionAppliedRev: 0,
+				ompToolsRefreshPending: false,
+				boundaryUsageRev: 0,
+				lastToolBoundaryUsageSource: "none",
+				serverManagedObserver: piSessionId && !isCompactionSummaryRoutingId(piSessionId)
+					? ompSessionContinuity : undefined,
 				needsReconstruction: false,
 				modelId: acpModelId,
 				messageCount: restored && saved ? saved.messageCount : 0,
 				ompCancelledCheckpoint: restored && saved?.ompCancelledCheckpoint === true,
 				ompCancelledHadOutput: restored && saved?.ompCancelledHadOutput === true,
+				ompForkEvidence: restored ? history?.legacy ?? saved?.ompForkEvidence : undefined,
+				ompForkBaseRebase: this.ompRestoredCancelBase(history),
+				ompForkUnconfirmed: restored ? saved?.ompForkUnconfirmed : undefined,
 				ompExpectedAssistantNormalized: restored ? saved?.ompExpectedAssistantNormalized : undefined,
 				ompConversationFingerprint: restored ? saved?.ompConversationFingerprint : undefined,
 				historyFingerprint: restored && saved ? saved.historyFingerprint : this.ompMessagesFingerprint([]),
+				ompCompletedModelId: restored ? saved?.acpModelId : undefined,
 				expectedAssistantFingerprint: restored ? saved?.expectedAssistantFingerprint : undefined,
 				pendingContextCount: 0,
 				pendingContextFingerprint: this.ompMessagesFingerprint([]),
@@ -1781,32 +3081,43 @@ export class AntigravityRuntime {
 				permission: undefined,
 				pendingTools: new Map(),
 				toolBatchTimer: undefined,
-				bridge,
-				toolFingerprint: this.ompToolsFingerprint(tools),
-				omittedTools,
 				turnCompletion: undefined,
 				abortRequested: false,
 				piSessionId,
 				restored,
 			};
 			binding = createdBinding;
-			const retainedDelivery = this.retainedDelivery.get(key);
-			if (retainedDelivery !== undefined) createdBinding.delivery.adopt(retainedDelivery.entries);
-            (binding.connection as AntigravityAcpConnection & OmpRoutedConnection).setOmpContextWindow?.(binding.session.sessionId, model.contextWindow);
-            if (leaseLost) throw new AntigravityAcpError('protocol', 'ACP session ownership was lost during initialization');
-			await this.persistBinding(createdBinding);
-		this.assertEpoch(epoch);
+			if (request && !selected) deliveries = this.retainedDelivery.takeRetry(key, request.context, m => this.ompMessagesFingerprint(m)) ?? deliveries;
+			if (deliveries?.length) {
+				createdBinding.delivery.adopt(deliveries);
+				createdBinding.pendingContextCount = createdBinding.messageCount;
+				createdBinding.pendingContextFingerprint = createdBinding.historyFingerprint;
+			}
+			routed.setOmpContextWindow?.(session.sessionId, model.contextWindow);
+			this.assertEpoch(epoch);
+			this.assertNavigation(ompNavigation);
+			if (leaseLost) throw new AntigravityAcpError("protocol", "ACP session ownership was lost during initialization");
+			if (!restored || session.sessionId !== record?.acpSessionId) this.clearServerManagedContext(createdBinding);
+			if (selected?.kind !== "anchor" && (!restored || record?.acpSessionId !== session.sessionId ||
+				(!createdBinding.ompRestoredInstructionDelta && !record?.ompDirectory))) {
+				const result = await this.persistBinding(createdBinding);
+				published = result.retained;
+				if (this.requiresDirectory(createdBinding) && !published) throw new AntigravityAcpError("protocol", "ACP branch was not retained");
+			}
+			this.assertEpoch(epoch);
 			this.resolvedBindings.add(createdBinding);
-			this.retainedDelivery.delete(key);
 			void connection.process.exited.then(() => {
-            const completion = createdBinding.turnCompletion;
-            const retiring = createdBinding.ompDropPromise;
-            void Promise.resolve(retiring ?? completion).then(() => createdBinding.ompReleaseLease?.()).catch(() => {});
+				const completion = createdBinding.ompAdmissionCompletion ?? createdBinding.turnCompletion;
+				const retiring = createdBinding.ompDropPromise;
+				if (!this.disposed && !retiring && this.resolvedBindings.has(createdBinding)) {
+					this.clearServerManagedContext(createdBinding);
+				}
+				void Promise.resolve(retiring ?? completion).then(() => createdBinding.ompReleaseLease?.()).catch(() => {});
 				cancelPermission(createdBinding);
-				cancelPiTools(createdBinding, "Antigravity process exited before Pi returned the tool result");
+				cancelPiTools(createdBinding, "Antigravity process exited before Pi returned the tool result", !completion);
 				this.resolvedBindings.delete(createdBinding);
-				void bridge?.close().catch(() => undefined);
-				void relayBridge?.close().catch(() => undefined);
+				void createdBinding.bridge?.close().catch(() => undefined);
+				void createdBinding.relayBridge?.close().catch(() => undefined);
 				const current = this.bindings.get(key);
 				if (current) void current.then((value) => {
 					if (value === createdBinding && this.bindings.get(key) === current && !createdBinding.ompInvalidated) this.bindings.delete(key);
@@ -1814,29 +3125,226 @@ export class AntigravityRuntime {
 			}).catch(() => undefined);
 			return createdBinding;
 		} catch (error) {
-			if (session?.sessionId && !restored) {
-              if (piSessionId) await this.ompRemoveSaved(piSessionId, session.sessionId).catch(() => {});
+			if (session?.sessionId && !restored && !published && binding?.ompRecord?.acpSessionId !== session.sessionId && !binding?.ompInvalidated) {
               if (route.kind === "shadow") await closeAcpSession(connection, session.sessionId);
               try { await connection.discardSession?.(session.sessionId); } catch {}
             }
-            await Promise.allSettled([connection.close(), bridge?.close() ?? Promise.resolve(), relayBridge?.close() ?? Promise.resolve()]);
-            await releaseLease?.();
+			await Promise.allSettled([connection.close(), bridge?.close(), relayBridge?.close()]);
+			// A failed attach can still have delivered a completed compaction.
+			// Drain notifications before releasing the route, even on RPC failure.
+			try {
+				if (piSessionId && !leaseLost) {
+					for (const id of compacted) await this.sessionStore?.clearForkEvidenceIfMatches(piSessionId, id);
+				}
+			} finally {
+				await releaseLease?.();
+			}
 			throw error;
 		}
 	}
 
-	private async persistBinding(binding: Binding): Promise<void> {
+	private ompRestoredCancelBase(history?: SavedBranchHistory): ForkRebase | undefined {
+		if (history?.legacy?.kind !== "cancelled-base") return;
+		const evidence = history.legacy;
+		const anchor = history.anchors.find(item => item.messageId === evidence.messageId &&
+			item.messageCount === evidence.base.messageCount && item.historyFingerprint === evidence.base.historyFingerprint);
+		if (anchor) return { ompPrunedCheckpoint: anchor.pruned, ompImageCheckpoint: anchor.images };
+		// A cancelled head includes the previous answer and the cancelled user
+		// request. Neither belongs in the proof of its completed predecessor.
+		const count = evidence.base.messageCount;
+		const records = history.pruned?.records.slice(0, count);
+		return {
+			ompPrunedCheckpoint: records && { records, hasToolResults: records.some(record => record.role === "toolResult") },
+			ompImageCheckpoint: history.images && { records: history.images.records.slice(0, count) },
+		};
+	}
+
+	private ompBeginForkTurn(
+		binding: Binding, context: Context, unseenStart: number, retry: boolean, seeded: boolean,
+	): PendingForkTurn {
+		const turn: PendingForkTurn = {
+			messageId: undefined, finalOutput: "none", continuedPhysicalPrompt: false, anchorInvalidated: false,
+			sawMutedOrHiddenActivity: false, explicitAbort: false,
+			cancellationUnsafe: seeded || binding.ompUnabsorbedToolBoundary === true || binding.delivery.open().length > 0,
+		};
+		const evidence = binding.ompForkEvidence;
+		if (!evidence || turn.cancellationUnsafe) return turn;
+		if (evidence.kind === "cancelled-base") {
+			if (retry) {
+				turn.base = evidence;
+				turn.rebase = binding.ompForkBaseRebase;
+			}
+		} else if (unseenStart === binding.messageCount + 1 && context.messages.length === unseenStart + 1 &&
+			context.messages[unseenStart]?.role === "user" && binding.ompConversationFingerprint &&
+			binding.expectedAssistantFingerprint && binding.ompExpectedAssistantNormalized && binding.ompCompletedModelId) {
+			turn.base = { kind: "cancelled-base", messageId: evidence.messageId, base: {
+				messageCount: binding.messageCount, historyFingerprint: binding.historyFingerprint,
+				conversationFingerprint: binding.ompConversationFingerprint, acpModelId: binding.ompCompletedModelId,
+				expectedAssistantFingerprint: binding.expectedAssistantFingerprint,
+				expectedAssistantNormalized: binding.ompExpectedAssistantNormalized,
+			} };
+			turn.rebase = { ompPrunedCheckpoint: binding.ompPrunedCheckpoint, ompImageCheckpoint: binding.ompImageCheckpoint };
+		}
+		return turn;
+	}
+
+	private ompSafeCancelledBase(binding: Binding): CancelledBase | undefined {
+		const turn = binding.ompPendingForkTurn;
+		if (!turn?.base || turn.cancellationUnsafe || turn.anchorInvalidated || turn.continuedPhysicalPrompt ||
+			turn.sawMutedOrHiddenActivity || binding.writer?.message.content.length || binding.ompUnabsorbedToolBoundary ||
+			binding.permission || binding.pendingTools.size || binding.delivery.open().length) return undefined;
+		return turn.base;
+	}
+
+	private ompInvalidateForkEvidence(binding: Binding): void {
+		if (binding.ompPendingForkTurn) binding.ompPendingForkTurn.anchorInvalidated = true;
+		if (!binding.ompForkEvidence && !binding.ompHistory) return;
+		if (binding.ompHistory) binding.ompHistory = invalidateHistory(binding.ompHistory);
+		binding.ompForkEvidence = undefined;
+		binding.ompForkBaseRebase = undefined;
+		// An in-flight checkpoint has no anchor. An outstanding save reconciles
+		// its own result before permitting confirmation or child publication.
+		if (binding.ompInFlight || binding.ompSavingForkEvidence) return;
+		const owner = this.bindings.get(binding.key);
+		const id = binding.session.sessionId;
+		if (!owner) return;
+		binding.ompForkInvalidation = owner.then(current => {
+			if (this.bindings.get(binding.key) !== owner || current !== binding) return false;
+			return this.ompClearStoredEvidence(binding, id);
+		});
+	}
+
+	private async ompClearStoredEvidence(binding: Binding, id: string): Promise<boolean> {
+		if (!this.sessionStore || !binding.piSessionId || binding.ompInvalidated || binding.session.sessionId !== id) return false;
+		try {
+			const cleared = await this.sessionStore.clearForkEvidenceIfMatches(binding.piSessionId, id);
+			if (cleared && binding.ompRecord?.ompDirectory) {
+				const current = await this.ompReadDirectory(binding.piSessionId);
+				if (!current || current.acpSessionId !== id) return false;
+				binding.ompRecord = current;
+				binding.ompHistory = current.ompDirectory?.active;
+			}
+			return cleared;
+		} catch {
+			await this.ompRemoveSaved(binding.piSessionId, id).catch(() => undefined);
+			return false;
+		}
+	}
+
+	private async persistCompletedTurn(
+		binding: Binding, catalogModelId: string, stopReason: PromptResponse["stopReason"],
+		usage: PromptUsageResult,
+	): Promise<Persistence> {
+		const clean = (stopReason === "end_turn" || stopReason === "max_tokens" || stopReason === "max_turn_requests") &&
+			!binding.needsReconstruction && !binding.ompCompactionInvalidated && !binding.ompInvalidated;
+		const turn = binding.ompPendingForkTurn;
+		const message = binding.writer?.message;
+		const complete = clean && stopReason === "end_turn" && turn && !turn.anchorInvalidated &&
+			!turn.sawMutedOrHiddenActivity && !binding.ompUnabsorbedToolBoundary && !binding.permission && !binding.pendingTools.size &&
+			message?.content.some(block => block.type === "text" && block.text.trim());
+		const settled = !!complete && binding.delivery.open().length === 0;
+		binding.ompForkEvidence = settled && turn && isCanonicalForkMessageId(turn.messageId) && turn.finalOutput === "identified"
+			? { kind: "completed", messageId: turn.messageId } : undefined;
+		if (binding.ompHistory) {
+			const history = binding.ompHistory;
+			let boundaryId: string | undefined;
+			let anchors = history.anchors;
+			if (complete && turn && message && binding.ompConversationFingerprint && binding.expectedAssistantFingerprint &&
+				binding.ompExpectedAssistantNormalized && binding.ompCompletedModelId) {
+				boundaryId = crypto.randomUUID();
+				message.ompAcpBoundaryId = boundaryId;
+				const boundary: HistoryBoundary = {
+					boundaryId, acpModelId: binding.ompCompletedModelId, messageCount: binding.messageCount,
+					instructionsFingerprint: binding.instructionsFingerprint, historyFingerprint: binding.historyFingerprint,
+					conversationFingerprint: binding.ompConversationFingerprint, expectedAssistantFingerprint: binding.expectedAssistantFingerprint,
+					expectedAssistantNormalized: binding.ompExpectedAssistantNormalized,
+					pruned: binding.ompPrunedCheckpoint, images: binding.ompImageCheckpoint,
+				};
+				const anchor = mintTurnAnchor(boundary, turn, stopReason, settled);
+				if (anchor) anchors = [...anchors.filter(a => a.messageId !== anchor.messageId), anchor];
+			}
+			binding.ompHistory = { ...history, anchors, boundaryId };
+		}
+		binding.ompForkBaseRebase = undefined;
+		const lastActive = Date.now();
+		const confirming = clean && stopReason === "end_turn" && binding.ompForkUnconfirmed === true;
+		const { persisted, retained } = await this.persistBinding(binding, lastActive, confirming);
+		if (confirming && persisted && retained && !binding.ompInvalidated && !binding.needsReconstruction) {
+			binding.ompForkUnconfirmed = undefined;
+		}
+		const routed = binding.connection as AntigravityAcpConnection & OmpRoutedConnection;
+		if (binding.ompNavigation && !binding.ompNavigation.isCurrent()) return { persisted, retained };
+		if (!clean || !routed.promptWithMinUsageRev || usage.contextTokensSource !== "server" || (usage.contextTokens ?? 0) <= 0) {
+			this.clearServerManagedContext(binding);
+			binding.lastCommittedContextTokensSource = "estimate";
+			return { persisted, retained };
+		}
+		if (binding.connection.process.alive && !binding.ompInvalidated && !binding.needsReconstruction) {
+			// Live occupancy belongs to the warm ACP process even when its disk row was evicted.
+			binding.lastCommittedContextTokensSource = "server";
+			const { serverManagedObserver: observer, piSessionId } = binding;
+			if (persisted && retained && observer && piSessionId) {
+				observer.setServerManagedMark(piSessionId, {
+					catalogModelId, cwd: binding.cwd, wireMode: binding.mode, lastActive,
+					navigationEpoch: binding.ompNavigation?.epoch ?? 0, acpSessionId: binding.session.sessionId,
+					generation: binding.ompHistory?.generation ?? 0,
+				});
+			}
+		}
+		// A queued duplicate still needs the completion proof when the disk row was evicted.
+		return { persisted, retained };
+	}
+
+	private async ompUndoMarker(binding: Binding, before: SavedSessionRecord): Promise<void> {
+		const marker = binding.ompRecord;
+		const original = before.ompDirectory?.active;
+		if (!this.sessionStore || !original || !marker?.ompInFlight || !marker.ompDirectory ||
+			marker.acpSessionId !== before.acpSessionId || marker.ompDirectory.active.generation !== original.generation) return;
+		const next = nextDirectory(marker, before, binding.ompPendingForkTurn?.anchorInvalidated ? invalidateHistory(original) : original);
+		// A concurrent owner or a failed reconciliation leaves the marker in
+		// place. Never restore a pre-switch snapshot or retry a dispatched turn.
+		try {
+			const result = await this.sessionStore.commitDirectory(marker.piSessionId, marker.ompDirectory.revision, next);
+			if (result === "committed") {
+				binding.ompRecord = next;
+				binding.ompHistory = next.ompDirectory.active;
+				binding.ompInFlight = false;
+			}
+			else this.ompCompletedAdmissions.delete(binding.key);
+		} catch {
+			this.ompCompletedAdmissions.delete(binding.key);
+		}
+	}
+
+	private requiresDirectory(binding: Binding): boolean {
+		return binding.route.kind === "main" && !!binding.piSessionId && !isCompactionSummaryRoutingId(binding.piSessionId) &&
+			typeof this.sessionStore?.commitDirectory === "function";
+	}
+
+	private async persistBinding(binding: Binding, lastActive = Date.now(), confirming = false): Promise<Persistence> {
 		// Shadow checkpoints are transport state only. They never enter the OMP
 		// session store, never advance the main checkpoint and never touch the
 		// main prompt path; only a main binding may write this record.
-		if (binding.route.kind === "shadow") return;
-		if (!binding.piSessionId || binding.ompInvalidated) return;
-		if (binding.needsReconstruction) { await binding.connection.retireForReplacement?.(binding.key, binding.session.sessionId); await this.ompRemoveSaved(binding.piSessionId, binding.session.sessionId); return; }
-		await this.sessionStore?.save({
+		if (binding.route.kind === "shadow" || !binding.piSessionId || binding.ompInvalidated) return { persisted: false, retained: false };
+		if (binding.needsReconstruction) {
+			await binding.connection.retireForReplacement?.(binding.key, binding.session.sessionId);
+			await this.ompRemoveSaved(binding.piSessionId, binding.session.sessionId);
+			return { persisted: false, retained: false };
+		}
+		if (!this.sessionStore) return { persisted: false, retained: false };
+		const priorEvidence = binding.ompForkEvidence;
+		const evidence = !binding.ompInFlight ? priorEvidence : undefined;
+		const pending = pendingDeliveryProofs(binding.delivery.settledOpen());
+		const checkpoint: SavedSessionRecord = {
+			...(pending ? { ompPendingDeliveries: pending } : {}),
+			...(evidence ? { ompForkEvidence: evidence } : {}),
+			...(binding.ompForkUnconfirmed && !confirming ? { ompForkUnconfirmed: true } : {}),
 			piSessionId: binding.piSessionId,
 			acpSessionId: binding.session.sessionId,
-			acpModelId: binding.modelId,
- ompCheckpointVersion: 1, ompInFlight: binding.ompInFlight === true, ompExpectedAssistantHasOutput: binding.ompExpectedAssistantHasOutput === true,
+			acpModelId: binding.ompInFlight ? binding.modelId : binding.ompCompletedModelId ?? binding.modelId,
+			ompCheckpointVersion: checkpointVersion(binding),
+			ompInFlight: binding.ompInFlight === true,
+			ompExpectedAssistantHasOutput: binding.ompExpectedAssistantHasOutput === true,
 			ompCancelledCheckpoint: binding.ompCancelledCheckpoint === true,
 			ompCancelledHadOutput: binding.ompCancelledHadOutput === true,
 			...(binding.ompExpectedAssistantNormalized ? { ompExpectedAssistantNormalized: binding.ompExpectedAssistantNormalized } : {}),
@@ -1848,14 +3356,74 @@ export class AntigravityRuntime {
 			...(binding.expectedAssistantFingerprint
 				? { expectedAssistantFingerprint: binding.expectedAssistantFingerprint }
 				: {}),
-			lastActive: Date.now(),
-		});
+			lastActive,
+		};
+		let retained: boolean;
+		const previous = binding.ompRecord;
+		const history = binding.ompHistory;
+		const next = this.requiresDirectory(binding)
+			? nextDirectory(previous, checkpoint, {
+				...history, lastUsed: lastActive, legacy: evidence,
+				boundaryId: binding.ompCancelledCheckpoint ? undefined : history?.boundaryId,
+				pruned: binding.ompPrunedCheckpoint, images: binding.ompImageCheckpoint,
+			}) : undefined;
+		binding.ompSavingForkEvidence = true;
+		try {
+			if (!next) retained = (await this.sessionStore.save(checkpoint)) !== false;
+			else {
+				const result = await this.sessionStore.commitDirectory(checkpoint.piSessionId, previous?.ompDirectory?.revision, next);
+				if (result === "conflict") throw new AntigravityAcpError("protocol", "ACP session directory changed before commit");
+				retained = result === "committed";
+				if (retained) {
+					binding.ompRecord = next;
+					if (binding.ompHistory === history) binding.ompHistory = next.ompDirectory.active;
+					for (const parked of previous?.ompDirectory?.parked ?? []) {
+						if (!branchAt(next, parked.acpSessionId)) this.retainedDelivery.release(binding.key, parked.acpSessionId);
+					}
+				}
+			}
+		} catch (error) {
+			// A lock-release error after rename is distinguishable from a write
+			// failure only by the preallocated revision, not by the session ID.
+			const stored = await this.ompReadDirectory(checkpoint.piSessionId).catch(() => undefined);
+			if (next) {
+				if (stored?.ompDirectory?.revision === next.ompDirectory.revision) {
+					binding.ompRecord = stored;
+					binding.ompHistory = stored.ompDirectory.active;
+				} else if (!stored || stored.ompDirectory?.revision !== previous?.ompDirectory?.revision) {
+					binding.ompInvalidated = true;
+				}
+			}
+			if (!next || !stored?.ompInFlight || binding.ompInvalidated) this.ompReconcileCompletedAdmission(binding.key, stored);
+			if (priorEvidence && !binding.ompForkEvidence) await this.ompClearStoredEvidence(binding, checkpoint.acpSessionId);
+			throw error;
+		} finally {
+			binding.ompSavingForkEvidence = false;
+		}
+		if (retained && ((evidence && !binding.ompForkEvidence) || (history && binding.ompHistory?.generation !== history.generation))) {
+			retained = await this.ompClearStoredEvidence(binding, checkpoint.acpSessionId);
+		}
+		if (retained && !pending) this.retainedDelivery.release(binding.key, checkpoint.acpSessionId);
+		if (!next || !checkpoint.ompInFlight) this.ompReconcileCompletedAdmission(binding.key, checkpoint);
+		return { persisted: true, retained };
+	}
+
+	private ompReconcileCompletedAdmission(key: string, checkpoint: Parameters<AcpSessionStore["save"]>[0] | undefined): void {
+		const snapshot = this.ompCompletedAdmissions.get(key);
+		if (snapshot && (checkpoint?.ompCheckpointVersion !== snapshot.ompCheckpointVersion || checkpoint.ompInFlight !== false || checkpoint.ompCancelledCheckpoint ||
+			snapshot.acpSessionId !== checkpoint.acpSessionId || snapshot.messageCount !== checkpoint.messageCount ||
+			snapshot.historyFingerprint !== checkpoint.historyFingerprint ||
+			snapshot.ompCompletedModelId !== checkpoint.acpModelId ||
+			snapshot.expectedAssistantFingerprint !== checkpoint.expectedAssistantFingerprint)) {
+			this.ompCompletedAdmissions.delete(key);
+		}
 	}
 
 	private requestPiTool(
 		binding: Binding | undefined,
 		invocation: PiToolInvocation,
 	): Promise<CallToolResult> {
+		if (binding?.ompPendingForkTurn) binding.ompPendingForkTurn.cancellationUnsafe = true;
 		// A hidden seed turn must never execute a bridged tool, side or main.
 		binding?.ompSeedGuard?.rejectTool();
 		// BTW side turns declare the catalog only to keep the prompt cache warm;
@@ -1882,7 +3450,7 @@ export class AntigravityRuntime {
 				if (binding.toolBatchTimer) clearTimeout(binding.toolBatchTimer);
 				binding.toolBatchTimer = setTimeout(() => {
 					binding.toolBatchTimer = undefined;
-					binding.writer?.done("toolUse");
+					this.yieldToolBoundary(binding);
 				}, TOOL_BATCH_MS);
 				binding.toolBatchTimer.unref();
 			} catch {
@@ -1893,14 +3461,20 @@ export class AntigravityRuntime {
 		});
 	}
 
+	private ompHasPermissionLoop(binding: Binding | undefined): binding is Binding {
+		return binding !== undefined && binding.route.kind !== "shadow" &&
+			!isCompactionSummaryRoutingId(binding.route.routingId);
+	}
+
 	private requestPermission(
 		binding: Binding | undefined,
 		request: RequestPermissionRequest,
 	): Promise<RequestPermissionResponse> {
-		// A side turn has no OMP tool loop to answer a permission prompt, so it
-		// must cancel rather than park the prompt for the permission timeout.
 		if (binding?.ompSeedGuard && request.sessionId === binding.session.sessionId) binding.ompSeedGuard.rejectTool();
-		if (!binding || binding.route.kind === "shadow" || !binding.writer || binding.writer.finished || binding.permission || binding.abortRequested || request.sessionId !== binding.session.sessionId) {
+		if (binding?.ompPendingForkTurn && request.sessionId === binding.session.sessionId) binding.ompPendingForkTurn.cancellationUnsafe = true;
+		if (!this.ompHasPermissionLoop(binding) || !binding.ompExecuting ||
+			!binding.writer || binding.writer.finished || binding.permission || binding.abortRequested ||
+			request.sessionId !== binding.session.sessionId) {
 			return Promise.resolve({ outcome: { outcome: "cancelled" } });
 		}
 		const id = crypto.randomUUID();
@@ -1914,7 +3488,7 @@ export class AntigravityRuntime {
 			binding.permission = { id, request, resolve, timer };
 			try {
 				binding.writer?.toolCall(id, PERMISSION_TOOL_NAME, { requestId: id });
-				binding.writer?.done("toolUse");
+				this.yieldToolBoundary(binding);
 			} catch {
 				clearTimeout(timer);
 				if (binding.permission?.id === id) binding.permission = undefined;
@@ -1924,11 +3498,30 @@ export class AntigravityRuntime {
 	}
 
 	private consumeUpdate(binding: Binding | undefined, notification: SessionNotification): void {
-		if (!binding || notification.sessionId !== binding.session.sessionId) return;
+		if (!binding) return;
+		const update = notification.update;
+		if (notification.sessionId !== binding.session.sessionId) {
+			// The peer can emit updates while TierConnection is still acquiring
+			// the child lease, before forkSession has returned its ID to us.
+			if (binding.ompForkPreparing && update.sessionUpdate === "compaction_update" && update.status === "completed") {
+				(binding.ompCompactedCandidates ??= new Set()).add(notification.sessionId);
+			}
+			return;
+		}
+		if (binding.ompPendingForkTurn && (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update" ||
+			update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_thought_chunk")) {
+			binding.ompPendingForkTurn.cancellationUnsafe = true;
+		}
 		if (notification.update.sessionUpdate === "compaction_update" || notification.update.sessionUpdate === "compaction_summary_chunk") {
+			if (update.sessionUpdate === "compaction_update" && update.status === "completed") {
+				this.ompInvalidateForkEvidence(binding);
+			}
 			if (binding.permission || binding.pendingTools.size > 0) {
 				binding.needsReconstruction = true;
 				binding.ompCompactionInvalidated = true;
+				this.clearServerManagedContext(binding);
+			} else if (notification.update.sessionUpdate === "compaction_update" && notification.update.status === "completed") {
+				binding.ompCompactionCompletedRev += 1;
 			}
 			return;
 		}
@@ -1938,15 +3531,18 @@ export class AntigravityRuntime {
 			// or text that will fail the exact OK check — ends it immediately.
 			const update = notification.update;
 			if (update.sessionUpdate === "agent_message_chunk" && update.content.type === "text") seedGuard.appendText(update.content.text);
+			else if (update.sessionUpdate === "agent_thought_chunk" && update.content.type === "text") seedGuard.noteThought(update.content.text);
+			else if (update.sessionUpdate === "usage_update") seedGuard.noteActivity();
 			else if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") seedGuard.rejectTool();
 		}
-		if ((notification.update.sessionUpdate === "config_option_update" || notification.update.sessionUpdate === "current_mode_update") &&
+		if (!binding.ompHotReplacingInstructions &&
+			(notification.update.sessionUpdate === "config_option_update" || notification.update.sessionUpdate === "current_mode_update") &&
 			this.confirmedMode(binding) !== this.permissionMode) {
 			binding.writer?.fail(new AntigravityAcpError("protocol", "Antigravity changed the permission mode unexpectedly; session closed"), false);
 			void this.invalidateBinding(binding).catch(() => undefined);
 			return;
 		}
-		if (!binding.writer) return;
+		if (!binding.ompExecuting || !binding.writer || (binding.ompNavigation && !binding.ompNavigation.isCurrent())) return;
 		for (const activity of mapSessionUpdate(notification)) {
 			if (activity.type === "text") binding.writer.text(activity.delta);
 			else if (activity.type === "thought") binding.writer.thinking(activity.delta);
@@ -1955,25 +3551,32 @@ export class AntigravityRuntime {
 	}
 
 	private async ompRemoveSaved(piSessionId: string, acpSessionId: string): Promise<void> {
-          if (typeof this.sessionStore?.removeIfMatches === 'function') await this.sessionStore.removeIfMatches(piSessionId, acpSessionId);
-          else await this.sessionStore?.remove(piSessionId);
-        }
-	private retainDelivery(binding: Binding): void {
+		const key = `sid:${piSessionId}`;
+		if (this.ompCompletedAdmissions.get(key)?.acpSessionId === acpSessionId) this.ompCompletedAdmissions.delete(key);
+		if (typeof this.sessionStore?.removeIfMatches === "function") await this.sessionStore.removeIfMatches(piSessionId, acpSessionId);
+		else await this.sessionStore?.remove(piSessionId);
+	}
+	private retainDelivery(binding: Binding, contextFingerprint = binding.pendingContextFingerprint): void {
 		const entries = binding.delivery.settledOpen();
-		if (entries.length > 0) this.retainedDelivery.set(binding.key, {
-			entries,
-			contextCount: binding.pendingContextCount,
-			contextFingerprint: binding.pendingContextFingerprint,
-		});
+		if (!entries.length) return;
+		const record = binding.ompRecord;
+		if (record?.ompDirectory && record.acpSessionId === binding.session.sessionId) {
+			this.retainedDelivery.retain(binding.key, record, record.ompDirectory.active.generation, entries);
+		} else {
+			this.retainedDelivery.retainRetry(binding.key, binding.pendingContextCount, contextFingerprint, entries);
+		}
 	}
 
         private async dropBinding(key: string, binding: Binding, removeSaved = false): Promise<void> {
-          if (removeSaved) binding.ompInvalidated = true;
+          if (removeSaved && !binding.ompInvalidated) {
+            binding.ompInvalidated = true;
+            this.clearServerManagedContext(binding);
+          }
           if (binding.ompDropPromise) {
             await binding.ompDropPromise;
-            if (!binding.piSessionId) {
-              await this.discardBindingSession(binding);
-            } else if (removeSaved) {
+            // The first drop already discarded a sessionless binding. Only a
+            // later explicit removal of a persisted mapping still has work.
+            if (binding.piSessionId && removeSaved) {
               await binding.connection.retireForReplacement?.(key, binding.session.sessionId);
               await this.ompRemoveSaved(binding.piSessionId, binding.session.sessionId);
             }
@@ -2012,11 +3615,24 @@ export class AntigravityRuntime {
 		return sessionModes(binding.connection.getSessionState(binding.session.sessionId))?.currentModeId;
 	}
 
+	private assertDispatchReady(binding: Binding): void {
+		if (binding.ompInvalidated || !isConnectionUsable(binding.connection)) {
+			throw new AntigravityAcpError("protocol", "ACP session closed before prompt dispatch");
+		}
+		if (binding.mode !== this.permissionMode || this.confirmedMode(binding) !== this.permissionMode) {
+			throw new AntigravityAcpError("protocol", "Permission mode changed before prompting; retry the turn");
+		}
+	}
+
 	private async noteContinuationInstructions(binding: Binding, context: Context): Promise<void> {
 		if (binding.instructionsFingerprint !== instructionFingerprint(context)) {
-			// ACP has no system-update RPC. Finish this immutable prompt, then rebuild;
+			// Replaceable resume-slot sessions keep the in-flight prompt immutable
+			// and hot-replace Slot 2 on the next turn without retiring the session.
+			if (binding.ompReplaceableSystemPrompt) return;
+			// Legacy channels have no system-update RPC. Finish this immutable prompt, then rebuild;
 			// do not persist a fingerprint claiming the new instructions reached ACP.
 			binding.needsReconstruction = true;
+			this.clearServerManagedContext(binding);
 			await binding.connection.retireForReplacement?.(binding.key, binding.session.sessionId);
 			if (binding.piSessionId) await this.ompRemoveSaved(binding.piSessionId, binding.session.sessionId);
 		}
@@ -2062,6 +3678,7 @@ export async function authenticateForCredential(
 }
 
 interface AcpPromptParts {
+	historySeedSteps?: number;
 	prompt: ContentBlock[];
 	seedSteps?: ContentBlock[][];
 	messageCount: number;
@@ -2104,6 +3721,7 @@ function adaptPromptToCapabilities(parts: PromptParts, initialize: InitializeRes
 	const capabilities = initialize.agentCapabilities?.promptCapabilities;
 	return {
 		messageCount: parts.messageCount,
+		historySeedSteps: parts.historySeedSteps,
 		estimatedContextTokens: parts.estimatedContextTokens,
 		prompt: adaptPromptBlocks(parts.prompt, capabilities),
 		seedSteps: parts.seedSteps ? parts.seedSteps.map(step => adaptPromptBlocks(step, capabilities)) : undefined,
@@ -2111,7 +3729,12 @@ function adaptPromptToCapabilities(parts: PromptParts, initialize: InitializeRes
 }
 
 function hasUsableLocalAuth(health: AntigravityAuthHealth): boolean {
-	return health.status === "api-key-env" || health.status === "oauth-refreshable";
+	return health.status === "api-key-env" || health.status === "oauth-refreshable" || health.status === "gcp-adc";
+}
+
+function supportsResumeCapability(initialize: InitializeResponse): boolean {
+	// ACP v1 advertises resume as a capability object, not a literal boolean.
+	return Boolean(initialize.agentCapabilities?.sessionCapabilities?.resume);
 }
 
 function supportsMode(session: SessionState, mode: PermissionMode): boolean {
@@ -2167,56 +3790,6 @@ function findPermissionResult(context: Context, requestId: string): PermissionTo
 	return undefined;
 }
 
-type FingerprintMemo = (value: unknown, compute: () => string) => string;
-
-function messagesFingerprint(messages: Context["messages"], systemMemo?: FingerprintMemo): string {
-	const fingerprints = messages.map(message => messageFingerprint(message, systemMemo));
-	return createHash("sha256").update(fingerprints.join("\n")).digest("hex");
-}
-
-function messageFingerprint(message: Context["messages"][number], systemMemo?: FingerprintMemo): string {
-	let value: unknown;
-	if (message.role === "user") {
-		value = { role: message.role, content: message.content };
-	} else if (message.role === "assistant") {
-		value = {
-			role: message.role,
-			provider: message.provider,
-			model: message.model,
-			content: message.content,
-		};
-	} else if (message.role === "system") {
-		value = {
-			role: message.role,
-			content: message.content,
-			sections: message.sections,
-			toolsAdded: message.toolsAdded,
-			toolsRemoved: message.toolsRemoved,
-		};
-	} else {
-		value = {
-			role: message.role,
-			toolCallId: message.toolCallId,
-			toolName: message.toolName,
-			content: message.content,
-			isError: message.isError,
-		};
-	}
-	const compute = () => createHash("sha256").update(canonicalJson(value)).digest("hex"); return message.role === "system" && systemMemo ? systemMemo(value, compute) : ompMessageFingerprintMemo(message, value, compute);
-}
-
-function canonicalJson(value: unknown): string {
-	if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
-	if (value && typeof value === "object") {
-		return `{${Object.entries(value as Record<string, unknown>)
-			.filter(([, child]) => child !== undefined)
-			.sort(([left], [right]) => left.localeCompare(right))
-			.map(([key, child]) => `${JSON.stringify(key)}:${canonicalJson(child)}`)
-			.join(",")}}`;
-	}
-	return JSON.stringify(value) ?? "null";
-}
-
 // `session/close` frees a side session server-side when the agent advertises
 // `sessionCapabilities.close`. It is optional: process close remains the
 // fallback and must never depend on this RPC succeeding.
@@ -2229,14 +3802,15 @@ function shadowBindingKey(parentRoutingId: string): string {
 }
 
 // The side context is main history, an ephemeral `developer` instruction and
-// the latest question. Only role/content participate, so provider metadata and
-// timestamps never force a false divergence.
+// the latest question. Tool result identity participates; the host's prune
+// marker, provider metadata and timestamps do not enter the fingerprint.
 interface SideMessage {
 	role: string;
 	content: unknown;
 	toolName?: string;
 	toolCallId?: string;
 	isError?: boolean;
+	prunedAt?: unknown;
 }
 
 interface SideLayout {
@@ -2255,8 +3829,7 @@ function shadowMessageFingerprint(message: SideMessage): string {
 	return createHash("sha256").update(canonicalJson(value)).digest("hex");
 }
 
-function sideLayout(messages: Context["messages"]): SideLayout {
-	const side = messages as unknown as readonly SideMessage[];
+function sideLayout(side: readonly SideMessage[]): SideLayout {
 	const fingerprints = side.map(shadowMessageFingerprint);
 	let questionIndex = side.length - 1;
 	while (questionIndex >= 0 && side[questionIndex]!.role !== "user") questionIndex--;
@@ -2296,6 +3869,7 @@ function planShadowDispatch(
 	checkpoint: ShadowCheckpoint | undefined,
 	layout: SideLayout,
 	current: { modelId: string; mode: PermissionMode; instructions: string },
+	mainMessages: readonly SideMessage[],
 ): ShadowPlan {
 	if (!checkpoint) return { kind: "seed" };
 	if (checkpoint.kind === "uncertain") return { kind: "rebuild", reason: checkpoint.reason };
@@ -2307,7 +3881,12 @@ function planShadowDispatch(
 	const savedMain = checkpoint.fingerprints.slice(0, checkpoint.absorbed);
 	const savedScaffold = checkpoint.fingerprints.slice(checkpoint.absorbed, checkpoint.fingerprints.length - 1);
 	const newMain = layout.fingerprints.slice(0, layout.mainLength);
-	if (commonPrefixLength(savedMain, newMain) !== savedMain.length) return { kind: "rebuild", reason: "rewind" };
+	if (commonPrefixLength(savedMain, newMain) !== savedMain.length &&
+		(layout.mainLength < checkpoint.absorbed || !checkpoint.mainCheckpoint?.hasToolResults ||
+			matchPrunedHistoryCheckpoint(checkpoint.mainCheckpoint, mainMessages.slice(0, checkpoint.absorbed),
+				(_message, index) => layout.fingerprints[index]!).kind !== "matched")) {
+		return { kind: "rebuild", reason: "rewind" };
+	}
 	// A changed ephemeral instruction cannot be updated mid-conversation.
 	if (!sameFingerprints(savedScaffold, layout.scaffold)) return { kind: "rebuild", reason: "instructions" };
 	if (layout.mainLength === savedMain.length && checkpoint.fingerprints[checkpoint.fingerprints.length - 1] === layout.question) {
@@ -2317,18 +3896,22 @@ function planShadowDispatch(
 }
 
 function mergeUsage(target: PromptUsageResult, add: PromptUsageResult): PromptUsageResult {
-	target.input += add.input;
-	target.output += add.output;
-	target.cacheRead += add.cacheRead;
-	target.cacheWrite += add.cacheWrite;
-	target.totalTokens += add.totalTokens;
-	target.cost.input += add.cost.input;
-	target.cost.output += add.cost.output;
-	target.cost.cacheRead += add.cost.cacheRead;
-	target.cost.cacheWrite += add.cost.cacheWrite;
-	target.cost.total += add.cost.total;
-	if (add.reasoning !== undefined) target.reasoning = (target.reasoning ?? 0) + add.reasoning;
-	return target;
+	return {
+		...target,
+		input: target.input + add.input,
+		output: target.output + add.output,
+		cacheRead: target.cacheRead + add.cacheRead,
+		cacheWrite: target.cacheWrite + add.cacheWrite,
+		totalTokens: target.totalTokens + add.totalTokens,
+		cost: {
+			input: target.cost.input + add.cost.input,
+			output: target.cost.output + add.cost.output,
+			cacheRead: target.cost.cacheRead + add.cost.cacheRead,
+			cacheWrite: target.cost.cacheWrite + add.cost.cacheWrite,
+			total: target.cost.total + add.cost.total,
+		},
+		...(add.reasoning === undefined ? {} : { reasoning: (target.reasoning ?? 0) + add.reasoning }),
+	};
 }
 
 function findToolResult(
@@ -2410,9 +3993,34 @@ class AcpAuthReplay extends Error {
 	}
 }
 
-function isAuthExpiryFailure(error: unknown): boolean {
+function isProcessReplayFailure(error: unknown): boolean {
 	const classified = classifyAcpFailure(error);
-	return classified instanceof AcpFailure && classified.code === "auth";
+	if (classified instanceof AcpFailure && classified.code === "auth") return true;
+	// A long-lived agy process can lose a previously selected model key after a
+	// background fetchAvailableModels refresh (e.g. "unknown model key ...").
+	// Replaying once on a fresh process reloads the model catalog cleanly.
+	const message = error instanceof Error ? error.message : String(error);
+	return /\bunknown model key\b/i.test(message);
+}
+
+function quotaFromEvidence(
+	text: string,
+	capture?: { terminal?: string; apiDetail?: string; refusedDetail?: string },
+): { resetAt?: string } | undefined {
+	return quotaExhaustion(text)
+		?? (capture?.terminal ? quotaExhaustion(capture.terminal) : undefined)
+		?? (capture?.refusedDetail ? quotaExhaustion(capture.refusedDetail) : undefined)
+		?? (capture?.apiDetail ? quotaExhaustion(capture.apiDetail) : undefined);
+}
+
+function extractStandaloneWarningBanner(text: string): string | undefined {
+	const trimmed = text.replace(/\r\n?/gu, "\n").trim();
+	if (!trimmed.startsWith("⚠ ") || trimmed.length <= 2 || trimmed.includes("\n")) return undefined;
+	return trimmed;
+}
+
+function hasSubstantiveOutput(content: readonly { type: string; text?: string }[]): boolean {
+	return content.some(block => block.type === "toolCall" || (block.type === "text" && (block.text?.trim().length ?? 0) > 0));
 }
 
 // agy banners dropped from the stream still explain the failure: classify the
@@ -2423,13 +4031,36 @@ function isAuthExpiryFailure(error: unknown): boolean {
 function captureFailure(
 	capture: { terminal?: string; apiDetail?: string; refusedDetail?: string },
 	context?: AcpFailureContext,
+	seed?: SeedStepMeta,
+	hadOutput = false,
 ): AcpFailure {
-	const detail = capture.refusedDetail ?? capture.apiDetail ?? "";
+	const fixedTerminal = isFixedTerminalNotice(capture.terminal) ? capture.terminal : undefined;
+	const detail = capture.refusedDetail ?? capture.apiDetail ?? (fixedTerminal ? "" : capture.terminal ?? "");
 	if (detail) {
 		const classified = classifyAcpFailure(new Error(detail), context);
-		if (classified instanceof AcpFailure) return classified;
+		if (classified instanceof AcpFailure) {
+			if (!seed) return classified;
+			// API detail can quote the transcript. Emit only a recognized cause
+			// that the stream writer can still classify without the raw detail.
+			return new AcpFailure(classified.code, `Antigravity ended history seed step ${seed.stepIndex}/${seed.stepCount} with its own error banner: ${acpFailureHint(classified.code)}`,
+				classified.requiresCompaction ? { requiresCompaction: true } : undefined);
+		}
 	}
-	return new AcpFailure("server", `Antigravity ended the turn with its own error banner (${capture.terminal ?? "error"}) and produced no output`);
+	if (fixedTerminal) {
+		const classified = classifyAcpFailure(new Error(fixedTerminal), context);
+		const code = classified instanceof AcpFailure ? classified.code : "server";
+		const message = seed
+			? `Antigravity ended history seed step ${seed.stepIndex}/${seed.stepCount} with its own error banner (${fixedTerminal})`
+			: `Antigravity ended the turn with its own error banner (${fixedTerminal})${hadOutput ? "" : " and produced no output"}`;
+		return new AcpFailure(code, message,
+			classified instanceof AcpFailure && classified.requiresCompaction ? { requiresCompaction: true } : undefined);
+	}
+	if (seed) {
+		return new AcpFailure("server", `Antigravity ended history seed step ${seed.stepIndex}/${seed.stepCount} with its own error banner`);
+	}
+	// Unlike free-form API detail, the notice filter only sets terminal on
+	// exact known banners. Preserve their specific network/credits diagnosis.
+	return new AcpFailure("server", `Antigravity ended the turn with its own error banner (${capture.terminal ?? "error"})${hadOutput ? "" : " and produced no output"}`);
 }
 
 function isAbort(error: unknown): boolean {

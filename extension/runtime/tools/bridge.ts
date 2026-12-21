@@ -18,8 +18,8 @@ import { projectedMcpName } from "./relay.ts";
 import { projectToolSchema } from "./schema.ts";
 
 const BODY_LIMIT = 1024 * 1024;
-const MAX_TOOLS = 64;
-export const OMP_TASK_TOOL_NAME = "task";
+const MAX_SSE_SUBSCRIBERS = 8;
+const TOOLS_LIST_CHANGED = 'event: message\ndata: {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n\n';
 
 export interface ToolProjectionInput {
 	name: string;
@@ -102,7 +102,10 @@ export function piToolFingerprint(tools: readonly Tool[]): string {
 }
 
 function projectionFingerprint(tools: BridgeTool[], omissions: ToolOmission[]): string {
-	return JSON.stringify([tools.map((tool) => [tool.mcpName, tool.description, tool.inputSchema]), omissions]);
+	// The projected MCP name is lossy (different OMP names can sanitize to the
+	// same MCP name), but a warm ACP session must still rebuild when the
+	// underlying tool set changes.
+	return JSON.stringify([tools.map((tool) => [tool.mcpName, tool.piName, tool.description, tool.inputSchema]), omissions]);
 }
 
 export function planToolProjection(tools: readonly ToolProjectionInput[]): ToolOmission[] {
@@ -239,6 +242,7 @@ export class PiMcpBridge {
 	private server: ReturnType<typeof createServer> | undefined;
 	private url: string | undefined;
 	private readonly responses = new Set<ServerResponse>();
+	private readonly sseSubscribers = new Set<ServerResponse>();
 
 	constructor(private readonly options: PiMcpBridgeOptions) {
 		this.tools = projectTools(options.tools, this.omissions);
@@ -246,11 +250,21 @@ export class PiMcpBridge {
 	}
 
 	updateTools(tools: readonly Tool[]): void {
+		const prevFingerprint = this.fingerprint;
 		this.omissions.length = 0;
 		this.tools = projectTools(tools, this.omissions);
 		this.fingerprint = projectionFingerprint(this.tools, this.omissions);
 		this.revision++;
 		this.fitted = undefined;
+		if (this.fingerprint === prevFingerprint) return;
+		for (const sub of this.sseSubscribers) {
+			if (sub.destroyed || !sub.writable || sub.writableNeedDrain || sub.writableLength > 65_536) {
+				this.sseSubscribers.delete(sub);
+				sub.destroy();
+			} else {
+				sub.write(TOOLS_LIST_CHANGED);
+			}
+		}
 	}
 
 	get empty(): boolean {
@@ -270,7 +284,7 @@ export class PiMcpBridge {
 				response.end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32603, message: "MCP bridge error" } }));
 			});
 		});
-		this.server.maxConnections = 8;
+		this.server.maxConnections = 64;
 		this.server.keepAliveTimeout = 0;
 		this.server.requestTimeout = 0;
 		this.server.headersTimeout = 0;
@@ -290,6 +304,8 @@ export class PiMcpBridge {
 		this.url = undefined;
 		if (!server) return;
 		const closing = new Promise<void>((resolve) => server.close(() => resolve()));
+		for (const sub of this.sseSubscribers) sub.destroy();
+		this.sseSubscribers.clear();
 		for (const response of this.responses) response.destroy();
 		this.responses.clear();
 		server.closeAllConnections();
@@ -325,6 +341,34 @@ export class PiMcpBridge {
 	}
 
 	private async handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
+		if (request.url === "/mcp" && request.method === "GET") {
+			if (!validBearerToken(request.headers.authorization, this.token)) {
+				response.writeHead(401).end();
+				return;
+			}
+			if (!request.headers.accept?.includes("text/event-stream")) {
+				response.writeHead(406).end();
+				return;
+			}
+			if (this.sseSubscribers.size >= MAX_SSE_SUBSCRIBERS) {
+				response.writeHead(503).end();
+				return;
+			}
+			// POST transports are stateless and close after each RPC. Keep the
+			// independent notification stream open until disconnect or shutdown.
+			const remove = () => this.sseSubscribers.delete(response);
+			response.once("close", remove);
+			response.once("error", remove);
+			response.writeHead(200, {
+				"content-type": "text/event-stream",
+				"cache-control": "no-cache",
+				"connection": "keep-alive",
+			});
+			response.flushHeaders();
+			response.write(": ok\n\n");
+			this.sseSubscribers.add(response);
+			return;
+		}
 		this.responses.add(response);
 		response.once("close", () => this.responses.delete(response));
 		if (request.url !== "/mcp" || request.method !== "POST") {
@@ -344,11 +388,16 @@ export class PiMcpBridge {
 				response.end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }));
 				return;
 			}
+			if (error instanceof AntigravityAcpError && error.code === "invalid_input") {
+				response.writeHead(413, { "content-type": "application/json" });
+				response.end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Request body too large" } }));
+				return;
+			}
 			throw error;
 		}
 		const protocol = new Server(
 			{ name: "pi-antigravity-acp-tools", version: PACKAGE_VERSION },
-			{ capabilities: { tools: {} } },
+			{ capabilities: { tools: { listChanged: true } } },
 		);
 		protocol.setRequestHandler(ListToolsRequestSchema, () => ({ tools: this.listing() }));
 		protocol.setRequestHandler(CallToolRequestSchema, async (call) => {
@@ -400,7 +449,7 @@ function projectTool(tool: ToolProjectionInput, names: Set<string>): (Omit<Bridg
 		return { name: tool.name, reason: "duplicate or invalid projected name" };
 	}
 	const originalSchema = bridgeExecutionSchema(tool);
-	const projected = projectToolSchema(originalSchema);
+	const projected = projectToolSchema(originalSchema, tool.name);
 	if ("reason" in projected) {
 		return { name: tool.name, reason: `schema omitted (${projected.reason})` };
 	}
@@ -415,59 +464,19 @@ function projectTool(tool: ToolProjectionInput, names: Set<string>): (Omit<Bridg
 	};
 }
 
-// Keep the first 64 projectable tools in OMP's input order. When `task` would
-// fall beyond that boundary, hold one slot open so the delegated-work
-// declaration survives without moving any retained tool.
+// agy's token-budget fit trims description prose instead of dropping tools.
 function projectTools(tools: readonly Tool[], omissions: ToolOmission[]): BridgeTool[];
 function projectTools(tools: readonly ToolProjectionInput[], omissions: ToolOmission[]): Array<Omit<BridgeTool, "originalSchema"> & { originalSchema: unknown }>;
 function projectTools(tools: readonly ToolProjectionInput[], omissions: ToolOmission[]): Array<Omit<BridgeTool, "originalSchema"> & { originalSchema: unknown }> {
-	const selected = new Map<number, Omit<BridgeTool, "originalSchema"> & { originalSchema: unknown }>();
-	const rejected = new Map<number, string>();
-	const limitSkipped = new Set<number>();
+	const selected: Array<Omit<BridgeTool, "originalSchema"> & { originalSchema: unknown }> = [];
 	const names = new Set<string>();
-	const taskPresent = tools.some((tool) => tool.name === OMP_TASK_TOOL_NAME);
-	let taskAccepted = false;
-	const attempt = (index: number): void => {
-		const result = projectTool(tools[index]!, names);
-		if ("reason" in result) {
-			rejected.set(index, result.reason);
-			return;
-		}
-		selected.set(index, result);
-		if (tools[index]!.name === OMP_TASK_TOOL_NAME) taskAccepted = true;
-	};
-	for (let index = 0; index < tools.length; index++) {
-		const tool = tools[index]!;
+	for (const tool of tools) {
 		if (tool.name === PERMISSION_TOOL_NAME) continue;
-		const isTask = tool.name === OMP_TASK_TOOL_NAME;
-		if (!isTask && taskPresent && !taskAccepted && selected.size >= MAX_TOOLS - 1) {
-			limitSkipped.add(index);
-			continue;
-		}
-		if (selected.size >= MAX_TOOLS) {
-			limitSkipped.add(index);
-			continue;
-		}
-		attempt(index);
+		const result = projectTool(tool, names);
+		if ("reason" in result) omissions.push({ name: tool.name, reason: result.reason });
+		else selected.push(result);
 	}
-	// A reserved slot is only useful if `task` itself is projectable. If it is
-	// invalid, restore the ordinary first-64 behavior from the earliest skipped
-	// candidates without reordering what was already retained.
-	if (taskPresent && !taskAccepted) {
-		for (const index of [...limitSkipped].sort((a, b) => a - b)) {
-			if (selected.size >= MAX_TOOLS) break;
-			attempt(index);
-			limitSkipped.delete(index);
-		}
-	}
-	for (let index = 0; index < tools.length; index++) {
-		const tool = tools[index]!;
-		if (tool.name === PERMISSION_TOOL_NAME || selected.has(index)) continue;
-		const reason = rejected.get(index);
-		if (reason) omissions.push({ name: tool.name, reason });
-		else if (limitSkipped.has(index)) omissions.push({ name: tool.name, reason: `Tool limit ${MAX_TOOLS} reached` });
-	}
-	return [...selected.entries()].sort(([a], [b]) => a - b).map(([, tool]) => tool);
+	return selected;
 }
 
 async function readJson(request: IncomingMessage): Promise<unknown> {

@@ -250,6 +250,23 @@ async function prompt(state, id, params) {
   const text = (params.prompt ?? []).map(part => part.text ?? part.resource?.text ?? "").join("");
   log({ event: "prompt", id, text: text.slice(0, 3000) });
   try {
+    if (text.endsWith("Reply only with: OK")) {
+      if (text.includes("WIRE_SEED_REFUSED")) {
+        notify(state, message("⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted. PRIVATE_ECHO\n"));
+        notify(state, message("Not an acknowledgement."));
+        return; // Guard cancellation, not end_turn, must settle the request.
+      }
+      if (text.includes("WIRE_SEED_NETWORK")) {
+        notify(state, message("⚠ There was a network issue connecting to the server, please try again."));
+        return; // No trailing newline or response before the idle deadline.
+      }
+      if (text.includes("WIRE_SEED_TOOL")) {
+        notify(state, toolCall("historical", "Read a file", "pending"));
+        notify(state, message("OK"));
+        finishPrompt(state, id, { stopReason: "end_turn" });
+        return;
+      }
+    }
     if (text.includes("EARLY_RESULT")) {
       notify(state, message("EARLY_END_CONTINUED"));
       finishPrompt(state, id, { stopReason: "end_turn" });

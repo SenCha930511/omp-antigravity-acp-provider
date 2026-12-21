@@ -1,0 +1,140 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+import {
+  MIN_CLI_BRIDGE_AGENT_VERSION,
+  OMP_ACP_BRIDGE_AGENT,
+  ensureBridgeAgent,
+  withBridgeAgent,
+} from "../extension/runtime/bridge-agent.ts";
+import type { DirectCommand, RuntimeLaunchPlan } from "../extension/runtime/launch.ts";
+
+async function fixture(): Promise<{ root: string; gemini: string }> {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-bridge-agent-test-"));
+  const gemini = path.join(root, "gemini");
+  await fs.mkdir(gemini, { recursive: true });
+  return { root, gemini };
+}
+
+function cliPlan(overrides: Partial<RuntimeLaunchPlan> = {}): RuntimeLaunchPlan {
+  return {
+    source: "cli",
+    target: { kind: "direct", value: { command: "/fixture/agy", args: ["acp"] } },
+    quota: { kind: "none" },
+    installManaged: false,
+    cliVersion: "1.5.31",
+    ...overrides,
+  };
+}
+
+function bridgeAgentFile(gemini: string): string {
+  return path.join(gemini, "config", "agents", `${OMP_ACP_BRIDGE_AGENT}.md`);
+}
+
+test("ensureBridgeAgent writes the tool-less agent under GEMINI_HOME", async () => {
+  const { root, gemini } = await fixture();
+  try {
+    const env = { GEMINI_HOME: gemini };
+    const name = ensureBridgeAgent(env);
+    assert.equal(name, OMP_ACP_BRIDGE_AGENT);
+    const file = bridgeAgentFile(gemini);
+    const text = await fs.readFile(file, "utf8");
+    assert.match(text, /^---\nname: omp-acp-bridge\n/);
+    assert.match(text, /^description: OMP host-provided system prompt and tools \(omp-antigravity-acp-provider\)\.$/m);
+    assert.match(text, /^mainAgent: true$/m);
+    assert.match(text, /^subagent: false$/m);
+    assert.match(text, /^tools: \[\]$/m);
+    assert.match(text, /^inheritMcp: true$/m);
+    assert.match(text, /^inheritCustomizations: false$/m);
+    assert.match(text, /^excludeDefaultComponents: true$/m);
+    assert.ok(text.endsWith("---\n"));
+    if (process.platform !== "win32") {
+      assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
+      assert.equal((await fs.stat(path.dirname(file))).mode & 0o777, 0o700);
+    }
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("ensureBridgeAgent replaces stale content and uses the default gemini home", async () => {
+  const { root } = await fixture();
+  try {
+    const env = { HOME: root, USERPROFILE: root };
+    const file = path.join(root, ".gemini", "config", "agents", `${OMP_ACP_BRIDGE_AGENT}.md`);
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(file, "stale", { mode: 0o600 });
+    ensureBridgeAgent(env);
+    const text = await fs.readFile(file, "utf8");
+    assert.match(text, /^tools: \[\]$/m);
+    assert.match(text, /^inheritMcp: true$/m);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("withBridgeAgent adds --agent only for a CLI plan with native tools disabled", async () => {
+  const { root, gemini } = await fixture();
+  try {
+    const env = { GEMINI_HOME: gemini };
+    const target: DirectCommand = { command: "/fixture/agy", args: ["acp"] };
+    const launch = withBridgeAgent(cliPlan(), target, "disabled", env);
+    assert.deepEqual(launch, { command: "/fixture/agy", args: ["acp", "--agent", "omp-acp-bridge"] });
+    assert.deepEqual(target.args, ["acp"], "the resolved target must not be mutated");
+    assert.match(await fs.readFile(bridgeAgentFile(gemini), "utf8"), /^tools: \[\]$/m);
+
+    assert.equal(withBridgeAgent(cliPlan({ source: "managed" }), target, "disabled", env), target);
+    assert.equal(withBridgeAgent(cliPlan({ source: "env" }), target, "disabled", env), target);
+    assert.equal(withBridgeAgent(cliPlan(), target, "prefer", env), target);
+    assert.equal(withBridgeAgent(cliPlan(), target, "search", env), target);
+    assert.equal(withBridgeAgent(cliPlan(), target, undefined, env), target);
+    assert.equal(withBridgeAgent(cliPlan({ cliVersion: "1.5.29" }), target, "disabled", env), target);
+    assert.equal(withBridgeAgent(cliPlan({ cliVersion: undefined }), target, "disabled", env), target);
+    assert.deepEqual(
+      withBridgeAgent(cliPlan({ cliVersion: MIN_CLI_BRIDGE_AGENT_VERSION }), target, "disabled", env),
+      { command: "/fixture/agy", args: ["acp", "--agent", "omp-acp-bridge"] },
+    );
+    const existing: DirectCommand = { command: "/fixture/agy", args: ["acp", "--agent", "custom"] };
+    assert.equal(withBridgeAgent(cliPlan(), existing, "disabled", env), existing);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("ensureBridgeAgent repairs loose file and directory modes", async t => {
+  if (process.platform === "win32") {
+    t.skip("POSIX file modes");
+    return;
+  }
+  const { root, gemini } = await fixture();
+  try {
+    const env = { GEMINI_HOME: gemini };
+    const file = bridgeAgentFile(gemini);
+    ensureBridgeAgent(env);
+    await fs.chmod(file, 0o644);
+    await fs.chmod(path.dirname(file), 0o755);
+    ensureBridgeAgent(env);
+    assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
+    assert.equal((await fs.stat(path.dirname(file))).mode & 0o777, 0o700);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("withBridgeAgent leaves no agent file when the mode does not need it", async () => {
+  const { root, gemini } = await fixture();
+  try {
+    const env = { GEMINI_HOME: gemini };
+    const target: DirectCommand = { command: "/fixture/agy", args: ["acp"] };
+    withBridgeAgent(cliPlan({ source: "managed" }), target, "disabled", env);
+    withBridgeAgent(cliPlan(), target, "prefer", env);
+    withBridgeAgent(cliPlan({ cliVersion: "1.5.29" }), target, "disabled", env);
+    withBridgeAgent(cliPlan({ cliVersion: undefined }), target, "disabled", env);
+    await assert.rejects(fs.access(bridgeAgentFile(gemini)));
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});

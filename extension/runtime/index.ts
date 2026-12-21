@@ -4,7 +4,8 @@
 // bare package specifiers inside that dynamic-import subgraph).
 export { createAntigravityProvider } from "./provider.ts";
 export { AntigravityRuntime, PERMISSION_TOOL_NAME, PERMISSION_RESULT_KIND, authenticateForCredential } from "./runtime.ts";
-export { MANAGED_AUTH_MARKER, usableApiKey } from "./constants.ts";
+export type { OmpSessionContinuity, OmpStreamOptions } from "./runtime.ts";
+export { MANAGED_AUTH_MARKER, sharedDaemonCredentialFingerprint, usableApiKey } from "./constants.ts";
 export { loadConfig, savePermissionMode } from "./config.ts";
 export {
   inspectAntigravityAuth,
@@ -15,14 +16,19 @@ export {
   resolveAntigravityAcpDirectory,
   resolveAntigravityCliTokenPath,
 } from "./acp/antigravity.ts";
+export { sessionModes } from "./acp/session-state.ts";
 export { describeCredentialStorage } from "./acp/credential-storage.ts";
 export { FALLBACK_MODELS, projectModels } from "./models.ts";
-export { AcpSessionStore } from "../session-store.ts";
+export { AcpSessionStore, registerSessionStoreMutationObserver, SESSION_STORE_TTL_MS } from "../session-store.ts";
 export { ensureAntigravityAcpReady, ensureManagedRuntime, prepareManagedRuntime } from "./managed.ts";
-export { planToolProjection } from "./tools/bridge.ts";
+export { planToolProjection, PiMcpBridge } from "./tools/bridge.ts";
 export { PiEventWriter } from "./stream/pi-events.ts";
+export { usageFromPrompt } from "../usage.ts";
 export { TierConnection } from "../tier-connection.ts";
 export { SessionCleanup } from "../session-cleanup.ts";
+export { inspectSharedDaemons, stopSharedDaemons, type SharedDaemonClientOptions } from "./acp/shared-daemon-client.ts";
+export type { SharedDaemonStatus } from "./acp/shared-daemon-protocol.ts";
+export type { AntigravityTransport } from "./process.ts";
 export { Type } from "typebox";
 // Adapter config edits need the same cross-process lock the bundled stores
 // use, and a bare package import cannot be resolved from the load-time graph.

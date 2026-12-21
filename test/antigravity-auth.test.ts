@@ -18,37 +18,18 @@ async function fixture(): Promise<string> {
   return fs.mkdtemp(path.join(os.tmpdir(), "omp-antigravity-auth-"));
 }
 
-test("the server's headless token file is a complete local login", async () => {
-  const directory = await fixture();
-  try {
-    // SSH / keyring-less hosts make the ACP server store the grant under
-    // `antigravity-oauth-token`, in the same wrapper the CLI writes.
-    await fs.writeFile(
-      path.join(directory, "antigravity-oauth-token"),
-      JSON.stringify({ auth_method: "consumer", token: { access_token: "a", refresh_token: "synthetic-refresh" } }),
-    );
-    const health = inspectAntigravityAuth(directory, {});
-    assert.equal(health.status, "oauth-refreshable");
-    assert.equal(health.authType, "oauth-personal");
-    assert.equal(health.tokenFile, true);
-    // The marker must not mask a token the server wrote after a login.
-    markAntigravityLoggedOut(directory);
-    assert.equal(inspectAntigravityAuth(directory, {}).status, "oauth-refreshable");
-  } finally {
-    await fs.rm(directory, { recursive: true, force: true });
-  }
-});
-
-test("a token file without a refresh token is corrupt even in the server wrapper", async () => {
-  const directory = await fixture();
-  try {
-    await fs.writeFile(path.join(directory, "antigravity-oauth-token"), JSON.stringify({ token: {} }));
-    const health = inspectAntigravityAuth(directory, {});
-    assert.equal(health.status, "corrupt");
-    assert.equal(health.tokenFile, true);
-  } finally {
-    await fs.rm(directory, { recursive: true, force: true });
-  }
+// The agy CLI's file token store: the refresh token is nested under `token`,
+// and the non-secret account email sits at the top level.
+const cliTokenJson = (refreshToken: string | undefined, email = "cli@example.com"): string => JSON.stringify({
+  auth_method: "consumer",
+  id_token_email: email,
+  token: {
+    access_token: "synthetic-access",
+    expires_in: 3599,
+    expiry: "2026-12-08T00:00:00Z",
+    ...(refreshToken === undefined ? {} : { refresh_token: refreshToken }),
+    token_type: "Bearer",
+  },
 });
 
 test("a corrupt settings file no longer hides an environment API key", async () => {
@@ -162,6 +143,44 @@ test("the logout marker masks a stale settings auth choice but not a real token"
   }
 });
 
+test("the agy CLI file token is a refreshable login when acp_token.json is absent", async () => {
+  const directory = await fixture();
+  try {
+    await fs.writeFile(path.join(directory, "antigravity-oauth-token"), cliTokenJson("synthetic-cli-refresh"));
+    const health = inspectAntigravityAuth(directory, {});
+    assert.equal(health.status, "oauth-refreshable");
+    assert.equal(health.authType, "oauth-personal");
+    assert.equal(health.tokenFile, false);
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("a CLI file token without a refresh token is corrupt, not a login", async () => {
+  const directory = await fixture();
+  try {
+    await fs.writeFile(path.join(directory, "antigravity-oauth-token"), cliTokenJson(undefined));
+    assert.equal(inspectAntigravityAuth(directory, {}).status, "corrupt");
+    await fs.writeFile(path.join(directory, "antigravity-oauth-token"), "{not-json");
+    assert.equal(inspectAntigravityAuth(directory, {}).status, "corrupt");
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("the logout marker masks stale settings but not a CLI file token", async () => {
+  const directory = await fixture();
+  try {
+    await fs.writeFile(path.join(directory, "settings.json"), JSON.stringify({ auth: { type: "oauth" }, keep: true }));
+    markAntigravityLoggedOut(directory);
+    assert.equal(inspectAntigravityAuth(directory, {}).status, "missing");
+    await fs.writeFile(path.join(directory, "antigravity-oauth-token"), cliTokenJson("synthetic-cli-refresh"));
+    assert.equal(inspectAntigravityAuth(directory, {}).status, "oauth-refreshable");
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("the CLI token path follows the same home rules as the ACP tree", () => {
   const home = path.join(os.tmpdir(), "omp-cli-home");
   const suffix = path.join("antigravity-cli", "antigravity-oauth-token");
@@ -184,4 +203,79 @@ test("Windows home variables and backslash prefixes resolve consistently", () =>
     resolveAntigravityAcpDirectory({ USERPROFILE: home, GEMINI_HOME: "~\\gemini" }),
     path.join(home, "gemini", "antigravity-acp"),
   );
+});
+
+// gcloud Application Default Credentials under a synthetic HOME, plus the ACP
+// tree's settings file naming a GCP project (the agy "agent-platform" login).
+async function adcFixture(settings: unknown): Promise<{ home: string; directory: string }> {
+  const home = await fixture();
+  const directory = path.join(home, ".gemini", "antigravity-acp");
+  await fs.mkdir(directory, { recursive: true });
+  await fs.mkdir(path.join(home, ".config", "gcloud"), { recursive: true });
+  await fs.writeFile(path.join(home, ".config", "gcloud", "application_default_credentials.json"), "{}");
+  if (settings !== undefined) {
+    await fs.writeFile(path.join(directory, "settings.json"), typeof settings === "string" ? settings : JSON.stringify(settings));
+  }
+  return { home, directory };
+}
+
+test("gcloud ADC with a configured GCP project is a usable login", async () => {
+  const { home, directory } = await adcFixture({ gcp: { project: "synthetic-project", location: "us" } });
+  try {
+    const health = inspectAntigravityAuth(directory, { HOME: home });
+    assert.equal(health.status, "gcp-adc");
+    assert.equal(health.authType, "agent-platform");
+  } finally {
+    await fs.rm(home, { recursive: true, force: true });
+  }
+});
+
+test("gcloud ADC needs a GCP project from settings or GOOGLE_CLOUD_PROJECT", async () => {
+  const { home, directory } = await adcFixture({});
+  try {
+    assert.equal(inspectAntigravityAuth(directory, { HOME: home }).status, "missing");
+    assert.equal(inspectAntigravityAuth(directory, { HOME: home, GOOGLE_CLOUD_PROJECT: "synthetic-project" }).status, "gcp-adc");
+  } finally {
+    await fs.rm(home, { recursive: true, force: true });
+  }
+});
+
+test("a GCP project without ADC on disk is not a login", async () => {
+  const { home, directory } = await adcFixture({ gcp: { project: "synthetic-project" } });
+  try {
+    await fs.rm(path.join(home, ".config", "gcloud", "application_default_credentials.json"));
+    assert.equal(inspectAntigravityAuth(directory, { HOME: home }).status, "missing");
+    // An explicit GOOGLE_APPLICATION_CREDENTIALS is authoritative, present or not.
+    const explicit = path.join(home, "adc.json");
+    assert.equal(inspectAntigravityAuth(directory, { HOME: home, GOOGLE_APPLICATION_CREDENTIALS: explicit }).status, "missing");
+    await fs.writeFile(explicit, "{}");
+    assert.equal(inspectAntigravityAuth(directory, { HOME: home, GOOGLE_APPLICATION_CREDENTIALS: explicit }).status, "gcp-adc");
+  } finally {
+    await fs.rm(home, { recursive: true, force: true });
+  }
+});
+
+test("CLOUDSDK_CONFIG relocates the gcloud ADC lookup", async () => {
+  const { home, directory } = await adcFixture({ gcp: { project: "synthetic-project" } });
+  try {
+    const relocated = path.join(home, "gcloud-config");
+    assert.equal(inspectAntigravityAuth(directory, { HOME: home, CLOUDSDK_CONFIG: relocated }).status, "missing");
+    await fs.mkdir(relocated);
+    await fs.writeFile(path.join(relocated, "application_default_credentials.json"), "{}");
+    assert.equal(inspectAntigravityAuth(directory, { HOME: home, CLOUDSDK_CONFIG: relocated }).status, "gcp-adc");
+  } finally {
+    await fs.rm(home, { recursive: true, force: true });
+  }
+});
+
+test("the logout marker and a corrupt settings file both mask gcloud ADC", async () => {
+  const { home, directory } = await adcFixture("{corrupt");
+  try {
+    assert.equal(inspectAntigravityAuth(directory, { HOME: home, GOOGLE_CLOUD_PROJECT: "synthetic-project" }).status, "corrupt");
+    await fs.writeFile(path.join(directory, "settings.json"), JSON.stringify({ gcp: { project: "synthetic-project" } }));
+    markAntigravityLoggedOut(directory);
+    assert.equal(inspectAntigravityAuth(directory, { HOME: home }).status, "missing");
+  } finally {
+    await fs.rm(home, { recursive: true, force: true });
+  }
 });

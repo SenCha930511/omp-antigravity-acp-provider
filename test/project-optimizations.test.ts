@@ -4,12 +4,13 @@ import fs from "node:fs/promises";
 import fsSync from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { Diagnostics } from "../extension/diagnostics.ts";
+import { Diagnostics, instrumentRuntime } from "../extension/diagnostics.ts";
 import { CatalogStore, type ConfiguredCatalogModel } from "../extension/catalog-store.ts";
 import { SessionRuntimePool } from "../extension/runtime-pool.ts";
 import { registerOmpAdapter } from "../extension/index.ts";
 import type { OmpCommandContext } from "../extension/auth-sync.ts";
-import { PARTNER_FALLBACK_MODELS, parseThoughtRoute, selectRuntimeModel } from "../extension/model-catalog.ts";
+import { PARTNER_FALLBACK_MODELS, parseThoughtRoute, selectRuntimeModel, type AdvertisedModel } from "../extension/model-catalog.ts";
+import type { RebuildDiagnosticEvent } from "../extension/runtime/runtime.ts";
 import { Type } from "../extension/runtime.mjs";
 
 test("actual OMP wrapper refreshes tool audit for same-array additions/removals and schema/name edits", async () => {
@@ -153,6 +154,27 @@ test("model discovery is single-flight, shares failure and retries on next refre
   } finally { await fs.rm(state, { recursive: true, force: true }); }
 });
 
+test("startup refresh treats only a recent non-empty discovery cache as fresh", async () => {
+  const state = await fs.mkdtemp(path.join(os.tmpdir(), "omp-catalog-freshness-"));
+  try {
+    const file = path.join(state, "models.json");
+    const store = new CatalogStore(file, {} as any, async () => {}, () => []);
+    assert.equal(store.cachedCatalogIsFresh(60_000), false, "a missing cache is not fresh");
+    await fs.writeFile(file, JSON.stringify({
+      schemaVersion: 2,
+      discoveredAt: new Date().toISOString(),
+      models: [{ modelId: "custom", name: "Custom" }],
+    }));
+    assert.equal(store.cachedCatalogIsFresh(60_000), true);
+    await fs.writeFile(file, JSON.stringify({ schemaVersion: 2, discoveredAt: new Date().toISOString(), models: [] }));
+    assert.equal(store.cachedCatalogIsFresh(60_000), false, "an empty discovery is not fresh");
+    await fs.writeFile(file, JSON.stringify({ schemaVersion: 2, models: [{ modelId: "custom", name: "Custom" }] }));
+    assert.equal(store.cachedCatalogIsFresh(60_000), false, "an undated cache is not fresh");
+    store.invalidate();
+    assert.equal(store.cachedCatalogIsFresh(60_000), false, "an invalidated account cache is never fresh");
+  } finally { await fs.rm(state, { recursive: true, force: true }); }
+});
+
 test("catalog discovery skips a model that rejects selection", async () => {
   const state = await fs.mkdtemp(path.join(os.tmpdir(), "omp-discovery-skip-"));
   try {
@@ -218,6 +240,68 @@ test("catalog reads and reconfiguration keep current models and lookup state con
     ], defaults), /Invalid token budgets/);
     assert.equal(store.currentModels, before);
     assert.equal(store.upstreamModels.size, 1, "Failed projection cannot partially replace the live catalog");
+  } finally { await fs.rm(state, { recursive: true, force: true }); }
+});
+
+test("catalog invalidation removes the account cache and ignores stale discovery", async () => {
+  const state = await fs.mkdtemp(path.join(os.tmpdir(), "omp-catalog-invalidate-"));
+  try {
+    const file = path.join(state, "models.json");
+    await fs.writeFile(file, JSON.stringify({ schemaVersion: 2, models: [{ modelId: "old-account", name: "Old" }] }));
+    const store = new CatalogStore(file, {} as any, async () => {}, () => []);
+    const settings = { defaults: {}, models: {} };
+    assert.equal(store.loadInitialOrCached(settings).length, 1);
+    assert.equal(store.hasUpstreamCatalog, true);
+    store.invalidate();
+    assert.equal(store.hasUpstreamCatalog, false);
+    assert.equal(store.currentModels.length, 0);
+    assert.equal(store.upstreamModels.size, 0);
+    assert.equal(fsSync.existsSync(file), false);
+
+    const gate = Promise.withResolvers<AdvertisedModel[]>();
+    store.discoverModels = () => gate.promise;
+    const pending = store.refresh(settings);
+    store.invalidate();
+    gate.resolve([{ modelId: "old-account", name: "Old" }]);
+    assert.deepEqual(await pending, []);
+    assert.equal(fsSync.existsSync(file), false, "a stale discovery must not recreate the cache");
+    assert.equal(store.hasUpstreamCatalog, false);
+  } finally { await fs.rm(state, { recursive: true, force: true }); }
+});
+
+test("catalog invalidation quarantines a readable cache when removal fails", async t => {
+  const state = await fs.mkdtemp(path.join(os.tmpdir(), "omp-catalog-quarantine-"));
+  try {
+    const file = path.join(state, "models.json");
+    await fs.writeFile(file, JSON.stringify({ schemaVersion: 2, models: [{ modelId: "old-account", name: "Old" }] }));
+    const store = new CatalogStore(file, {} as any, async () => {}, () => [...PARTNER_FALLBACK_MODELS]);
+    const settings = { defaults: {}, models: {} };
+    const fallbackIds = PARTNER_FALLBACK_MODELS.map(model => model.id);
+    assert.deepEqual(store.loadInitialOrCached(settings).map(model => model.id), ["old-account"]);
+
+    const originalRm = fsSync.rmSync;
+    const originalRename = fsSync.renameSync;
+    const rm = t.mock.method(fsSync, "rmSync", (target, options) => {
+      if (target === file) throw Object.assign(new Error("synthetic busy cache"), { code: "EBUSY" });
+      return originalRm(target, options);
+    });
+    const rename = t.mock.method(fsSync, "renameSync", (from, to) => {
+      if (to === file) throw Object.assign(new Error("synthetic read-only cache"), { code: "EACCES" });
+      return originalRename(from, to);
+    });
+    store.invalidate();
+    assert.equal(fsSync.existsSync(file), true, "the stale cache must remain readable");
+    assert.deepEqual(store.readCachedCatalog(), [], "quarantine must hide the stale cache");
+    assert.deepEqual(store.loadInitialOrCached(settings).map(model => model.id), fallbackIds);
+    assert.equal(store.hasUpstreamCatalog, false);
+    assert.deepEqual(store.getDynamicModels(settings).map(model => model.id), fallbackIds);
+    rm.mock.restore();
+    rename.mock.restore();
+
+    store.discoverModels = async () => [{ modelId: "new-account", name: "New" }];
+    await store.refresh(settings);
+    assert.deepEqual(store.loadInitialOrCached(settings).map(model => model.id), ["new-account"],
+      "a successful discovery write must lift the quarantine");
   } finally { await fs.rm(state, { recursive: true, force: true }); }
 });
 
@@ -459,16 +543,38 @@ test("global shutdown waits for a detached runtime teardown", async () => {
   assert.equal(stopped, true);
 });
 
-test("diagnostics defaults off, bounds samples, persists only enablement and clears on disable", async () => {
+test("diagnostics defaults off, persists only enablement and clears timing and rebuilds", async () => {
   const state = await fs.mkdtemp(path.join(os.tmpdir(), "omp-diagnostics-"));
   try {
     const file = path.join(state, "diagnostics.json"), d = new Diagnostics(file);
-    d.record("ignored", 1); assert.equal(d.status().samples, 0);
-    d.configure(true); for (let i = 0; i < 200; i++) d.record("history.compare", i);
+    const rebuild = { routeKind: "main", reason: "cwd-changed", previousCount: 4, incomingCount: 5 } as const;
+    assert.deepEqual(d.status().rebuilds, { count: 0, capacity: 32, byReason: {}, recent: [] });
+    d.record("ignored", 1);
+    d.recordRebuild(rebuild);
+    assert.equal(d.status().samples, 0);
+    assert.equal(d.status().rebuilds.count, 0);
+
+    d.configure(true);
+    for (let i = 0; i < 200; i++) d.record("history.compare", i);
+    d.recordRebuild(rebuild);
     assert.equal(d.status().samples, 128);
+    assert.equal(d.status().rebuilds.count, 1);
     assert.deepEqual(JSON.parse(await fs.readFile(file, "utf8")), { enabled: true });
-    assert.equal(new Diagnostics(file).status().enabled, true);
-    d.configure(false); assert.equal(d.status().samples, 0);
+    const restarted = new Diagnostics(file).status();
+    assert.equal(restarted.enabled, true);
+    assert.equal(restarted.rebuilds.count, 0);
+
+    d.reset();
+    assert.equal(d.status().samples, 0);
+    assert.deepEqual(d.status().rebuilds, { count: 0, capacity: 32, byReason: {}, recent: [] });
+    d.record("history.compare", 1);
+    d.recordRebuild(rebuild);
+    assert.equal(d.status().rebuilds.count, 1);
+
+    d.configure(false);
+    assert.equal(d.status().samples, 0);
+    assert.deepEqual(d.status().rebuilds, { count: 0, capacity: 32, byReason: {}, recent: [] });
+    assert.deepEqual(JSON.parse(await fs.readFile(file, "utf8")), { enabled: false });
   } finally { await fs.rm(state, { recursive: true, force: true }); }
 });
 
@@ -483,6 +589,178 @@ test("diagnostics groups every stage and preserves its existing upper-median rep
       beta: { count: 2, medianMs: 11, maxMs: 11 },
     });
   } finally { await fs.rm(state, { recursive: true, force: true }); }
+});
+
+test("diagnostics retains the latest 32 rebuilds in order and counts reasons only for retained events", () => {
+  const d = new Diagnostics("", true);
+  d.recordRebuild({ routeKind: "main", reason: "cwd-changed", previousCount: 1, incomingCount: 2 });
+  d.recordRebuild({ routeKind: "main", reason: "cwd-changed", previousCount: 2, incomingCount: 3 });
+  for (let i = 3; i <= 34; i++) {
+    const route = i % 2 ? { routeKind: "shadow", reason: "rewind" } as const : { routeKind: "main", reason: "model-changed" } as const;
+    d.recordRebuild({ ...route, previousCount: i, incomingCount: i + 1 });
+  }
+  const { capacity, count, byReason, recent } = d.status().rebuilds;
+  assert.equal(capacity, 32);
+  assert.equal(count, 32);
+  assert.deepEqual(byReason, { "main:model-changed": 16, "shadow:rewind": 16 });
+  assert.deepEqual(recent.map(event => event.previousCount), Array.from({ length: 32 }, (_, i) => i + 3));
+});
+
+test("diagnostics excludes private fields and only retains bounded own tool names", () => {
+  const d = new Diagnostics("", true);
+  const event = {
+    routeKind: "main",
+    reason: "prefix-mismatch",
+    previousCount: 4,
+    incomingCount: 5,
+    restored: false,
+    checkpointAvailable: true,
+    forkFallback: "unsupported",
+    cwd: "private-cwd",
+    sessionId: "private-session",
+    firstMismatch: {
+      index: 2,
+      expectedRole: "toolResult",
+      actualRole: "toolResult",
+      hasPrunedAt: true,
+      reason: "digest-mismatch",
+      toolName: "a".repeat(128) + "truncated-tail",
+      content: "private-output",
+      toolCallId: "private-call",
+      toolInput: { arg: "private-input" },
+    },
+  } as const;
+  d.recordRebuild(event);
+  assert.deepEqual(d.status().rebuilds.recent, [{
+    routeKind: "main",
+    reason: "prefix-mismatch",
+    previousCount: 4,
+    incomingCount: 5,
+    restored: false,
+    checkpointAvailable: true,
+    forkFallback: "unsupported",
+    firstMismatch: {
+      index: 2,
+      expectedRole: "toolResult",
+      actualRole: "toolResult",
+      hasPrunedAt: true,
+      reason: "digest-mismatch",
+      toolName: "a".repeat(128),
+    },
+  }]);
+
+  const { toolName: _toolName, ...mismatch } = event.firstMismatch;
+  const inheritedName: unknown = Object.assign(Object.create({ toolName: "private-inherited" }), mismatch);
+  for (const firstMismatch of [inheritedName, { ...mismatch, toolName: "" }, { ...mismatch, toolName: { content: "private-nested" } }]) {
+    d.recordRebuild({ ...event, firstMismatch } as RebuildDiagnosticEvent);
+  }
+  const recent = d.status().rebuilds.recent;
+  assert.equal(recent.length, 4);
+  for (const rebuild of recent.slice(1)) {
+    assert.ok(rebuild.firstMismatch);
+    assert.equal(Object.hasOwn(rebuild.firstMismatch, "toolName"), false);
+  }
+});
+
+test("diagnostics rejects private data disguised as rebuild metadata", () => {
+  const d = new Diagnostics("", true);
+  const event = {
+    routeKind: "main",
+    reason: "prefix-mismatch",
+    previousCount: 4,
+    incomingCount: 5,
+    checkpointAvailable: true,
+  } as const;
+  d.recordRebuild({ ...event, reason: "private-reason" } as unknown as RebuildDiagnosticEvent);
+  d.recordRebuild({ ...event, incomingCount: { content: "private-output" } } as unknown as RebuildDiagnosticEvent);
+  d.recordRebuild({
+    ...event,
+    restored: { cwd: "private-cwd" },
+    firstMismatch: {
+      index: 2,
+      expectedRole: { content: "private-message" },
+      actualRole: "private-role",
+      hasPrunedAt: true,
+      reason: "digest-mismatch",
+    },
+  } as unknown as RebuildDiagnosticEvent);
+  assert.deepEqual(d.status().rebuilds.recent, [{
+    ...event,
+    firstMismatch: {
+      index: 2,
+      expectedRole: undefined,
+      actualRole: undefined,
+      hasPrunedAt: true,
+      reason: "digest-mismatch",
+    },
+  }]);
+});
+
+test("diagnostics projects only whitelisted main fork fallbacks and never cold starts", () => {
+  const d = new Diagnostics("", true);
+  const main = { routeKind: "main", reason: "history-shortened", previousCount: 5, incomingCount: 4 } as const;
+  const shadow = { routeKind: "shadow", reason: "rewind", previousCount: 5, incomingCount: 4 } as const;
+
+  d.recordRebuild({ ...main, forkFallback: "suffix-mismatch" });
+  for (const forkFallback of ["/private/project", "constructor", { sessionId: "private-session" }]) {
+    d.recordRebuild({ ...main, forkFallback } as RebuildDiagnosticEvent);
+  }
+  d.recordRebuild({ ...shadow, forkFallback: "suffix-mismatch" });
+  d.recordRebuild({ ...main, reason: "no-saved-session" } as unknown as RebuildDiagnosticEvent);
+
+  assert.deepEqual(d.status().rebuilds.recent, [
+    { ...main, forkFallback: "suffix-mismatch" }, main, main, main, shadow,
+  ]);
+});
+
+test("diagnostics rebuild snapshots are isolated from mutation of inputs and prior results", () => {
+  const d = new Diagnostics("", true);
+  const event = {
+    routeKind: "main" as const,
+    reason: "prefix-mismatch" as const,
+    previousCount: 4,
+    incomingCount: 5,
+    checkpointAvailable: true,
+    firstMismatch: {
+      index: 2,
+      expectedRole: "toolResult",
+      actualRole: "toolResult",
+      hasPrunedAt: false,
+      reason: "missing-pruned-at" as const,
+      toolName: "grep",
+    },
+  };
+  d.recordRebuild(event);
+  event.previousCount = 6;
+  event.firstMismatch.toolName = "changed-input";
+
+  const snapshot = d.status().rebuilds;
+  assert.equal(snapshot.recent[0].previousCount, 4);
+  assert.equal(snapshot.recent[0].firstMismatch?.toolName, "grep");
+  Reflect.set(snapshot.recent[0], "previousCount", 8);
+  Reflect.set(snapshot.recent[0].firstMismatch!, "toolName", "changed-snapshot");
+  Reflect.deleteProperty(snapshot.recent, "0");
+  Reflect.set(snapshot.byReason, "main:prefix-mismatch", 8);
+
+  const fresh = d.status().rebuilds;
+  assert.deepEqual(fresh.byReason, { "main:prefix-mismatch": 1 });
+  assert.equal(fresh.recent[0].previousCount, 4);
+  assert.equal(fresh.recent[0].firstMismatch?.toolName, "grep");
+});
+
+test("diagnostics instrumentation records a rebuild synchronously and preserves the original hook", () => {
+  const event = { routeKind: "shadow", reason: "rewind", previousCount: 8, incomingCount: 3 } as const;
+  for (const enabled of [true, false]) {
+    const d = new Diagnostics("", enabled);
+    const runtime = {
+      reported: [] as string[],
+      recordRebuild(event: RebuildDiagnosticEvent) { this.reported.push(event.reason); },
+    };
+    instrumentRuntime(runtime, d);
+    runtime.recordRebuild(event);
+    assert.deepEqual(runtime.reported, ["rewind"]);
+    assert.deepEqual(d.status().rebuilds.recent, enabled ? [event] : []);
+  }
 });
 
 test("idle timeout rejects values that Node would turn into a one-millisecond timer", async () => {

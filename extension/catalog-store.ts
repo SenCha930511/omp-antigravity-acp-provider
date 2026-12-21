@@ -4,7 +4,7 @@ import { resolveContextOptions, type ContextSettings, type ResolvedContextOption
 import { EFFORTS, projectCatalog, readModels, type AdvertisedModel, type PublicCatalogModel } from "./model-catalog.ts";
 import { officialApiCost } from "./pricing.ts";
 import { advertisedRecord, choices, selector } from "./selectors.ts";
-import { TierConnection, authenticateForCredential, usableApiKey } from "./runtime.mjs";
+import { TierConnection, authenticateForCredential, sharedDaemonCredentialFingerprint, usableApiKey } from "./runtime.mjs";
 import type { SessionCleanup } from "./session-cleanup.ts";
 
 export interface ConfiguredCatalogModel extends PublicCatalogModel {
@@ -22,6 +22,13 @@ export class CatalogStore {
   private readonly discoveries = new Map<string, Promise<AdvertisedModel[]>>();
   private readonly refreshes = new Map<string, Promise<ConfiguredCatalogModel[]>>();
   private latestSettings?: ContextSettings;
+  // Bumped on account changes so an in-flight discovery from the previous
+  // account cannot repopulate the catalog or overwrite the fresh cache.
+  private generation = 0;
+  // Set when account invalidation could not remove the cache file. A readable
+  // stale cache must not resurrect the previous account's models; only a
+  // successful discovery write proves the file belongs to the new account.
+  private cacheQuarantined = false;
 
   constructor(
     private readonly cachePath: string,
@@ -35,6 +42,29 @@ export class CatalogStore {
 
   get hasUpstreamCatalog(): boolean {
     return this.upstreamKnown;
+  }
+
+  /** Drop every account-scoped catalog artifact. Credentials may have changed
+   * even when the new login is cancelled, so the old account's models must not
+   * remain selectable or suppress first-use discovery. */
+  invalidate(): void {
+    this.generation++;
+    this.cacheQuarantined = true;
+    this.upstreamKnown = false;
+    this.upstreamModels.clear();
+    this.currentModels = [];
+    this.sourceModels = [];
+    this.dynamicCache = undefined;
+    this.discoveries.clear();
+    this.refreshes.clear();
+    try {
+      fs.rmSync(this.cachePath, { force: true });
+    } catch {
+      // The stale file may remain readable, so also try to replace it with an
+      // empty catalog for the next process. This instance stays quarantined
+      // until a successful discovery write regardless of which step worked.
+      try { writeJsonAtomic(this.cachePath, { schemaVersion: 2, models: [] }); } catch { /* cache cleanup is best effort */ }
+    }
   }
 
   projectWithSettings(models: PublicCatalogModel[], settings: ContextSettings, upstreamKnown = true): ConfiguredCatalogModel[] {
@@ -81,11 +111,28 @@ export class CatalogStore {
   }
 
   readCachedCatalog(): AdvertisedModel[] {
+    return readModels(this.readCacheFile()?.models);
+  }
+
+  /** True when a successful discovery wrote the cache within maxAgeMs. */
+  cachedCatalogIsFresh(maxAgeMs: number): boolean {
+    const cache = this.readCacheFile();
+    return cache !== undefined && Array.isArray(cache.models) && cache.models.length > 0
+      && cache.discoveredAt !== undefined && Date.now() - cache.discoveredAt < maxAgeMs;
+  }
+
+  private readCacheFile(): { models: unknown; discoveredAt?: number } | undefined {
+    if (this.cacheQuarantined) return undefined;
     try {
-      const cache = JSON.parse(fs.readFileSync(this.cachePath, "utf8")) as { schemaVersion?: unknown; models?: unknown };
-      if (cache.schemaVersion !== 1 && cache.schemaVersion !== 2) return [];
-      return readModels(cache.models);
-    } catch { return []; }
+      const cache = JSON.parse(fs.readFileSync(this.cachePath, "utf8")) as {
+        schemaVersion?: unknown;
+        models?: unknown;
+        discoveredAt?: unknown;
+      };
+      if (cache.schemaVersion !== 1 && cache.schemaVersion !== 2) return undefined;
+      const discoveredAt = typeof cache.discoveredAt === "string" ? Date.parse(cache.discoveredAt) : Number.NaN;
+      return { models: cache.models, ...(Number.isFinite(discoveredAt) ? { discoveredAt } : {}) };
+    } catch { return undefined; }
   }
 
   loadInitialOrCached(settings: ContextSettings): ConfiguredCatalogModel[] {
@@ -130,7 +177,11 @@ export class CatalogStore {
   private async discoverOnce(apiKey?: string): Promise<AdvertisedModel[]> {
     await this.requireAuth(apiKey);
     await this.prepareRuntime();
-    const connection = this.createConnection({ cwd: process.cwd(), ompCleanup: this.cleanup });
+    const connection = this.createConnection({
+      cwd: process.cwd(),
+      ompCleanup: this.cleanup,
+      sharedDaemonCredential: sharedDaemonCredentialFingerprint(apiKey),
+    });
     let discoveredSession: string | undefined;
     try {
       const initialize = await connection.initialize();
@@ -176,7 +227,9 @@ export class CatalogStore {
     finally { if (this.refreshes.get(key) === pending) this.refreshes.delete(key); }
   }
   private async refreshOnce(apiKey?: string): Promise<ConfiguredCatalogModel[]> {
+    const generation = this.generation;
     const models = await this.discoverModels(apiKey);
+    if (generation !== this.generation) return this.currentModels;
     const sources = projectCatalog(models);
     const settings = this.latestSettings ?? { defaults: {}, models: {} };
     const registered = this.project(sources, settings);
@@ -185,6 +238,8 @@ export class CatalogStore {
       discoveredAt: new Date().toISOString(),
       models,
     });
+    // The cache now belongs to the current account, so a later read may use it.
+    this.cacheQuarantined = false;
     // Discovery succeeded, so this catalog is now upstream-verified even when
     // the cache write above is the only persistence step.
     this.install(registered, sources, settings, true);

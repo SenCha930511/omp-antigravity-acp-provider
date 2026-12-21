@@ -3,26 +3,33 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { setImmediate as settleAsync } from "node:timers/promises";
 import {
+  KEYCHAIN_ACCOUNTS,
   MARKER,
   OmpAuthCoordinator,
+  antigravityAccountEmail,
   authReady,
   createKeychain,
   formatLogoutSummary,
   inspectAcpAuth,
   keychain,
   logoutFollow,
+  runCmdKey,
   runSecurity,
   secretService,
   type FreshGoogleLoginAttempt,
   type OmpCommandContext,
 } from "../extension/auth-sync.ts";
 import { createSecretService } from "../extension/secret-service.ts";
+import type { TierConnection } from "../extension/tier-connection.ts";
+import { clearAntigravityCredentials } from "../extension/runtime.mjs";
 
 const settle = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-// These tests exercise the macOS keychain path on every host. Keep the Linux
+// These tests exercise a removable macOS keychain on every host. Keep the Linux
 // Secret Service probe away from the real user keyring unless a test opts in.
 const noSecretService = async () => undefined;
+keychain.applicable = true;
 secretService.present = noSecretService;
 secretService.remove = noSecretService;
 secretService.applicable = false;
@@ -37,22 +44,28 @@ interface AuthFixture {
   removeMarker: () => void;
   fireGeneration: () => void;
   followedNotices: () => string[];
+  catalogInvalidationCount: () => number;
   emit: (name: string, event: unknown) => void;
 }
 
 function authCoordinatorFixture(overrides: {
   logoutAllRuntimes?: () => Promise<void>;
+  clearSessions?: () => Promise<void>;
+  clearCredentials?: () => void;
   closeAllRuntimes?: () => Promise<void>;
   isPoolBusy?: () => boolean;
   stateDir?: string;
   deferGeneration?: boolean;
   watchableCredentials?: boolean;
+  onCatalogInvalidate?: () => void;
+  connections?: Set<TierConnection>;
 } = {}): AuthFixture {
   const generationListeners: (() => void)[] = [];
   const piHandlers = new Map<string, ((event: unknown, ctx: OmpCommandContext) => unknown)[]>();
   const ompCredentials = new Map<string, { refresh?: string; email?: string; authorizedAt?: number }>();
   const notices: string[] = [];
   const logouts: string[] = [];
+  let catalogInvalidations = 0;
   const ctx: OmpCommandContext = {
     ui: { notify: (text: string) => { notices.push(text); } },
     modelRegistry: {
@@ -64,7 +77,13 @@ function authCoordinatorFixture(overrides: {
             if (!overrides.deferGeneration) for (const listener of generationListeners) listener();
           },
           ...(overrides.watchableCredentials === false ? {} : {
-            onGeneration: (listener: () => void) => { generationListeners.push(listener); return () => {}; },
+            onGeneration: (listener: () => void) => {
+              generationListeners.push(listener);
+              return () => {
+                const index = generationListeners.indexOf(listener);
+                if (index !== -1) generationListeners.splice(index, 1);
+              };
+            },
           }),
         },
       },
@@ -78,12 +97,20 @@ function authCoordinatorFixture(overrides: {
         piHandlers.set(name, handlers);
       },
     },
-    connections: new Set(),
+    connections: overrides.connections ?? new Set(),
     stateDir: overrides.stateDir,
     isPoolBusy: overrides.isPoolBusy ?? (() => false),
     logoutAllRuntimes: overrides.logoutAllRuntimes ?? (async () => { logouts.push("logout"); }),
+    clearSessions: overrides.clearSessions ?? (async () => {
+      logouts.push("logout");
+    }),
+    clearCredentials: overrides.clearCredentials ?? (() => {}),
     closeAllRuntimes: overrides.closeAllRuntimes ?? (async () => {}),
     onSyncProvider: () => {},
+    onCatalogInvalidate: () => {
+      catalogInvalidations++;
+      overrides.onCatalogInvalidate?.();
+    },
   });
   const fireGeneration = () => { for (const listener of generationListeners) listener(); };
   const emit = (name: string, event: unknown) => {
@@ -101,6 +128,7 @@ function authCoordinatorFixture(overrides: {
     removeMarker: () => { ompCredentials.delete("antigravity-acp-provider"); fireGeneration(); },
     fireGeneration,
     followedNotices: () => notices.filter(text => text.includes("finished the logout OMP started")),
+    catalogInvalidationCount: () => catalogInvalidations,
     emit,
   };
 }
@@ -172,6 +200,126 @@ test("macOS keychain accepts the CLI account and removes both accounts", async (
   assert.equal(present.size, 0);
 });
 
+test("authReady accepts a Windows CLI-only Credential Manager login", async () => {
+  const originalApplicable = keychain.applicable;
+  const originalPresent = keychain.present;
+  const originalRemove = keychain.remove;
+  const savedApiKey = process.env.GEMINI_API_KEY;
+  delete process.env.GEMINI_API_KEY;
+  const calls: string[][] = [];
+  const windows = createKeychain(async () => {
+    throw new Error("macOS security must not run on Windows");
+  }, "win32", async args => {
+    calls.push(args);
+    // `cmdkey /list` repeats the target once in its header and once inside the
+    // stored item's own block.
+    return args[0] === "/list:LegacyGeneric:target=gemini:antigravity"
+      ? "\r\nCurrently stored credentials for LegacyGeneric:target=gemini:antigravity:\r\n\r\n" +
+        "    Target: LegacyGeneric:target=gemini:antigravity\r\n    Type: Generic \r\n    User: antigravity\r\n\r\n"
+      : "\r\nCurrently stored credentials for LegacyGeneric:target=gemini:antigravity-acp:\r\n\r\n* NONE *\r\n";
+  });
+  keychain.applicable = windows.applicable;
+  keychain.present = windows.present;
+  keychain.remove = windows.remove;
+  try {
+    await withTempGeminiHome(async () => {
+      assert.equal(await authReady(), true);
+    });
+    assert.deepEqual(calls, [
+      ["/list:LegacyGeneric:target=gemini:antigravity-acp"],
+      ["/list:LegacyGeneric:target=gemini:antigravity"],
+    ]);
+  } finally {
+    keychain.applicable = originalApplicable;
+    keychain.present = originalPresent;
+    keychain.remove = originalRemove;
+    if (savedApiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = savedApiKey;
+  }
+});
+
+test("runCmdKey hides the Windows console window on Credential Manager probes", async () => {
+  let captured: { file: string; args: readonly string[]; options: { timeout: number; windowsHide: boolean } } | undefined;
+  const stdout = await runCmdKey(
+    ["/list:LegacyGeneric:target=gemini:antigravity"],
+    "cmdkey",
+    async (file, args, options) => {
+      captured = { file, args, options };
+      return { stdout: "* NONE *\r\n" };
+    },
+  );
+  assert.equal(stdout, "* NONE *\r\n");
+  assert.deepEqual(captured, {
+    file: "cmdkey",
+    args: ["/list:LegacyGeneric:target=gemini:antigravity"],
+    options: { timeout: 3000, windowsHide: true },
+  });
+});
+
+test("a Windows Credential Manager query that stores nothing is not a login", async () => {
+  const empty = async (args: string[]) =>
+    `\r\nCurrently stored credentials for LegacyGeneric:${args[0]!.slice("/list:LegacyGeneric:".length)}:\r\n\r\n* NONE *\r\n`;
+  for (const account of KEYCHAIN_ACCOUNTS) {
+    const kc = createKeychain(async () => undefined, "win32", empty);
+    assert.equal(await kc.present(), false,
+      `${account}: cmdkey echoes the queried target in its header even when no item is stored`);
+  }
+  // A stored item repeats the target inside its own block, so the same probe
+  // must still report the login it does hold.
+  const stored = async (args: string[]) => {
+    const target = args[0]!.slice("/list:LegacyGeneric:".length);
+    return target !== "target=gemini:antigravity"
+      ? empty(args)
+      : `\r\nCurrently stored credentials for LegacyGeneric:${target}:\r\n\r\n` +
+        `    Target: LegacyGeneric:${target}\r\n    Type: Generic \r\n    User: antigravity\r\n\r\n`;
+  };
+  assert.equal(await createKeychain(async () => undefined, "win32", stored).present(), true);
+});
+
+test("a Windows Credential Manager query error is unknown, not an absence", async () => {
+  const empty = async (args: string[]) =>
+    `\r\nCurrently stored credentials for LegacyGeneric:${args[0]!.slice("/list:LegacyGeneric:".length)}:\r\n\r\n* NONE *\r\n`;
+  for (const failingQuery of [0, 1]) {
+    let query = 0;
+    const kc = createKeychain(async () => undefined, "win32", async args => {
+      if (query++ === failingQuery) throw new Error("cmdkey is unavailable");
+      return empty(args);
+    });
+    assert.equal(await kc.present(), undefined,
+      `query ${failingQuery + 1} failed; absence cannot be proven`);
+  }
+});
+
+test("Windows Credential Manager entries are removed durably", async () => {
+  const stored = new Set(["antigravity-acp", "antigravity"]);
+  const calls: string[][] = [];
+  const kc = createKeychain(async () => {
+    throw new Error("macOS security must not run on Windows");
+  }, "win32", async args => {
+    calls.push(args);
+    const query = args[0]!;
+    if (query.startsWith("/delete:LegacyGeneric:target=gemini:")) {
+      const account = query.slice("/delete:LegacyGeneric:target=gemini:".length);
+      if (!stored.delete(account)) throw new Error("credential not found");
+      return "";
+    }
+    const account = query.slice("/list:LegacyGeneric:target=gemini:".length);
+    if (!stored.has(account)) return "* NONE *\r\n";
+    const target = `target=gemini:${account}`;
+    return `Currently stored credentials for LegacyGeneric:${target}:\r\n    Target: LegacyGeneric:${target}\r\n`;
+  });
+  assert.equal(kc.applicable, true);
+  assert.equal(await kc.present(), true);
+  assert.equal(await kc.remove(), true);
+  assert.deepEqual(calls, [
+    ["/list:LegacyGeneric:target=gemini:antigravity-acp"],
+    ["/delete:LegacyGeneric:target=gemini:antigravity-acp"],
+    ["/delete:LegacyGeneric:target=gemini:antigravity"],
+  ]);
+  assert.equal(await kc.present(), false);
+  assert.equal(stored.size, 0);
+});
+
 test("authReady accepts a CLI-only keychain login", async () => {
   const originalPresent = keychain.present;
   const savedApiKey = process.env.GEMINI_API_KEY;
@@ -190,13 +338,53 @@ test("authReady accepts a CLI-only keychain login", async () => {
     await withTempGeminiHome(async () => {
       assert.equal(await authReady(), true);
       assert.equal(lookedUpCli, true, "authReady must consult the CLI keychain account");
-      assert.equal(await authReady({ allowKeychain: false }), false,
+      lookedUpCli = false;
+      const directory = path.join(process.env.GEMINI_HOME!, "antigravity-acp");
+      await fs.mkdir(directory);
+      await fs.writeFile(path.join(directory, "settings.json"), JSON.stringify({ auth: { type: "oauth-personal" } }));
+      assert.equal(await authReady(() => "managed"), false,
         "the managed channel must not trust a CLI-only keychain login");
+      assert.equal(lookedUpCli, false, "the managed channel must not query the CLI account");
     });
   } finally {
     keychain.present = originalPresent;
     if (savedApiKey === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = savedApiKey;
+  }
+});
+
+test("managed OAuth accepts its own macOS keychain item without reading its secret", async t => {
+  const originalForce = process.env.AGY_ACP_FORCE_FILE_STORAGE;
+  const originalKey = process.env.GEMINI_API_KEY;
+  delete process.env.AGY_ACP_FORCE_FILE_STORAGE;
+  delete process.env.GEMINI_API_KEY;
+  const queries: string[][] = [];
+  t.mock.method(keychain, "present", createKeychain(async args => { queries.push(args); }, "darwin").present);
+  try {
+    await withTempGeminiHome(async () => {
+      const directory = path.join(process.env.GEMINI_HOME!, "antigravity-acp");
+      await fs.mkdir(directory);
+      const settings = path.join(directory, "settings.json");
+      const managed = () => "managed" as const;
+      assert.equal(await authReady(managed), false, "a different profile's item does not select OAuth in this profile");
+      await fs.writeFile(settings, JSON.stringify({ auth: { type: "oauth-personal" } }));
+      assert.equal(await authReady(managed), true);
+      assert.deepEqual(queries, [["find-generic-password", "-s", "gemini", "-a", "antigravity-acp"]]);
+      for (const flag of ["1", "TRUE", "yes"]) {
+        process.env.AGY_ACP_FORCE_FILE_STORAGE = flag;
+        assert.equal(await authReady(managed), false, `file backend selected with ${flag}`);
+      }
+      delete process.env.AGY_ACP_FORCE_FILE_STORAGE;
+      await fs.writeFile(settings, JSON.stringify({ auth: { type: "gemini-api-key" } }));
+      assert.equal(await authReady(managed), false);
+      await fs.writeFile(settings, JSON.stringify({ auth: { type: "oauth-personal" } }));
+      await fs.writeFile(path.join(directory, "logged-out"), "{}");
+      assert.equal(await authReady(managed), false);
+      assert.equal(queries.length, 1);
+    });
+  } finally {
+    if (originalForce === undefined) delete process.env.AGY_ACP_FORCE_FILE_STORAGE; else process.env.AGY_ACP_FORCE_FILE_STORAGE = originalForce;
+    if (originalKey === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = originalKey;
   }
 });
 
@@ -237,7 +425,7 @@ test("a hung security subprocess rejects through the timeout path", async () => 
   await assert.rejects(kc.present(), /Unable to inspect the Antigravity keychain entry/);
 });
 
-test("durable removal fails closed and fresh login refuses", async () => {
+test("durable removal fails closed before marker removal and fresh login refuses", async () => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "omp-auth-sync-"));
   const savedHome = process.env.GEMINI_HOME;
   process.env.GEMINI_HOME = home;
@@ -249,10 +437,14 @@ test("durable removal fails closed and fresh login refuses", async () => {
   logoutFollow.removalRetryMs = 0;
   try {
     const fixture = authCoordinatorFixture();
-    const result = await fixture.coordinator.performCommandLogout(fixture.ctx);
-    assert.equal(result.keychainRemoved, false,
-      "three unverified rounds must report failure, not success");
-    assert.equal(result.keyringRemoved, undefined, "no Linux keyring applies to this host");
+    fixture.storeMarker();
+    await assert.rejects(fixture.coordinator.performCommandLogout(fixture.ctx),
+      /Unable to confirm removal of the Antigravity/);
+    assert.equal(fixture.coordinator.ompMarkerStored(fixture.ctx), true,
+      "a failed platform-store removal must not remove the OMP marker");
+    assert.equal(fixture.coordinator.apiKeyFallback, true,
+      "a failed platform-store removal must not sync the provider as logged out");
+    assert.equal(fixture.catalogInvalidationCount(), 0);
     await assert.rejects(fixture.coordinator.beginFreshGoogleLogin(),
       /Unable to confirm removal of the Antigravity/);
   } finally {
@@ -306,6 +498,33 @@ test("a keyring login is oauth-refreshable when no token file exists", async () 
   }
   assert.equal(process.env.GEMINI_HOME, savedHome);
   assert.equal(process.env.GEMINI_API_KEY, savedKey);
+});
+
+test("a corrupt token file does not mask a valid keyring login", async () => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "omp-auth-keyring-"));
+  const savedHome = process.env.GEMINI_HOME;
+  const savedKey = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_HOME = home;
+  delete process.env.GEMINI_API_KEY;
+  secretService.present = async () => true;
+  try {
+    const directory = path.join(home, "antigravity-acp");
+    await fs.mkdir(directory, { recursive: true });
+    await fs.writeFile(path.join(directory, "acp_token.json"), "{not-json");
+    const auth = await inspectAcpAuth();
+    assert.equal(auth.status, "oauth-refreshable");
+    assert.equal(auth.authType, "oauth-personal");
+    assert.equal(auth.tokenFile, true);
+    assert.equal(auth.keyring, true);
+    assert.equal(await authReady(), true);
+  } finally {
+    secretService.present = noSecretService;
+    if (savedHome === undefined) delete process.env.GEMINI_HOME;
+    else process.env.GEMINI_HOME = savedHome;
+    if (savedKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = savedKey;
+    await fs.rm(home, { recursive: true, force: true });
+  }
 });
 
 test("an absent keyring item stays missing and not ready", async () => {
@@ -367,6 +586,55 @@ test("api-key and token-file logins keep priority over the keyring", async () =>
   assert.equal(process.env.GEMINI_API_KEY, savedKey);
 });
 
+test("a CLI file token makes authReady true without a keychain entry", async () => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "omp-auth-cli-file-"));
+  const savedHome = process.env.GEMINI_HOME;
+  const savedKey = process.env.GEMINI_API_KEY;
+  const originalKeychainPresent = keychain.present;
+  process.env.GEMINI_HOME = home;
+  delete process.env.GEMINI_API_KEY;
+  keychain.present = async () => false;
+  secretService.present = async () => false;
+  try {
+    await fs.mkdir(path.join(home, "antigravity-acp"), { recursive: true });
+    await fs.writeFile(path.join(home, "antigravity-acp", "antigravity-oauth-token"),
+      JSON.stringify({ auth_method: "consumer", token: { refresh_token: "synthetic-cli-refresh" } }));
+    const auth = await inspectAcpAuth();
+    assert.equal(auth.status, "oauth-refreshable");
+    assert.equal(auth.tokenFile, false);
+    assert.equal(await authReady(), true);
+  } finally {
+    keychain.present = originalKeychainPresent;
+    secretService.present = noSecretService;
+    if (savedHome === undefined) delete process.env.GEMINI_HOME; else process.env.GEMINI_HOME = savedHome;
+    if (savedKey === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = savedKey;
+    await fs.rm(home, { recursive: true, force: true });
+  }
+  assert.equal(process.env.GEMINI_HOME, savedHome);
+  assert.equal(process.env.GEMINI_API_KEY, savedKey);
+});
+
+test("the CLI file token supplies the account email when acp_token.json is absent", async () => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "omp-auth-cli-email-"));
+  const savedHome = process.env.GEMINI_HOME;
+  const originalAccountEmail = secretService.accountEmail;
+  let keyringCalls = 0;
+  process.env.GEMINI_HOME = home;
+  secretService.accountEmail = async () => { keyringCalls++; return "keyring@example.com"; };
+  try {
+    await fs.mkdir(path.join(home, "antigravity-acp"), { recursive: true });
+    await fs.writeFile(path.join(home, "antigravity-acp", "antigravity-oauth-token"),
+      JSON.stringify({ id_token_email: "cli@example.com", token: { refresh_token: "synthetic-cli-refresh" } }));
+    assert.equal(await antigravityAccountEmail(), "cli@example.com");
+    assert.equal(keyringCalls, 0, "the file email wins over the keyring fallback");
+  } finally {
+    secretService.accountEmail = originalAccountEmail;
+    if (savedHome === undefined) delete process.env.GEMINI_HOME; else process.env.GEMINI_HOME = savedHome;
+    await fs.rm(home, { recursive: true, force: true });
+  }
+  assert.equal(process.env.GEMINI_HOME, savedHome);
+});
+
 test("fresh login clears a present keyring entry only after runtime shutdown", async () => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "omp-auth-keyring-"));
   const savedHome = process.env.GEMINI_HOME;
@@ -425,6 +693,7 @@ test("fresh login clears a present keyring entry only after runtime shutdown", a
 test("a keyring entry that survives removal refuses a fresh login", async () => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "omp-auth-keyring-"));
   const savedHome = process.env.GEMINI_HOME;
+  const originalKeychainApplicable = keychain.applicable;
   const originalKeychainPresent = keychain.present;
   const originalSecretApplicable = secretService.applicable;
   const originalSecretRemove = secretService.remove;
@@ -432,6 +701,7 @@ test("a keyring entry that survives removal refuses a fresh login", async () => 
   let removes = 0;
   process.env.GEMINI_HOME = home;
   logoutFollow.removalRetryMs = 0;
+  keychain.applicable = false;
   keychain.present = async () => undefined;
   secretService.applicable = true;
   // The removal claims success but a dying server flushes the item back.
@@ -439,8 +709,8 @@ test("a keyring entry that survives removal refuses a fresh login", async () => 
   secretService.remove = async () => { removes++; return true; };
   try {
     const fixture = authCoordinatorFixture();
-    const result = await fixture.coordinator.performCommandLogout(fixture.ctx);
-    assert.equal(result.keyringRemoved, false, "a still-present entry must never certify removal");
+    await assert.rejects(fixture.coordinator.performCommandLogout(fixture.ctx),
+      /Unable to confirm removal of the Antigravity/);
     assert.ok(removes >= 2, "removal is verified across repeated attempts");
     const beforeLogin = removes;
     await assert.rejects(fixture.coordinator.beginFreshGoogleLogin(), (error: Error) => {
@@ -450,6 +720,7 @@ test("a keyring entry that survives removal refuses a fresh login", async () => 
     });
     assert.ok(removes > beforeLogin, "the refused login re-checks instead of trusting the old result");
   } finally {
+    keychain.applicable = originalKeychainApplicable;
     keychain.present = originalKeychainPresent;
     secretService.applicable = originalSecretApplicable;
     secretService.present = noSecretService;
@@ -464,27 +735,29 @@ test("a keyring entry that survives removal refuses a fresh login", async () => 
 test("a failing keyring removal cannot certify a fresh login", async () => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "omp-auth-keyring-"));
   const savedHome = process.env.GEMINI_HOME;
+  const originalKeychainApplicable = keychain.applicable;
   const originalKeychainPresent = keychain.present;
   const originalSecretApplicable = secretService.applicable;
   const originalSecretRemove = secretService.remove;
   const originalRetryMs = logoutFollow.removalRetryMs;
   process.env.GEMINI_HOME = home;
   logoutFollow.removalRetryMs = 0;
+  keychain.applicable = false;
   keychain.present = async () => undefined;
   secretService.applicable = true;
   secretService.present = async () => true;
   secretService.remove = async () => undefined;
   try {
     const fixture = authCoordinatorFixture();
-    const result = await fixture.coordinator.performCommandLogout(fixture.ctx);
-    assert.equal(result.keyringRemoved, false,
-      "a known-present keyring that becomes unavailable must not certify removal");
+    await assert.rejects(fixture.coordinator.performCommandLogout(fixture.ctx),
+      /Unable to confirm removal of the Antigravity/);
     await assert.rejects(fixture.coordinator.beginFreshGoogleLogin(), (error: Error) => {
       assert.match(error.message, /Unable to (?:remove|confirm)/);
       assert.doesNotMatch(error.message, /synthetic|refresh_token|token=/);
       return true;
     });
   } finally {
+    keychain.applicable = originalKeychainApplicable;
     keychain.present = originalKeychainPresent;
     secretService.applicable = originalSecretApplicable;
     secretService.present = noSecretService;
@@ -570,25 +843,28 @@ test("a fresh login ignores truly inapplicable credential stores", async () => {
 });
 
 test("the logout summary names the system keyring without exposing a token", () => {
+  const keychainName = process.platform === "win32" ? "Windows Credential Manager" : "macOS keychain";
   const both = formatLogoutSummary({ keychainRemoved: true, keyringRemoved: true, ompMarker: "removed" });
   assert.match(both,
-    /Google credentials, saved ACP sessions, the macOS keychain entry, the system keyring entry and the OMP marker record cleared/);
+    new RegExp(`Google credentials, saved ACP sessions, the ${keychainName} entry, the system keyring entry and the OMP marker record cleared`));
   assert.doesNotMatch(both, /token|secret|refresh/i);
   assert.match(formatLogoutSummary({ keychainRemoved: undefined, keyringRemoved: false }),
     /The system keyring entry was not present or not removable/);
   assert.doesNotMatch(formatLogoutSummary({ keychainRemoved: false, keyringRemoved: undefined }),
-    /system keyring/, "an inapplicable keyring stays out of the macOS summary");
+    /system keyring/, "an inapplicable keyring stays out of the summary");
 });
 
 test("the followed logout clears the keyring with the keychain and marker", async () => {
   const originalPresent = keychain.present;
   const originalRemove = keychain.remove;
+  const originalSecretApplicable = secretService.applicable;
   const originalSecretRemove = secretService.remove;
   const originalDelayMs = logoutFollow.delayMs;
   const originalRetryMs = logoutFollow.removalRetryMs;
   let keychainEntry = true, keychainRemoves = 0, keyringEntry = true, keyringRemoves = 0;
   keychain.present = async () => keychainEntry;
   keychain.remove = async () => { keychainRemoves++; keychainEntry = false; return true; };
+  secretService.applicable = true;
   secretService.present = async () => keyringEntry;
   secretService.remove = async () => { keyringRemoves++; keyringEntry = false; return true; };
   logoutFollow.delayMs = 5;
@@ -601,8 +877,9 @@ test("the followed logout clears the keyring with the keychain and marker", asyn
     await settle(40);
     const followed = fixture.followedNotices();
     assert.equal(followed.length, 1, "exactly one followed logout");
+    const keychainName = process.platform === "win32" ? "Windows Credential Manager" : "macOS keychain";
     assert.match(followed[0]!,
-      /the macOS keychain entry and the system keyring entry cleared/);
+      new RegExp(`the ${keychainName} entry and the system keyring entry cleared`));
     assert.equal(keychainRemoves, 1);
     assert.equal(keyringRemoves, 1);
     assert.equal(keychainEntry, false);
@@ -612,6 +889,7 @@ test("the followed logout clears the keyring with the keychain and marker", asyn
   } finally {
     keychain.present = originalPresent;
     keychain.remove = originalRemove;
+    secretService.applicable = originalSecretApplicable;
     secretService.present = noSecretService;
     secretService.remove = originalSecretRemove;
     logoutFollow.delayMs = originalDelayMs;
@@ -649,6 +927,130 @@ test("a marker restored mid-flight keeps the re-logged-in keychain entry", async
   }
 });
 
+test("a marker and new keychain entry restored during removal verification survive", async () => {
+  const originalPresent = keychain.present;
+  const originalRemove = keychain.remove;
+  const originalSecretApplicable = secretService.applicable;
+  const originalDelayMs = logoutFollow.delayMs;
+  const originalRetryMs = logoutFollow.removalRetryMs;
+  let entry = true;
+  let removeCalls = 0;
+  let fixture: AuthFixture;
+  keychain.present = async () => entry;
+  keychain.remove = async () => {
+    removeCalls++;
+    entry = false;
+    // Runs after the delete but before the verification delay expires.
+    setTimeout(() => { entry = true; fixture.storeMarker(); }, 0);
+    return true;
+  };
+  secretService.applicable = false;
+  logoutFollow.delayMs = 5;
+  logoutFollow.removalRetryMs = 50;
+  try {
+    fixture = authCoordinatorFixture();
+    fixture.coordinator.watchOmpCredentials(fixture.ctx);
+    fixture.storeMarker();
+    fixture.removeMarker();
+    await settle(100);
+    assert.equal(removeCalls, 1, "the re-logged-in entry must not be removed");
+    assert.equal(entry, true);
+    assert.equal(fixture.followedNotices().length, 0);
+  } finally {
+    keychain.present = originalPresent;
+    keychain.remove = originalRemove;
+    secretService.applicable = originalSecretApplicable;
+    logoutFollow.delayMs = originalDelayMs;
+    logoutFollow.removalRetryMs = originalRetryMs;
+  }
+});
+
+test("a marker and new keychain entry restored during a pending present probe survive", async () => {
+  const originalPresent = keychain.present;
+  const originalRemove = keychain.remove;
+  const originalSecretApplicable = secretService.applicable;
+  const originalDelayMs = logoutFollow.delayMs;
+  const originalRetryMs = logoutFollow.removalRetryMs;
+  const probe = Promise.withResolvers<boolean>();
+  let entry = false;
+  let presentCalls = 0;
+  let removeCalls = 0;
+  let clearCalls = 0;
+  keychain.present = () => {
+    presentCalls++;
+    return presentCalls === 1 ? probe.promise : Promise.resolve(entry);
+  };
+  keychain.remove = async () => { removeCalls++; entry = false; return true; };
+  secretService.applicable = false;
+  logoutFollow.delayMs = 5;
+  logoutFollow.removalRetryMs = 0;
+  try {
+    const fixture = authCoordinatorFixture({ clearCredentials: () => { clearCalls++; } });
+    fixture.coordinator.watchOmpCredentials(fixture.ctx);
+    fixture.storeMarker();
+    fixture.removeMarker();
+    for (let iteration = 0; iteration < 100 && presentCalls === 0; iteration++) await settle(1);
+    assert.equal(presentCalls, 1, "the followed logout is probing the keychain");
+    entry = true;
+    fixture.storeMarker();
+    probe.resolve(true);
+    await settle(40);
+    assert.equal(removeCalls, 0, "the probe result must not authorize deleting the new entry");
+    assert.equal(entry, true);
+    assert.equal(clearCalls, 0);
+    assert.equal(fixture.followedNotices().length, 0);
+  } finally {
+    keychain.present = originalPresent;
+    keychain.remove = originalRemove;
+    secretService.applicable = originalSecretApplicable;
+    logoutFollow.delayMs = originalDelayMs;
+    logoutFollow.removalRetryMs = originalRetryMs;
+  }
+});
+
+test("a marker restored during session clear keeps the re-logged-in token file", async () => {
+  const originalPresent = keychain.present;
+  const originalRemove = keychain.remove;
+  const originalDelayMs = logoutFollow.delayMs;
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "omp-auth-restore-"));
+  const savedHome = process.env.GEMINI_HOME;
+  let removeCalls = 0;
+  let releaseClear: () => void = () => {};
+  const clearGate = new Promise<void>(resolve => { releaseClear = resolve; });
+  process.env.GEMINI_HOME = home;
+  keychain.present = async () => true;
+  keychain.remove = async () => { removeCalls++; return true; };
+  logoutFollow.delayMs = 5;
+  try {
+    const directory = path.join(home, "antigravity-acp");
+    await fs.mkdir(directory, { recursive: true });
+    const token = path.join(directory, "acp_token.json");
+    await fs.writeFile(token, '{"refresh_token":"new-account"}\n');
+    const fixture = authCoordinatorFixture({
+      clearSessions: () => clearGate,
+      clearCredentials: () => clearAntigravityCredentials(),
+    });
+    fixture.coordinator.watchOmpCredentials(fixture.ctx);
+    fixture.storeMarker();
+    fixture.removeMarker();
+    await settle(20);
+    fixture.storeMarker();
+    releaseClear();
+    await settle(40);
+    assert.equal(await fs.readFile(token, "utf8"), '{"refresh_token":"new-account"}\n');
+    assert.equal(removeCalls, 0, "the platform credential store must not be touched");
+    assert.equal(fixture.catalogInvalidationCount(), 0);
+    assert.equal(fixture.followedNotices().length, 0);
+  } finally {
+    keychain.present = originalPresent;
+    keychain.remove = originalRemove;
+    logoutFollow.delayMs = originalDelayMs;
+    if (savedHome === undefined) delete process.env.GEMINI_HOME;
+    else process.env.GEMINI_HOME = savedHome;
+    await fs.rm(home, { recursive: true, force: true });
+  }
+});
+
 test("a failed followed logout surfaces one error notice without unhandled rejections", async () => {
   const unhandled: unknown[] = [];
   const onUnhandled = (error: unknown) => unhandled.push(error);
@@ -657,7 +1059,7 @@ test("a failed followed logout surfaces one error notice without unhandled rejec
   logoutFollow.delayMs = 5;
   try {
     const fixture = authCoordinatorFixture({
-      logoutAllRuntimes: async () => { throw new Error("session store clear failed"); },
+      clearSessions: async () => { throw new Error("session store clear failed"); },
     });
     fixture.coordinator.watchOmpCredentials(fixture.ctx);
     fixture.storeMarker();
@@ -673,6 +1075,37 @@ test("a failed followed logout surfaces one error notice without unhandled rejec
   }
 });
 
+test("a followed logout that cannot confirm platform removal reports failure without clearing credentials", async () => {
+  const originalPresent = keychain.present;
+  const originalRemove = keychain.remove;
+  const originalSecretApplicable = secretService.applicable;
+  const originalDelayMs = logoutFollow.delayMs;
+  const originalRetryMs = logoutFollow.removalRetryMs;
+  let clearCalls = 0;
+  keychain.present = async () => true;
+  keychain.remove = async () => true;
+  secretService.applicable = false;
+  logoutFollow.delayMs = 5;
+  logoutFollow.removalRetryMs = 0;
+  try {
+    const fixture = authCoordinatorFixture({ clearCredentials: () => { clearCalls++; } });
+    fixture.coordinator.watchOmpCredentials(fixture.ctx);
+    fixture.storeMarker();
+    fixture.removeMarker();
+    await settle(60);
+    assert.equal(clearCalls, 0, "unconfirmed platform removal must not clear file credentials");
+    assert.equal(fixture.catalogInvalidationCount(), 0);
+    assert.equal(fixture.followedNotices().length, 0);
+    assert.equal(fixture.notices.filter(text => text.includes("could not be finished")).length, 1);
+  } finally {
+    keychain.present = originalPresent;
+    keychain.remove = originalRemove;
+    secretService.applicable = originalSecretApplicable;
+    logoutFollow.delayMs = originalDelayMs;
+    logoutFollow.removalRetryMs = originalRetryMs;
+  }
+});
+
 test("a failure on the busy-retry path is also contained", async () => {
   const unhandled: unknown[] = [];
   const onUnhandled = (error: unknown) => unhandled.push(error);
@@ -684,7 +1117,7 @@ test("a failure on the busy-retry path is also contained", async () => {
   let busy = true;
   try {
     const fixture = authCoordinatorFixture({
-      logoutAllRuntimes: async () => { throw new Error("session store clear failed"); },
+      clearSessions: async () => { throw new Error("session store clear failed"); },
       isPoolBusy: () => busy,
     });
     fixture.coordinator.watchOmpCredentials(fixture.ctx);
@@ -752,6 +1185,197 @@ test("credential watcher sends followed-logout notices to the latest OMP context
     keychain.remove = originalRemove;
     logoutFollow.delayMs = originalDelayMs;
   }
+});
+
+test("after repeated child contexts are released, the parent's credential changes still follow logout", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.method(keychain, "present", async () => false);
+  const parent = authCoordinatorFixture();
+  const child = authCoordinatorFixture();
+  const parentKey = {}, childKey = {};
+  const coordinator = parent.coordinator;
+  parent.storeMarker();
+  child.storeMarker();
+  coordinator.watchOmpCredentials(child.ctx, childKey);
+  coordinator.watchOmpCredentials(parent.ctx, parentKey);
+  coordinator.watchOmpCredentials({ ...child.ctx }, childKey);
+  coordinator.forHost(childKey).watchOmpCredentials({ ...child.ctx });
+  coordinator.releaseHost(childKey);
+
+  parent.removeMarker();
+  t.mock.timers.tick(logoutFollow.delayMs);
+  await settleAsync();
+  assert.equal(parent.logoutCallCount(), 1);
+  assert.equal(parent.followedNotices().length, 1);
+  assert.equal(child.followedNotices().length, 0);
+});
+
+test("a pending followed logout does not read or notify a released final context", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.method(keychain, "present", async () => false);
+  const fixture = authCoordinatorFixture();
+  fixture.coordinator.watchOmpCredentials(fixture.ctx);
+  fixture.storeMarker();
+  fixture.removeMarker();
+  fixture.coordinator.releaseContext();
+
+  t.mock.timers.tick(logoutFollow.delayMs);
+  await settleAsync();
+  assert.equal(fixture.logoutCallCount(), 0);
+  assert.equal(fixture.followedNotices().length, 0);
+});
+
+test("a followed logout that finishes after child release notifies the live parent", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.method(keychain, "present", async () => false);
+  const closing = Promise.withResolvers<void>();
+  const parent = authCoordinatorFixture({ closeAllRuntimes: () => closing.promise });
+  const parentKey = {}, childKey = {};
+  const childNotices: string[] = [];
+  parent.coordinator.watchOmpCredentials(parent.ctx, parentKey);
+  parent.coordinator.forHost(childKey).watchOmpCredentials({
+    ...parent.ctx, ui: { notify: text => { childNotices.push(text); } },
+  });
+  parent.storeMarker();
+  parent.removeMarker();
+  t.mock.timers.tick(logoutFollow.delayMs);
+  parent.coordinator.releaseHost(childKey);
+  closing.resolve();
+  await settleAsync();
+  assert.equal(parent.logoutCallCount(), 1, "session cleanup runs after runtime teardown");
+  assert.equal(parent.followedNotices().length, 1);
+  assert.deepEqual(childNotices, []);
+});
+
+test("host command views share logout and fresh login state", async t => {
+  t.mock.method(keychain, "present", async () => false);
+  await withTempGeminiHome(async () => {
+    const fixture = authCoordinatorFixture();
+    const parent = fixture.coordinator.forHost({});
+    const child = fixture.coordinator.forHost({});
+    parent.watchOmpCredentials(fixture.ctx);
+    child.watchOmpCredentials({ ...fixture.ctx });
+    fixture.storeMarker();
+
+    assert.equal((await child.performCommandLogout(fixture.ctx)).ompMarker, "removed");
+    assert.equal(fixture.coordinator.apiKeyFallback, false);
+    const cancelled = await parent.beginFreshGoogleLogin();
+    child.cancelFreshGoogleLogin(cancelled);
+    assert.equal(fixture.coordinator.apiKeyFallback, false, "cancellation must not undo the shared logout");
+    const successful = await child.beginFreshGoogleLogin();
+    parent.noteLoginSucceeded(successful);
+    assert.equal(fixture.coordinator.apiKeyFallback, true, "sign-in restores the shared provider fallback");
+  });
+});
+
+test("a fresh login waits for an in-flight followed logout", async t => {
+  t.mock.method(keychain, "present", async () => false);
+  const originalDelayMs = logoutFollow.delayMs;
+  const originalRetryMs = logoutFollow.removalRetryMs;
+  const closing = Promise.withResolvers<void>();
+  let closeCalls = 0;
+  let login: Promise<FreshGoogleLoginAttempt> | undefined;
+  logoutFollow.delayMs = 5;
+  logoutFollow.removalRetryMs = 0;
+  try {
+    await withTempGeminiHome(async () => {
+      const fixture = authCoordinatorFixture({
+        closeAllRuntimes: async () => {
+          closeCalls++;
+          if (closeCalls === 1) await closing.promise;
+        },
+      });
+      fixture.coordinator.watchOmpCredentials(fixture.ctx);
+      fixture.storeMarker();
+      fixture.removeMarker();
+      for (let iteration = 0; iteration < 100 && closeCalls === 0; iteration++) await settle(1);
+      assert.equal(closeCalls, 1, "the followed logout is tearing down runtimes");
+      let settled = false;
+      login = fixture.coordinator.beginFreshGoogleLogin().then(attempt => {
+        settled = true;
+        return attempt;
+      });
+      await settle(10);
+      assert.equal(settled, false, "the fresh login must wait for the followed logout");
+      assert.equal(closeCalls, 1, "the fresh login must not start its own teardown");
+      closing.resolve();
+      const attempt = await login;
+      assert.equal(closeCalls, 2, "the fresh login proceeds after the followed logout");
+      fixture.coordinator.cancelFreshGoogleLogin(attempt);
+    });
+  } finally {
+    closing.resolve();
+    await login?.catch(() => undefined);
+    logoutFollow.delayMs = originalDelayMs;
+    logoutFollow.removalRetryMs = originalRetryMs;
+  }
+});
+
+test("an explicit logout waits for an in-flight followed logout", async t => {
+  t.mock.method(keychain, "present", async () => false);
+  const originalDelayMs = logoutFollow.delayMs;
+  const originalRetryMs = logoutFollow.removalRetryMs;
+  const closing = Promise.withResolvers<void>();
+  let closeCalls = 0;
+  let command: Promise<{
+    keychainRemoved: boolean | undefined;
+    keyringRemoved: boolean | undefined;
+    ompMarker: "removed" | "absent" | "unavailable";
+  }> | undefined;
+  logoutFollow.delayMs = 5;
+  logoutFollow.removalRetryMs = 0;
+  try {
+    const fixture = authCoordinatorFixture({
+      closeAllRuntimes: async () => {
+        closeCalls++;
+        if (closeCalls === 1) await closing.promise;
+      },
+    });
+    fixture.coordinator.watchOmpCredentials(fixture.ctx);
+    fixture.storeMarker();
+    fixture.removeMarker();
+    for (let iteration = 0; iteration < 100 && closeCalls === 0; iteration++) await settle(1);
+    assert.equal(closeCalls, 1, "the followed logout is tearing down runtimes");
+    let settled = false;
+    command = fixture.coordinator.performCommandLogout(fixture.ctx).then(result => {
+      settled = true;
+      return result;
+    });
+    await settle(10);
+    assert.equal(settled, false, "the explicit logout must wait for the followed logout");
+    assert.equal(closeCalls, 1, "the explicit logout must not start its own teardown");
+    closing.resolve();
+    const result = await command;
+    assert.equal(closeCalls, 2, "the explicit logout proceeds after the followed logout");
+    assert.equal(result.ompMarker, "absent");
+  } finally {
+    closing.resolve();
+    await command?.catch(() => undefined);
+    logoutFollow.delayMs = originalDelayMs;
+    logoutFollow.removalRetryMs = originalRetryMs;
+  }
+});
+
+test("a credential disable forwarded by another host prevents destructive logout", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.method(keychain, "present", async () => false);
+  const fixture = authCoordinatorFixture();
+  const coordinator = fixture.coordinator;
+  coordinator.watchOmpCredentials(fixture.ctx, {});
+  coordinator.watchOmpCredentials({ ...fixture.ctx }, {});
+  fixture.storeMarker();
+  coordinator.handleCredentialDisabled({ provider: "antigravity-acp-provider" });
+  fixture.removeMarker();
+  t.mock.timers.tick(logoutFollow.delayMs);
+  assert.equal(fixture.logoutCallCount(), 0, "soft-disable must preserve the saved login");
+
+  fixture.storeMarker();
+  coordinator.handleCredentialDisabled({ provider: "another-provider" });
+  fixture.removeMarker();
+  t.mock.timers.tick(logoutFollow.delayMs);
+  await settleAsync();
+  assert.equal(fixture.logoutCallCount(), 1, "another provider's disable must not suppress real logout");
+  assert.equal(fixture.followedNotices().length, 1);
 });
 
 test("a stale marker removed during a fresh login schedules no followed logout", async () => {
@@ -1248,6 +1872,7 @@ test("a refused fresh login keeps an unrelated suppression instead of clearing i
         "a blanket reset would erase the pre-existing suppression");
       assert.equal(fixture.logoutCallCount(), 1);
       // That suppression is single-use; the next explicit logout is followed.
+      keychain.present = async () => false;
       fixture.storeMarker();
       fixture.removeMarker();
       await settle(30);
@@ -1262,13 +1887,29 @@ test("a refused fresh login keeps an unrelated suppression instead of clearing i
   }
 });
 
+test("credential removal refuses to run while an owned ACP process is alive", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const connection = {
+      process: { alive: true, exited: new Promise(() => {}) },
+    } as unknown as TierConnection;
+    const fixture = authCoordinatorFixture({ connections: new Set([connection]) });
+    const pending = fixture.coordinator.removeCredentialsDurably();
+    await Promise.resolve();
+    t.mock.timers.tick(10_000);
+    await assert.rejects(pending, /still running; credentials were not removed/);
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
 test("a live login lock from another process blocks a second login", async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-auth-lock-"));
   try {
     await fs.writeFile(path.join(dir, "login-in-progress.json"), JSON.stringify({
       pid: process.ppid,
       token: "other-process",
-      startedAt: Date.now(),
+      startedAt: Date.now() - 11 * 60_000,
     }));
     let closes = 0;
     const fixture = authCoordinatorFixture({

@@ -2,6 +2,7 @@
 // are pure: no ACP session, no child process and no network.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -88,6 +89,45 @@ test("a launch record is spawned through the supervisor", () => {
   assert.match(resolveSupervisorEntry(), /assets[\\/]src[\\/]acp[\\/]supervisor\.mjs$/);
 });
 
+test("the supervisor kills the agent's remaining process group on exit", { skip: process.platform === "win32" }, async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "acp-supervisor-tree-"));
+  const childFile = path.join(directory, "child-pid");
+  const agentCode = [
+    'const { spawn } = require("node:child_process");',
+    'const fs = require("node:fs");',
+    'const child = spawn("sleep", ["30"], { stdio: "ignore" });',
+    `fs.writeFileSync(${JSON.stringify(childFile)}, String(child.pid));`,
+    "child.unref();",
+    "process.exit(0);",
+  ].join("\n");
+  const child = spawn(process.execPath, [resolveSupervisorEntry(), "--command", process.execPath, "-e", agentCode], {
+    // A real ACP transport keeps stdin open; /dev/null would look like a
+    // closed transport and make the supervisor terminate the agent early.
+    stdio: ["pipe", "ignore", "pipe"],
+    timeout: 10_000,
+  });
+  child.stdin.on("error", () => {});
+  try {
+    const exit = new Promise<number | null>(resolve => child.once("exit", code => resolve(code)));
+    assert.equal(await exit, 0);
+    assert.equal(fs.existsSync(childFile), true, "the agent must report its child");
+    const grandchild = Number(fs.readFileSync(childFile, "utf8"));
+    let alive = true;
+    for (let i = 0; i < 1_000 && alive; i++) {
+      const stat = spawnSync("ps", ["-o", "stat=", "-p", String(grandchild)], { encoding: "utf8" }).stdout.trim();
+      if (!stat || stat.startsWith("Z")) alive = false;
+      else await new Promise<void>(resolve => setImmediate(resolve));
+    }
+    if (alive) {
+      try { process.kill(grandchild, "SIGKILL"); } catch { /* already gone */ }
+    }
+    assert.equal(alive, false, "the agent's child must not outlive the supervisor");
+  } finally {
+    child.kill("SIGKILL");
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("a direct command keeps fixture semantics and bypasses the supervisor", () => {
   const spawn = resolveProcessSpawn({ cwd, command: process.execPath, args: ["-e", "process.exit(0)"] });
   assert.deepEqual(spawn, { command: process.execPath, args: ["-e", "process.exit(0)"] });
@@ -125,6 +165,36 @@ test("the direct spawn form keeps the Windows command-processor wrapper", () => 
   const winSpawn = resolveLaunchSpawn(plan, "win32");
   assert.equal(winSpawn.command, process.env.ComSpec ?? "cmd.exe");
   assert.deepEqual(winSpawn.args, ["/d", "/s", "/e:on", "/v:off", "/c", `call "${wrapper}"`]);
+});
+
+test("direct Windows CLI plans pass args through the supervisor without a cmd.exe wrapper", () => {
+  const plan: RuntimeLaunchPlan = {
+    source: "cli",
+    target: { kind: "direct", value: { command: "C:\\Program Files\\agy\\agy.exe", args: ["acp", "--app_data_dir=antigravity-acp"] } },
+    quota: { kind: "cli", cliPath: "C:\\Program Files\\agy\\agy.exe" },
+    installManaged: false,
+    cliPath: "C:\\Program Files\\agy\\agy.exe",
+    cliVersion: "1.5.28",
+  };
+  assert.deepEqual(resolveLaunchTarget(plan), {
+    command: "C:\\Program Files\\agy\\agy.exe",
+    args: ["acp", "--app_data_dir=antigravity-acp"],
+  });
+  assert.deepEqual(resolveLaunchTarget(plan, { autoApproveProcess: true }), {
+    command: "C:\\Program Files\\agy\\agy.exe",
+    args: ["acp", "--app_data_dir=antigravity-acp", "--dangerously-skip-permissions"],
+  });
+  assert.deepEqual(resolveLaunchSpawn(plan, "win32", { autoApproveProcess: true }), {
+    command: "C:\\Program Files\\agy\\agy.exe",
+    args: ["acp", "--app_data_dir=antigravity-acp", "--dangerously-skip-permissions"],
+  });
+  const supervised = resolveProcessSpawn({ cwd, launch: resolveLaunchTarget(plan, { autoApproveProcess: true }) });
+  assert.deepEqual(supervised.args.slice(2), [
+    "C:\\Program Files\\agy\\agy.exe",
+    "acp",
+    "--app_data_dir=antigravity-acp",
+    "--dangerously-skip-permissions",
+  ]);
 });
 
 test("a plan without a spawn target fails closed", () => {

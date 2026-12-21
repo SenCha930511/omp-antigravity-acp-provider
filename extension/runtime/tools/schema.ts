@@ -19,10 +19,11 @@ type Projection = { schema: Record<string, unknown> } | { reason: SchemaOmission
 
 /** Project only representable constraints. Failure omits one whole tool, never
  * silently widens its advertised input schema or prevents other tools loading. */
-export function projectToolSchema(value: unknown): Projection {
+export function projectToolSchema(value: unknown, toolName?: string): Projection {
 	try {
 		const projected = sanitizeSchema(value, 0, {
 			work: MAX_SCHEMA_WORK, chars: SCHEMA_LIMIT, ancestors: new WeakSet(),
+			yieldConditions: toolName === "yield",
 		});
 		if ("reason" in projected) return projected;
 		if (projected.schema.type !== "object") return { reason: "not_object" };
@@ -41,6 +42,7 @@ interface ProjectionBudget {
 	work: number;
 	chars: number;
 	readonly ancestors: WeakSet<object>;
+	readonly yieldConditions: boolean;
 }
 class SchemaBudgetExceeded extends Error {}
 function spend(budget: ProjectionBudget, work: number, chars = 0): void {
@@ -148,12 +150,13 @@ function emitCodePoint(cp: number): string {
 // code point so an astral pattern character stays a single RE2 atom.
 // `\\u00e9` (a literal backslash before the letters u00e9) is left alone, and
 // the `\x{...}` output is never re-translated, so the rewrite is idempotent.
-function translateUnicodeEscapes(source: string): string {
+function translateUnicodeEscapes(source: string): string | undefined {
 	let out = "";
 	let index = 0;
 	while (index < source.length) {
 		const parsed = parseUnicodeEscape(source, index);
 		if (parsed) {
+			if (parsed.cp > 0x10ffff) return undefined;
 			const next = parseUnicodeEscape(source, parsed.end);
 			if (isHighSurrogate(parsed.cp) && next && isLowSurrogate(next.cp)) {
 				out += emitCodePoint(joinSurrogates(parsed.cp, next.cp));
@@ -166,6 +169,9 @@ function translateUnicodeEscapes(source: string): string {
 				index = parsed.end + 1;
 				continue;
 			}
+			// RE2 rejects lone UTF-16 surrogates: they are not Unicode scalar
+			// values, so the pattern must degrade to a description hint.
+			if (isHighSurrogate(parsed.cp) || isLowSurrogate(parsed.cp)) return undefined;
 			out += emitCodePoint(parsed.cp);
 			index = parsed.end;
 			continue;
@@ -188,7 +194,9 @@ function translateUnicodeEscapes(source: string): string {
 				index += 2;
 				continue;
 			}
+			return undefined;
 		}
+		if (isLowSurrogate(code)) return undefined;
 		out += source[index++]!;
 	}
 	return out;
@@ -221,7 +229,8 @@ function isRE2Safe(source: string): boolean {
 			if (next === "x") {
 				const braced = /^\{([0-9a-fA-F]+)\}/.exec(source.slice(index + 1));
 				if (braced) {
-					if (Number.parseInt(braced[1]!, 16) > 0x10ffff) return false;
+					const cp = Number.parseInt(braced[1]!, 16);
+					if (cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return false;
 					index += braced[0].length;
 					continue;
 				}
@@ -263,12 +272,12 @@ function isRE2Safe(source: string): boolean {
 // The RE2-safe rewrite of a pattern, or undefined when it must be dropped.
 function toRE2Pattern(original: string): string | undefined {
 	const translated = translateUnicodeEscapes(original);
-	return isRE2Safe(translated) ? translated : undefined;
+	return translated !== undefined && isRE2Safe(translated) ? translated : undefined;
 }
 
 // Bridge-style hint: appended in parentheses after an existing description,
 // standing alone when there was none. Re-projecting a hinted node is a no-op.
-function appendPatternHint(node: Record<string, unknown>, hint: string, budget: ProjectionBudget): void {
+function appendSchemaHint(node: Record<string, unknown>, hint: string, budget: ProjectionBudget): void {
 	const description = node.description;
 	if (typeof description === "string" && description.trim() && !description.includes(hint)) {
 		node.description = `${description} (${hint})`;
@@ -300,6 +309,7 @@ function sanitizeNode(value: object, depth: number, budget: ProjectionBudget): P
 	const output: Record<string, unknown> = {};
 	let typeUnion: string[] | undefined;
 	let patternHint: string | undefined;
+	let conditions: Record<string, unknown> | undefined;
 	for (const [key, candidate] of entries) {
 		if (key.startsWith("~")) {
 			if (!HIDDEN_KEYS.has(key)) return { reason: "unsupported_keyword" };
@@ -328,6 +338,14 @@ function sanitizeNode(value: object, depth: number, budget: ProjectionBudget): P
 				spend(budget, 0, key.length + 3 + scalarChars(rewritten));
 				output.pattern = rewritten;
 			}
+			continue;
+		}
+		// OMP puts agent-specific output rules inside yield.data. Keep them as
+		// model hints only on the wire; tools/call validates the original schema.
+		if (budget.yieldConditions && (key === "if" || key === "then" || key === "else" || key === "contains")) {
+			const branch = sanitizeSchema(candidate, depth + 1, budget);
+			if ("reason" in branch) return branch;
+			(conditions ??= {})[key] = branch.schema;
 			continue;
 		}
 		if (key === "properties") {
@@ -433,7 +451,8 @@ function sanitizeNode(value: object, depth: number, budget: ProjectionBudget): P
 		spend(budget, 0, 9 + scalarChars(output.const as null | string | number | boolean));
 		output.enum = [output.const];
 	}
-	if (patternHint !== undefined) appendPatternHint(output, patternHint, budget);
+	if (patternHint !== undefined) appendSchemaHint(output, patternHint, budget);
+	if (conditions) appendSchemaHint(output, `Required condition: ${JSON.stringify(conditions)}`, budget);
 	// Never infer a type: beside const/enum/combinators that could contradict
 	// a valid typeless schema. Empty nested schemas legitimately allow anything.
 	return { schema: output };

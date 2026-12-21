@@ -170,7 +170,8 @@ try {
     assert.equal(prepared, plan);
   }
 
-  // A managed runtime that is already installed is spawnable as-is.
+  // A managed runtime that is already installed still delegates to the managed
+  // update/integrity check; the installer itself decides whether work is needed.
   {
     installManagedFixture();
     const stateDir = freshStateDir();
@@ -180,9 +181,9 @@ try {
     assert.equal(plan.installManaged, true);
     assert.ok(plan.target);
     let installs = 0;
-    const prepared = await prepareManagedRuntime(plan, { install: async () => { installs += 1; } });
-    assert.equal(installs, 0, "an installed managed runtime must not reinstall");
-    assert.equal(prepared, plan);
+    const prepared = await prepareManagedRuntime(plan, { home, platform, install: async () => { installs += 1; } });
+    assert.equal(installs, 1, "managed readiness must reach the update/integrity check");
+    assert.deepEqual(prepared.target, plan.target);
   }
 
   // An install that leaves nothing behind fails closed with the documented hint.

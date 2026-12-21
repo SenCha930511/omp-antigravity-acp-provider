@@ -1,5 +1,8 @@
+import { createHash } from "node:crypto";
+import type { Context, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 
+import type { PendingDeliveryProof, SavedBranchCheckpoint } from "../../session-store.ts";
 import { parseRelayCallId, TOOL_RELAY_CONTROL_NAME } from "../../tool-relay-protocol.mjs";
 import type { TransferBlock } from "../prompt.ts";
 import { projectedMcpName } from "./relay.ts";
@@ -18,6 +21,132 @@ export interface DeliveryEntry {
   readonly callId: string;
   readonly toolName: string;
   readonly result: CallToolResult;
+}
+
+type DeliveryCheckpoint = Pick<SavedBranchCheckpoint,
+  "acpSessionId" | "messageCount" | "historyFingerprint" | "ompPendingDeliveries">;
+type ConvertResult = (message: ToolResultMessage) => CallToolResult;
+
+// Hash the ordered content used for delivery, not SDK metadata or property order.
+// Length prefixes avoid serializing a second copy of potentially large images.
+function resultFingerprint(result: CallToolResult): string {
+  const hash = createHash("sha256").update(result.isError ? "error" : "ok");
+  for (const block of result.content) {
+    if (block.type === "text") hash.update(`t${block.text.length}:`).update(block.text);
+    else if (block.type === "image") {
+      hash.update(`i${block.mimeType.length}:`).update(block.mimeType).update(`${block.data.length}:`).update(block.data);
+    }
+  }
+  return hash.digest("hex");
+}
+
+export function pendingDeliveryProofs(entries: readonly DeliveryEntry[]): PendingDeliveryProof[] | undefined {
+  if (!entries.length) return undefined;
+  return entries.map(({ callId, toolName, result }) => ({ callId, toolName, resultFingerprint: resultFingerprint(result) }));
+}
+
+function pruned(message: ToolResultMessage): boolean {
+  return Number.isFinite(Reflect.get(message, "prunedAt"));
+}
+
+function restoreFromHistory(proofs: readonly PendingDeliveryProof[], messageCount: number,
+  context: Context, convert: ConvertResult): DeliveryEntry[] | undefined {
+  const pending = new Map<string, { proof: PendingDeliveryProof; batch?: number; result?: CallToolResult }>();
+  for (const proof of proofs) pending.set(proof.callId, { proof });
+  let batch = -1;
+  for (const [index, message] of context.messages.entries()) {
+    if (message.role === "system") continue;
+    if (message.role === "assistant") {
+      batch = index;
+      for (const block of message.content) {
+        if (block.type !== "toolCall") continue;
+        const entry = pending.get(block.id);
+        if (!entry) continue;
+        // A still-unabsorbed tool boundary can begin exactly at messageCount.
+        if (index > messageCount || entry.batch !== undefined || entry.proof.toolName !== block.name) return undefined;
+        entry.batch = batch;
+      }
+    } else if (message.role === "toolResult") {
+      const entry = pending.get(message.toolCallId);
+      if (!entry) continue;
+      if (entry.batch !== batch || entry.result || entry.proof.toolName !== message.toolName || pruned(message)) return undefined;
+      const result = convert(message);
+      if (resultFingerprint(result) !== entry.proof.resultFingerprint) return undefined;
+      entry.result = result;
+    } else {
+      batch = -1;
+    }
+  }
+  const entries: DeliveryEntry[] = [];
+  for (const { proof, result } of pending.values()) {
+    if (!result) return undefined;
+    entries.push({ callId: proof.callId, toolName: proof.toolName, result });
+  }
+  return entries;
+}
+
+interface RetainedResults {
+  readonly contextCount: number;
+  readonly contextFingerprint: string;
+  readonly entries: readonly DeliveryEntry[];
+}
+
+export class RetainedDelivery {
+  private readonly branches = new Map<string, Map<string, RetainedResults & { generation: number }>>();
+  // A nonpersistent transport failure has no branch directory. Only its direct
+  // retry may inherit these results, never a candidate selected from disk.
+  private readonly retries = new Map<string, RetainedResults>();
+
+  retain(routingId: string, checkpoint: DeliveryCheckpoint, generation: number, entries: readonly DeliveryEntry[]): void {
+    if (!entries.length) return this.release(routingId, checkpoint.acpSessionId);
+    let route = this.branches.get(routingId);
+    if (!route) this.branches.set(routingId, route = new Map());
+    route.set(checkpoint.acpSessionId, {
+      generation, contextCount: checkpoint.messageCount, contextFingerprint: checkpoint.historyFingerprint, entries,
+    });
+  }
+
+  // Looking at a candidate is not a transfer: the original may still be needed
+  // after a failed publication. Only release it after the hand-off is committed.
+  restore(routingId: string, checkpoint: DeliveryCheckpoint, generation: number,
+    context: Context, convert: ConvertResult): readonly DeliveryEntry[] | undefined {
+    const proofs = checkpoint.ompPendingDeliveries;
+    const retained = this.branches.get(routingId)?.get(checkpoint.acpSessionId);
+    if (retained && retained.generation === generation && retained.contextCount === checkpoint.messageCount &&
+        retained.contextFingerprint === checkpoint.historyFingerprint) {
+      const { entries } = retained;
+      // An undispatched failure may leave the previous checkpoint unchanged.
+      if (!proofs || (proofs.length === entries.length && proofs.every((proof, index) => {
+        const entry = entries[index]!;
+        return proof.callId === entry.callId && proof.toolName === entry.toolName &&
+          proof.resultFingerprint === resultFingerprint(entry.result);
+      }))) return entries;
+    }
+    return proofs ? restoreFromHistory(proofs, checkpoint.messageCount, context, convert) : [];
+  }
+
+  release(routingId: string, acpSessionId: string): void {
+    const route = this.branches.get(routingId);
+    if (route?.delete(acpSessionId) && !route.size) this.branches.delete(routingId);
+  }
+
+  retainRetry(routingId: string, contextCount: number, contextFingerprint: string, entries: readonly DeliveryEntry[]): void {
+    if (entries.length) this.retries.set(routingId, { contextCount, contextFingerprint, entries });
+  }
+
+  takeRetry(routingId: string, context: Context, fingerprint: (messages: Context["messages"]) => string): readonly DeliveryEntry[] | undefined {
+    const retry = this.retries.get(routingId);
+    if (!retry) return undefined;
+    this.retries.delete(routingId);
+    if (context.messages.length < retry.contextCount ||
+        fingerprint(context.messages.slice(0, retry.contextCount)) !== retry.contextFingerprint) return undefined;
+    return retry.entries;
+  }
+
+  clear(): void {
+    this.branches.clear();
+    this.retries.clear();
+  }
 }
 
 export interface DeliveryBatch {
@@ -101,6 +230,13 @@ export class RelayDelivery {
     if (outcome.kind === "settled") obligation.state = "delivered";
   }
 
+  matchesArrival(message: ToolResultMessage, convert: ConvertResult): boolean {
+    const obligation = this.obligations.get(message.toolCallId);
+    if (!obligation || obligation.state !== "open" || obligation.toolName !== message.toolName || pruned(message)) return false;
+    const result = this.settledResult(obligation);
+    return result !== undefined && resultFingerprint(result) === resultFingerprint(convert(message));
+  }
+
   decide(boundary: DeliveryBoundary): DeliveryDecision {
     const dropped: DeliveryDrop[] = [];
     const deferred: string[] = [];
@@ -131,10 +267,6 @@ export class RelayDelivery {
         deferred.push(obligation.callId);
         continue;
       }
-      if (boundary.arriving.has(obligation.callId)) {
-        obligation.state = "delivered";
-        continue;
-      }
       obligation.result = outcome.result;
       entries.push({ callId: obligation.callId, toolName: obligation.toolName, result: outcome.result });
     }
@@ -148,11 +280,13 @@ export class RelayDelivery {
       }
     }
     const flavor = boundary.newUserRequest ? "preface" : "continuation";
+    // Delta results share the dispatch claim, but never need a second envelope.
+    const envelopes = boundary.arriving.size ? entries.filter(entry => !boundary.arriving.has(entry.callId)) : entries;
     return {
       batch: {
         id,
         entries,
-        blocks: toolResultEnvelope(entries, flavor, {
+        blocks: !envelopes.length ? [] : toolResultEnvelope(envelopes, flavor, {
           images: boundary.images,
           maxBytes: this.maxEnvelopeBytes,
         }),
@@ -178,11 +312,20 @@ export class RelayDelivery {
     }
   }
 
+  private settledResult(obligation: Obligation): CallToolResult | undefined {
+    if (obligation.result) return obligation.result;
+    // A pre-dispatch failure can precede decide() claiming a completed result.
+    const outcome = this.relay.inspect(obligation.callId);
+    return outcome.kind === "settled" ? outcome.result : undefined;
+  }
+
   settledOpen(): DeliveryEntry[] {
     const entries: DeliveryEntry[] = [];
     for (const obligation of this.obligations.values()) {
-      if (obligation.state === "delivered" || obligation.result === undefined) continue;
-      entries.push({ callId: obligation.callId, toolName: obligation.toolName, result: obligation.result });
+      if (obligation.state === "delivered") continue;
+      const result = this.settledResult(obligation);
+      if (!result) continue;
+      entries.push({ callId: obligation.callId, toolName: obligation.toolName, result });
     }
     return entries;
   }

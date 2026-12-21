@@ -24,8 +24,13 @@ async function open() {
   const session = await c.newSession(os.tmpdir()); item.id = session.sessionId;
   await c.setModel(item.id, thoughtRoute("gemini-3.8-flash", "low"));
   // Observe the official terminal response before the upstream AbortError wrapper.
-  const rpc = c.connection.prompt.bind(c.connection);
-  c.connection.prompt = async (request: any) => { const response = await rpc(request); c.lastTerminal = response.stopReason; return response; };
+  const agent = c.connection.agent;
+  const rpc = agent.request.bind(agent);
+  agent.request = async (method: string, ...args: unknown[]) => {
+    const response = await rpc(method, ...args);
+    if (method === "session/prompt") c.lastTerminal = response.stopReason;
+    return response;
+  };
   return item as { c: any; id: string };
 }
 async function ask(item: { c: any; id: string }, label: string, prompt: any[], expected?: string) {

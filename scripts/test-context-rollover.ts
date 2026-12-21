@@ -41,6 +41,7 @@ await fs.writeFile(config, JSON.stringify({
     midTurnEnabled: false,
     asyncEnabled: false,
   },
+  tools: { intentTracing: true },
   memory: { enabled: false },
 }));
 const args = [
@@ -50,8 +51,9 @@ const args = [
   "--no-skills", "--no-rules", "--no-context-files", "--no-title", "--no-lsp",
   "--config", config, "--system-prompt", "OFFLINE_FIXTURE",
 ];
+const { PI_INTENT_TRACING: _ignoredIntentTracing, ...inheritedEnv } = process.env;
 const env = {
-  ...process.env,
+  ...inheritedEnv,
   HOME: temporary,
   GEMINI_API_KEY: "offline-fixture",
   PI_CODING_AGENT_DIR: path.join(temporary, "agent"),

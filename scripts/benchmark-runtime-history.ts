@@ -1,21 +1,15 @@
-// Offline synthetic benchmark of the exact fingerprint functions in the bundle.
-import fs from "node:fs";
+// Offline synthetic benchmark of the runtime's history fingerprint memo.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { setImmediate as immediate } from "node:timers/promises";
-import { createHistoryFingerprintMemo } from "../extension/runtime/binding.ts";
+import { canonicalJson, messagesFingerprint as optimized } from "../extension/runtime/history-boundary.ts";
 
-const source = fs.readFileSync("extension/runtime.mjs", "utf8");
-const start = source.indexOf("function messagesFingerprint(");
-const end = source.indexOf("function findToolResult(", start);
-assert.ok(start > 0 && end > start);
-const code = source.slice(start, end).replace(/\bcreateHash\d*\b/g, "createHash");
-assert.ok(code.includes("ompMessageFingerprintMemo(message, value"));
-function load(memo: any) {
-  return Function("createHash", "ompMessageFingerprintMemo", code + ";return messagesFingerprint;")(createHash, memo);
+// The synthetic tool results contain exactly the fingerprinted fields.
+// Hash them directly to bypass the memo without retaining their identities.
+function baseline(messages: readonly unknown[]) {
+  const digests = messages.map(m => createHash("sha256").update(canonicalJson(m)).digest("hex"));
+  return createHash("sha256").update(digests.join("\n")).digest("hex");
 }
-const baseline = load((_message: any, _value: any, compute: () => string) => compute());
-const optimized = load(createHistoryFingerprintMemo());
 function fixture(chars: number, count = 100, complex = false): any[] {
   return Array.from({ length: count }, (_, i) => ({ role: "toolResult", toolCallId: String(i), toolName: "read",
     content: [{ type: "text", text: String(i) + "參考 text line\n".repeat(Math.ceil(chars / count / 13)),
@@ -23,7 +17,7 @@ function fixture(chars: number, count = 100, complex = false): any[] {
 }
 function median(samples: number[]) { return +samples.sort((a, b) => a - b)[Math.floor(samples.length / 2)].toFixed(3); }
 // Two calls model the prefix check and pending-context capture, without skipping
-// either verification. They are actual bundled functions, not full ACP turns.
+// either verification. These are history operations, not full ACP turns.
 function compare(fn: any, messages: any[]) { fn(messages.slice(0, -1)); return fn(messages); }
 for (const [name, messages] of [
   ["small", fixture(64_000)], ["1MB", fixture(1_000_000)], ["8MB", fixture(8_000_000)],

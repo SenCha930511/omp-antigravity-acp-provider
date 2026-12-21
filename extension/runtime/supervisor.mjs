@@ -20,7 +20,7 @@ const agentArgs = genericCommand ? forwardedArgs : [entryOrCommand, ...forwarded
 const parentPid = process.ppid;
 const windowsBatch = process.platform === "win32" && /\.(?:cmd|bat)$/iu.test(agentCommand);
 const agent = windowsBatch
-	? spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", `call "${agentCommand}"`, ...agentArgs], {
+	? spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/e:on", "/v:off", "/c", `call "${agentCommand}"`, ...agentArgs], {
 		stdio: ["pipe", "pipe", "pipe"],
 		windowsHide: true,
 		windowsVerbatimArguments: true,
@@ -35,6 +35,11 @@ const agent = windowsBatch
 		detached: process.platform !== "win32",
 		env: process.env,
 	});
+
+// PyInstaller's onefile bootloader removes its %TEMP%\_MEI* directory only
+// after a clean exit, and NTFS cleanup of a large runtime takes seconds. On
+// Windows the graceful path is stdin EOF, so the forced kill waits longer.
+const AGENT_GRACE_MS = process.platform === "win32" ? 10_000 : 750;
 
 let shuttingDown = false;
 let hardKillTimer;
@@ -69,9 +74,14 @@ agent.once("exit", (code, signal) => {
 	process.stdin.destroy();
 	if (!shuttingDown && signal) process.stderr.write(`Antigravity ACP agent exited on ${signal}\n`);
 	const exitCode = code ?? (signal ? 1 : 0);
-	// End forwarded stdout so the parent SDK closes immediately, then exit even
-	// though the original parent may still hold its pipe descriptors open.
-	process.stdout.end(() => process.exit(exitCode));
+	// The agent can exit while tool subprocesses keep its process group alive.
+	// Kill the remaining group before closing the supervisor, otherwise those
+	// children are reparented and survive logout/shutdown.
+	void signalAgent("SIGKILL").finally(() => {
+		// End forwarded stdout so the parent SDK closes immediately, then exit even
+		// though the original parent may still hold its pipe descriptors open.
+		process.stdout.end(() => process.exit(exitCode));
+	});
 });
 
 function shutdown(_reason, exitCode) {
@@ -87,27 +97,40 @@ function shutdown(_reason, exitCode) {
 	}
 	signalAgent("SIGTERM");
 	hardKillTimer = setTimeout(() => {
-		signalAgent("SIGKILL");
-		process.exit(exitCode);
-	}, 750);
+		void signalAgent("SIGKILL").finally(() => process.exit(exitCode));
+	}, AGENT_GRACE_MS);
 	// This timer must remain referenced: the watchdog owns killing the detached
 	// agent process group before it is allowed to exit.
 }
 
 function signalAgent(signal) {
-	try {
-		if (process.platform === "win32" && agent.pid) {
-			const args = ["/PID", String(agent.pid), "/T"];
-			if (signal === "SIGKILL") args.push("/F");
-			const killer = spawn("taskkill", args, { stdio: "ignore", windowsHide: true });
-			killer.on("error", () => {
-				try { agent.kill(signal); } catch { /* The tree is already gone. */ }
-			});
-			return;
+	return new Promise((resolve) => {
+		let settled = false;
+		const finish = () => {
+			if (settled) return;
+			settled = true;
+			resolve();
+		};
+		try {
+			if (process.platform === "win32" && agent.pid) {
+				const args = ["/PID", String(agent.pid), "/T"];
+				if (signal === "SIGKILL") args.push("/F");
+				const killer = spawn("taskkill", args, { stdio: "ignore", windowsHide: true });
+				killer.once("error", () => {
+					try { agent.kill(signal); } catch { /* The tree is already gone. */ }
+					finish();
+				});
+				killer.once("exit", finish);
+				// Never let a stuck taskkill hold the supervisor forever.
+				const timer = setTimeout(finish, 500);
+				timer.unref();
+				return;
+			}
+			if (agent.pid) process.kill(-agent.pid, signal);
+			else agent.kill(signal);
+		} catch {
+			// ESRCH means the process tree is already gone.
 		}
-		if (agent.pid) process.kill(-agent.pid, signal);
-		else agent.kill(signal);
-	} catch {
-		// ESRCH means the process tree is already gone.
-	}
+		finish();
+	});
 }

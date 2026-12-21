@@ -6,7 +6,7 @@ Install these prerequisites.
 
 - Node.js 22.19.0 or newer. CI uses Node.js 22.19.0 and npm 11.21.2.
 - Bun 1.4.4.
-- OMP 18.20.0 available as `omp` on `PATH`. The package is `@oh-my-pi/pi-coding-agent`.
+- OMP 19.4.11 available as `omp` on `PATH`. The package is `@oh-my-pi/pi-coding-agent`.
 The pinned Node and Bun versions live in `.github/actions/setup-toolchain/action.yml`. The npm pin lives in `.github/actions/setup-npm/action.yml`. The OMP pin and its lockfile live in `.github/omp-tools/`.
 
 Install exact dependencies and run the default verification suite.
@@ -18,7 +18,21 @@ npm run check
 
 `npm run check` does not start real ACP sessions or send model requests. It typechecks the full adapter and marketplace TypeScript tree, verifies the six synchronized version declarations and release helper tests, builds the bundle once, runs the portable unit and packed-tarball checks, then runs the POSIX-only, wire, and remaining runtime suites. The packed tarball is verified with an offline OMP catalog load in `check:portable` before the POSIX-only suites. The `verify` job validates the PR title for fast feedback on pull request open and synchronize. The trusted `PR title` workflow runs on `pull_request_target` and revalidates the title on open, synchronize, reopen, and edit. Pull request CI runs this full check on Ubuntu under a clean isolated `HOME`, runs the full check on macOS, and runs `npm run check:portable` on Windows. The Windows job covers typechecking, version checks, the release helper and tarball verifier tests, the unit suite, and the packed tarball; the managed-context check is invoked but self-skips on Windows. The Windows job skips the POSIX-only session-cleanup, checkpoint-lock, and read-only failure-injection tests. The Bun and wire suites run on Ubuntu and macOS. It does not run `npm run test:marketplace`, live inference, Google authentication, or credentialed sessions.
 
+To verify warm context and cold-rebuild recovery against a matching OMP source checkout, run `OMP_ACP_TEST_OMP_SOURCE=../oh-my-pi npm run test -- omp-compaction-continuity.integration`. The test launches OMP with a local ACP fixture and does not use an Antigravity account.
+
 Keep live tests separate and explicit. They consume account quota and create Antigravity sessions. Never commit or upload credentials, OAuth callbacks, user configuration, session history, downloaded Google runtimes, or generated bundles.
+
+### Probe Antigravity's ACP versions
+
+With the official `agy` binary (`agy.exe` on Windows) on `PATH`, run:
+
+```sh
+npm run probe:acp-versions -- --probe
+```
+
+The opt-in diagnostic sends one `initialize` request to each of two fresh `agy acp` processes, first requesting ACP v1, then draft v2. Each process gets a temporary home and work directory without inheriting credential or configuration variables. The report gives the selected version, identifies a v2-to-v1 fallback, and summarizes selected advertised capabilities without echoing server details or logs. A fallback is a valid result; a failed handshake returns a nonzero exit code. The probe never sends auth, session, or prompt requests and is not a test of turn support.
+
+To exercise the diagnostic offline with a fake ACP child, run `node scripts/test.mjs acp-version-probe`.
 
 ## Pull requests
 
@@ -62,7 +76,7 @@ PR validation and releases are separate. Never create a tag or publish a package
 
 The tag workflow in `.github/workflows/release.yml` runs only for pushed `v*` tags; it has no pull-request or manual trigger. It keeps four jobs and calls the reusable `release-verify.yml` workflow for pre-publish verification. `release-verify` checks the exact tag, verifies that the tagged commit is an ancestor of `origin/main`, validates the release metadata and changelog section, runs the full offline `npm run check`, sets `gitHead`, packs one tarball, and runs `node scripts/verify-release-tarball.mjs --test-packed` against that exact tarball. `publish` downloads that exact artifact, verifies its name, version, `gitHead`, and `origin/main` ancestry, and runs under the protected `npm-publish` environment with `id-token: write`. `github-release` depends on publication, verifies the downloaded tarball and published npm registry integrity, and creates or updates the GitHub release. `verify-marketplace` runs after `github-release` and runs `npm run test:marketplace` once the published version is live on npm.
 
-For a non-publishing rehearsal, run the `Release dry run` workflow with an existing `v*` tag. It calls the same `release-verify.yml` workflow with read-only permissions and no `id-token: write`, so it verifies the tag, full check, and exact tarball without publishing or creating a GitHub release (enable `verify_marketplace` only for a tag already published on npm). It does not prove OIDC, provenance, registry publication, or GitHub release creation; only a real protected-tag release can prove those. The dry run checks out the tag, so the tag must contain the current release verifier and toolchain actions; older tags that predate them may fail.
+For a non-publishing rehearsal, run the `Release dry run` workflow with an existing `v*` tag. It calls the same `release-verify.yml` workflow with read-only permissions and no `id-token: write`, so it verifies the tag, full check, and exact tarball without publishing or creating a GitHub release. Enable `verify_marketplace` to clone the tag and verify marketplace install, registration, version, and uninstall; published tags additionally run the first-load and offline-cache checks, while unpublished backfill tags skip them. It does not prove OIDC, provenance, registry publication, or GitHub release creation; only a real protected-tag release can prove those. The dry run checks out the tag, so the tag must contain the current release verifier and toolchain actions; older tags that predate them may fail.
 
 Restrict `npm-publish` deployments to `v*` tags. The environment is created on first use without protection rules, so configure the tag restriction before pushing the first release tag. The verification job sets the release commit as `gitHead` before packing and verifies that the checked-out `HEAD` is the tag commit on `origin/main`. The publish and release jobs consume the uploaded tarball instead of repacking, so later steps cannot silently publish different contents. A tarball publish does not run `prepublishOnly`; the release verification job's full check and exact-tarball `test-packed.mjs` run are the publishing gate.
 

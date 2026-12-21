@@ -6,6 +6,7 @@ declare module "proper-lockfile" {
     onCompromised?: (error: Error) => void;
   }
   export function lock(file: string, options?: LockOptions): Promise<() => Promise<void>>;
+  export function check(file: string, options?: Pick<LockOptions, "realpath" | "stale">): Promise<boolean>;
 }
 
 declare module "unzipper" {

@@ -9,7 +9,7 @@ import { CatalogStore } from "../extension/catalog-store.ts";
 import { keychain, secretService } from "../extension/auth-sync.ts";
 import type { OmpCommandContext } from "../extension/auth-sync.ts";
 import { registerOmpAdapter } from "../extension/index.ts";
-import { MANAGED_AUTH_MARKER, TierConnection, usableApiKey } from "../extension/runtime.mjs";
+import { MANAGED_AUTH_MARKER, TierConnection, sharedDaemonCredentialFingerprint, usableApiKey } from "../extension/runtime.mjs";
 import type { SessionCleanup } from "../extension/session-cleanup.ts";
 
 type AuthRequest = { methodId: string; _meta?: Record<string, unknown> };
@@ -140,6 +140,7 @@ test("only a non-empty trimmed key different from the managed marker is a creden
 test("catalog discovery and refresh authenticate with the request key instead of local login", async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-api-key-catalog-"));
   const requests: AuthRequest[] = [];
+  const connectionOptions: Array<ConstructorParameters<typeof TierConnection>[0]> = [];
   let received: string | undefined;
   try {
     const store = new CatalogStore(path.join(root, "models.json"), {} as unknown as SessionCleanup,
@@ -149,17 +150,22 @@ test("catalog discovery and refresh authenticate with the request key instead of
         received = apiKey;
         if (!usableApiKey(apiKey)) throw new Error("not signed in");
       },
-      () => discoveryConnection(requests));
+      options => {
+        connectionOptions.push(options);
+        return discoveryConnection(requests);
+      });
     const models = await store.discoverModels("  AIza-stored  ");
     assert.equal(models[0]?.modelId, "gemini-3.8-flash");
     assert.equal(received, "  AIza-stored  ");
     assert.deepEqual(requests, [{ methodId: "api-key", _meta: { "api-key": "AIza-stored" } }]);
+    assert.equal(connectionOptions[0]?.sharedDaemonCredential, sharedDaemonCredentialFingerprint("  AIza-stored  "));
 
     requests.length = 0;
     const refreshed = await store.refresh({ defaults: {}, models: {} }, " AIza-refresh ");
     assert.equal(refreshed[0]?.id, "gemini-3.8-flash");
     assert.equal(received, " AIza-refresh ");
     assert.deepEqual(requests, [{ methodId: "api-key", _meta: { "api-key": "AIza-refresh" } }]);
+    assert.equal(connectionOptions[1]?.sharedDaemonCredential, sharedDaemonCredentialFingerprint(" AIza-refresh "));
     await assert.rejects(store.discoverModels(MANAGED_AUTH_MARKER), /not signed in/);
   } finally {
     await fs.rm(root, { recursive: true, force: true });

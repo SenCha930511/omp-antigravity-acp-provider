@@ -253,7 +253,11 @@ export function readModelStepsAfter(dbPath: string, afterIdx: number): StepUsage
         let lastRowIdx = cursor;
         for (const row of rows) {
           const rawIdx = row.idx;
-          const idx = typeof rawIdx === "number" && Number.isFinite(rawIdx) ? rawIdx : typeof rawIdx === "bigint" ? Number(rawIdx) : undefined;
+          const idx = typeof rawIdx === "number"
+            ? (Number.isSafeInteger(rawIdx) && rawIdx >= 0 ? rawIdx : undefined)
+            : typeof rawIdx === "bigint" && rawIdx >= 0n && rawIdx <= BigInt(Number.MAX_SAFE_INTEGER)
+              ? Number(rawIdx)
+              : undefined;
           if (idx !== undefined && idx > lastRowIdx) lastRowIdx = idx;
           const rawMetadata = row.metadata;
           const metadata = rawMetadata instanceof Uint8Array

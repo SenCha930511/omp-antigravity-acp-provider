@@ -2,6 +2,12 @@ import type { AnyMessage, Stream } from "@agentclientprotocol/sdk";
 
 export const DEFAULT_MAX_FRAME_BYTES = 32 * 1024 * 1024;
 
+export function validateMaxFrameBytes(value: number): void {
+	if (!Number.isSafeInteger(value) || value < 1024) {
+		throw new RangeError("maxFrameBytes must be a safe integer of at least 1024");
+	}
+}
+
 export interface BoundedNdjsonOptions {
 	maxFrameBytes?: number;
 	onProtocolError?: (error: Error) => void;
@@ -10,9 +16,8 @@ export interface BoundedNdjsonOptions {
 }
 
 /**
- * ACP SDK's stock NDJSON adapter is intentionally permissive and unbounded.
- * This adapter keeps the official connection implementation while enforcing a
- * hard per-frame limit and failing the transport on malformed protocol output.
+ * Keep the adapter’s configurable frame limit, compatibility-noise accounting
+ * and strict protocol failure handling underneath the SDK connection.
  */
 export function boundedNdjsonStream(
 	output: WritableStream<Uint8Array>,
@@ -20,9 +25,7 @@ export function boundedNdjsonStream(
 	options: BoundedNdjsonOptions = {},
 ): Stream {
 	const maxFrameBytes = options.maxFrameBytes ?? DEFAULT_MAX_FRAME_BYTES;
-	if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes < 1024) {
-		throw new RangeError("maxFrameBytes must be a safe integer of at least 1024");
-	}
+	validateMaxFrameBytes(maxFrameBytes);
 
 	const encoder = new TextEncoder();
 	const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -129,9 +132,8 @@ export function boundedNdjsonStream(
 				queuedIndex = 0;
 				const error = cause instanceof Error ? cause : new Error(String(cause));
 				options.onProtocolError?.(error);
-				// ACP SDK 0.16.1 starts its receive loop without observing the
-				// returned promise. Closing lets its loop settle cleanly while the
-				// connection races requests against onProtocolError.
+				// The connection races requests against onProtocolError, so its
+				// reader can close without surfacing the same failure twice.
 				if (options.closeOnProtocolError) controller.close();
 				else controller.error(error);
 				releaseReader();

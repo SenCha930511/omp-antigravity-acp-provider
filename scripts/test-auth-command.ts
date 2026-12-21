@@ -18,6 +18,7 @@ process.env.GEMINI_HOME = geminiHome;
 // A local executable makes ensureAntigravityAcpReady resolve offline; the
 // loginGoogle prototype stub below keeps it from ever being spawned.
 process.env.AGY_ACP_BIN = process.execPath;
+const originalApplicable = keychain.applicable;
 const originalPresent = keychain.present;
 const originalRemove = keychain.remove;
 const originalSecretPresent = secretService.present;
@@ -34,8 +35,9 @@ const keychainCalls: string[] = [];
 const hooks = new Map<string, Function>();
 let command: any;
 try {
-  // This fixture exercises the macOS keychain path on every host; keep the
+  // This fixture exercises a removable macOS keychain on every host; keep the
   // Linux Secret Service probe away from the real user keyring.
+  keychain.applicable = true;
   secretService.present = async () => undefined;
   secretService.remove = async () => undefined;
   secretService.applicable = false;
@@ -151,6 +153,45 @@ try {
   await assert.rejects(command.handler("logout", context), /Wait for active Antigravity requests/);
   SessionRuntimePool.prototype.values = originalPoolValues;
   assert.ok(ompCredentials.has("antigravity-acp-provider"), "Refused logout must keep the OMP marker");
+
+  // logout with one failing runtime must not let another runtime clear shared
+  // sessions or credentials. The auth coordinator clears those only after the
+  // whole pool has closed successfully.
+  await fs.writeFile(path.join(geminiHome, "antigravity-acp", "acp_token.json"), JSON.stringify({ refresh_token: "secret-ref" }));
+  await fs.writeFile(path.join(stateDir, "sessions.json"), JSON.stringify([sessionRecord], null, 2));
+  let sharedSessionClears = 0;
+  const sharedSessionStore = { clear: async () => { sharedSessionClears++; } };
+  const runtimeA = Object.create(AntigravityRuntime.prototype) as AntigravityRuntime;
+  Object.assign(runtimeA, {
+    disposed: false,
+    quotaCache: undefined,
+    quotaCacheOwner: undefined,
+    closeBindings: async () => {},
+    activeConnections: new Set(),
+    sessionStore: sharedSessionStore,
+  });
+  const runtimeB = Object.create(AntigravityRuntime.prototype) as AntigravityRuntime;
+  Object.assign(runtimeB, {
+    disposed: false,
+    quotaCache: undefined,
+    quotaCacheOwner: undefined,
+    closeBindings: async () => {},
+    activeConnections: new Set([{ process: { alive: true } }]),
+    sessionStore: sharedSessionStore,
+  });
+  SessionRuntimePool.prototype.values = function () {
+    return [
+      { runtime: runtimeA, isBusy: () => false },
+      { runtime: runtimeB, isBusy: () => false },
+    ];
+  } as any;
+  await assert.rejects(command.handler("logout", context), /still running; credentials were not removed/);
+  SessionRuntimePool.prototype.values = originalPoolValues;
+  assert.equal(sharedSessionClears, 0, "a surviving runtime must not let a peer clear shared sessions");
+  assert.equal(await fs.readFile(path.join(geminiHome, "antigravity-acp", "acp_token.json"), "utf8"),
+    JSON.stringify({ refresh_token: "secret-ref" }));
+  assert.equal(JSON.parse(await fs.readFile(path.join(stateDir, "sessions.json"), "utf8")).length, 1);
+  assert.ok(ompCredentials.has("antigravity-acp-provider"), "Failed global logout must keep the OMP marker");
 
   // logout: real upstream runtime.logout() against isolated directories.
   await fs.writeFile(path.join(geminiHome, "antigravity-acp", "acp_token.json"), JSON.stringify({ refresh_token: "secret-ref" }));
@@ -279,6 +320,7 @@ try {
   assert.equal(followNotices().length, 2, "Clearing the keyring must not schedule a followed logout");
   console.log("Account view, login dialog mapping, logout isolation, busy guard and OMP-logout following: PASS");
 } finally {
+  keychain.applicable = originalApplicable;
   keychain.present = originalPresent;
   keychain.remove = originalRemove;
   secretService.present = originalSecretPresent;

@@ -1,10 +1,11 @@
 // OMP-facing seam over the owned ACP connection.
 // OMP effort -> advertised legacy ID -> official model/thought selectors.
-import { AntigravityAcpConnection, type AntigravityConnectionHandlers, type SessionMeta } from "./runtime/acp/connection.ts";
+import { AcpForkSetupError, AntigravityAcpConnection, classifyRecoveryFailure, type AntigravityConnectionHandlers, type SessionMeta, type TargetedForkInput, type TargetedForkMeta } from "./runtime/acp/connection.ts";
 import { resolveAntigravityAcpDirectory } from "./runtime/acp/antigravity.ts";
 import type { AcpNewSessionResponse, SessionState } from "./runtime/acp/session-state.ts";
+import type { OmpModelPromptEvidence, OmpRoutedConnection } from "./runtime/runtime.ts";
 import { choices, resolveSelection, selector } from "./selectors.ts";
-import { normalizeInitializeResponse, sessionRoutingRequest, type NativeToolMode, type SessionRpcRequest, type SessionRoutingKind } from "./tool-routing.ts";
+import { isCanonicalForkMessageId, normalizeInitializeResponse, sessionRoutingRequest, type NativeToolMode, type SessionRpcRequest, type SessionRoutingKind } from "./tool-routing.ts";
 import { showAcpUpdate } from "./activity-presentation.ts";
 import { alignContextTokens, applyCompactionChunk, applyCompactionUpdate, isTerminalCompaction, type AcpCompactionNotice, type AcpCompactionRecord } from "./acp-compaction.ts";
 import { AgentNoticeFilter, type AgentNoticeCapture } from "./agent-notices.ts";
@@ -15,7 +16,7 @@ import type { SessionCleanup } from "./session-cleanup.ts";
 import type { Diagnostics } from "./diagnostics.ts";
 import { deferredAbortSignal, isSteerAbort, steerMode as resolveSteerMode, steerTimings as resolveSteerTimings, type SteerMode, type SteerTimings } from "./turn-cancellation.ts";
 import { PermissionIdentityRegistry } from "./permission-identity.ts";
-import type { AvailableCommand, InitializeResponse, McpServer, PromptResponse } from "@agentclientprotocol/sdk";
+import type { AvailableCommand, InitializeResponse, McpServer, PromptResponse } from "@agentclientprotocol/sdk/unstable";
 
 const CONTINUATION_PROMPT = "Continue exactly where your previous output stopped. Do not repeat any earlier text.";
 function continuationLimit(): number {
@@ -93,14 +94,14 @@ export function mergeContinuationResponse(first: PromptResponse, next: PromptRes
 }
 
 type UpdateHandler = NonNullable<NonNullable<ConstructorParameters<typeof AntigravityAcpConnection>[0]["handlers"]>["onUpdate"]>;
-export class TierConnection extends AntigravityAcpConnection {
+export class TierConnection extends AntigravityAcpConnection implements OmpRoutedConnection {
   confirmedThinking: { model: string; effort: string } | undefined;
   debugToolUpdates: boolean;
   activePrompts = 0;
   usageQueryCount = 0;
   usageQueryMs = 0;
   usageMode: "auto" | "off" = "auto";
-  readonly contextUsage = new Map<string, { used: number; size: number }>();
+  readonly contextUsage = new Map<string, { used: number; size: number; rev: number; promptStartRev: number }>();
   readonly compactions = new Map<string, Map<string, AcpCompactionRecord>>();
   readonly usageStatus = new Map<string, { source: string; cache: string; error?: string }>();
   // Session SQLite stores live under the ACP app-data directory; injected in
@@ -110,9 +111,8 @@ export class TierConnection extends AntigravityAcpConnection {
   private readonly ompContextWindows = new Map<string, number>();
   private readonly usageBaselines = new Map<string, SessionUsage>();
   private readonly usageCaptures = new Map<string, { text: string }>();
+  private readonly modelCaptures = new Map<string, OmpModelPromptEvidence>();
   private readonly usageReads = new Map<string, Promise<SessionUsage | undefined>>();
-  private readonly usageCommands = new Set<string>();
-  private readonly usageCommandWaiters = new Map<string, Set<(available: boolean) => void>>();
   private cleanup?: SessionCleanup;
   private diagnostics?: Diagnostics;
   private readonly firstOutput = new Map<string, number>();
@@ -120,7 +120,10 @@ export class TierConnection extends AntigravityAcpConnection {
   private readonly pendingOwned = new Set<string>();
   private ownershipRetry?: Promise<void>;
   private cleanupLeases = new Map<string, string>();
+  // A local shared-transport exit says nothing about whether agy unloaded S1.
+  private readonly sharedUpstreamLeases = new Map<string, string>();
   toolRouting: { nativeTools: NativeToolMode; channel: "pending" | "system-append" | "legacy-prompt" } | undefined;
+  private ompDeferSystemPromptToResume = false;
   private ompSystemInstructions = "";
   private ompSessionKind: SessionRoutingKind = "main";
   private ompProjectedToolNames: readonly string[] = [];
@@ -175,68 +178,136 @@ export class TierConnection extends AntigravityAcpConnection {
   private installHandlers(): void {
     const handlers = this.ompHandlers;
     this.noticeHandler = handlers.onUpdate;
-    this.setHandlers({ ...handlers, onPermission: async request => {
-      await this.emitHeldNotice(request.sessionId);
+    const onHiddenToolAttempt = (sessionId: string) => {
+      this.noteHiddenActivity(sessionId);
+      handlers.onHiddenToolAttempt?.(sessionId);
+    };
+    this.setHandlers({ ...handlers, onHiddenToolAttempt, onPermission: async request => {
+      const held = this.emitHeldNotice(request.sessionId);
+      this.resetModelOutput(request.sessionId);
+      if (!handlers.onPermission || this.steerMuted.has(request.sessionId)) this.noteHiddenActivity(request.sessionId);
+      await held;
       const decision = this.permissionIdentity?.check(request.sessionId, this.permissionTurn(request.sessionId), request);
-      if (decision) return decision;
+      if (decision) {
+        this.noteHiddenActivity(request.sessionId);
+        handlers.onHiddenToolAttempt?.(request.sessionId);
+        return decision;
+      }
       return handlers.onPermission ? handlers.onPermission(request) : { outcome: { outcome: "cancelled" } };
     }, onUpdate: async notification => {
+      const id = notification.sessionId;
       const update = notification.update as {
         sessionUpdate?: string;
         availableCommands?: AvailableCommand[];
         used?: number;
         size?: number;
         content?: { type?: string; text?: string };
+        messageId?: unknown;
         compactionId?: unknown;
         status?: unknown;
         summary?: unknown;
         error?: unknown;
       };
-      this.permissionIdentity?.record(notification.sessionId, this.permissionTurn(notification.sessionId), update);
-      if (this.noticeClosed?.has(notification.sessionId) && STEER_FROZEN_UPDATES.has(update.sessionUpdate ?? "")) return;
+      this.permissionIdentity?.record(id, this.permissionTurn(id), update);
+      const capture = this.usageCaptures.get(id);
+      const frozen = STEER_FROZEN_UPDATES.has(update.sessionUpdate ?? "");
+      if (!capture && this.noticeClosed?.has(id) && frozen) return;
+      // The base connection also tracks this on the real sessionUpdate path;
+      // keep the wrapper path in sync for callers that invoke the installed
+      // handler directly (standby/rebind tests and synthetic transports).
       if (update.sessionUpdate === "available_commands_update" && update.availableCommands) {
         this.updateUsageCommands(notification.sessionId, update.availableCommands);
       }
-      if (update.sessionUpdate === "usage_update" && typeof update.used === "number" && Number.isSafeInteger(update.used) && typeof update.size === "number" && Number.isSafeInteger(update.size)) {
-        this.contextUsage.set(notification.sessionId, { used: update.used, size: update.size });
+      // Supplemental /usage prompts are accounting reads, not model boundaries.
+      if (!capture && update.sessionUpdate === "usage_update"
+        && typeof update.used === "number" && Number.isSafeInteger(update.used) && update.used >= 0
+        && typeof update.size === "number" && Number.isSafeInteger(update.size) && update.size > 0) {
+        const previous = this.contextUsage.get(id);
+        this.contextUsage.set(id, {
+          used: update.used, size: update.size,
+          rev: (previous?.rev ?? 0) + 1, promptStartRev: previous?.promptStartRev ?? 0,
+        });
       }
       if (update.sessionUpdate === "compaction_update" || update.sessionUpdate === "compaction_summary_chunk") {
-        await this.emitHeldNotice(notification.sessionId);
-        this.recordCompaction(notification.sessionId, update);
+        const held = this.emitHeldNotice(id);
+        if (update.status === "completed") {
+          const evidence = this.modelCaptures?.get(id);
+          if (evidence) {
+            this.resetModelOutput(id);
+            evidence.anchorInvalidated = true;
+          }
+        }
+        this.recordCompaction(id, update);
+        await held;
         // Keep the server-owned summary out of OMP's transcript, but let the
         // runtime mark a binding unsafe when a tool/permission is parked.
         if (showAcpUpdate(notification, this.debugToolUpdates)) await handlers.onUpdate?.(notification);
         return;
       }
-      const capture = this.usageCaptures.get(notification.sessionId);
+      const isToolUpdate = update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update";
+      const isAgentMessage = update.sessionUpdate === "agent_message_chunk";
+      const isThought = update.sessionUpdate === "agent_thought_chunk";
       if (capture) {
-        if (update.sessionUpdate === "agent_message_chunk" && update.content?.type === "text" && typeof update.content.text === "string") {
+        if (isToolUpdate) handlers.onHiddenToolAttempt?.(id);
+        if (isAgentMessage && update.content?.type === "text" && typeof update.content.text === "string") {
           capture.text += update.content.text;
         }
         return;
       }
+      const visible = showAcpUpdate(notification, this.debugToolUpdates);
+      if (this.steerMuted.has(id)) {
+        if (isAgentMessage || isThought || isToolUpdate) this.noteHiddenActivity(id);
+        // Draining updates extend the steering grace without modifying the
+        // retained transcript or introducing a new candidate anchor.
+        for (const listener of [...this.steerActivity.get(id) ?? []]) listener();
+        if (frozen) return;
+      }
+      if (isToolUpdate && !visible) this.noteHiddenActivity(id);
+
       let forward = notification;
-      if (update.sessionUpdate === "agent_message_chunk" && update.content?.type === "text" && typeof update.content.text === "string") {
-        const text = this.noticeFilter.accept(notification.sessionId, update.content.text);
+      if (isAgentMessage && update.content?.type === "text" && typeof update.content.text === "string") {
+        const retriesBefore = this.noticeFilter.retryNotices;
+        const text = this.noticeFilter.accept(id, update.content.text, typeof update.messageId === "string" ? update.messageId : undefined);
+        const messageId = this.noticeFilter.emittedMessageId(id);
+        // A filtered notice can emit only a formatting newline, without
+        // any model content. It must not replace the last genuine output.
+        if (text && /[^\n]/.test(text)) this.captureModelMessageId(id, messageId);
+        if (this.noticeFilter.retryNotices > retriesBefore) await handlers.onActivity?.(id);
         if (text === undefined) return;
-        this.markFirstOutput(notification.sessionId);
-        if (text !== update.content.text) {
-          forward = { ...notification, update: { ...update, content: { ...update.content, text } } } as typeof notification;
+        this.markFirstOutput(id);
+        if (text !== update.content.text || messageId !== update.messageId) {
+          forward = { ...notification, update: { ...notification.update, content: { ...update.content, text }, messageId } } as typeof notification;
         }
-      } else if (update.sessionUpdate !== "agent_message_chunk" ||
-        update.content?.type !== "text" || typeof update.content.text !== "string") {
-        await this.emitHeldNotice(notification.sessionId);
+      } else {
+        const held = this.emitHeldNotice(id);
+        if (isToolUpdate) this.resetModelOutput(id);
+        if (isThought || isAgentMessage) this.captureModelMessageId(id, update.messageId);
+        await held;
       }
-      if (this.steerMuted.has(notification.sessionId)) {
-        // The turn cannot be cancelled and is draining towards its natural
-        // end: the update proves it is alive and extends the steering grace,
-        // while output-mutating updates stay frozen so the checkpointed
-        // fingerprint still matches what OMP retained at the boundary.
-        for (const listener of [...this.steerActivity.get(notification.sessionId) ?? []]) listener();
-        if (STEER_FROZEN_UPDATES.has(update.sessionUpdate ?? "")) return;
-      }
-      if (showAcpUpdate(forward, this.debugToolUpdates)) await handlers.onUpdate?.(forward);
+      if (visible) await handlers.onUpdate?.(forward);
+      else if (isToolUpdate) handlers.onHiddenToolAttempt?.(id);
     } });
+  }
+
+  private noteHiddenActivity(sessionId: string): void {
+    const evidence = this.modelCaptures?.get(sessionId);
+    if (!evidence) return;
+    evidence.sawMutedOrHiddenActivity = true;
+    if (this.steerMuted.has(sessionId)) evidence.anchorInvalidated = true;
+  }
+
+  private resetModelOutput(sessionId: string): void {
+    const evidence = this.modelCaptures?.get(sessionId);
+    if (!evidence) return;
+    evidence.messageId = undefined;
+    evidence.finalOutput = "none";
+  }
+
+  private captureModelMessageId(sessionId: string, messageId: unknown): void {
+    const evidence = this.modelCaptures?.get(sessionId);
+    if (!evidence || evidence.anchorInvalidated) return;
+    evidence.messageId = isCanonicalForkMessageId(messageId) ? messageId : undefined;
+    evidence.finalOutput = evidence.messageId ? "identified" : "unidentified";
   }
 
   // The complete OMP system instruction is only known once the turn context is
@@ -244,6 +315,10 @@ export class TierConnection extends AntigravityAcpConnection {
   // The runtime sets it after initialize and before those RPCs.
   setOmpSystemInstructions(text: string): void {
     this.ompSystemInstructions = text;
+  }
+
+  setOmpDeferSystemPromptToResume(defer: boolean): void {
+    this.ompDeferSystemPromptToResume = defer;
   }
 
   // A shadow binding routes an ephemeral side turn; every ordinary caller keeps
@@ -265,48 +340,23 @@ export class TierConnection extends AntigravityAcpConnection {
     this.usageBaselines.clear();
   }
 
-  private updateUsageCommands(sessionId: string, commands: readonly AvailableCommand[]): void {
-    const available = commands.some(command => command.name === "usage");
-    if (available) this.usageCommands.add(sessionId);
-    else this.usageCommands.delete(sessionId);
-    this.resolveUsageCommandWaiters(sessionId, available);
-  }
-
-  async waitForUsageCommand(sessionId: string, timeoutMs = 5_000, signal?: AbortSignal): Promise<boolean> {
-    if (this.usageCommands.has(sessionId)) return true;
-    if (timeoutMs <= 0 || signal?.aborted) return false;
-    const { promise, resolve } = Promise.withResolvers<boolean>();
-    let waiters = this.usageCommandWaiters.get(sessionId);
-    if (!waiters) {
-      waiters = new Set();
-      this.usageCommandWaiters.set(sessionId, waiters);
-    }
-    const settle = (available: boolean) => {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
-      waiters.delete(settle);
-      if (!waiters.size && this.usageCommandWaiters.get(sessionId) === waiters) this.usageCommandWaiters.delete(sessionId);
-      resolve(available);
-    };
-    waiters.add(settle);
-    const onAbort = () => settle(false);
-    signal?.addEventListener("abort", onAbort, { once: true });
-    const timer = setTimeout(() => settle(false), timeoutMs);
-    return promise;
-  }
-
-  private resolveUsageCommandWaiters(sessionId: string, available: boolean): void {
-    const waiters = this.usageCommandWaiters?.get(sessionId);
-    this.usageCommandWaiters?.delete(sessionId);
-    if (waiters) for (const settle of waiters) settle(available);
-  }
-
   setOmpContextWindow(sessionId: string, contextWindow: number): void {
     if (Number.isSafeInteger(contextWindow) && contextWindow > 0) this.ompContextWindows.set(sessionId, contextWindow);
   }
 
   getOmpContextWindow(sessionId: string): number | undefined {
     return this.ompContextWindows.get(sessionId);
+  }
+
+  getContextUsageRevision(sessionId: string): number {
+    return this.contextUsage.get(sessionId)?.rev ?? 0;
+  }
+
+  getFreshContextTokens(sessionId: string, sinceRev: number): number | undefined {
+    const context = this.contextUsage.get(sessionId);
+    if (!context || !(context.rev > Math.max(sinceRev, context.promptStartRev))) return undefined;
+    const aligned = alignContextTokens(context.used, context.size, this.getOmpContextWindow(sessionId));
+    return aligned > 0 ? aligned : undefined;
   }
 
   recordCompaction(sessionId: string, update: {
@@ -368,13 +418,47 @@ export class TierConnection extends AntigravityAcpConnection {
 
   // Session routing is computed per call from the same pure builder the tests
   // exercise, then handed to the base method as the official `_meta` argument.
-  protected async sessionMeta(request: SessionRpcRequest): Promise<SessionMeta | undefined> {
+  protected async sessionMeta<T extends SessionRpcRequest>(request: T, includeSystemPrompt = true): Promise<T["_meta"]> {
     const routing = this.toolRouting;
     if (!routing) return request._meta;
     const routed = sessionRoutingRequest(request, await this.initialize(), routing.nativeTools,
-      this.ompSystemInstructions, this.ompSessionKind, this.ompProjectedToolNames.length > 0, this.ompProjectedToolNames);
+      this.ompSystemInstructions, this.ompSessionKind, this.ompProjectedToolNames.length > 0, this.ompProjectedToolNames,
+      { includeSystemPrompt });
     routing.channel = routed === request ? "legacy-prompt" : "system-append";
     return routed._meta;
+  }
+
+  protected override async forkSessionMeta(input: TargetedForkInput, target: TargetedForkMeta): Promise<SessionMeta> {
+    return this.sessionMeta({ sessionId: input.sessionId, cwd: input.cwd, mcpServers: input.mcpServers, _meta: target }, input.includeSystemPrompt);
+  }
+
+  override async forkSession(input: TargetedForkInput, signal?: AbortSignal): Promise<AcpNewSessionResponse> {
+    await this.protectSession(input.sessionId);
+    try {
+      const session = await super.forkSession(input, signal);
+      this.usageBaselines.delete(session.sessionId);
+      await this.registerOwnedSession(session.sessionId);
+      if ("availableCommands" in session && Array.isArray(session.availableCommands)) {
+        this.updateUsageCommands(session.sessionId, session.availableCommands);
+      }
+      return session;
+    } catch (error) {
+      if (error instanceof AcpForkSetupError) {
+        this.usageBaselines.delete(error.childSessionId);
+        await this.registerOwnedSession(error.childSessionId);
+      }
+      throw error;
+    }
+  }
+
+  private async registerOwnedSession(id: string): Promise<void> {
+    if (!this.cleanup) return;
+    try {
+      this.cleanupLeases.set(id, await this.cleanup.acquire(id, true, this.process.leasePid ?? this.process.pid!));
+    } catch {
+      this.pendingOwned.add(id);
+      console.warn("[ACP cleanup] Registration deferred; preserving session files and retrying.");
+    }
   }
 
   private async retryStartupAuthRace<T>(signal: AbortSignal | undefined, call: () => Promise<T>): Promise<T> {
@@ -412,55 +496,76 @@ export class TierConnection extends AntigravityAcpConnection {
     mcpServers: McpServer[] = [],
     meta?: SessionMeta,
   ): Promise<AcpNewSessionResponse> {
-    const routed = await this.sessionMeta({ cwd, mcpServers, ...(meta === undefined ? {} : { _meta: meta }) });
+    const routed = await this.sessionMeta({ cwd, mcpServers, ...(meta === undefined ? {} : { _meta: meta }) }, !this.ompDeferSystemPromptToResume);
     const session = await this.retryStartupAuthRace(signal, () => super.newSession(cwd, signal, mcpServers, routed));
-    if (this.cleanup) {
-      try { this.cleanupLeases.set(session.sessionId, await this.cleanup.acquire(session.sessionId, true, this.process.pid!)); }
-      catch { this.pendingOwned.add(session.sessionId); console.warn("[ACP cleanup] Registration deferred; preserving session files and retrying."); }
-    }
+    await this.registerOwnedSession(session.sessionId);
     this.usageBaselines.set(session.sessionId, { input: 0, completion: 0, thinking: 0, cached: 0, total: 0 });
-    if ("availableCommands" in session && Array.isArray(session.availableCommands)) {
-      this.updateUsageCommands(session.sessionId, session.availableCommands);
-    }
     return session;
   }
 
   private async protectSession(id: string) {
-    if (this.cleanup && !this.cleanupLeases.has(id)) {
-      // Lease before the resume/load RPC, including while the server replays.
-      this.cleanupLeases.set(id, await this.cleanup.acquire(id, false, this.process.pid!, 5000));
+    if (!this.cleanup || this.cleanupLeases.has(id)) return;
+    // Lease before replay; a deferred new-session registration still owns the files.
+    const owned = this.pendingOwned.has(id);
+    try {
+      this.cleanupLeases.set(id, await this.cleanup.acquire(id, owned, this.process.leasePid ?? this.process.pid!, 5000));
+      if (owned) this.pendingOwned.delete(id);
+    } catch (error) {
+      // An owned session can continue with registration still deferred. An
+      // existing session needs a lease to exclude cleanup by another process.
+      if (!owned) throw error;
     }
   }
   override async resumeSession(
-    sessionId: string,
-    cwd: string,
-    mcpServers: McpServer[] = [],
-    signal?: AbortSignal,
-    meta?: SessionMeta,
+    sessionId: string, cwd: string, mcpServers: McpServer[] = [], signal?: AbortSignal,
+    meta?: SessionMeta, includeSystemPrompt = true,
   ): Promise<SessionState> {
-    await this.protectSession(sessionId);
-    const routed = await this.sessionMeta({ sessionId, cwd, mcpServers, ...(meta === undefined ? {} : { _meta: meta }) });
-    const session = await this.retryStartupAuthRace(signal, () => super.resumeSession(sessionId, cwd, mcpServers, signal, routed));
-    if ("availableCommands" in session && Array.isArray(session.availableCommands)) {
-      this.updateUsageCommands(sessionId, session.availableCommands);
-    }
-    return session;
+    return this.restoreSession("resume", sessionId, cwd, mcpServers, signal, meta, includeSystemPrompt);
   }
+
   override async loadSession(
-    sessionId: string,
-    cwd: string,
-    mcpServers: McpServer[] = [],
-    signal?: AbortSignal,
-    meta?: SessionMeta,
+    sessionId: string, cwd: string, mcpServers: McpServer[] = [], signal?: AbortSignal,
+    meta?: SessionMeta, includeSystemPrompt = true,
   ): Promise<SessionState> {
-    await this.protectSession(sessionId);
-    const routed = await this.sessionMeta({ sessionId, cwd, mcpServers, ...(meta === undefined ? {} : { _meta: meta }) });
-    const session = await this.retryStartupAuthRace(signal, () => super.loadSession(sessionId, cwd, mcpServers, signal, routed));
-    if ("availableCommands" in session && Array.isArray(session.availableCommands)) {
-      this.updateUsageCommands(sessionId, session.availableCommands);
-    }
-    return session;
+    return this.restoreSession("load", sessionId, cwd, mcpServers, signal, meta, includeSystemPrompt);
   }
+
+  private async restoreSession(
+    method: "resume" | "load", sessionId: string, cwd: string, mcpServers: McpServer[],
+    signal: AbortSignal | undefined, meta: SessionMeta | undefined, includeSystemPrompt: boolean,
+  ): Promise<SessionState> {
+    const routed = await this.sessionMeta({ sessionId, cwd, mcpServers, ...(meta === undefined ? {} : { _meta: meta }) }, includeSystemPrompt);
+    // An attach can outlive a shared client. Keep an upstream guard through
+    // the RPC, not just after we have a successful response and a binding.
+    const guard = this.cleanup && this.process.shared && !this.sharedUpstreamLeases.has(sessionId);
+    if (guard) {
+      await this.initialize(signal);
+      await this.protectSupersededSharedSession(sessionId);
+    }
+    try {
+      await this.protectSession(sessionId);
+    } catch (error) {
+      if (guard) await this.releaseSupersededSharedLease(sessionId);
+      throw error;
+    }
+    let attached = false;
+    try {
+      const state = await this.retryStartupAuthRace(signal, () => method === "load"
+        ? super.loadSession(sessionId, cwd, mcpServers, signal, routed)
+        : super.resumeSession(sessionId, cwd, mcpServers, signal, routed));
+      attached = true;
+      return state;
+    } catch (error) {
+      if (classifyRecoveryFailure(error) !== "uncertain") {
+        attached = this.hasSessionState(sessionId);
+        await this.releaseUnloadedSession(sessionId);
+      }
+      throw error;
+    } finally {
+      if (guard && attached) await this.releaseSupersededSharedLease(sessionId).catch(() => { /* Retried by the cleanup ledger. */ });
+    }
+  }
+
   private dropSessionState(id: string) {
     this.contextUsage?.delete(id);
     this.compactions?.delete(id);
@@ -469,6 +574,9 @@ export class TierConnection extends AntigravityAcpConnection {
     this.usageBaselines?.delete(id);
     this.usageCommands?.delete(id);
     this.usageReads?.delete(id);
+    this.usageCaptures?.delete(id);
+    this.firstOutput?.delete(id);
+    this.modelCaptures?.delete(id);
     this.noticeFilter?.forget(id);
     this.noticeClosed?.delete(id);
     // Captured failure evidence outlives the per-turn forget so the finished
@@ -481,6 +589,7 @@ export class TierConnection extends AntigravityAcpConnection {
   }
 
   consumeNoticeCapture(sessionId: string): AgentNoticeCapture | undefined {
+    this.noticeFilter.captureHeldNotice(sessionId);
     const captured = this.noticeFilter.captured(sessionId);
     if (!captured.terminal && !captured.apiDetail && !captured.refusedDetail) return undefined;
     return this.noticeFilter.consumeCaptured(sessionId);
@@ -490,25 +599,75 @@ export class TierConnection extends AntigravityAcpConnection {
   }
   private async emitHeldNotice(sessionId: string, force = false): Promise<void> {
     if (!force && this.noticeClosed?.has(sessionId)) return;
+    const retriesBefore = this.noticeFilter?.retryNotices;
     const held = this.noticeFilter?.flush(sessionId);
+    const messageId = this.noticeFilter?.emittedMessageId(sessionId);
+    if (held) this.captureModelMessageId(sessionId, messageId);
+    if (this.noticeFilter?.retryNotices !== retriesBefore) await this.ompHandlers.onActivity?.(sessionId);
     if (held === undefined) return;
     this.markFirstOutput(sessionId);
     const synthetic = {
       sessionId,
-      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: held } },
+      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: held }, ...(messageId !== undefined && { messageId }) },
     } as Parameters<NonNullable<typeof this.noticeHandler>>[0];
     await this.noticeHandler?.(synthetic);
   }
-  async retireForReplacement(key: string, id: string) {
-    await this.retryOwnership();
-    const unloaded = !Object.keys(this.getSessionState(id)).length;
-    if (!this.activePrompts) this.dropSessionState(id);
-    if (unloaded) {
-      const token = this.cleanupLeases?.get(id);
-      if (token) {
-        try { await this.cleanup?.release(token, true); this.cleanupLeases.delete(id); } catch { /* Retry on close. */ }
-      }
+  hasCleanupRegistry(): boolean {
+    return this.cleanup !== undefined;
+  }
+
+  async protectSupersededSharedSession(sessionId: string): Promise<void> {
+    const transport = this.process;
+    if (!this.cleanup || transport.shared !== true || this.sharedUpstreamLeases.has(sessionId)) return;
+    const pid = "upstreamPid" in transport ? transport.upstreamPid : undefined;
+    if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 1) {
+      throw new Error("Cannot protect ACP session without the shared upstream PID");
     }
+    const token = await this.cleanup.acquire(sessionId, this.pendingOwned.has(sessionId), pid, 5_000);
+    this.sharedUpstreamLeases.set(sessionId, token);
+  }
+
+  override async closeSupersededSession(id: string, timeoutMs?: number): Promise<boolean> {
+    // An unpublished child or temporary source may need closing before
+    // the runtime has reached the parent handoff and acquired its guards.
+    if (!this.hasSessionState(id)) return false;
+    try { await this.protectSupersededSharedSession(id); }
+    catch { return false; }
+    return super.closeSupersededSession(id, timeoutMs);
+  }
+
+  override async closeSession(id: string): Promise<boolean> {
+    if (!this.process.shared || !this.cleanup) return super.closeSession(id);
+    if (!await this.closeSupersededSession(id)) return false;
+    await this.releaseUnloadedSession(id);
+    return true;
+  }
+
+  async releaseSupersededSharedLease(sessionId: string): Promise<void> {
+    const token = this.sharedUpstreamLeases.get(sessionId);
+    if (token === undefined) return;
+    this.sharedUpstreamLeases.delete(sessionId);
+    await this.cleanup?.release(token, true);
+  }
+
+  override async releaseUnloadedSession(id: string): Promise<void> {
+    await this.retryOwnership();
+    if (this.hasSessionState(id)) return;
+    this.dropSessionState(id);
+    const token = this.cleanupLeases.get(id);
+    this.cleanupLeases.delete(id);
+    // Detach tokens synchronously: later resumes must acquire their own
+    // protection even when cleanup is waiting for the ledger lock.
+    const shared = this.releaseSupersededSharedLease(id).catch(() => { /* Retried by the cleanup ledger. */ });
+    await super.releaseUnloadedSession(id);
+    if (token) {
+      try { await this.cleanup?.release(token, true); } catch { /* Retried by the cleanup ledger. */ }
+    }
+    await shared;
+  }
+
+  override async retireForReplacement(key: string, id: string) {
+    await this.releaseUnloadedSession(id);
     try { await this.cleanup?.retire(key, id); } catch { /* Retried by the cleanup ledger. */ }
   }
   async confirmReplacement(key: string, id: string) {
@@ -538,6 +697,7 @@ export class TierConnection extends AntigravityAcpConnection {
     this.usageCommands?.clear();
     this.usageCommandWaiters?.clear();
     this.usageCaptures?.clear();
+    this.modelCaptures?.clear();
     this.firstOutput?.clear();
     this.noticeFilter?.clear();
     this.noticeClosed?.clear();
@@ -554,7 +714,7 @@ export class TierConnection extends AntigravityAcpConnection {
   }
   private async retryOwnershipOnce() {
     for (const id of this.pendingOwned ?? []) {
-      try { this.cleanupLeases.set(id, await this.cleanup!.acquire(id, true, this.process.pid!)); this.pendingOwned.delete(id); }
+      try { this.cleanupLeases.set(id, await this.cleanup!.acquire(id, true, this.process.leasePid ?? this.process.pid!)); this.pendingOwned.delete(id); }
       catch { /* Unknown data stays protected if durable registration is unavailable. */ }
     }
   }
@@ -596,9 +756,21 @@ export class TierConnection extends AntigravityAcpConnection {
         timer = setTimeout(() => {
           // /usage is an optional side query. Cancel its turn without passing
           // an abort signal into the shared prompt path, which would close the
-          // whole warm connection after its grace period.
+          // whole warm connection after its grace period. Wait for the prompt
+          // to settle so the next turn does not hit the still-registered
+          // watchdog. If cancellation does not drain it, close the transport;
+          // the runtime then rebuilds instead of reusing an occupied session.
+          // The grace must not depend on cancel() settling: a wedged cancel
+          // would otherwise leave the read and its session occupied forever.
+          const grace = setTimeout(() => {
+            void this.close().catch(() => undefined).finally(() => resolve(undefined));
+          }, 500);
+          grace.unref?.();
+          void pending.catch(() => undefined).then(() => {
+            clearTimeout(grace);
+            resolve(undefined);
+          });
           void this.cancel(sessionId).catch(() => undefined);
-          resolve(undefined);
         }, 5_000);
         timer.unref?.();
       });
@@ -633,24 +805,64 @@ export class TierConnection extends AntigravityAcpConnection {
     return undefined;
   }
 
-  private async promptWithContinuations(request: Parameters<AntigravityAcpConnection["prompt"]>[0], signal?: AbortSignal) {
-    let response = await super.prompt(request, signal);
+  private async promptForModel(
+    request: Parameters<AntigravityAcpConnection["prompt"]>[0],
+    signal: AbortSignal | undefined,
+    evidence?: OmpModelPromptEvidence,
+  ) {
+    // Automatic continuations are physical prompts too. Their tool yields and
+    // final response must not inherit occupancy or an anchor from the preceding prompt.
+    const id = request.sessionId;
+    const context = this.contextUsage.get(id);
+    if (context) context.promptStartRev = context.rev;
+    this.noticeClosed?.delete(id);
+    if (evidence) {
+      this.modelCaptures.set(id, evidence);
+      this.resetModelOutput(id);
+    }
+    try {
+      return await super.prompt(request, signal);
+    } finally {
+      this.noticeClosed?.add(id);
+      try { await this.emitHeldNotice(id, true); }
+      catch { /* A notification failure must not leak prompt accounting. */ }
+      finally { if (evidence) this.modelCaptures.delete(id); }
+    }
+  }
+
+  private async promptWithContinuations(
+    request: Parameters<AntigravityAcpConnection["prompt"]>[0],
+    signal: AbortSignal | undefined,
+    evidence?: OmpModelPromptEvidence,
+  ) {
+    let response = await this.promptForModel(request, signal, evidence);
     for (let count = 0; count < this.maxContinuations && !signal?.aborted; count++) {
       if (response.stopReason !== "max_tokens" && response.stopReason !== "max_turn_requests") break;
       if (this.noticeFilter.consumeOutputLimitNotice(request.sessionId)) break;
-      const continued = await super.prompt({ sessionId: request.sessionId, prompt: [{ type: "text", text: CONTINUATION_PROMPT }] }, signal);
+      if (evidence) evidence.continuedPhysicalPrompt = true;
+      const continued = await this.promptForModel({ sessionId: request.sessionId, prompt: [{ type: "text", text: CONTINUATION_PROMPT }] }, signal, evidence);
       response = mergeContinuationResponse(response, continued);
     }
     return response;
   }
 
   override async prompt(request: Parameters<AntigravityAcpConnection["prompt"]>[0], signal?: AbortSignal): Promise<PromptResponse> {
+    const startRev = this.getContextUsageRevision(request.sessionId);
+    return this.promptWithMinUsageRev(request, signal, () => startRev);
+  }
+
+  async promptWithMinUsageRev(
+    request: Parameters<AntigravityAcpConnection["prompt"]>[0],
+    signal: AbortSignal | undefined,
+    minUsageRev: () => number,
+    evidence?: OmpModelPromptEvidence,
+  ): Promise<PromptResponse> {
     this.activePrompts++;
     const id = request.sessionId;
     // A previous turn that threw before its capture was consumed must not leak
     // that evidence into this turn's failure classification.
     this.noticeFilter?.consumeCaptured(id);
-    this.noticeClosed?.delete(id);
+    this.noticeFilter?.forget(id);
     const permissionTurn = this.permissionTurn(id) + 1;
     this.permissionTurns?.set(id, permissionTurn);
     this.permissionIdentity?.beginTurn(id, permissionTurn);
@@ -690,19 +902,27 @@ export class TierConnection extends AntigravityAcpConnection {
       const dbCursor = dbPath === undefined ? undefined : peekMaxModelStepIdx(dbPath);
       const started = performance.now();
       this.firstOutput?.set(id, started);
-      const response = await this.promptWithContinuations(request, deferred?.signal ?? signal);
+      const response = await this.promptWithContinuations(request, deferred?.signal ?? signal, evidence);
       this.diagnostics?.record("acp.prompt", performance.now() - started);
       if (abortedAt !== undefined && ["cancelled", "end_turn"].includes(response.stopReason)) this.diagnostics?.record("acp.cancel-confirmation", performance.now() - abortedAt);
+      // Observe completion before issuing optional supplemental billing requests.
+      const ompContextTokens = this.getFreshContextTokens(id, minUsageRev());
+      const context = ompContextTokens === undefined ? undefined : this.contextUsage.get(id);
       const withContext = (value: PromptResponse): PromptResponse => {
-        const context = this.contextUsage.get(id);
-        if (!context) return value;
-        const ompContextWindow = this.ompContextWindows?.get(id);
+        if (ompContextTokens === undefined || context === undefined) {
+          const meta = value._meta;
+          if (!meta || !("ompContextTokens" in meta || "ompAcpContext" in meta)) return value;
+          const { ompContextTokens: _tokens, ompAcpContext: _context, ...rest } = meta;
+          return { ...value, _meta: rest };
+        }
+        const { used, size } = context;
+        const ompContextWindow = this.getOmpContextWindow(id);
         return {
           ...value,
           _meta: {
             ...value._meta,
-            ompContextTokens: alignContextTokens(context.used, context.size, ompContextWindow),
-            ompAcpContext: { used: context.used, size: context.size, ...(ompContextWindow ? { ompContextWindow } : {}) },
+            ompContextTokens,
+            ompAcpContext: { used, size, ...(ompContextWindow ? { ompContextWindow } : {}) },
           },
         };
       };
@@ -737,19 +957,12 @@ export class TierConnection extends AntigravityAcpConnection {
         return withContext(response);
       }
     } finally {
-      try {
-        deferred?.dispose();
-        signal?.removeEventListener("abort", aborted);
-        this.firstOutput?.delete(id);
-        this.noticeClosed?.add(id);
-        await this.emitHeldNotice(id, true);
-      } catch {
-        // A notification failure must not leak prompt accounting.
-      } finally {
-        this.noticeFilter?.forget(id);
-        this.activePrompts--;
-        try { await this.cleanup?.touch(id); } catch { /* Keep accounting optional. */ }
-      }
+      deferred?.dispose();
+      signal?.removeEventListener("abort", aborted);
+      this.firstOutput?.delete(id);
+      this.noticeFilter?.forget(id);
+      this.activePrompts--;
+      try { await this.cleanup?.touch(id); } catch { /* Keep accounting optional. */ }
     }
   }
 

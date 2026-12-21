@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       verify_marketplace:
-        description: Verify marketplace installation against an already-published tag
+        description: Verify marketplace clone/install/registration/version/uninstall; published tags also run first-load and offline-cache checks
         required: false
         default: false
         type: boolean

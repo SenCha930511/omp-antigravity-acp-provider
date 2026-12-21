@@ -13,7 +13,7 @@ const temp = await fs.mkdtemp(path.join(os.tmpdir(), "omp-fingerprint-host-"));
 let child;
 try {
   child = spawn("omp", ["--mode", "rpc", "--no-ui", "--no-extensions", "-e", path.join(root, "test/fixtures/fingerprint-identity-extension.ts"),
-    "--model", "fingerprint-probe/probe", "--api-key", "synthetic-probe-marker", "--no-tools", "--no-skills", "--no-rules", "--no-title", "--no-session", "--no-prewalk", "--system-prompt", "Offline diagnostic."],
+    "--model", "fingerprint-probe/probe", "--api-key", "synthetic-probe-marker", "--tools", "", "--no-skills", "--no-rules", "--no-title", "--no-session", "--no-prewalk", "--system-prompt", "Offline diagnostic."],
     { cwd: temp, env: { ...process.env, OMP_PROFILE: profile, AGY_ACP_BIN: "/usr/bin/false" }, stdio: ["pipe", "pipe", "pipe"] });
   let stderr = "", turns = 0;
   child.stderr.on("data", data => { stderr += data; });

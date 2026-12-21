@@ -32,7 +32,7 @@ export function resolveAntigravityAcpLaunch(): AntigravityLaunch {
 
 	for (const directory of (process.env.PATH ?? process.env.Path ?? "").split(path.delimiter)) {
 		if (!directory) continue;
-		const candidate = path.join(directory, executableName);
+		const candidate = path.resolve(directory, executableName);
 		if (executable(candidate)) return directOrWrapper(candidate, "path");
 	}
 
@@ -45,6 +45,9 @@ export function resolveAntigravityAcpLaunch(): AntigravityLaunch {
 export type AntigravityAuthStatus =
 	| "api-key-env"
 	| "oauth-refreshable"
+	/** gcloud Application Default Credentials plus a configured GCP project
+	 * (`agy` "agent-platform" / Vertex login). The server signs in with ADC. */
+	| "gcp-adc"
 	| "configured-not-authenticated"
 	| "corrupt"
 	| "missing";
@@ -101,22 +104,38 @@ export function clearAntigravityLogoutMarker(directory = resolveAntigravityAcpDi
 	fs.rmSync(path.join(directory, ANTIGRAVITY_LOGOUT_MARKER), { force: true });
 }
 
+/** The agy CLI nests its refresh token under `token` in
+ * `antigravity-oauth-token`. A malformed or incomplete file is not a login. */
+function cliTokenRefreshToken(file: string): string | undefined {
+	try {
+		const parsed: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+		if (!parsed || typeof parsed !== "object" || !("token" in parsed)) return undefined;
+		const token = parsed.token;
+		if (!token || typeof token !== "object" || !("refresh_token" in token)) return undefined;
+		const refreshToken = token.refresh_token;
+		return typeof refreshToken === "string" && refreshToken.length > 0 ? refreshToken : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 /** Structural local health only. A network probe is required to call an OAuth
  * token valid; secret values are never returned or logged. `env` is the
- * environment whose credentials are inspected, not necessarily this process's. */
+ * environment whose credentials are inspected, not necessarily this process's.
+ *
+ * Two file stores can hold a login in this directory: `acp_token.json` (the
+ * legacy managed runtime) and `antigravity-oauth-token` (the agy CLI, and the
+ * native managed runtime it became). The CLI file is only consulted when the
+ * legacy file is absent. */
 export function inspectAntigravityAuth(
 	directory = resolveAntigravityAcpDirectory(),
 	env: NodeJS.ProcessEnv = process.env,
 ): AntigravityAuthHealth {
-	// The ACP login writes `acp_token.json`; the server's headless file store
-	// (SSH / no Secret Service) reads and writes `antigravity-oauth-token`, the
-	// same shape the CLI sync copies in. Either file is a complete local login.
-	const tokenPaths = [
-		path.join(directory, "acp_token.json"),
-		path.join(directory, "antigravity-oauth-token"),
-	].filter(regularFile);
-	const tokenFile = tokenPaths.length > 0;
+	const tokenPath = path.join(directory, "acp_token.json");
+	const cliTokenPath = path.join(directory, "antigravity-oauth-token");
 	const settingsPath = path.join(directory, "settings.json");
+	const tokenFile = regularFile(tokenPath);
+	const cliTokenFile = regularFile(cliTokenPath);
 	const settingsFile = regularFile(settingsPath);
 	let authType: string | undefined;
 	let settingsCorrupt = false;
@@ -135,23 +154,27 @@ export function inspectAntigravityAuth(
 	// token sync. Without a token file it reports the logged-out state instead of
 	// the settings file's stale auth choice; a token stored by a real login
 	// (including one this adapter never observed) is inspected normally.
-	if (!tokenFile && isAntigravityLoggedOut(directory)) return { status: "missing", tokenFile, settingsFile };
-	for (const tokenPath of tokenPaths) {
+	if (!tokenFile && !cliTokenFile && isAntigravityLoggedOut(directory)) return { status: "missing", tokenFile, settingsFile };
+	if (tokenFile) {
 		try {
-			// `acp_token.json` carries `refresh_token` at the top level; the
-			// `antigravity-oauth-token` wrapper keeps the OAuth grant under `token`.
-			const token = JSON.parse(fs.readFileSync(tokenPath, "utf8")) as {
-				refresh_token?: unknown;
-				token?: { refresh_token?: unknown };
-			};
-			const refresh = typeof token.refresh_token === "string" ? token.refresh_token
-				: token.token?.refresh_token;
-			if (typeof refresh === "string" && refresh.length > 0) {
+			const token = JSON.parse(fs.readFileSync(tokenPath, "utf8")) as { refresh_token?: unknown };
+			if (typeof token.refresh_token === "string" && token.refresh_token.length > 0) {
 				return { status: "oauth-refreshable", authType: authType ?? "oauth-personal", tokenFile, settingsFile };
 			}
-		} catch { /* try the other store before reporting corruption */ }
+			return { status: "corrupt", ...(authType ? { authType } : {}), tokenFile, settingsFile };
+		} catch {
+			return { status: "corrupt", ...(authType ? { authType } : {}), tokenFile, settingsFile };
+		}
 	}
-	if (tokenFile) return { status: "corrupt", ...(authType ? { authType } : {}), tokenFile, settingsFile };
+	if (cliTokenFile) {
+		if (cliTokenRefreshToken(cliTokenPath)) {
+			return { status: "oauth-refreshable", authType: authType ?? "oauth-personal", tokenFile, settingsFile };
+		}
+		return { status: "corrupt", ...(authType ? { authType } : {}), tokenFile, settingsFile };
+	}
+	if (!settingsCorrupt && gcpAdcAvailable(settingsPath, env)) {
+		return { status: "gcp-adc", authType: authType ?? "agent-platform", tokenFile, settingsFile };
+	}
 	if (settingsCorrupt) return { status: "corrupt", ...(authType ? { authType } : {}), tokenFile, settingsFile };
 	if (authType) return { status: "configured-not-authenticated", authType, tokenFile, settingsFile };
 	return { status: "missing", tokenFile, settingsFile };
@@ -159,7 +182,27 @@ export function inspectAntigravityAuth(
 
 export function hasAntigravityAuth(): boolean {
 	const status = inspectAntigravityAuth().status;
-	return status === "api-key-env" || status === "oauth-refreshable";
+	return status === "api-key-env" || status === "oauth-refreshable" || status === "gcp-adc";
+}
+
+/** True when the ACP tree configures a GCP project (or `GOOGLE_CLOUD_PROJECT`
+ * is set) and gcloud Application Default Credentials exist on disk. Only file
+ * presence is checked; the server validates the credential itself. */
+function gcpAdcAvailable(settingsPath: string, env: NodeJS.ProcessEnv): boolean {
+	let project = env.GOOGLE_CLOUD_PROJECT?.trim();
+	try {
+		const configured = (JSON.parse(fs.readFileSync(settingsPath, "utf8")) as { gcp?: { project?: unknown } } | null)?.gcp?.project;
+		if (typeof configured === "string" && configured.trim()) project = configured.trim();
+	} catch {
+		// No settings file: only the environment can name a project.
+	}
+	if (!project) return false;
+	const explicit = env.GOOGLE_APPLICATION_CREDENTIALS?.trim();
+	if (explicit) return regularFile(expandHome(explicit, effectiveHome(env)));
+	const configDir = process.platform === "win32" && env.APPDATA
+		? path.join(env.APPDATA, "gcloud")
+		: env.CLOUDSDK_CONFIG?.trim() || path.join(effectiveHome(env), ".config", "gcloud");
+	return regularFile(path.join(configDir, "application_default_credentials.json"));
 }
 
 /** Local logout. Google currently advertises logout as an agent command rather

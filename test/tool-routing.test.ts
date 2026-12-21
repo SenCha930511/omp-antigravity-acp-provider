@@ -8,6 +8,7 @@ import {
   mcpHttpAvailable,
   normalizeInitializeResponse,
   sessionRoutingRequest,
+  supportsReplaceableSystemPrompt,
   supportsSessionRouting,
   type InitializeMetadata,
   type SessionRpcRequest,
@@ -322,6 +323,31 @@ test("new, load and resume requests all carry the complete instruction once", ()
   }
 });
 
+test("the private prompt slot requires resume and fails closed when a standard slot is advertised", () => {
+  const advertised = (sessionCapabilities: Record<string, unknown>): InitializeMetadata => ({
+    ...initialize,
+    agentCapabilities: { ...initialize.agentCapabilities, sessionCapabilities },
+  });
+  assert.equal(supportsReplaceableSystemPrompt(advertised({ resume: {} })), true);
+  assert.equal(supportsReplaceableSystemPrompt(advertised({ resume: {}, systemPrompt: null })), true);
+  assert.equal(supportsReplaceableSystemPrompt(advertised({ resume: {}, systemPrompt: {} })), false);
+  assert.equal(supportsReplaceableSystemPrompt(advertised({ resume: {}, systemPrompt: false })), false);
+  assert.equal(supportsReplaceableSystemPrompt(advertised({})), false);
+  assert.equal(supportsReplaceableSystemPrompt({ agentCapabilities: { sessionCapabilities: { resume: {} } } }), false);
+});
+
+test("deferred system append removes inherited text without dropping the tool route", () => {
+  const original: SessionRpcRequest = { ...request, _meta: { caller: "kept", antigravity: {
+    systemPrompt: { append: "stale policy" }, eagerMcpServers: ["other"], extension: "kept",
+  } } };
+  const routed = sessionRoutingRequest(original, initialize, "search", instructions, "main", true, [],
+    { includeSystemPrompt: false });
+  assert.deepEqual(routed._meta, { caller: "kept", antigravity: {
+    eagerMcpServers: ["other", "pi-bridge"], enabledTools: ["search_web"], disabledTools: [], extension: "kept",
+  } });
+  assert.equal(original._meta?.antigravity?.systemPrompt?.append, "stale policy");
+});
+
 test("disabled routing redirects the host prompt before the complete OMP text", () => {
   const original: SessionRpcRequest = {
     ...request,
@@ -419,10 +445,16 @@ test("TierConnection hands each route to the base session method as _meta", asyn
     assert.deepEqual(meta.antigravity?.enabledTools, []);
     assert.deepEqual(meta.antigravity?.eagerMcpServers, ["pi-bridge"]);
 
+    disabled.setOmpDeferSystemPromptToResume(true);
+    await disabled.newSession("/fixture", undefined, mcpServers, { antigravity: { systemPrompt: { append: "stale" } } });
+    assert.equal(disabled.toolRouting?.channel, "system-append");
+    assert.equal(calls[1]!.method, "newSession");
+    assert.deepEqual(metaOf(calls[1]!.args).antigravity, { enabledTools: [], eagerMcpServers: ["pi-bridge"] });
+
     disabled.setOmpSessionKind("ephemeral");
     await disabled.resumeSession("saved", "/fixture", mcpServers);
     assert.equal(disabled.toolRouting?.channel, "system-append");
-    const resumed = calls[1]!;
+    const resumed = calls[2]!;
     assert.equal(resumed.method, "resumeSession");
     assert.equal(resumed.args[0], "saved");
     assert.deepEqual(resumed.args[2], mcpServers);
@@ -434,19 +466,20 @@ test("TierConnection hands each route to the base session method as _meta", asyn
     assert.match(resumedAppend, /no tools may be called in this side turn/);
 
     await disabled.loadSession("saved", "/fixture", mcpServers);
-    assert.equal(calls[2]!.method, "loadSession");
-    assert.equal(calls[2]!.args[0], "saved");
-    assert.equal(calls[2]!.args[3], undefined, "the signal slot must stay positional");
-    assert.match(metaOf(calls[2]!.args).antigravity?.systemPrompt?.append ?? "", /CORE_POLICY/);
+    const loaded = calls[3]!;
+    assert.equal(loaded.method, "loadSession");
+    assert.equal(loaded.args[0], "saved");
+    assert.equal(loaded.args[3], undefined, "the signal slot must stay positional");
+    assert.match(metaOf(loaded.args).antigravity?.systemPrompt?.append ?? "", /CORE_POLICY/);
 
     advertised = { agentCapabilities: { mcpCapabilities: { http: true } } };
     await assert.rejects(disabled.newSession("/fixture", undefined, mcpServers), /refusing to weaken/);
-    assert.equal(calls.length, 3, "an unsupported disabled route must never reach the base method");
+    assert.equal(calls.length, 4, "an unsupported disabled route must never reach the base method");
 
     prefer.setOmpSystemInstructions(instructions);
     await prefer.newSession("/fixture", undefined, [], { custom: "legacy" });
     assert.equal(prefer.toolRouting?.channel, "legacy-prompt");
-    assert.deepEqual(metaOf(calls[3]!.args), { custom: "legacy" },
+    assert.deepEqual(metaOf(calls[4]!.args), { custom: "legacy" },
       "an unsupported runtime must not synthesize routing metadata");
   } finally {
     parent.initialize = original.initialize;

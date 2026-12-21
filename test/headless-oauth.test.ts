@@ -84,7 +84,7 @@ test("trims surrounding whitespace around the authorization URL", () => {
   assert.equal(result.state, "TRIMMED");
 });
 
-test("the relay hides SSH markers and supplies a display for the login child", () => {
+test("the relay hides SSH markers and supplies a display for the login child", { skip: process.platform === "win32" }, () => {
   const relay = new HeadlessOAuthRelay({
     PATH: "/usr/bin",
     SSH_CONNECTION: "10.0.0.1 50000 10.0.0.2 22",
@@ -105,7 +105,7 @@ test("the relay hides SSH markers and supplies a display for the login child", (
   }
 });
 
-test("the relay keeps an existing display setting", () => {
+test("the relay keeps an existing display setting", { skip: process.platform === "win32" }, () => {
   const relay = new HeadlessOAuthRelay({ PATH: "/usr/bin", DISPLAY: ":42" });
   try {
     assert.equal(relay.env.DISPLAY, ":42");

@@ -9,6 +9,7 @@ import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { lock } from "proper-lockfile";
 import { AcpSessionStore } from "../extension/runtime.mjs";
+import * as sourceStore from "../extension/session-store.ts";
 
 const record = (id: string) => ({ piSessionId: id, acpSessionId: id, acpModelId: "flash", cwd: "/synthetic",
   messageCount: 1, historyFingerprint: "digest", lastActive: Date.now(), ompCancelledCheckpoint: true });
@@ -69,6 +70,8 @@ test("corrupt/failed registry writes preserve data, clean temporary files, and d
   await fs.writeFile(file, "{corrupt");
   await assert.rejects(store.save(record("bad")));
   assert.equal(await fs.readFile(file, "utf8"), "{corrupt");
+  await assert.rejects(store.clear(), /Invalid ACP session registry/);
+  assert.equal(await fs.readFile(file, "utf8"), "{corrupt", "clear must not delete an unreadable registry");
   await fs.rm(file); await fs.mkdir(file);
   await assert.rejects(store.save(record("bad")));
   assert.deepEqual((await fs.readdir(path.dirname(file))).filter(name => name.endsWith(".tmp")), []);
@@ -77,14 +80,138 @@ test("corrupt/failed registry writes preserve data, clean temporary files, and d
   assert.ok(await store.get("recovered"));
 }));
 
-test("unknown or malformed individual records cannot be silently dropped by a write", async () => fixture(async file => {
-  const original = JSON.stringify([record("valid"), { ...record("future"), ompCheckpointVersion: 2 }]);
+test("historic and replaceable checkpoint records read without migration", async () => fixture(async file => {
+  const records = [
+    record("unversioned"),
+    { ...record("original"), ompCheckpointVersion: 1 },
+    { ...record("replaceable"), ompCheckpointVersion: 2 },
+  ];
+  const original = JSON.stringify(records);
   await fs.writeFile(file, original);
-  const store = new AcpSessionStore(file);
-  await assert.rejects(store.get("valid"), /unsupported ACP session registry record/);
-  await assert.rejects(store.save(record("new")), /unsupported ACP session registry record/);
-  await assert.rejects(store.remove("valid"), /unsupported ACP session registry record/);
+  const store = new sourceStore.AcpSessionStore(file);
+  for (const row of records) assert.deepEqual(await store.get(row.piSessionId), row);
   assert.equal(await fs.readFile(file, "utf8"), original);
+}));
+
+const base = {
+  messageCount: 2, acpModelId: "flash", historyFingerprint: "a".repeat(64), conversationFingerprint: "b".repeat(64),
+  expectedAssistantFingerprint: "c".repeat(64), expectedAssistantNormalized: "d".repeat(64),
+};
+const cancelled = () => ({
+  ...record("chat"), messageCount: 4, ompCheckpointVersion: 2 as const, ompInFlight: false, ompExpectedAssistantHasOutput: false,
+  ompCancelledHadOutput: false, ompForkUnconfirmed: true as const,
+  ompForkEvidence: { kind: "cancelled-base" as const, messageId: "step-12", base: { ...base } },
+});
+
+test("fork checkpoints snapshot nested history at enqueue and preserve unconfirmed replacements independently", async () => fixture(async file => {
+  const store = new sourceStore.AcpSessionStore(file);
+  const row = cancelled();
+  const pending = store.save(row);
+  row.ompForkEvidence.base.messageCount = 77;
+  row.ompForkEvidence.messageId = "step-42";
+  await pending;
+  assert.deepEqual((await store.get("chat"))?.ompForkEvidence, cancelled().ompForkEvidence);
+  for (const ompInFlight of [true, false]) {
+    await store.save({ ...row, ompInFlight, ompForkEvidence: undefined });
+    assert.equal((await store.get("chat"))?.ompForkUnconfirmed, true);
+  }
+}));
+
+test("inconsistent fork proofs make a registry unreadable rather than authorizing a fork", async () => fixture(async file => {
+  const store = new sourceStore.AcpSessionStore(file);
+  const row = cancelled();
+  const completed = {
+    ...row, ompCheckpointVersion: 1, ompCancelledCheckpoint: false, ompExpectedAssistantHasOutput: true,
+    historyFingerprint: base.historyFingerprint, ompConversationFingerprint: base.conversationFingerprint,
+    expectedAssistantFingerprint: base.expectedAssistantFingerprint, ompExpectedAssistantNormalized: base.expectedAssistantNormalized,
+    ompForkEvidence: { kind: "completed", messageId: "step-0" },
+  };
+  await fs.writeFile(file, JSON.stringify([completed]));
+  assert.deepEqual(await store.get("chat"), completed);
+  for (const invalid of [
+    ...[{ ompForkUnconfirmed: false }, { ompForkEvidence: null }, { ompInFlight: true }, { ompCancelledCheckpoint: false },
+      { ompCheckpointVersion: undefined }, { ompCancelledHadOutput: true }, { ompExpectedAssistantHasOutput: true },
+      { piSessionId: "chat:side:mixed:compact:summary" }].map(change => ({ ...row, ...change })),
+    ...[{ messageCount: 1 }, { acpModelId: " " }, { extra: true }, { historyFingerprint: "A".repeat(64) },
+      { expectedAssistantNormalized: null }, { conversationFingerprint: "" }, { expectedAssistantFingerprint: 1 }]
+      .map(change => ({ ...row, ompForkEvidence: { ...row.ompForkEvidence, base: { ...base, ...change } } })),
+    ...[{ messageId: "step-01" }, { extra: 1 }, { kind: "other" }, { base: undefined }]
+      .map(change => ({ ...row, ompForkEvidence: { ...row.ompForkEvidence, ...change } })),
+    ...[{ ompCancelledCheckpoint: true }, { ompExpectedAssistantHasOutput: false }, { ompExpectedAssistantNormalized: "" },
+      { messageCount: 0 }, { acpModelId: "" }, { ompForkEvidence: { ...completed.ompForkEvidence, base } }]
+      .map(change => ({ ...completed, ...change })),
+    { ...row, ompForkEvidence: undefined, piSessionId: "chat:side:mixed:compact:summary" },
+    { ...row, ompForkEvidence: undefined, ompCheckpointVersion: undefined },
+  ]) {
+    await fs.writeFile(file, JSON.stringify([invalid]));
+    await assert.rejects(store.list(), /unsupported ACP session registry record/, JSON.stringify(invalid));
+  }
+}));
+
+test("unknown or malformed individual records cannot be silently dropped by a write", async () => fixture(async file => {
+  const store = new sourceStore.AcpSessionStore(file);
+  for (const version of [3, "2", null]) {
+    const original = JSON.stringify([record("valid"), { ...record("unknown"), ompCheckpointVersion: version }]);
+    await fs.writeFile(file, original);
+    await assert.rejects(store.get("valid"), /unsupported ACP session registry record/);
+    await assert.rejects(store.save(record("new")), /unsupported ACP session registry record/);
+    await assert.rejects(store.remove("valid"), /unsupported ACP session registry record/);
+    assert.equal(await fs.readFile(file, "utf8"), original);
+  }
+}));
+
+test("unknown directories and malformed delivery obligations cannot be erased by old single-head operations", async () => fixture(async file => {
+  const store = new sourceStore.AcpSessionStore(file);
+  for (const invalid of [
+    { ompDirectory: { version: 2, revision: "future" } },
+    { ompDirectory: { version: 1, active: {}, parked: [] } },
+    { ompPendingDeliveries: [{ callId: "call", toolName: "read", resultFingerprint: "" }] },
+  ]) {
+    const bytes = JSON.stringify([{ ...record("chat"), ...invalid }]);
+    await fs.writeFile(file, bytes);
+    await assert.rejects(store.save(record("other")), /unsupported ACP session registry/);
+    await assert.rejects(store.remove("chat"), /unsupported ACP session registry/);
+    await assert.rejects(store.clear(), /unsupported ACP session registry/);
+    assert.equal(await fs.readFile(file, "utf8"), bytes);
+  }
+}));
+
+test("legacy revision covers the complete old record and the first commit migrates the restricted proof only once", async () => fixture(async file => {
+  const store = new sourceStore.AcpSessionStore(file);
+  const row = cancelled();
+  const raw = JSON.stringify([row]);
+  await fs.writeFile(file, raw);
+  const legacy = (await store.readDirectory("chat"))!;
+  const revision = legacy.ompDirectory!.revision;
+  assert.deepEqual(legacy.ompDirectory!.active.legacy, row.ompForkEvidence);
+  assert.deepEqual(legacy.ompDirectory!.active.anchors, []);
+  assert.equal(await fs.readFile(file, "utf8"), raw);
+  await fs.writeFile(file, JSON.stringify([{ ...row, lastActive: row.lastActive + 1 }]));
+  const next = sourceStore.nextDirectory(legacy, row);
+  assert.equal(await store.commitDirectory("chat", revision, next), "conflict");
+  const changed = (await store.readDirectory("chat"))!;
+  assert.equal(await store.commitDirectory("chat", changed.ompDirectory!.revision, sourceStore.nextDirectory(changed, row)), "committed");
+  const [migrated] = JSON.parse(await fs.readFile(file, "utf8"));
+  assert.equal(migrated.ompForkEvidence, undefined);
+  assert.deepEqual(migrated.ompDirectory.active.legacy, row.ompForkEvidence);
+  assert.deepEqual((await store.get("chat"))?.ompForkEvidence, row.ompForkEvidence);
+}));
+
+test("a second writer cannot publish or remove from a stale snapshot, including across a save wrapper", async () => fixture(async file => {
+  const store = new sourceStore.AcpSessionStore(file), other = new sourceStore.AcpSessionStore(file);
+  const first = sourceStore.nextDirectory(undefined, record("chat"));
+  assert.equal(await store.commitDirectory("chat", undefined, first), "committed");
+  const stale = sourceStore.nextDirectory(first, { ...record("chat"), acpSessionId: "stale" });
+  const winner = sourceStore.nextDirectory(first, { ...record("chat"), acpSessionId: "winner" });
+  const save = store.save.bind(store);
+  store.save = row => save(row);
+  assert.equal(await other.commitDirectory("chat", first.ompDirectory.revision, winner), "committed");
+  assert.equal(await store.commitDirectory("chat", first.ompDirectory.revision, stale), "conflict");
+  assert.equal(await store.commitDirectory("chat", undefined, stale), "conflict");
+  assert.equal(await store.commitDirectory("chat", first.ompDirectory.revision, undefined), "conflict");
+  assert.equal((await store.get("chat"))?.acpSessionId, "winner");
+  assert.equal(await store.commitDirectory("chat", winner.ompDirectory.revision, undefined), "committed");
+  assert.deepEqual(await store.listMappings(), []);
 }));
 
 test("session ownership excludes another process until the owner releases it", async () => fixture(async file => {
@@ -103,9 +230,11 @@ test("ambiguous mappings never restore another OMP conversation's ACP session", 
   await fs.writeFile(file, JSON.stringify([record("A"), { ...record("B"), acpSessionId: "A" }]));
   assert.equal(await store.get("A"), undefined);
   assert.equal(await store.get("B"), undefined);
-  await store.save({ ...record("A"), acpSessionId: "fresh-A" });
-  assert.equal((await store.get("A"))?.acpSessionId, "fresh-A");
-  assert.equal((await store.get("B"))?.acpSessionId, "A");
+  const before = await fs.readFile(file, "utf8");
+  await assert.rejects(store.save({ ...record("A"), acpSessionId: "fresh-A" }), /ambiguous/);
+  await store.removeMappings(await store.listMappings());
+  assert.equal(await fs.readFile(file, "utf8"), before);
+  assert.equal(await store.get("B"), undefined);
   await assert.rejects(store.save({ ...record("C"), acpSessionId: "A" }), /another OMP session/);
   assert.equal(await store.get("C"), undefined);
 }));
@@ -114,4 +243,59 @@ test("duplicate records for one OMP identity force reconstruction instead of sel
   const store = new AcpSessionStore(file);
   await fs.writeFile(file, JSON.stringify([record("A"), { ...record("A"), acpSessionId: "other-A" }]));
   assert.equal(await store.get("A"), undefined);
+}));
+
+test("all same-directory stores notify when a session is replaced, removed, evicted or expired", async () => fixture(async file => {
+  const store = new sourceStore.AcpSessionStore(file), cleanupStore = new sourceStore.AcpSessionStore(file);
+  const notices: unknown[][] = [];
+  const stop = sourceStore.registerSessionStoreMutationObserver(path.join(path.dirname(file), "."), {
+    onRemoved: (...args) => { notices.push(args); },
+    onCleared: () => { notices.push(["clear"]); },
+  });
+  try {
+    assert.equal(await store.save(record("chat")), true);
+    assert.equal(await store.save(record("chat")), true);
+    assert.deepEqual(notices.splice(0), [], "a same-ACP re-save does not retire the mapping");
+    assert.equal(await store.save({ ...record("chat"), acpSessionId: "chat-v2" }), true);
+    assert.deepEqual(notices.splice(0), [["chat"]]);
+    assert.equal(await cleanupStore.removeIfMatches("chat", "unrelated-acp"), false);
+    assert.deepEqual(notices.splice(0), []);
+    assert.equal(await cleanupStore.removeIfMatches("chat", "chat-v2"), true);
+    assert.deepEqual(notices.splice(0), [["chat"]]);
+    await cleanupStore.remove("no-row");
+    const expired = Date.now() - 31 * 24 * 60 * 60_000;
+    await fs.writeFile(file, JSON.stringify([
+      { ...record("oldest"), lastActive: expired - 1 },
+      { ...record("expired"), lastActive: expired },
+      ...Array.from({ length: 254 }, (_, i) => record(`new-${i}`)),
+    ]));
+    assert.equal(await cleanupStore.get("expired"), undefined);
+    assert.equal(await store.save(record("newest")), true);
+    assert.equal((await store.list()).some(row => row.piSessionId === "oldest"), false);
+    assert.equal(await store.save({ ...record("self-evicted"), lastActive: expired - 2 }), false);
+    assert.equal((await store.list()).some(row => row.piSessionId === "self-evicted"), false);
+    await cleanupStore.clear();
+    assert.deepEqual(notices, [
+      ["no-row"],
+      ["expired"],
+      ["oldest"],
+      ["self-evicted"],
+      ["clear"],
+    ]);
+  } finally { stop(); }
+  await cleanupStore.remove("after-detach");
+  assert.equal(notices.some(([id]) => id === "after-detach"), false);
+}));
+
+test("a temporary summary cannot displace a foreground checkpoint from a full registry", async () => fixture(async file => {
+  const now = Date.now();
+  const records = Array.from({ length: 256 }, (_, index) => ({
+    ...record(`foreground-${index}`), lastActive: now - (256 - index) * 1000,
+  }));
+  await fs.writeFile(file, JSON.stringify(records));
+  const store = new AcpSessionStore(file);
+  const summary = "foreground-255:side:mixed:compact:summary";
+  assert.equal(await store.save({ ...record(summary), lastActive: now }), false);
+  assert.deepEqual(await store.get("foreground-0"), records[0]);
+  assert.equal(await store.get(summary), undefined, "retire the temporary row before evicting any foreground state");
 }));

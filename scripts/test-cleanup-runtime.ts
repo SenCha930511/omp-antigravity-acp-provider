@@ -116,7 +116,8 @@ function factory(options) {
   connections.push(connection);
   return connection;
 }
-const runtime = new AntigravityRuntime(factory, "yolo", new AcpSessionStore(path.join(stateDir, "sessions.json")));
+const branchStore = new AcpSessionStore(path.join(stateDir, "sessions.json"));
+const runtime = new AntigravityRuntime(factory, "yolo", branchStore);
 const model = { id: "gemini-3.8-flash", name: "Flash", api: "antigravity-acp-provider", provider: "antigravity-acp-provider",
   contextWindow: 524288, maxTokens: 32000, reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
 async function turn(text: string) {
@@ -149,8 +150,11 @@ try {
   assert.ok(fs.existsSync(path.join(acpDir, "conversations", `${first}.db`)), "Incomplete replacement must retain the old session");
   stopReason = "end_turn";
   assert.ok((await turn("compacted summary")).some(e => e.type === "done"));
-  assert.equal(fs.existsSync(path.join(acpDir, "conversations", `${first}.db`)), false, "Actual runtime must confirm successful reconstruction");
   const current = connections.at(-1).id;
+  const reconstructed = (await branchStore.listMappings()).filter(m => m.piSessionId === "fixture");
+  assert.ok(reconstructed.some(m => m.active && m.acpSessionId === current), "successful reconstruction publishes its new head");
+  assert.ok(reconstructed.some(m => !m.active && m.acpSessionId === first), "the original healthy session remains parked");
+  assert.ok(fs.existsSync(path.join(acpDir, "conversations", `${first}.db`)), "confirming a replacement must not delete a parked branch");
   assert.ok(fs.existsSync(path.join(acpDir, "conversations", `${current}.db`)));
 
   // Ephemeral (!persistent) session ending with max_tokens or error must still be discarded and cleaned up
@@ -292,19 +296,11 @@ try {
 
   const quotaBeforeLogout = { at: Date.now(), groups: [] };
   const flushGate = Promise.withResolvers<void>();
-  const logoutRuntime = Object.assign(Object.create(AntigravityRuntime.prototype), {
-    disposed: false,
+  const logoutStore = new AcpSessionStore(path.join(stateDir, "logout-sessions.json"));
+  logoutStore.flush = () => flushGate.promise;
+  const logoutRuntime = Object.assign(new AntigravityRuntime(factory, "yolo", logoutStore), {
     quotaCache: quotaBeforeLogout,
     quotaCacheOwner: "managed",
-    quotaInFlights: new Set(),
-    bindingEpoch: 0,
-    bindings: new Map(),
-    resolvedBindings: new Set(),
-    activeConnections: new Set(),
-    retainedDelivery: new Map(),
-    ompSystemMemo: { clear() {} },
-    ompToolsMemo: { clear() {} },
-    sessionStore: { flush: () => flushGate.promise, clear: async () => {} },
   });
   assert.deepEqual(await logoutRuntime.quota(undefined), quotaBeforeLogout, "a live snapshot may be read before logout");
   const pendingLogout = logoutRuntime.logout();
@@ -321,7 +317,7 @@ try {
 
   await runtime.close();
   assert.ok(fs.existsSync(path.join(acpDir, "conversations", `${current}.db`)), "Normal shutdown must retain resumable state");
-  console.log("Built runtime reconstruction, failed replacement, successful cleanup and normal shutdown: PASS");
+  console.log("Built runtime reconstruction, failed replacement, parked history and normal shutdown: PASS");
 
   const parent: any = Object.getPrototypeOf(TierConnection.prototype);
   const originalResume = parent.resumeSession, originalClose = parent.close, originalNewSession = parent.newSession;
@@ -338,12 +334,13 @@ try {
     await tier.resumeSession(id, root);
     assert.equal(resumeAcquire.owned, false);
     assert.equal(resumeAcquire.waitMs, 5000, "the recovery path carries the bounded lock budget");
-    tier.getSessionState = () => ({});
+    tier.sessions = new Map();
+    tier.usageCommandWaiters = new Map();
+    tier.sharedUpstreamLeases = new Map();
     let unloadedReleased = false;
     tier.cleanup.release = () => { unloadedReleased = true; };
-    tier.cleanup.retire = () => {};
-    await tier.retireForReplacement("sid:fixture", id);
-    assert.ok(unloadedReleased, "Failed restore must release its pre-acquired lease before replacement runs");
+    await tier.releaseUnloadedSession(id);
+    assert.ok(unloadedReleased, "Rejected restore must release only the pre-acquired lease, without retirement");
     tier.cleanupLeases.set(id, "lease");
     tier.cleanup.release = () => { assert.equal(tier.process.alive, false); released = true; };
     await tier.close();
@@ -365,7 +362,7 @@ try {
   (cleanup as any).acquireRetry = { now: Date.now, sleep: () => sleepGate };
   fs.mkdirSync(registryFile + ".lock");
   const gatedTier: any = Object.assign(Object.create(TierConnection.prototype), {
-    process: { alive: true, pid: process.pid }, cleanupLeases: new Map(), cleanup,
+    process: { alive: true, pid: process.pid }, cleanupLeases: new Map(), pendingOwned: new Set(), cleanup,
   });
   let dispatched = false;
   parent.resumeSession = async () => { dispatched = true; return {}; };
@@ -380,6 +377,43 @@ try {
   (cleanup as any).acquireRetry = realAcquireRetry;
   parent.resumeSession = originalResume;
   console.log("Contended recovery waits for the lease before dispatching resume: PASS");
+
+  const branchFile = (id: string) => path.join(acpDir, "conversations", `${id}.db`);
+  const now = Date.now();
+  const branches = Array.from({ length: 6 }, (_, index) => ({
+    acpSessionId: randomUUID(), acpModelId: model.id, messageCount: 1, lastActive: now,
+    historyFingerprint: "a".repeat(64), ompCheckpointVersion: 2 as const, ompInFlight: false,
+    history: { generation: 0, lastUsed: now - index * 1_000, anchors: [] },
+  }));
+  const before = randomUUID();
+  const { history: initial, ...firstHead } = branches[0]!;
+  const firstDirectory = {
+    piSessionId: "branch-cleanup", cwd: root, ...firstHead,
+    ompDirectory: { version: 1 as const, revision: before, active: initial, parked: branches.slice(1, 5) },
+  };
+  for (const { acpSessionId } of branches) {
+    fs.writeFileSync(branchFile(acpSessionId), "owned branch");
+    await cleanup.release(await cleanup.acquire(acpSessionId, true, process.pid));
+  }
+  assert.equal(await branchStore.commitDirectory("branch-cleanup", undefined, firstDirectory), "committed");
+  const pin = await cleanup.acquire(branches[4]!.acpSessionId, false, process.pid);
+  const { history: replacement, ...nextHead } = branches[5]!;
+  assert.equal(await branchStore.commitDirectory("branch-cleanup", before, {
+    ...firstDirectory, ...nextHead,
+    ompDirectory: { version: 1, revision: randomUUID(), active: replacement, parked: branches.slice(0, 5) },
+  }), "committed");
+  const retained = (await branchStore.listMappings()).filter(m => m.piSessionId === "branch-cleanup");
+  assert.deepEqual(new Set(retained.map(m => m.acpSessionId)), new Set([0, 1, 2, 4, 5].map(i => branches[i]!.acpSessionId)));
+  await cleanup.confirm("sid:branch-cleanup", nextHead.acpSessionId);
+  assert.equal(fs.existsSync(branchFile(branches[3]!.acpSessionId)), false, "only the oldest unleased branch was retired");
+  for (const m of retained) assert.ok(fs.existsSync(branchFile(m.acpSessionId)));
+  await cleanup.releaseSession("branch-cleanup");
+  await cleanup.release(pin);
+  await cleanup.stop();
+  await cleanup.collect();
+  assert.equal((await branchStore.listMappings()).some(m => m.piSessionId === "branch-cleanup"), false);
+  for (const { acpSessionId } of branches) assert.equal(fs.existsSync(branchFile(acpSessionId)), false);
+  console.log("Branch eviction honors live leases; final release reclaims all owned branches: PASS");
 
   const active = randomUUID();
   fs.writeFileSync(path.join(acpDir, "conversations", `${active}.db`), "owned");

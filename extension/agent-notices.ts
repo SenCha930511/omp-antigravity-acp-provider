@@ -23,11 +23,70 @@ const API_HEAD = "⚠ API error (attempt ";
 const EXHAUSTED_HEAD = "⚠ RESOURCE_EXHAUSTED (code ";
 const API_FULL = /^⚠ API error \(attempt \d+\): /;
 const EXHAUSTED_FULL = /^⚠ RESOURCE_EXHAUSTED \(code \d+\): /;
+// agy 1.5.27+ streams the specific terminal failure as `\n⚠ <error>\n` instead
+// of only the generic "Agent execution terminated due to error." banner.
+const GRPC_TERMINAL_STATUSES = [
+  "NOT_FOUND",
+  "UNAVAILABLE",
+  "INTERNAL",
+  "DEADLINE_EXCEEDED",
+  "UNAUTHENTICATED",
+  "PERMISSION_DENIED",
+  "INVALID_ARGUMENT",
+  "FAILED_PRECONDITION",
+  "ABORTED",
+  "CANCELLED",
+  "DATA_LOSS",
+  "OUT_OF_RANGE",
+  "UNIMPLEMENTED",
+  "ALREADY_EXISTS",
+  "UNKNOWN",
+] as const;
+const GRPC_TERMINAL_HEADS = GRPC_TERMINAL_STATUSES.map(status => `⚠ ${status} (code `);
+const GRPC_TERMINAL_FULL = new RegExp(`^⚠ (?:${GRPC_TERMINAL_STATUSES.join("|")}) \\(code \\d+\\): `);
+const TERMINAL_PREFIXES = [
+  "⚠ agent executor error: ",
+  "⚠ failed to construct executor: ",
+  "⚠ generating and executing: ",
+  "⚠ transport error (",
+  "⚠ inference connection failed (",
+  "⚠ inference connection failed:",
+  "⚠ permanent client error: ",
+  "⚠ unknown model key ",
+  "⚠ Individual quota reached.",
+  "⚠ You have exhausted your capacity on this model.",
+  "⚠ You have reached your current quota",
+  "⚠ No capacity available for model ",
+  "⚠ You are not logged into Antigravity.",
+] as const;
+const AUTH_REQUIRED_HEAD = "⚠ Authentication required";
+const AUTH_REQUIRED_FULL = /^⚠ Authentication required(?:[.:!]|$)/;
+const HTTP_CLIENT_ERROR_FULL = /^⚠ (?:Post|Get) "https?:\/\/[^"]+": /;
 // The digits and closing punctuation that can still grow into a full head.
 const API_PARTIAL = /^\d*(?:\)(?::(?: )?)?)?$/;
-const FENCE_OPENER = /^\s*(?:```|~~~)/;
 // A short backtick or tilde run may still grow into a fence opener.
 const PARTIAL_FENCE = /^ {0,3}(?:`{1,2}|~{1,2})$/;
+const FENCE_LINE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+const FENCE_CLOSE = /^ {0,3}(`+|~+)\s*$/;
+
+interface Fence {
+  readonly char: "`" | "~";
+  readonly length: number;
+}
+
+function openingFence(line: string): Fence | undefined {
+  const match = FENCE_LINE.exec(line);
+  if (!match) return undefined;
+  const run = match[1]!;
+  // CommonMark forbids a backtick in a backtick fence's info string.
+  if (run[0] === "`" && match[2]!.includes("`")) return undefined;
+  return { char: run[0] as "`" | "~", length: run.length };
+}
+
+function closesFence(line: string, fence: Fence): boolean {
+  const match = FENCE_CLOSE.exec(line);
+  return match?.[1]?.[0] === fence.char && match[1].length >= fence.length;
+}
 const DETAIL_LIMIT = 2000;
 
 export type NoticeVerdict = "drop" | "hold" | "emit";
@@ -51,12 +110,20 @@ export function classifyOutputLimitNotice(raw: string): NoticeVerdict {
   return "emit";
 }
 
+// Fixed literal terminal banners carry no user/transcript text and can always
+// be quoted verbatim in diagnostics (even for hidden history seed steps).
+export function isFixedTerminalNotice(detail: string | undefined): boolean {
+  if (!detail) return false;
+  const trimmed = detail.trimEnd();
+  return trimmed === ERROR_LINE || trimmed === NETWORK_LINE || trimmed === CREDITS_LINE || trimmed === INVALID_LINE;
+}
+
 // A 429 RESOURCE_EXHAUSTED detail is a quota refusal, not a retry.
 export function isRefused429(detail: string | undefined): boolean {
   const text = String(detail ?? "");
-  return /code 429\b/i.test(text) && /resource has been exhausted/i.test(text);
+  return /code 429\b/i.test(text)
+    && /(?:resource has been exhausted|individual quota reached|quota reached|quota exceeded|usage limit reached|exhausted your capacity)/i.test(text);
 }
-
 // Failure evidence the connection reads once the stream has ended: the first
 // terminal banner, the latest API detail and the first 429 refusal detail.
 export interface AgentNoticeCapture {
@@ -65,15 +132,20 @@ export interface AgentNoticeCapture {
   readonly refusedDetail: string | undefined;
 }
 
-type LineKind = "emit" | "hold" | "fence" | "terminal" | "notice" | "api" | "limit";
+type NoticeKind = "terminal" | "notice" | "api" | "limit";
+type LineKind = "emit" | "hold" | "fence" | NoticeKind;
 
 interface LineState {
   // Trailing line that may still grow into a notice.
   pending: string;
+  pendingMessageId?: string;
+  emittedMessageId?: string;
   // The open line already reached the transcript as model text.
   midLine: boolean;
-  // Inside a ``` / ~~~ fenced code block.
-  fence: boolean;
+  // Whether any model text has already been emitted on this turn.
+  emitted: boolean;
+  // Open fenced code block; nested/mismatched fence-like lines are content.
+  fence: Fence | undefined;
 }
 
 interface SessionCapture {
@@ -88,6 +160,31 @@ function couldBecome(line: string, notice: string): boolean {
   return notice.startsWith(line) || (line.trimEnd() === notice && line.length <= notice.length + 16);
 }
 
+function isTerminalDetailBanner(line: string): boolean {
+  return GRPC_TERMINAL_FULL.test(line)
+    || TERMINAL_PREFIXES.some(prefix => line.startsWith(prefix))
+    || AUTH_REQUIRED_FULL.test(line)
+    || HTTP_CLIENT_ERROR_FULL.test(line);
+}
+
+function couldBecomeHttpClientError(line: string): boolean {
+  if (line.length > 256) return false;
+  if ("⚠ Post \"https://".startsWith(line) || "⚠ Post \"http://".startsWith(line)
+    || "⚠ Get \"https://".startsWith(line) || "⚠ Get \"http://".startsWith(line)) return true;
+  return /^⚠ (?:Post|Get) "https?:\/\/[^"]*(?:"(?::(?: )?)?)?$/.test(line);
+}
+
+function couldBecomeTerminalDetailBanner(line: string): boolean {
+  if (isTerminalDetailBanner(line)) return true;
+  if (TERMINAL_PREFIXES.some(prefix => prefix.startsWith(line))) return true;
+  if (AUTH_REQUIRED_HEAD.startsWith(line)) return true;
+  if (couldBecomeHttpClientError(line)) return true;
+  return GRPC_TERMINAL_HEADS.some(head =>
+    head.startsWith(line)
+    || (line.startsWith(head) && line.length <= head.length + 16 && API_PARTIAL.test(line.slice(head.length))),
+  );
+}
+
 // ACP notifications from several sessions share one connection callback, so
 // the line state is keyed by session and never leaks across streams.
 export class AgentNoticeFilter {
@@ -95,12 +192,19 @@ export class AgentNoticeFilter {
   private readonly limitNotices = new Set<string>();
   private readonly captures = new Map<string, SessionCapture>();
   dropped = 0;
+  retryNotices = 0;
 
-  accept(sessionId: string, text: string): string | undefined {
+  accept(sessionId: string, text: string, messageId?: string): string | undefined {
     const state = this.lineState(sessionId);
+    const pendingLength = state.pending.length;
+    const pendingMessageId = state.pendingMessageId;
     let rest = state.pending + text;
+    const length = rest.length;
     state.pending = "";
+    state.pendingMessageId = undefined;
+    state.emittedMessageId = undefined;
     let out = "";
+    let pendingLead = "";
     let consumed = false;
     while (rest.length > 0) {
       if (state.midLine) {
@@ -109,9 +213,15 @@ export class AgentNoticeFilter {
         const end = rest.indexOf("\n");
         if (end < 0) {
           out += rest;
+          state.emitted = true;
+          state.emittedMessageId = length > pendingLength ? messageId : pendingMessageId;
           break;
         }
         out += rest.slice(0, end);
+        if (end > 0) {
+          state.emitted = true;
+          state.emittedMessageId = length - rest.length + end > pendingLength ? messageId : pendingMessageId;
+        }
         rest = rest.slice(end);
         state.midLine = false;
         continue;
@@ -119,20 +229,32 @@ export class AgentNoticeFilter {
       const lead = rest[0] === "\n" ? "\n" : "";
       const body = rest.slice(lead.length);
       if (body.length === 0) {
-        out += lead;
+        out += pendingLead + lead;
+        pendingLead = "";
+        if (lead.length > 0) state.emitted = true;
         break;
       }
       const end = body.indexOf("\n");
       const line = end < 0 ? body : body.slice(0, end);
+      // A line can combine held and incoming text. Attribute its final
+      // content character, not a newline copied while formatting a notice.
+      const lineMessageId = length - body.length + line.length > pendingLength ? messageId : pendingMessageId;
       const kind = this.classify(state, line, end >= 0);
       if (kind === "hold") {
-        state.pending = rest;
+        state.pending = pendingLead && !lead ? pendingLead + rest : rest;
+        state.pendingMessageId = lineMessageId;
         consumed = true;
         break;
       }
       if (kind === "emit" || kind === "fence") {
-        if (kind === "fence") state.fence = !state.fence;
-        out += lead + line;
+        if (kind === "fence") {
+          if (state.fence) state.fence = undefined;
+          else state.fence = openingFence(line);
+        }
+        out += pendingLead + lead + line;
+        pendingLead = "";
+        state.emitted = true;
+        if (line.length > 0) state.emittedMessageId = lineMessageId;
         if (end < 0) {
           state.midLine = true;
           break;
@@ -141,13 +263,12 @@ export class AgentNoticeFilter {
         continue;
       }
       // A notice line is dropped together with its terminating newline; the
-      // newline before it stays so surrounding model text keeps its shape.
+      // newline before it stays when surrounding model text precedes or follows
+      // it, while standalone turn-start `\n⚠ ...\n` banners stay silent.
       consumed = true;
-      this.dropped++;
-      if (kind === "terminal") this.recordTerminal(sessionId, line);
-      else if (kind === "api") this.recordApiDetail(sessionId, line);
-      else if (kind === "limit") this.limitNotices.add(sessionId);
-      out += lead;
+      this.recordNotice(sessionId, line, kind);
+      if (state.emitted || out.length > 0) out += lead;
+      else if (lead.length > 0 && pendingLead.length === 0) pendingLead = lead;
       if (end < 0) break;
       rest = body.slice(end + 1);
     }
@@ -160,19 +281,49 @@ export class AgentNoticeFilter {
   flush(sessionId: string): string | undefined {
     const state = this.lines.get(sessionId);
     if (state === undefined) return undefined;
+    state.emittedMessageId = undefined;
     const held = state.pending;
     if (held === "") return undefined;
+    if (this.capturePendingNotice(sessionId, state)) return undefined;
+    state.emittedMessageId = state.pendingMessageId;
     state.pending = "";
-    const line = held[0] === "\n" ? held.slice(1) : held;
-    const kind = this.classify(state, line, true);
-    if (kind === "terminal" || kind === "notice" || kind === "api" || kind === "limit") {
-      this.dropped++;
-      if (kind === "terminal") this.recordTerminal(sessionId, line);
-      else if (kind === "api") this.recordApiDetail(sessionId, line);
-      else if (kind === "limit") this.limitNotices.add(sessionId);
-      return undefined;
-    }
+    state.pendingMessageId = undefined;
+    state.emitted = true;
     return held;
+  }
+
+  emittedMessageId(sessionId: string): string | undefined {
+    return this.lines.get(sessionId)?.emittedMessageId;
+  }
+
+  // Failure evidence may be needed before prompt settlement. Leave any
+  // held model text for the next chunk or the ordinary terminal flush.
+  captureHeldNotice(sessionId: string): void {
+    const state = this.lines.get(sessionId);
+    if (state !== undefined) this.capturePendingNotice(sessionId, state);
+  }
+
+  private capturePendingNotice(sessionId: string, state: LineState): boolean {
+    const { pending } = state;
+    if (pending === "") return false;
+    const line = pending[0] === "\n" ? pending.slice(1) : pending;
+    const kind = this.classify(state, line, true);
+    if (kind === "emit" || kind === "fence" || kind === "hold") return false;
+    state.pending = "";
+    state.pendingMessageId = undefined;
+    this.recordNotice(sessionId, line, kind);
+    return true;
+  }
+
+  private recordNotice(sessionId: string, line: string, kind: NoticeKind): void {
+    this.dropped++;
+    if (kind === "terminal") this.recordTerminal(sessionId, line);
+    else if (kind === "limit") this.limitNotices.add(sessionId);
+    else if (kind === "notice") this.retryNotices++;
+    else {
+      const refused = this.recordApiDetail(sessionId, line);
+      if (!refused && !EXHAUSTED_FULL.test(line)) this.retryNotices++;
+    }
   }
 
   consumeOutputLimitNotice(sessionId: string): boolean {
@@ -211,7 +362,7 @@ export class AgentNoticeFilter {
   private lineState(sessionId: string): LineState {
     let state = this.lines.get(sessionId);
     if (state === undefined) {
-      state = { pending: "", midLine: false, fence: false };
+      state = { pending: "", midLine: false, emitted: false, fence: undefined };
       this.lines.set(sessionId, state);
     }
     return state;
@@ -228,20 +379,23 @@ export class AgentNoticeFilter {
 
   private recordTerminal(sessionId: string, line: string): void {
     const capture = this.sessionCapture(sessionId);
-    if (capture.terminal === undefined) capture.terminal = line.trimEnd();
+    if (capture.terminal === undefined) capture.terminal = line.trimEnd().slice(0, DETAIL_LIMIT);
   }
 
-  private recordApiDetail(sessionId: string, line: string): void {
+  private recordApiDetail(sessionId: string, line: string): boolean {
     const capture = this.sessionCapture(sessionId);
     const detail = line.slice(0, DETAIL_LIMIT);
     capture.apiDetail = detail;
-    if (capture.refusedDetail === undefined && isRefused429(detail)) capture.refusedDetail = detail;
+    const refused = isRefused429(line);
+    if (capture.refusedDetail === undefined && refused) capture.refusedDetail = detail;
+    return refused;
   }
 
   private classify(state: LineState, line: string, complete: boolean): LineKind {
-    if (FENCE_OPENER.test(line)) return "fence";
-    // Everything inside a fence is model text and passes through untouched.
-    if (state.fence) return "emit";
+    // Only the matching closing delimiter ends a fence. Nested or mismatched
+    // fence-like lines are model content, not new delimiters.
+    if (state.fence) return closesFence(line, state.fence) ? "fence" : "emit";
+    if (openingFence(line)) return "fence";
     if (complete && line.trimEnd() === ERROR_LINE) return "terminal";
     if (!complete && couldBecome(line, ERROR_LINE)) return "hold";
     if (complete && (line.trimEnd() === NETWORK_LINE || line.trimEnd() === CREDITS_LINE)) return "terminal";
@@ -251,12 +405,15 @@ export class AgentNoticeFilter {
       // is terminal evidence; a stream interruption invites a continuation.
       if (complete && line.trimEnd() === INVALID_LINE) return "terminal";
       if (complete && line.trimEnd() === INTERRUPT_LINE) return "notice";
-      if (API_FULL.test(line) || EXHAUSTED_FULL.test(line) || AGENT_RETRY_NOTICE.test(line)) return "api";
+      if (complete && (API_FULL.test(line) || EXHAUSTED_FULL.test(line) || AGENT_RETRY_NOTICE.test(line))) return "api";
+      if (complete && isTerminalDetailBanner(line)) return "terminal";
+      if (!complete && (API_FULL.test(line) || EXHAUSTED_FULL.test(line) || AGENT_RETRY_NOTICE.test(line))) return "hold";
       if (!complete) {
         if (couldBecome(line, INTERRUPT_LINE) || couldBecome(line, INVALID_LINE)) return "hold";
         if (API_HEAD.startsWith(line) || EXHAUSTED_HEAD.startsWith(line)) return "hold";
         if (line.startsWith(API_HEAD) && line.length <= API_HEAD.length + 16 && API_PARTIAL.test(line.slice(API_HEAD.length))) return "hold";
         if (line.startsWith(EXHAUSTED_HEAD) && line.length <= EXHAUSTED_HEAD.length + 16 && API_PARTIAL.test(line.slice(EXHAUSTED_HEAD.length))) return "hold";
+        if (couldBecomeTerminalDetailBanner(line)) return "hold";
       }
     } else if (!complete && PARTIAL_FENCE.test(line)) {
       return "hold";

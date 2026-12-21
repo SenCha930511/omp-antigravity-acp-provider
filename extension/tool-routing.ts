@@ -1,6 +1,9 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import type { InitializeResponse } from "@agentclientprotocol/sdk";
 
 import { cloakText } from "./prompt-cloak.ts";
+import type { TargetedForkMeta } from "./runtime/acp/connection.ts";
 
 export type NativeToolMode = "prefer" | "disabled" | "search";
 
@@ -75,12 +78,18 @@ export interface InitializeMetadata {
   agentInfo?: { name?: string | null; version?: string | null; title?: string | null; _meta?: Record<string, unknown> | null } | null;
   authMethods?: ReadonlyArray<{ id?: string | null; name?: string | null; description?: string | null; _meta?: Record<string, unknown> | null }> | null;
   agentCapabilities?: {
-    loadSession?: boolean;
+    loadSession?: boolean | null;
     mcpCapabilities?: {
       http?: boolean | null;
       sse?: boolean | null;
       acp?: boolean | null;
       _meta?: Record<string, unknown> | null;
+      [key: string]: unknown;
+    } | null;
+    sessionCapabilities?: {
+      resume?: unknown;
+      fork?: unknown;
+      systemPrompt?: unknown;
       [key: string]: unknown;
     } | null;
     promptCapabilities?: {
@@ -111,6 +120,11 @@ export interface SessionRpcRequest {
   [key: string]: unknown;
 }
 
+export interface SessionRoutingOptions {
+  /** Omit the system append, stripping any inherited append while retaining tool routing. Defaults to true. */
+  readonly includeSystemPrompt?: boolean;
+}
+
 function isOfficialAgentAtLeast(initialize: InitializeMetadata | undefined, minor: number, patch: number): boolean {
   const name = initialize?.agentInfo?.name;
   const version = initialize?.agentInfo?.version?.match(/^(\d+)\.(\d+)\.(\d+)$/);
@@ -119,8 +133,50 @@ function isOfficialAgentAtLeast(initialize: InitializeMetadata | undefined, mino
     (Number(version[2]) > minor || (Number(version[2]) === minor && Number(version[3]) >= patch));
 }
 
+export const CANONICAL_FORK_MESSAGE_ID_RE = /^step-(?:0|[1-9][0-9]*)$/;
+
+export function isCanonicalForkMessageId(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 32 &&
+    CANONICAL_FORK_MESSAGE_ID_RE.test(value) && Number.isSafeInteger(Number(value.slice(5)));
+}
+
+export function supportsTargetedSessionFork(initialize: InitializeMetadata | undefined): boolean {
+  const agent = initialize?.agentInfo;
+  if (agent?.name !== "Antigravity ACP Server" || typeof agent.version !== "string") return false;
+  const fork = initialize?.agentCapabilities?.sessionCapabilities?.fork;
+  if (!fork || typeof fork !== "object") return false;
+  const prototype = Object.getPrototypeOf(fork);
+  if (prototype !== Object.prototype && prototype !== null) return false;
+  const version = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(agent.version);
+  if (!version) return false;
+  const [, major, minor, patch] = version;
+  return Number(major) > 1 || (major === "1" && (Number(minor) > 5 || (minor === "5" && Number(patch) >= 31)));
+}
+
+export const WARM_REWIND_EVIDENCE = "warm-rewind-verified.json";
+
+// A fork declaration alone does not prove transcript truncation or inherited
+// step IDs. Only the explicit live gate establishes these for a server build.
+export function supportsVerifiedRewind(initialize: InitializeMetadata, stateDir: string): boolean {
+  if (!supportsTargetedSessionFork(initialize)) return false;
+  try {
+    const evidence = JSON.parse(readFileSync(path.join(stateDir, WARM_REWIND_EVIDENCE), "utf8"));
+    return evidence?.version === 1 && evidence.agentName === initialize.agentInfo?.name &&
+      evidence.agentVersion === initialize.agentInfo?.version && Object.keys(evidence).length === 3;
+  } catch {
+    // Missing, unreadable, or partially written evidence is not verification.
+    return false;
+  }
+}
+
+export function targetedForkMeta(messageId: string): TargetedForkMeta {
+  return { jetbrains: { air: { fork: { messageId } } } };
+}
+
 export function supportsSessionRouting(initialize: InitializeMetadata | undefined): boolean {
-  if (!isOfficialAgentAtLeast(initialize, 4, 1)) return false;
+  // Later majors must establish the exact official identity and targeted
+  // fork capability. They still need the explicit append declaration below.
+  if (!isOfficialAgentAtLeast(initialize, 4, 1) && !supportsTargetedSessionFork(initialize)) return false;
   const meta = initialize?.agentCapabilities?._meta;
   const antigravity = meta && typeof meta === "object" ? Reflect.get(meta, "antigravity") : undefined;
   const systemPrompt = antigravity && typeof antigravity === "object" ? Reflect.get(antigravity, "systemPrompt") : undefined;
@@ -229,10 +285,10 @@ function internalSectionRanges(lines: readonly string[], fenced: readonly boolea
   return ranges;
 }
 
-// Balanced-brace scan for `namespace functions { ... }`, skipping strings and
+// Balanced-brace scan for a block that opens on `start`, skipping strings and
 // comments so a brace in a type literal or comment cannot end the block early.
 // Returns the closing line, or undefined when the block never closes.
-function namespaceClosingLine(lines: readonly string[], start: number): number | undefined {
+export function balancedClosingLine(lines: readonly string[], start: number): number | undefined {
   const openColumn = lines[start]!.indexOf("{");
   if (openColumn < 0) return undefined;
   let depth = 0;
@@ -313,7 +369,7 @@ export function cleanOmpSystemInstructions(instructions: string): string {
   for (let line = 0; line < lines.length; line++) {
     if (fenced[line]) continue;
     if (!/^\s*namespace\s+functions\s*\{/.test(lines[line]!)) continue;
-    const closing = namespaceClosingLine(lines, line);
+    const closing = balancedClosingLine(lines, line);
     // An unbalanced block is left alone: truncating the rest of the prompt
     // would delete user instructions instead of internal schema text.
     if (closing === undefined) continue;
@@ -323,6 +379,23 @@ export function cleanOmpSystemInstructions(instructions: string): string {
   }
   if (!dropped.some(Boolean)) return instructions;
   return lines.filter((_, index) => !dropped[index]).join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+// The raw `namespace functions { ... }` catalog before cleanOmpSystemInstructions
+// removes it. OMP renders the complete tool documentation there and strips the
+// provider tool schemas when inlineToolDescriptors is active for Gemini models.
+export function ompToolCatalog(instructions: string): string | undefined {
+  if (!instructions) return undefined;
+  const lines = instructions.split("\n");
+  const fenced = fencedLines(lines);
+  for (let line = 0; line < lines.length; line++) {
+    if (fenced[line]) continue;
+    if (!/^\s*namespace\s+functions\s*\{/.test(lines[line]!)) continue;
+    const closing = balancedClosingLine(lines, line);
+    if (closing === undefined) continue;
+    return lines.slice(line, closing + 1).join("\n");
+  }
+  return undefined;
 }
 
 // Composes the session append: optional Antigravity override, the cleaned
@@ -364,6 +437,17 @@ export function normalizeInitializeResponse(initialize: InitializeMetadata): Ini
   };
 }
 
+export function supportsStandardSystemPrompt(initialize: InitializeMetadata | undefined): boolean {
+  const systemPrompt = initialize?.agentCapabilities?.sessionCapabilities?.systemPrompt;
+  return systemPrompt !== undefined && systemPrompt !== null;
+}
+
+export function supportsReplaceableSystemPrompt(initialize: InitializeMetadata | undefined): boolean {
+  return supportsSessionRouting(initialize) &&
+    !supportsStandardSystemPrompt(initialize) &&
+    Boolean(initialize?.agentCapabilities?.sessionCapabilities?.resume);
+}
+
 export function sessionRoutingRequest<T extends SessionRpcRequest>(
   request: T,
   initialize: InitializeMetadata | undefined,
@@ -372,17 +456,18 @@ export function sessionRoutingRequest<T extends SessionRpcRequest>(
   sessionKind: SessionRoutingKind = "main",
   hasOmpTools?: boolean,
   projectedToolNames: readonly string[] = [],
+  options?: SessionRoutingOptions,
 ): T {
   if (!supportsSessionRouting(initialize)) {
     if (mode === "disabled") {
-      throw new Error("Native tool filtering requires official Antigravity ACP 1.4.1+ (1.x) with system-append support; refusing to weaken disabled mode");
+      throw new Error("Native tool filtering requires official Antigravity ACP 1.4.1+ with system-append support; refusing to weaken disabled mode");
     }
     if (mode === "search") {
       throw new Error("Native search routing requires official Antigravity ACP 1.4.1+ with system-append support; refusing to expose every native tool");
     }
     return request;
   }
-  const previous = request._meta?.antigravity ?? {};
+  const { systemPrompt: _inheritedSystemPrompt, ...previous } = request._meta?.antigravity ?? {};
   // Compose the current route without replaying inherited append content.
   const eager = new Set(Array.isArray(previous.eagerMcpServers) ? previous.eagerMcpServers : []);
   const bridgeConfigured = request.mcpServers?.some(server => server.name === "pi-bridge") === true;
@@ -391,9 +476,12 @@ export function sessionRoutingRequest<T extends SessionRpcRequest>(
   // or advertised as omp_ tools.
   if (hasOmpTools === false) eager.delete("pi-bridge");
   else if (bridgeConfigured) eager.add("pi-bridge");
+  const includeSystemPrompt = options?.includeSystemPrompt !== false;
   return { ...request, _meta: { ...request._meta, antigravity: {
     ...previous,
-    systemPrompt: { append: sessionSystemAppend(initialize, mode, instructions, bridgeConfigured, sessionKind, hasOmpTools, projectedToolNames) },
+    ...(includeSystemPrompt
+      ? { systemPrompt: { append: sessionSystemAppend(initialize, mode, instructions, bridgeConfigured, sessionKind, hasOmpTools, projectedToolNames) } }
+      : {}),
     eagerMcpServers: [...eager],
     ...(mode === "disabled" ? { enabledTools: [] }
       : mode === "search" ? { enabledTools: [...NATIVE_SEARCH_TOOLS], disabledTools: [] }
