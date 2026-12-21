@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Keep warm ACP sessions when OMP adds thinking time to a completed reply. Preserve signatures and tool arguments when comparing history, and report unsupported content before sending a request.
+- Recognize agy 1.6.1 when `acp --version` is unavailable, and accept its unified Windows Credential Manager login instead of incorrectly reporting "not signed in". Keep unified credentials covered by logout. Fixes [#103](https://github.com/SenCha930511/omp-antigravity-acp-provider/issues/103).
 
 - Restore saved conversation branches and replay only missing history after edits or menu Retry, including after partial answers, on explicitly verified Antigravity ACP builds. Keep pending tool results with their original branch across restarts.
 

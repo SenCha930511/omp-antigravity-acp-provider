@@ -421,10 +421,41 @@ async function probeAgyCli(
   env: NodeJS.ProcessEnv,
   signal?: AbortSignal,
 ): Promise<AgyCli | undefined> {
+  const version = await probeCliVersion(file, ["acp", "--version"], env, signal);
+  if (version !== undefined) return { path: file, version, stamp: binaryStamp(file) };
+  if (signal?.aborted) return undefined;
+  // Antigravity 1.6.1 on Windows rejects `agy acp --version` but still serves
+  // the ACP subcommand: `agy acp --help` succeeds and `agy --version` reports
+  // the CLI version. Accept that shape, but never a CLI whose `acp` subcommand
+  // is absent — the fallback must prove ACP exists before selection.
+  const help = await runCliProbe(file, ["acp", "--help"], env, signal);
+  if (help === undefined) return undefined;
+  const fallback = await probeCliVersion(file, ["--version"], env, signal);
+  return fallback === undefined ? undefined : { path: file, version: fallback, stamp: binaryStamp(file) };
+}
+
+// Runs one probe command and returns its stdout, or undefined on any failure,
+// cancellation included. `acp --version` both proves the subcommand exists and
+// reports the bundled server version.
+async function probeCliVersion(
+  file: string,
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  const stdout = await runCliProbe(file, args, env, signal);
+  if (stdout === undefined) return undefined;
+  return /\d+\.\d+\.\d+/.exec(stdout)?.[0];
+}
+
+async function runCliProbe(
+  file: string,
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
   try {
-    // `acp --version` both proves the subcommand exists and reports the
-    // bundled server version; a CLI without it must not be selected.
-    const launch = resolveCommandProbe(file, ["acp", "--version"]);
+    const launch = resolveCommandProbe(file, args);
     const probeEnv: NodeJS.ProcessEnv = env.AGY_CLI_DISABLE_AUTO_UPDATE !== undefined
       ? env
       : { ...env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
@@ -436,8 +467,7 @@ async function probeAgyCli(
       windowsVerbatimArguments: process.platform === "win32" && isWindowsBatchFile(file),
       ...(signal ? { signal } : {}),
     });
-    const version = /\d+\.\d+\.\d+/.exec(stdout)?.[0];
-    return version ? { path: file, version, stamp: binaryStamp(file) } : undefined;
+    return stdout;
   } catch {
     // A broken extensionless shim must not mask a usable native CLI or .cmd.
     return undefined;
