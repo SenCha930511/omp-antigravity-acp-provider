@@ -592,14 +592,23 @@ function splitOversizedRequest(
     const overhead = resource
       ? Buffer.byteLength(`Embedded resource (${resource.uri}):\n`, "utf8") + 2
       : 2;
+    if (maxSeedContent - overhead <= 0) {
+      throw new Error("Maximum context length exceeded: ACP request framing leaves no room for a user message part");
+    }
     while (offset < text.length) {
       const capacity = maxSeedContent - currentBytes - overhead;
       if (capacity <= 0) {
+        if (!current.length) {
+          throw new Error("Maximum context length exceeded: ACP request framing leaves no room for a user message part");
+        }
         flush();
         continue;
       }
       const span = takeTextChunkSpan(text, capacity, offset);
       if (span.end <= offset) {
+        if (!current.length) {
+          throw new Error("Maximum context length exceeded: ACP request framing leaves no room for a user message part");
+        }
         flush();
         continue;
       }

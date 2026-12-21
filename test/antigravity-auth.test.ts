@@ -13,6 +13,7 @@ import {
   resolveAntigravityAcpDirectory,
   resolveAntigravityCliTokenPath,
 } from "../extension/runtime/acp/antigravity.ts";
+import { MANAGED_AUTH_MARKER } from "../extension/runtime/constants.ts";
 
 async function fixture(): Promise<string> {
   return fs.mkdtemp(path.join(os.tmpdir(), "omp-antigravity-auth-"));
@@ -275,6 +276,35 @@ test("the logout marker and a corrupt settings file both mask gcloud ADC", async
     await fs.writeFile(path.join(directory, "settings.json"), JSON.stringify({ gcp: { project: "synthetic-project" } }));
     markAntigravityLoggedOut(directory);
     assert.equal(inspectAntigravityAuth(directory, { HOME: home }).status, "missing");
+  } finally {
+    await fs.rm(home, { recursive: true, force: true });
+  }
+});
+
+test("whitespace or managed marker GEMINI_API_KEY is not treated as api-key-env", async () => {
+  const directory = await fixture();
+  try {
+    assert.equal(inspectAntigravityAuth(directory, { GEMINI_API_KEY: "   " }).status, "missing");
+    assert.equal(inspectAntigravityAuth(directory, { GEMINI_API_KEY: MANAGED_AUTH_MARKER }).status, "missing");
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("CLOUDSDK_CONFIG overrides APPDATA for gcloud ADC lookup", async () => {
+  const { home, directory } = await adcFixture({ gcp: { project: "synthetic-project" } });
+  try {
+    const relocated = path.join(home, "custom-gcloud");
+    const appDataGcloud = path.join(home, "AppData", "gcloud");
+    await fs.mkdir(relocated, { recursive: true });
+    await fs.mkdir(appDataGcloud, { recursive: true });
+    await fs.writeFile(path.join(relocated, "application_default_credentials.json"), "{}");
+    const health = inspectAntigravityAuth(directory, {
+      HOME: home,
+      APPDATA: path.join(home, "AppData"),
+      CLOUDSDK_CONFIG: relocated,
+    });
+    assert.equal(health.status, "gcp-adc");
   } finally {
     await fs.rm(home, { recursive: true, force: true });
   }

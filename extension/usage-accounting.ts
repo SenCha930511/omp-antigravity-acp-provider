@@ -5,11 +5,10 @@ import path from "node:path";
 import { AcpFailure } from "./acp-errors.ts";
 import { isWindowsBatchFile, resolveCommandProbe } from "./runtime/launch.ts";
 
-const CLI_QUOTA_WORKDIR = path.join(os.tmpdir(), "omp-antigravity-acp-quota");
-
-function quotaWorkingDirectory(): string {
-  try { fs.mkdirSync(CLI_QUOTA_WORKDIR, { recursive: true, mode: 0o700 }); } catch { /* Best effort; spawn reports an unusable cwd. */ }
-  return CLI_QUOTA_WORKDIR;
+function createQuotaWorkingDirectory(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-antigravity-acp-quota-"));
+  try { fs.chmodSync(dir, 0o700); } catch { /* Best effort on Windows. */ }
+  return dir;
 }
 
 export interface SessionUsage {
@@ -175,14 +174,19 @@ export async function fetchCliQuota(cliPath: string, signal?: AbortSignal): Prom
   const env: NodeJS.ProcessEnv = process.env.AGY_CLI_DISABLE_AUTO_UPDATE !== undefined
     ? process.env
     : { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
-  return parseCliUsageQuota(await runWithoutTerminal(launch.command, launch.args, {
-    cwd: quotaWorkingDirectory(),
-    env,
-    timeoutMs: 30_000,
-    maxBuffer: 1024 * 1024,
-    windowsVerbatimArguments: process.platform === "win32" && isWindowsBatchFile(cliPath),
-    signal,
-  }));
+  const cwd = createQuotaWorkingDirectory();
+  try {
+    return parseCliUsageQuota(await runWithoutTerminal(launch.command, launch.args, {
+      cwd,
+      env,
+      timeoutMs: 30_000,
+      maxBuffer: 1024 * 1024,
+      windowsVerbatimArguments: process.platform === "win32" && isWindowsBatchFile(cliPath),
+      signal,
+    }));
+  } finally {
+    try { fs.rmSync(cwd, { recursive: true, force: true }); } catch {}
+  }
 }
 
 interface QuotaProcessOptions {
@@ -243,13 +247,16 @@ function runWithoutTerminal(command: string, args: readonly string[], options: Q
     if (killTimer) return;
     signalGroup("SIGTERM");
     killTimer = setTimeout(() => signalGroup("SIGKILL"), 2_000);
+    killTimer.unref?.();
   };
   const timer = setTimeout(() => stop(new Error(`${command} timed out after ${timeoutMs} ms`)), timeoutMs);
+  timer.unref?.();
   const onAbort = () => stop(signal?.reason instanceof Error ? signal.reason : new Error("aborted"));
   signal?.addEventListener("abort", onAbort, { once: true });
   child.stdout.setEncoding("utf8");
   child.stderr.setEncoding("utf8");
   child.stdout.on("data", (chunk: string) => {
+    if (failure) return;
     stdout += chunk;
     if (stdout.length > maxBuffer) stop(new Error(`${command} stdout exceeded ${maxBuffer} bytes`));
   });

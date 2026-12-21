@@ -22,7 +22,7 @@ This plugin registers the OMP provider and API name `antigravity-acp-provider`. 
 
 - All server-advertised models, including Claude, GPT-OSS and future IDs when the ACP endpoint advertises them.
 - CLI-first selection. When a usable `agy` CLI is on `PATH`, the adapter launches it through a generated `AGY_ACP_BIN` wrapper. The managed runtime is the fallback. An explicit `AGY_ACP_BIN` always wins.
-- Per-model thinking levels, exposed only when the server confirms them. The offline catalog includes Gemini 4 Hydrogen through `xhigh` and known partner models; the first inference after an empty cache attempts real server discovery.
+- Per-model thinking levels, exposed only when the server confirms them. The offline catalog includes Gemini 3.x fallback models, Gemini 4 Hydrogen through `xhigh`, Argon, and known partner models; the first inference after an empty cache attempts real server discovery.
 - Opt-in OMP `@image` role for generating and editing images from any chat provider through Antigravity ACP.
 - OMP tools through an authenticated loopback MCP bridge, exposed to ACP as `omp_*` names.
 - Restore OMP's inlined tool descriptions on the MCP bridge for Gemini models, so `omp_*` tools keep their usage contracts and parameter guidance even when OMP strips provider schemas.
@@ -165,7 +165,7 @@ The adapter never installs the `agy` CLI. It downloads the managed runtime only 
 
 `OMP_ACP_AGENT` sets a process-wide default agent for new CLI-launched ACP sessions. Set it before creating a new OMP session. Unset or empty preserves the default agy agent. Changing it requires a new OMP session. Restarting OMP and resuming an old conversation is not enough because agy retains the original agent on resumed conversations. The variable does not provide per-subagent dynamic selection. For custom agents, agy controls command availability. An explicit non-wrapper `AGY_ACP_BIN` override and the managed runtime do not consume this variable.
 
-On the first session start after OMP launches, the adapter attempts one background model refresh. A successful refresh re-registers the provider so newly advertised models and their API-equivalent rates become available. If login or ACP startup fails, the cached catalog remains usable and `/antigravity-acp refresh` still forces a refresh. Before a cache exists, the offline catalog advertises Hydrogen (`low`, `medium`, `high`, `xhigh`), Argon and known partner models rather than treating those unverified entries as a completed server discovery. The first real inference then attempts discovery and updates the registered catalog.
+On the first session start after OMP launches, the adapter attempts one background model refresh. A successful refresh re-registers the provider so newly advertised models and their API-equivalent rates become available. If login or ACP startup fails, the cached catalog remains usable and `/antigravity-acp refresh` still forces a refresh. Before a cache exists, the offline catalog advertises Gemini 3.x fallback models, Hydrogen (`low`, `medium`, `high`, `xhigh`), Argon and known partner models rather than treating those unverified entries as a completed server discovery. The first real inference then attempts discovery and updates the registered catalog.
 
 ### Standby warmup
 
@@ -182,6 +182,7 @@ Create or edit `~/.omp/agent/antigravity-acp-provider/config.json`:
 ```json
 {
   "permissions": "follow",
+  "runtimeUpdates": "automatic",
   "runtimeSource": "auto",
   "nativeTools": "disabled",
   "debugToolUpdates": false,
@@ -191,9 +192,9 @@ Create or edit `~/.omp/agent/antigravity-acp-provider/config.json`:
 }
 ```
 
-`permissions` accepts `default`, `auto_edit`, `yolo`, or `follow`. `runtimeSource` accepts `auto`, `cli`, or `managed`. `nativeTools` accepts `prefer`, `disabled`, or `search`. `usageMode` accepts `auto` or `off`. `debugToolUpdates` and `diagnostics` are config-only booleans; `sharedDaemon` is a boolean configured here or via `/antigravity-acp shared-daemon on|off` (and overridden by `OMP_ACP_SHARED_DAEMON`). Missing fields use these defaults: `permissions: "follow"`, `runtimeSource: "auto"`, `nativeTools: "disabled"`, `debugToolUpdates: false`, `usageMode: "off"`, `diagnostics: false`, and `sharedDaemon: false`.
+`permissions` accepts `default`, `auto_edit`, `yolo`, or `follow`. `runtimeUpdates` accepts `automatic`, `notify`, or `manual` (`off` is accepted as `manual`). `runtimeSource` accepts `auto`, `cli`, or `managed`. `nativeTools` accepts `prefer`, `disabled`, or `search`. `usageMode` accepts `auto` or `off`. `debugToolUpdates` and `diagnostics` are config-only booleans (`diagnostics` stage latencies and rebuild reasons appear in `/antigravity-acp doctor`); `sharedDaemon` is a boolean configured here or via `/antigravity-acp shared-daemon on|off` (and overridden by `OMP_ACP_SHARED_DAEMON`). Missing fields use these defaults: `permissions: "follow"`, `runtimeUpdates: "automatic"`, `runtimeSource: "auto"`, `nativeTools: "disabled"`, `debugToolUpdates: false`, `usageMode: "off"`, `diagnostics: false`, and `sharedDaemon: false`.
 
-`follow` re-evaluates OMP's effective approval mode during turns, session switches, permission prompts, and the `status`, `login`, `refresh`, `account`, and `permissions follow` commands. Explicit OMP CLI `--approval-mode` and `--auto-approve` flags take precedence, followed by `--config` overlays (last one wins), project `.omp` settings, and the active agent config. The adapter maps `yolo` to `yolo`, `write` to `auto_edit`, and both ask modes to `default`.
+`follow` re-evaluates OMP's effective approval mode during turns, session switches, permission prompts, and the `status`, `doctor`, `login`, `refresh`, `account`, and `permissions follow` commands. Explicit OMP CLI `--approval-mode` and `--auto-approve` flags take precedence, followed by `--config` overlays (last one wins), project `.omp` settings, and the active agent config. The adapter maps `yolo` to `yolo`, `write` to `auto_edit`, and both ask modes to `default`.
 
 Slash commands write the command-backed fields and keep the legacy setting files in sync. Context budgets remain in `context.json`; cleanup policy remains in `cleanup.json`.
 
@@ -272,6 +273,8 @@ Use the `/antigravity-acp ` prefix once, followed by a row below. For example, `
 | `login` | Start a fresh Google authorization. |
 | `logout` | Clear Antigravity credentials, saved sessions and the OMP marker. |
 | `refresh` | Discover and cache advertised models, then list the refreshed IDs. |
+| `update` `[check]` | Check for or install/repair the signed managed ACP runtime (no-op for externally managed `cli`/`env` runtimes). |
+| `doctor` | Read-only diagnostic report covering runtime source/version, auth readiness, policies, shared daemon, tool omission audit, cleanup, and optional `diagnostics` stats without spawning ACP. |
 | `usage` | Show configured → effective supplemental-query mode (`OMP_ACP_USAGE=off` forces `off`) and only populated per-connection context, compaction and accounting details. |
 | `usage auto` | Query supplemental usage after each reply. Context occupancy updates remain enabled. |
 | `usage off` | Skip supplemental queries without disabling context occupancy updates. |

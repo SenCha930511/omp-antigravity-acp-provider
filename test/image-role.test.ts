@@ -623,3 +623,58 @@ test("image role spawns cold when the effective credential changes or a warm ses
   assert.deepEqual(f.processes.map(record => record.closed), [false, true, false]);
   await assert.rejects(fs.stat(f.processes[1].cwd), { code: "ENOENT" });
 });
+
+test("rejects unprompted generate_image tool updates with mismatched input, missing id/input, or excess calls", async t => {
+  const f = await warmImageFixture(t);
+
+  f.setRun(async turn => {
+    await turn.handlers.onUpdate!({ sessionId: turn.id, update: {
+      sessionUpdate: "tool_call", toolCallId: "img-bad", title: "generate_image", kind: "other",
+      rawInput: { ...turn.args, ImagePaths: ["/outside.png"] },
+    } });
+    await fs.writeFile(path.join(turn.cwd, "output.png"), Buffer.from(png, "base64"));
+  });
+  await assert.rejects(f.invoke({ prompt: "paint" }), /unauthorized tool/i);
+
+  f.setRun(async turn => {
+    await turn.handlers.onUpdate!({ sessionId: turn.id, update: {
+      sessionUpdate: "tool_call", toolCallId: "", title: "generate_image", kind: "other",
+      rawInput: turn.args,
+    } });
+    await fs.writeFile(path.join(turn.cwd, "output.png"), Buffer.from(png, "base64"));
+  });
+  await assert.rejects(f.invoke({ prompt: "paint" }), /unauthorized tool/i);
+
+  f.setRun(async turn => {
+    await turn.handlers.onUpdate!({ sessionId: turn.id, update: {
+      sessionUpdate: "tool_call_update", toolCallId: "unseen-img", title: "generate_image", kind: "other",
+    } });
+    await fs.writeFile(path.join(turn.cwd, "output.png"), Buffer.from(png, "base64"));
+  });
+  await assert.rejects(f.invoke({ prompt: "paint" }), /unauthorized tool/i);
+
+  f.setRun(async turn => {
+    await turn.handlers.onUpdate!({ sessionId: turn.id, update: {
+      sessionUpdate: "tool_call", toolCallId: "img-1", title: "generate_image", kind: "other",
+      rawInput: turn.args,
+    } });
+    await turn.handlers.onUpdate!({ sessionId: turn.id, update: {
+      sessionUpdate: "tool_call", toolCallId: "img-2", title: "generate_image", kind: "other",
+      rawInput: turn.args,
+    } });
+    await fs.writeFile(path.join(turn.cwd, "output.png"), Buffer.from(png, "base64"));
+  });
+  await assert.rejects(f.invoke({ prompt: "paint", count: 1 }), /unauthorized tool/i);
+
+  f.setRun(async turn => {
+    await turn.handlers.onUpdate!({ sessionId: turn.id, update: {
+      sessionUpdate: "tool_call", toolCallId: "img-ok", title: "generate_image", kind: "other",
+      rawInput: turn.args,
+    } });
+    await turn.handlers.onUpdate!({ sessionId: turn.id, update: {
+      sessionUpdate: "tool_call_update", toolCallId: "img-ok", title: "generate_image", kind: "other", status: "completed",
+    } });
+    await fs.writeFile(path.join(turn.cwd, "output.png"), Buffer.from(png, "base64"));
+  });
+  assert.equal((await f.invoke({ prompt: "paint", count: 1 })).images[0].data, png);
+});

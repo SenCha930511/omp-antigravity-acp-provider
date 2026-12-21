@@ -1,12 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { AcpFailure, classifyAcpFailure } from "../extension/acp-errors.ts";
-import { AntigravityAcpError, redactTail } from "../extension/runtime/acp/errors.ts";
+import { AcpOperationTimeoutError, AntigravityAcpError, redactTail } from "../extension/runtime/acp/errors.ts";
 import { cloakText, turnsAway } from "../extension/prompt-cloak.ts";
 import { cleanOmpSystemInstructions } from "../extension/tool-routing.ts";
 import { buildPromptParts, ColdRebuildSeedOverflowError } from "../extension/runtime/prompt.ts";
 import type { ColdRebuildAttribution } from "../extension/runtime/rebuild-diagnostic.ts";
 import { PiEventWriter } from "../extension/runtime/stream/pi-events.ts";
+import { PiEventWriter as BundledPiEventWriter } from "../extension/runtime.mjs";
 import { usageFromPrompt } from "../extension/usage.ts";
 import { contextOverflow } from "../extension/usage-accounting.ts";
 
@@ -118,6 +119,33 @@ test("redactTail keeps the newest output and still masks secrets", () => {
   assert.equal(tail.length <= 4_096, true);
   assert.match(tail, /crash access_token=<redacted>$/u);
   assert.doesNotMatch(tail, /BEGIN/u);
+});
+
+test("redactTail masks JSON Authorization headers, quoted Bearer values, and secondary cookies", () => {
+  const jsonHeader = redactTail('{"Authorization":"Bearer my-secret-123456"}');
+  assert.doesNotMatch(jsonHeader, /my-secret-123456/u);
+  const escapedJson = redactTail('{\\"access_token\\":\\"esc-tok-123456\\",\\"client_secret\\":\\"GOCSPX-mySecretClientKey12345\\"}');
+  assert.doesNotMatch(escapedJson, /esc-tok-123456|GOCSPX-mySecretClientKey12345/u);
+  const standaloneSecret = redactTail("oauth secret GOCSPX-mySecretClientKey12345 leaked");
+  assert.doesNotMatch(standaloneSecret, /GOCSPX-mySecretClientKey12345/u);
+  const quotedBearer = redactTail('Authorization: "Bearer another-secret-654321"');
+  assert.doesNotMatch(quotedBearer, /another-secret-654321/u);
+  const cookies = redactTail("Cookie: session=abc123; csrf=xyz789\nnext line");
+  assert.doesNotMatch(cookies, /abc123|xyz789/u);
+  assert.match(cookies, /next line$/u);
+  const digest = redactTail('Authorization: Digest username="u", response="secret"');
+  assert.doesNotMatch(digest, /response="secret"/u);
+  const tokenHeader = redactTail("Authorization: Token my_secret_token");
+  assert.doesNotMatch(tokenHeader, /my_secret_token/u);
+});
+
+test("AcpOperationTimeoutError keeps timeout classification with rule-matching stderr", () => {
+  const failure = classifyAcpFailure(new AcpOperationTimeoutError("initialize", 90_000,
+    "Error 429, Message: exhausted, Status: RESOURCE_EXHAUSTED")) as AcpFailure;
+  assert.equal(failure.code, "timeout");
+  assert.match(failure.message, /timed out/u);
+  const authTail = classifyAcpFailure(new AcpOperationTimeoutError("initialize", 90_000, "authentication required")) as AcpFailure;
+  assert.equal(authTail.code, "timeout");
 });
 
 test("OAuth token refresh EOF is a transport failure with proxy guidance", () => {
@@ -333,4 +361,23 @@ test("agy 1.5.27 quota, credits, model, and 404 banners classify cleanly even wh
   assert.ok(notFound instanceof AcpFailure);
   assert.equal(notFound.code, "server");
   assert.match(notFound.message, /server error/i);
+});
+
+test("AcpFailure identity survives across the runtime.mjs bundle boundary", async () => {
+  const writer = new BundledPiEventWriter({ id: "fixture" });
+  writer.fail(new AcpFailure("protocol", "code 429 context detail", { requiresCompaction: true }));
+  const message = await writer.stream.result() as { stopReason: string; errorMessage?: string; errorRequiresCompaction?: boolean };
+  assert.equal(message.stopReason, "error");
+  assert.equal(message.errorRequiresCompaction, true);
+  assert.doesNotMatch(message.errorMessage ?? "", /quota exceeded/iu);
+});
+
+test("wrapped JSON-RPC protocol errors classify specific upstream failures while keeping ambiguous ones protocol", () => {
+  assert.equal((classifyAcpFailure(new AntigravityAcpError("protocol", "Antigravity ACP error -32001: 503 service unavailable")) as AcpFailure).code, "server");
+  assert.equal((classifyAcpFailure(new AntigravityAcpError("protocol", "Antigravity ACP error -32001: RESOURCE_EXHAUSTED (code 429)")) as AcpFailure).code, "quota");
+  assert.equal((classifyAcpFailure(new AntigravityAcpError("protocol", "Antigravity ACP error -32001: RESOURCE_EXHAUSTED (code 429)"), { promptFingerprinted: true }) as AcpFailure).code, "prompt_rejected");
+  assert.equal((classifyAcpFailure(new AntigravityAcpError("protocol", "Antigravity ACP error -32001: authentication required")) as AcpFailure).code, "auth");
+  assert.equal((classifyAcpFailure(new AntigravityAcpError("protocol", "Antigravity ACP error -32001: unknown model key foo")) as AcpFailure).code, "model");
+  assert.equal((classifyAcpFailure(new AntigravityAcpError("protocol", "Antigravity ACP error -32001: request timed out")) as AcpFailure).code, "timeout");
+  assert.equal((classifyAcpFailure(new AntigravityAcpError("protocol", "malformed frame")) as AcpFailure).code, "protocol");
 });

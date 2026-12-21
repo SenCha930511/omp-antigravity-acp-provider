@@ -12,6 +12,14 @@ test("Argon uses undiscounted list prices for all effort variants", () => {
 test("Flash announced price change uses the UTC boundary", () => {
   assert.equal(officialApiCost("gemini-3.8-flash", Date.UTC(2027, 0, 1) - 1)?.input, 0.75);
   assert.equal(officialApiCost("gemini-3.8-flash", Date.UTC(2027, 0, 1))?.input, 1.5);
+  assert.deepEqual(
+    officialApiCost("gemini-3.8-flash-tiered", Date.UTC(2027, 0, 1) - 1),
+    officialApiCost("gemini-3.8-flash", Date.UTC(2027, 0, 1) - 1),
+  );
+  assert.deepEqual(
+    officialApiCost("gemini-3.8-flash-tiered-high", Date.UTC(2027, 0, 1)),
+    officialApiCost("gemini-3.8-flash", Date.UTC(2027, 0, 1)),
+  );
 });
 
 test("newly advertised models resolve to API-equivalent list rates", () => {

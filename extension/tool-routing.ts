@@ -234,7 +234,9 @@ interface Fence {
 function openingFence(line: string): Fence | undefined {
   const match = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
   if (!match) return undefined;
-  return { char: match[1]![0] as "`" | "~", length: match[1]!.length };
+  const char = match[1]![0] as "`" | "~";
+  if (char === "`" && match[2]!.includes("`")) return undefined;
+  return { char, length: match[1]!.length };
 }
 
 function closesFence(line: string, open: Fence): boolean {

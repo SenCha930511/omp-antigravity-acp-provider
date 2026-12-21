@@ -18,6 +18,9 @@ interface ToolRecord {
 
 type UnknownRecord = Record<string, unknown>;
 
+const FIELD_CONFLICT = Symbol("permission-identity-field-conflict");
+type FieldValue = string | null | undefined | typeof FIELD_CONFLICT;
+
 const SERVER_KEYS = ["mcpServerName", "serverName", "server"] as const;
 const TOOL_KEYS = ["mcpToolName", "toolName", "tool"] as const;
 
@@ -89,6 +92,7 @@ export class PermissionIdentityRegistry {
       return undefined;
     }
     if (record.conflict) return reject(request);
+    if (claimedServer === FIELD_CONFLICT || claimedTool === FIELD_CONFLICT) return reject(request);
     if (conflicts(record.identity.server, claimedServer)) return reject(request);
     if (conflicts(record.identity.tool, claimedTool)) return reject(request);
     if (conflicts(record.identity.kind, claimedKind)) return reject(request);
@@ -112,8 +116,12 @@ export class PermissionIdentityRegistry {
     return seen;
   }
 
-  private merge(record: ToolRecord, field: keyof ToolIdentity, value: string | null | undefined): void {
+  private merge(record: ToolRecord, field: keyof ToolIdentity, value: FieldValue): void {
     if (value === undefined) return;
+    if (value === FIELD_CONFLICT) {
+      record.conflict = true;
+      return;
+    }
     if (value === null) {
       if (record.identity[field] !== undefined) record.conflict = true;
       delete record.identity[field];
@@ -150,22 +158,27 @@ function fieldValue(
   record: UnknownRecord,
   meta: UnknownRecord | undefined,
   keys: readonly string[],
-): string | null | undefined {
+): FieldValue {
   let sawNull = false;
+  let found: string | undefined;
   for (const source of [record, meta]) {
     if (!source) continue;
     for (const key of keys) {
       if (!Object.hasOwn(source, key)) continue;
       const value = source[key];
       if (value === null) {
+        if (found !== undefined) return FIELD_CONFLICT;
         sawNull = true;
         continue;
       }
       const text = stringValue(value);
-      if (text) return text;
+      if (!text) continue;
+      if (sawNull) return FIELD_CONFLICT;
+      if (found !== undefined && found !== text) return FIELD_CONFLICT;
+      found = text;
     }
   }
-  return sawNull ? null : undefined;
+  return found !== undefined ? found : sawNull ? null : undefined;
 }
 
 function kindValue(value: unknown): string | null | undefined {

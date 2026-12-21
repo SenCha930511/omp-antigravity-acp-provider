@@ -1,3 +1,5 @@
+import { SHARED_DAEMON_STDERR_PREFIX } from "./shared-daemon-protocol.ts";
+
 type JsonRpcId = string | number;
 
 interface RpcEnvelope {
@@ -20,6 +22,7 @@ interface MuxClientState {
 	readonly peer: MuxClientPeer;
 	closed: boolean;
 	readonly activePrompts: Map<string, number>;
+	readonly stderrSideChannel: boolean;
 	nextServerReqId: number;
 }
 
@@ -160,7 +163,7 @@ export class AcpMuxServer {
 		};
 	}
 
-	attachClient(peer: MuxClientPeer): number {
+	attachClient(peer: MuxClientPeer, options: { stderrSideChannel?: boolean } = {}): number {
 		if (this.closed) {
 			peer.close();
 			return -1;
@@ -172,9 +175,26 @@ export class AcpMuxServer {
 			peer,
 			closed: false,
 			activePrompts: new Map(),
+			stderrSideChannel: options.stderrSideChannel === true,
 			nextServerReqId: 1,
 		});
 		return id;
+	}
+
+	broadcastStderrLine(line: string): void {
+		if (this.closed) return;
+		const outbound = `${SHARED_DAEMON_STDERR_PREFIX}${JSON.stringify(line)}`;
+		for (const client of [...this.clients.values()]) {
+			if (client.closed || !client.stderrSideChannel) continue;
+			let prompting = false;
+			for (const count of client.activePrompts.values()) {
+				if (count > 0) {
+					prompting = true;
+					break;
+				}
+			}
+			if (prompting) this.sendToClient(client, outbound);
+		}
 	}
 
 	disconnectClient(clientId: number): void {
@@ -407,8 +427,9 @@ export class AcpMuxServer {
 			this.pendingServerReqs.set(key, { origServerId, method });
 			env.id = clientSrvId;
 			if (!this.sendToClient(owner, JSON.stringify(env))) {
-				this.pendingServerReqs.delete(key);
-				this.writeUpstream(buildOrphanServerResponse(origServerId, method));
+				if (this.pendingServerReqs.delete(key)) {
+					this.writeUpstream(buildOrphanServerResponse(origServerId, method));
+				}
 			}
 			return;
 		}
@@ -529,12 +550,14 @@ export class AcpMuxServer {
 			prebound: false,
 			prevOwner: undefined,
 		});
-		this.writeUpstream(JSON.stringify({
+		if (!this.writeUpstream(JSON.stringify({
 			jsonrpc: "2.0",
 			id: upId,
 			method: "session/close",
 			params: { sessionId },
-		}));
+		}))) {
+			this.pendingClientReqs.delete(upKey);
+		}
 	}
 
 	private decrementPromptCount(client: MuxClientState, sessionId: string): void {

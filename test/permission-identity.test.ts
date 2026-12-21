@@ -79,6 +79,30 @@ test("a changed server or tool is rejected", () => {
   assert.equal(changedTool?.outcome.outcome, "selected");
 });
 
+test("conflicting alias keys within the same payload fail closed", () => {
+  const registry = new PermissionIdentityRegistry();
+  registry.beginTurn("s1", 1);
+  registry.record("s1", 1, {
+    sessionUpdate: "tool_call",
+    ...toolCall("call-dup", {
+      mcpServerName: "pi-bridge",
+      _meta: { mcpServerName: "other-server", mcpToolName: "read" },
+    }),
+  });
+  const decision = registry.check("s1", 1, request(toolCall("call-dup")));
+  assert.deepEqual(decision, { outcome: { outcome: "selected", optionId: "reject_once" } });
+
+  registry.record("s1", 1, {
+    sessionUpdate: "tool_call",
+    ...toolCall("call-req", { _meta: { mcpServerName: "pi-bridge", mcpToolName: "read" } }),
+  });
+  const reqConflict = registry.check("s1", 1, request(toolCall("call-req", {
+    mcpServerName: "pi-bridge",
+    _meta: { mcpServerName: "other-server", mcpToolName: "read" },
+  })));
+  assert.deepEqual(reqConflict, { outcome: { outcome: "selected", optionId: "reject_once" } });
+});
+
 test("a permission before any update is rejected only when it claims MCP identity", () => {
   const registry = new PermissionIdentityRegistry();
   registry.beginTurn("s1", 1);
