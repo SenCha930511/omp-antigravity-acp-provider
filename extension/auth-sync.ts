@@ -335,7 +335,8 @@ export async function removeOmpCredentialRecord(ctx: OmpCommandContext | undefin
     if (!credentials?.remove || !credentials.getOAuth) return "unavailable";
     let hasApiKey = false;
     try {
-      const apiKey = await ctx?.modelRegistry?.authStorage?.getApiKey?.("antigravity-acp-provider");
+      const sessionId = ctx?.sessionManager?.getSessionId?.();
+      const apiKey = await ctx?.modelRegistry?.authStorage?.getApiKey?.("antigravity-acp-provider", sessionId);
       hasApiKey = typeof apiKey === "string" && apiKey.trim().length > 0;
     } catch {}
     if (!credentials.getOAuth("antigravity-acp-provider") && !hasApiKey) return "absent";

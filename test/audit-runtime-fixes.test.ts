@@ -500,4 +500,3 @@ test("/antigravity-acp update fails closed when runtimeSource is pinned to cli a
     fs.rmSync(work, { recursive: true, force: true });
   }
 });
-
