@@ -46,7 +46,7 @@ const RATE_RULES: readonly RateRule[] = [
     rates: { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 3.75 },
   },
   {
-    match: "gemini-3.8-flash",
+    match: /^gemini-3\.8-flash(?:-tiered)?$/,
     // Flash retains its published current rate, then the announced 2027 rate.
     rates: at => {
       const multiplier = at < Date.UTC(2027, 0, 1) ? 1 : 2;

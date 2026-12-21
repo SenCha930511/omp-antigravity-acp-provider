@@ -13,7 +13,9 @@ async function fakeInstall(directory: string) {
   await fs.writeFile(path.join(root, "extension/runtime.mjs"), "export {};");
   await fs.mkdir(path.join(root, "extension/assets/src/acp"), { recursive: true });
   await fs.writeFile(path.join(root, "extension/assets/src/acp/supervisor.mjs"), "export {};");
+  await fs.writeFile(path.join(root, "extension/assets/src/acp/shared-daemon.mjs"), "export {};");
   await fs.writeFile(path.join(root, "extension/assets/runtime-manifest.json"), "{}");
+  await fs.writeFile(path.join(root, "extension/assets/zip-archive.mjs"), "export {};");
 }
 
 test("Windows installation invokes npm.cmd with verbatim quoting and no CALL", () => {

@@ -76,11 +76,11 @@ export function createKeychain(
     [command, "-s", KEYCHAIN_SERVICE, "-a", account];
   const macEntryPresent = (account: string) =>
     check(argsFor("find-generic-password", account), "Unable to inspect the Antigravity keychain entry");
-  const present = async (macAccount?: typeof KEYCHAIN_ACCOUNTS[number]): Promise<boolean | undefined> => {
-    if (macAccount !== undefined) return macEntryPresent(macAccount);
+  const present = async (account?: typeof KEYCHAIN_ACCOUNTS[number]): Promise<boolean | undefined> => {
     if (platform === "win32") {
-      for (const account of KEYCHAIN_ACCOUNTS) {
-        const target = `target=${KEYCHAIN_SERVICE}:${account}`;
+      const accounts = account !== undefined ? [account] : KEYCHAIN_ACCOUNTS;
+      for (const candidate of accounts) {
+        const target = `target=${KEYCHAIN_SERVICE}:${candidate}`;
         try {
           const stdout = await runWindows([`/list:LegacyGeneric:${target}`]);
           // `cmdkey /list` echoes the queried target in its header even when
@@ -97,8 +97,9 @@ export function createKeychain(
       return false;
     }
     if (platform !== "darwin") return undefined;
-    for (const account of KEYCHAIN_ACCOUNTS) {
-      if (await macEntryPresent(account)) return true;
+    if (account !== undefined) return macEntryPresent(account);
+    for (const candidate of KEYCHAIN_ACCOUNTS) {
+      if (await macEntryPresent(candidate)) return true;
     }
     return false;
   };
@@ -297,6 +298,7 @@ export interface OmpCommandContext {
     refreshProvider?: (provider: string, mode?: string) => Promise<void>;
     authStorage?: {
       credentials?: OmpCredentialStore;
+      getApiKey?: (provider: string, sessionId?: string) => Promise<string | undefined> | string | undefined;
       keys?: {
         describe?: (provider: string, sessionId?: string) => string | undefined;
       };
@@ -330,7 +332,13 @@ export async function removeOmpCredentialRecord(ctx: OmpCommandContext | undefin
   try {
     const credentials = ompCredentialStore(ctx);
     if (!credentials?.remove || !credentials.getOAuth) return "unavailable";
-    if (!credentials.getOAuth("antigravity-acp-provider")) return "absent";
+    let hasApiKey = false;
+    try {
+      const sessionId = ctx?.sessionManager?.getSessionId?.();
+      const apiKey = await ctx?.modelRegistry?.authStorage?.getApiKey?.("antigravity-acp-provider", sessionId);
+      hasApiKey = typeof apiKey === "string" && apiKey.trim().length > 0;
+    } catch {}
+    if (!credentials.getOAuth("antigravity-acp-provider") && !hasApiKey) return "absent";
     await credentials.remove("antigravity-acp-provider");
     try { await ctx?.modelRegistry?.refreshProvider?.("antigravity-acp-provider", "online"); } catch { /* advisory only */ }
     return "removed";

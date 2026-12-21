@@ -11,6 +11,9 @@ export const MAX_DAEMON_HANDSHAKE_BYTES = 4 * 1024;
 export const MAX_PENDING_HANDSHAKES = 32;
 export const MAX_DAEMON_FRAME_BYTES = 64 * 1024 * 1024;
 export const MAX_CLIENT_BACKPRESSURE_BYTES = 16 * 1024 * 1024;
+export const SHARED_DAEMON_STDERR_PREFIX = "\u0000omp-acp-stderr:";
+export const SHARED_DAEMON_STDERR_LINE_MAX_BYTES = 4 * 1024;
+export const SHARED_DAEMON_SHUTDOWN_GRACE_MS = process.platform === "win32" ? 10_000 : 750;
 
 // macOS sun_path is 104 bytes (Linux 108); stay comfortably under both.
 const MAX_UNIX_SOCKET_PATH_BYTES = 96;
@@ -137,6 +140,14 @@ export function computeSharedDaemonKey(input: SharedDaemonKeyInput): string {
 		apiKeyHash: env.GEMINI_API_KEY ? sha256Hex(env.GEMINI_API_KEY) : "",
 		forceFileStorage: env.AGY_ACP_FORCE_FILE_STORAGE ?? "",
 		agyCliDisableAutoUpdate: env.AGY_CLI_DISABLE_AUTO_UPDATE ?? "",
+		googleCloudProject: env.GOOGLE_CLOUD_PROJECT ?? "",
+		googleCloudProjectId: env.GOOGLE_CLOUD_PROJECT_ID ?? "",
+		gcloudProject: env.GCLOUD_PROJECT ?? "",
+		cloudsdkCoreProject: env.CLOUDSDK_CORE_PROJECT ?? "",
+		googleApplicationCredentials: env.GOOGLE_APPLICATION_CREDENTIALS ?? "",
+		cloudsdkConfig: env.CLOUDSDK_CONFIG ?? "",
+		appData: env.APPDATA ?? "",
+		xdgConfigHome: env.XDG_CONFIG_HOME ?? "",
 		proxyHash: sha256Hex(proxySnapshot),
 		sslCertFile: env.SSL_CERT_FILE ?? "",
 		nodeExtraCaCerts: env.NODE_EXTRA_CA_CERTS ?? "",

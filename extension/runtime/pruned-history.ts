@@ -193,13 +193,16 @@ export function isPlainHistoryMessage(value: unknown, requireEnumerableFields = 
 }
 
 function isPlainData(value: unknown, seen: Map<object, boolean>, requireEnumerableFields = false): boolean {
-	if (value === null || typeof value !== "object") return typeof value !== "function";
+	if (value === null || typeof value !== "object") {
+		return typeof value !== "function" && typeof value !== "symbol" && typeof value !== "bigint";
+	}
 	const prior = seen.get(value);
 	if (prior !== undefined) return prior;
 	if (types.isProxy(value)) return false;
 	const array = Array.isArray(value);
 	const prototype = Object.getPrototypeOf(value);
 	if (array ? prototype !== Array.prototype : prototype !== Object.prototype && prototype !== null) return false;
+	if (Object.getOwnPropertySymbols(value).length > 0) return false;
 	const keys = Reflect.ownKeys(value);
 	const size = array ? value.length : keys.length;
 	if (array && keys.length !== size + 1) return false;
@@ -207,7 +210,7 @@ function isPlainData(value: unknown, seen: Map<object, boolean>, requireEnumerab
 	for (let index = 0; index < size; index++) {
 		const descriptor = Object.getOwnPropertyDescriptor(value, array ? index : keys[index]!);
 		if (!descriptor || !Object.hasOwn(descriptor, "value") || ((array || requireEnumerableFields) && !descriptor.enumerable)
-			|| !isPlainData(descriptor.value, seen)) return false;
+			|| !isPlainData(descriptor.value, seen, requireEnumerableFields)) return false;
 	}
 	seen.set(value, true);
 	return true;

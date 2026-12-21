@@ -7,6 +7,7 @@ import net from "node:net";
 import path from "node:path";
 
 import { redactTail } from "./errors.ts";
+import { BoundedStderrTail } from "./stderr-tail.ts";
 import { AcpMuxServer } from "./shared-daemon-mux.ts";
 import { processStartIds, signalProcessTree } from "./shared-daemon-process.ts";
 import {
@@ -23,13 +24,14 @@ import {
 	resolveDaemonMetadataPath,
 	resolveDaemonSocketPath,
 	SHARED_DAEMON_PROTOCOL_VERSION,
+	SHARED_DAEMON_SHUTDOWN_GRACE_MS,
+	SHARED_DAEMON_STDERR_LINE_MAX_BYTES,
 	timingSafeTokenEqual,
 	type SharedDaemonMetadata,
 	type SharedDaemonStatus,
 } from "./shared-daemon-protocol.ts";
 
 const STDERR_LIMIT = 16 * 1024;
-const SHUTDOWN_GRACE_MS = 750;
 const HANDSHAKE_TIMEOUT_MS = 5_000;
 
 interface ParsedArgs {
@@ -95,7 +97,10 @@ function spawnUpstreamAgent(
 ): ChildProcessWithoutNullStreams {
 	const windowsBatch = process.platform === "win32" && /\.(?:cmd|bat)$/iu.test(command);
 	if (windowsBatch) {
-		return spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", `call "${command}"`, ...args], {
+		if (/["%\r\n]/u.test(command)) {
+			throw new Error("Windows batch executable paths may not contain quotes, percent signs, or newlines");
+		}
+		return spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/e:on", "/v:off", "/c", `call "${command}"`, ...args], {
 			cwd,
 			stdio: ["pipe", "pipe", "pipe"],
 			windowsHide: true,
@@ -161,21 +166,30 @@ async function main(): Promise<void> {
 	try { fs.rmSync(errorPath, { force: true }); } catch { /* Ignore missing file. */ }
 	const socketPath = resolveDaemonSocketPath(parsed.stateDir, parsed.key);
 
-	let stderr = "";
+	let mux: AcpMuxServer;
+	const stderr = new BoundedStderrTail(STDERR_LIMIT, {
+		onLine: (line) => mux?.broadcastStderrLine(line.slice(0, SHARED_DAEMON_STDERR_LINE_MAX_BYTES)),
+	});
 	let ready = false;
 	let shuttingDown = false;
+	let shutdownExitCode: number | undefined;
 	let upstreamExited = false;
 	let hardKillTimer: NodeJS.Timeout | undefined;
 	let server: net.Server | undefined;
 
-	const agent = spawnUpstreamAgent(parsed.command, parsed.commandArgs, parsed.cwd);
+	let agent: ChildProcessWithoutNullStreams;
+	try {
+		agent = spawnUpstreamAgent(parsed.command, parsed.commandArgs, parsed.cwd);
+	} catch (error) {
+		writeStartupError(errorPath, error instanceof Error ? error.message : String(error));
+		process.exit(64);
+		return;
+	}
 	agent.stdin.on("error", () => { /* Ignore EPIPE during teardown. */ });
 	agent.stderr.setEncoding("utf8");
 	agent.stderr.on("data", (chunk: string) => {
-		stderr = (stderr + chunk).slice(-STDERR_LIMIT);
+		stderr.push(chunk);
 	});
-
-	let mux: AcpMuxServer;
 
 	const signalAgent = async (signal: "SIGTERM" | "SIGKILL"): Promise<void> => {
 		if (!agent.pid) return;
@@ -203,6 +217,7 @@ async function main(): Promise<void> {
 	const shutdown = (exitCode: number): void => {
 		if (shuttingDown) return;
 		shuttingDown = true;
+		shutdownExitCode = exitCode;
 		process.exitCode = exitCode;
 		try { server?.close(); } catch { /* Already closed. */ }
 		mux?.shutdown();
@@ -213,12 +228,13 @@ async function main(): Promise<void> {
 		try { agent.stdin.end(); } catch { /* Already ended. */ }
 		void signalAgent("SIGTERM");
 		// Only the child's exit confirms shutdown and releases its record.
-		hardKillTimer = setTimeout(() => void signalAgent("SIGKILL"), SHUTDOWN_GRACE_MS);
+		hardKillTimer = setTimeout(() => void signalAgent("SIGKILL"), SHARED_DAEMON_SHUTDOWN_GRACE_MS);
 	};
 
 	agent.once("error", (error) => {
 		upstreamExited = true;
-		const detail = `spawn failed: ${error.message}${stderr ? `\n${stderr}` : ""}`;
+		const tail = stderr.text;
+		const detail = `spawn failed: ${error.message}${tail ? `\n${tail}` : ""}`;
 		if (!ready) writeStartupError(errorPath, detail);
 		shutdown(1);
 	});
@@ -232,9 +248,10 @@ async function main(): Promise<void> {
 		const exitCode = code ?? (signal ? 1 : 0);
 		if (!ready && !shuttingDown) {
 			const status = signal ? `signal ${signal}` : `code ${String(code)}`;
-			writeStartupError(errorPath, `Upstream ACP server exited during startup with ${status}${stderr ? `: ${stderr}` : ""}`);
+			const tail = stderr.text;
+			writeStartupError(errorPath, `Upstream ACP server exited during startup with ${status}${tail ? `: ${tail}` : ""}`);
 		}
-		if (shuttingDown) void finish(exitCode);
+		if (shuttingDown) void finish(shutdownExitCode ?? exitCode);
 		else shutdown(exitCode);
 	});
 
@@ -274,7 +291,7 @@ async function main(): Promise<void> {
 		MAX_DAEMON_FRAME_BYTES,
 		(line) => mux.handleUpstreamLine(line),
 		() => {
-			stderr = `${stderr}\nUpstream ACP frame exceeded ${MAX_DAEMON_FRAME_BYTES} bytes`.slice(-STDERR_LIMIT);
+			stderr.push(`\nUpstream ACP frame exceeded ${MAX_DAEMON_FRAME_BYTES} bytes\n`);
 			shutdown(1);
 		},
 	);
@@ -387,7 +404,7 @@ async function main(): Promise<void> {
 						close: () => {
 							if (!socket.destroyed) socket.destroy();
 						},
-					});
+					}, { stderrSideChannel: hello.stderrSideChannel === true });
 					if (clientId === -1) {
 						socket.destroy();
 						return;

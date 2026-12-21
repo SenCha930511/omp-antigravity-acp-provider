@@ -715,8 +715,10 @@ test("quota discovery never consumes a standby", async t => {
     assert.ok(report && report.limits.length > 0, "the fixture quota reply must parse");
     const quota = handle.created.find(connection => connection.options.ompPurpose === "quota");
     assert.ok(quota, "quota must run on its own connection");
-    assert.equal(quota.options.cwd, path.join(os.tmpdir(), "omp-antigravity-acp-quota"),
-      "quota must run outside the project workspace");
+    assert.ok(quota.options.cwd && path.basename(quota.options.cwd).startsWith("omp-antigravity-acp-quota-"),
+      "quota must run in an ephemeral directory outside the project workspace");
+    await assert.rejects(fs.stat(quota.options.cwd), { code: "ENOENT" },
+      "ephemeral quota working directory must be cleaned up after close");
     assert.notEqual(quota, warm);
     assert.equal(warm.rebound, 0, "quota must not take the standby handlers");
     assert.equal(warm.closed, false, "quota must leave the standby warm");

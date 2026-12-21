@@ -21,7 +21,8 @@ import {
 import { isCanonicalForkMessageId, supportsTargetedSessionFork, targetedForkMeta } from "../../tool-routing.ts";
 import { PACKAGE_VERSION } from "../constants.ts";
 import { boundedNdjsonStream, DEFAULT_MAX_FRAME_BYTES, validateMaxFrameBytes } from "./bounded-stream.ts";
-import { abortError, AntigravityAcpError, redact } from "./errors.ts";
+import { abortError, AcpOperationTimeoutError, AntigravityAcpError, redact } from "./errors.ts";
+import { ResourceExhaustionTracker } from "./quota.ts";
 import { AntigravityProcess, type AntigravityProcessOptions, type AntigravityTransport } from "../process.ts";
 import { SharedDaemonTransport, type SharedDaemonClientOptions } from "./shared-daemon-client.ts";
 import { PromptWatchdog } from "./prompt-watchdog.ts";
@@ -105,6 +106,7 @@ export class AntigravityAcpConnection {
 	private readonly promptIdleTimeoutMs: number;
 	private readonly promptWorkIdleTimeoutMs: number;
 	private readonly watchdogs = new Map<string, PromptWatchdog>();
+	private readonly exhaustion = new Map<string, ResourceExhaustionTracker>();
 	private readonly protocolFailure: Promise<never>;
 	private readonly processFailure: Promise<never>;
 	private readonly sessions = new Map<string, SessionState>();
@@ -155,6 +157,7 @@ export class AntigravityAcpConnection {
 		this.connection = client()
 			.onRequest(methods.client.session.requestPermission, async ({ params: request }) => {
 				if (this.attaching.has(request.sessionId)) return { outcome: { outcome: "cancelled" } };
+				this.exhaustion.get(request.sessionId)?.noteProgress();
 				const release = this.watchdogs.get(request.sessionId)?.beginPermission();
 				try {
 					return (await this.handlers.onPermission?.(request)) ?? { outcome: { outcome: "cancelled" } };
@@ -164,6 +167,7 @@ export class AntigravityAcpConnection {
 			})
 			.onNotification(methods.client.session.update, async ({ params: notification }) => {
 				this.watchdogs.get(notification.sessionId)?.noteUpdate(notification);
+				this.exhaustion.get(notification.sessionId)?.noteProgress();
 				if (notification.update.sessionUpdate === "available_commands_update") {
 					if (this.attaching.has(notification.sessionId)) {
 						this.attaching.set(notification.sessionId, notification.update.availableCommands);
@@ -451,6 +455,7 @@ export class AntigravityAcpConnection {
 				cancelTimer = setTimeout(() => {
 					void this.close().finally(() => finish(() => reject(abortError())));
 				}, 1_500);
+				cancelTimer.unref?.();
 			};
 			signal.addEventListener("abort", onAbort, { once: true });
 			if (signal.aborted) onAbort();
@@ -665,6 +670,12 @@ export class AntigravityAcpConnection {
 			void this.close().catch(() => undefined);
 		});
 		this.watchdogs.set(request.sessionId, watchdog);
+		const exhaustion = new ResourceExhaustionTracker((message) => {
+			rejectStall(new AntigravityAcpError("quota", message));
+			void this.close().catch(() => undefined);
+		});
+		this.exhaustion.set(request.sessionId, exhaustion);
+		const unsubscribeStderr = this.process.onStderrLine?.((line) => exhaustion.noteStderrLine(line));
 		watchdog.arm();
 		try {
 			return await Promise.race([
@@ -672,6 +683,9 @@ export class AntigravityAcpConnection {
 				this.protocolFailure, this.processFailure, stalled,
 			]);
 		} finally {
+			unsubscribeStderr?.();
+			exhaustion.dispose();
+			this.exhaustion.delete(request.sessionId);
 			watchdog.dispose();
 			this.watchdogs.delete(request.sessionId);
 		}
@@ -689,7 +703,7 @@ export class AntigravityAcpConnection {
 				new Promise<never>((_resolve, reject) => {
 					timer = setTimeout(() => {
 						if (closeOnTimeout) void this.close();
-						reject(new AntigravityAcpError("timeout", `Antigravity ACP ${phase} timed out after ${timeoutMs}ms`));
+						reject(new AcpOperationTimeoutError(phase, timeoutMs, this.process?.stderrTail ?? ""));
 					}, timeoutMs);
 					timer.unref?.();
 				}),

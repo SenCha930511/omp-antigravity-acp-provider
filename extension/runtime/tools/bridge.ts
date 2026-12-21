@@ -236,7 +236,9 @@ export class PiMcpBridge {
 	fingerprint: string;
 	readonly omissions: ToolOmission[] = [];
 	private readonly token = crypto.randomUUID().replaceAll("-", "");
+	private readonly expectedAuthorization = Buffer.from(`Bearer ${this.token}`);
 	private tools: BridgeTool[];
+	private toolsByName: Map<string, BridgeTool>;
 	private revision = 0;
 	private fitted: { revision: number; tools: BridgeToolListing[] } | undefined;
 	private server: ReturnType<typeof createServer> | undefined;
@@ -246,6 +248,7 @@ export class PiMcpBridge {
 
 	constructor(private readonly options: PiMcpBridgeOptions) {
 		this.tools = projectTools(options.tools, this.omissions);
+		this.toolsByName = new Map(this.tools.map((tool) => [tool.mcpName, tool]));
 		this.fingerprint = projectionFingerprint(this.tools, this.omissions);
 	}
 
@@ -253,6 +256,7 @@ export class PiMcpBridge {
 		const prevFingerprint = this.fingerprint;
 		this.omissions.length = 0;
 		this.tools = projectTools(tools, this.omissions);
+		this.toolsByName = new Map(this.tools.map((tool) => [tool.mcpName, tool]));
 		this.fingerprint = projectionFingerprint(this.tools, this.omissions);
 		this.revision++;
 		this.fitted = undefined;
@@ -280,8 +284,12 @@ export class PiMcpBridge {
 		if (this.server && this.url) return this.descriptor();
 		this.server = createServer((request, response) => {
 			void this.handle(request, response).catch(() => {
-				if (!response.headersSent) response.writeHead(500, { "content-type": "application/json" });
-				response.end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32603, message: "MCP bridge error" } }));
+				if (!response.headersSent) {
+					response.writeHead(500, { "content-type": "application/json" });
+					response.end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32603, message: "MCP bridge error" } }));
+				} else if (!response.destroyed) {
+					response.destroy();
+				}
 			});
 		});
 		this.server.maxConnections = 64;
@@ -342,7 +350,7 @@ export class PiMcpBridge {
 
 	private async handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
 		if (request.url === "/mcp" && request.method === "GET") {
-			if (!validBearerToken(request.headers.authorization, this.token)) {
+			if (!validBearerToken(request.headers.authorization, this.expectedAuthorization)) {
 				response.writeHead(401).end();
 				return;
 			}
@@ -375,7 +383,7 @@ export class PiMcpBridge {
 			response.writeHead(405).end();
 			return;
 		}
-		if (!validBearerToken(request.headers.authorization, this.token)) {
+		if (!validBearerToken(request.headers.authorization, this.expectedAuthorization)) {
 			response.writeHead(401).end();
 			return;
 		}
@@ -401,20 +409,25 @@ export class PiMcpBridge {
 		);
 		protocol.setRequestHandler(ListToolsRequestSchema, () => ({ tools: this.listing() }));
 		protocol.setRequestHandler(CallToolRequestSchema, async (call) => {
-			const tool = this.tools.find((candidate) => candidate.mcpName === call.params.name);
+			const tool = this.toolsByName.get(call.params.name);
 			if (!tool) return toolError("Unknown or inactive Pi tool");
 			const args = call.params.arguments ?? {};
 			const normalized = normalizeToolArguments(tool.originalSchema, args);
 			const missing = inspectToolArguments(tool.originalSchema, normalized.arguments).missing;
 			let ompValidated = true;
+			let validationIssues: string[] = [];
 			try {
-				if (!Value.Check(tool.originalSchema, normalized.arguments)) ompValidated = false;
+				if (!Value.Check(tool.originalSchema, normalized.arguments)) {
+					ompValidated = false;
+					validationIssues = summarizeValidationErrors(tool.originalSchema, normalized.arguments, missing);
+				}
 			} catch {
 				return toolError(tool.mcpName + ": the original Pi tool schema could not validate these arguments. Expected signature: " + renderToolSignature(tool.mcpName, tool.originalSchema) + ". Correct the parameters and retry without repeating the same call.");
 			}
 			if (!ompValidated || missing.length > 0) {
 				const ompMissing = missing.length > 0 ? "missing required " + missing.join(", ") + ". " : "";
-				return toolError(tool.mcpName + ": " + ompMissing + "Expected signature: " + renderToolSignature(tool.mcpName, tool.originalSchema) + ". Correct the parameters and retry without repeating the same call.");
+				const ompDetails = validationIssues.length > 0 ? "invalid arguments: " + validationIssues.join("; ") + ". " : "";
+				return toolError(tool.mcpName + ": " + ompMissing + ompDetails + "Expected signature: " + renderToolSignature(tool.mcpName, tool.originalSchema) + ". Correct the parameters and retry without repeating the same call.");
 			}
 			return this.options.onCall({ id: crypto.randomUUID(), name: tool.piName, arguments: normalized.arguments });
 		});
@@ -488,13 +501,40 @@ async function readJson(request: IncomingMessage): Promise<unknown> {
 		if (size > BODY_LIMIT) throw new AntigravityAcpError("invalid_input", "MCP request body is too large");
 		chunks.push(bytes);
 	}
-	return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+	const payload = chunks.length === 0 ? "" : chunks.length === 1 ? chunks[0]!.toString("utf8") : Buffer.concat(chunks, size).toString("utf8");
+	return JSON.parse(payload);
 }
 
-function validBearerToken(header: string | undefined, token: string): boolean {
+function validBearerToken(header: string | undefined, expected: Buffer): boolean {
 	const actual = Buffer.from(header ?? "");
-	const expected = Buffer.from(`Bearer ${token}`);
 	return actual.byteLength === expected.byteLength && timingSafeEqual(actual, expected);
+}
+
+function summarizeValidationErrors(schema: unknown, args: unknown, missing: readonly string[]): string[] {
+	const missingSet = new Set(missing);
+	const details: string[] = [];
+	const seen = new Set<string>();
+	try {
+		for (const issue of Value.Errors(schema as Parameters<typeof Value.Errors>[0], args)) {
+			const rawPath = typeof issue.instancePath === "string"
+				? issue.instancePath
+				: typeof (issue as { path?: unknown }).path === "string"
+					? String((issue as { path?: unknown }).path)
+					: "";
+			const field = rawPath.replace(/^\//u, "").replaceAll("/", ".");
+			const topLevel = field.split(".")[0];
+			if (topLevel && missingSet.has(topLevel)) continue;
+			const message = typeof issue.message === "string" ? issue.message.trim() : "";
+			const formatted = field ? `${field}: ${message || "invalid value"}` : (message || "invalid value");
+			if (!formatted || seen.has(formatted)) continue;
+			seen.add(formatted);
+			details.push(formatted);
+			if (details.length >= 3) break;
+		}
+	} catch {
+		return [];
+	}
+	return details;
 }
 
 function toolError(text: string): CallToolResult {
