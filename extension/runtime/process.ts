@@ -63,6 +63,7 @@ export interface AntigravityTransport {
 	readonly ignoredStdoutNoiseLines: number;
 	readonly alive: boolean;
 	recordCompatibilityNoise(): void;
+	onStderrLine?(listener: (line: string) => void): () => void;
 	close(): Promise<void>;
 }
 
@@ -189,6 +190,8 @@ export class AntigravityProcess implements AntigravityTransport {
 	readonly output: WritableStream<Uint8Array>;
 	readonly exited: Promise<ProcessExit>;
 	private readonly stderr = new BoundedStderrTail(STDERR_LIMIT);
+	private readonly stderrListeners = new Set<(line: string) => void>();
+	private stderrLineBuffer = "";
 	private ignoredStdoutNoise = 0;
 	private settled = false;
 	private closing?: Promise<void>;
@@ -219,11 +222,14 @@ export class AntigravityProcess implements AntigravityTransport {
 		child.stderr.setEncoding("utf8");
 		child.stderr.on("data", (chunk: string) => {
 			this.stderr.push(chunk);
+			if (this.stderrListeners.size > 0) this.pushStderrLines(chunk);
 		});
 		child.once("error", (cause) => {
+			this.flushStderrLine();
 			this.finish(resolveExit, null, null, `spawn failed: ${cause.message}`);
 		});
 		child.once("exit", (code, signal) => {
+			this.flushStderrLine();
 			this.finish(resolveExit, code, signal, this.stderr.text);
 		});
 
@@ -245,6 +251,37 @@ export class AntigravityProcess implements AntigravityTransport {
 
 	recordCompatibilityNoise(): void {
 		this.ignoredStdoutNoise += 1;
+	}
+
+	onStderrLine(listener: (line: string) => void): () => void {
+		this.stderrListeners.add(listener);
+		return () => {
+			this.stderrListeners.delete(listener);
+			if (this.stderrListeners.size === 0) this.stderrLineBuffer = "";
+		};
+	}
+
+	private pushStderrLines(chunk: string): void {
+		let combined = this.stderrLineBuffer + chunk;
+		let offset = 0;
+		for (;;) {
+			const newline = combined.indexOf("\n", offset);
+			if (newline === -1) break;
+			let line = combined.slice(offset, newline);
+			if (line.endsWith("\r")) line = line.slice(0, -1);
+			for (const listener of [...this.stderrListeners]) listener(line);
+			offset = newline + 1;
+		}
+		const rest = combined.slice(offset);
+		this.stderrLineBuffer = rest.length > STDERR_LIMIT ? rest.slice(-STDERR_LIMIT) : rest;
+	}
+
+	private flushStderrLine(): void {
+		if (!this.stderrLineBuffer) return;
+		const line = this.stderrLineBuffer.endsWith("\r") ? this.stderrLineBuffer.slice(0, -1) : this.stderrLineBuffer;
+		this.stderrLineBuffer = "";
+		if (!line) return;
+		for (const listener of [...this.stderrListeners]) listener(line);
 	}
 
 	get alive(): boolean {

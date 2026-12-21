@@ -12,7 +12,7 @@ import { loadConfig, type RuntimeUpdateMode } from "./config.ts";
 import { usableApiKey } from "./constants.ts";
 import { resolveAntigravityAcpDirectory, resolveAntigravityAcpLaunch, type AntigravityLaunch } from "./acp/antigravity.ts";
 import { AntigravityAcpConnection } from "./acp/connection.ts";
-import { AntigravityAcpError } from "./acp/errors.ts";
+import { AcpOperationTimeoutError, AntigravityAcpError, errorMessage } from "./acp/errors.ts";
 import { resolveManagedAcpCommand, type DirectCommand, type RuntimeLaunchPlan } from "./launch.ts";
 import {
 	compareRuntimeVersions,
@@ -451,6 +451,28 @@ async function fetchOfficialRelease(key: string, force: boolean): Promise<Offici
 	}
 }
 
+export function runtimeSetupError(
+	cause: unknown,
+	release: Pick<ResolvedRuntimeRelease, "platform" | "version">,
+): AntigravityAcpError {
+	const intelInitializeHang =
+		release.platform === "darwin-x86_64" &&
+		cause instanceof AcpOperationTimeoutError &&
+		cause.phase === "initialize";
+	const guidance = intelInitializeHang
+		? `The standalone managed runtime (${release.version}) timed out during initialize on Intel macOS. ` +
+			"This matches the known Hardened Runtime/libffi hang in standalone Intel macOS builds (https://github.com/google-gemini/antigravity-cli/issues/1393). " +
+			"Longer timeouts or repeated downloads will not repair an affected binary. " +
+			"Install and use the official `agy` CLI instead (auto selection prefers it), or set AGY_ACP_BIN to a trusted installation. " +
+			"This provider does not remove or replace code signatures."
+		: "Set AGY_ACP_BIN to a trusted manual installation if needed.";
+	return new AntigravityAcpError(
+		"spawn",
+		`Google Antigravity ACP setup failed: ${errorMessage(cause)}. ${guidance}`,
+		{ cause },
+	);
+}
+
 async function installRuntime(
 	release: ResolvedRuntimeRelease,
 	onProgress?: (message: string) => void,
@@ -485,11 +507,7 @@ async function installRuntime(
 			return { version: release.version, changed, binary };
 		});
 	} catch (cause) {
-		throw new AntigravityAcpError(
-			"spawn",
-			`Google Antigravity ACP setup failed: ${cause instanceof Error ? cause.message : String(cause)}. Set AGY_ACP_BIN to a trusted manual installation if needed.`,
-			{ cause },
-		);
+		throw runtimeSetupError(cause, release);
 	}
 }
 

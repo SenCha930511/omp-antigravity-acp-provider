@@ -20,6 +20,21 @@ export class AntigravityAcpError extends Error {
 	}
 }
 
+export class AcpOperationTimeoutError extends AntigravityAcpError {
+	constructor(
+		readonly phase: string,
+		readonly timeoutMs: number,
+		stderrTail = "",
+	) {
+		const detail = redactTail(stderrTail).trim();
+		super(
+			"timeout",
+			`Antigravity ACP ${phase} timed out after ${timeoutMs}ms${detail ? `: ${detail}` : ""}`,
+		);
+		this.name = "AcpOperationTimeoutError";
+	}
+}
+
 export function abortError(message = "Antigravity ACP request aborted"): AntigravityAcpError {
 	return new AntigravityAcpError("aborted", message);
 }
