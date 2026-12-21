@@ -73,7 +73,15 @@ export function withBridgeAgent(
   nativeTools: string | undefined,
   env: NodeJS.ProcessEnv = process.env,
 ): DirectCommand {
-  if (plan.source !== "cli" || nativeTools !== "disabled" || target.args.includes("--agent")) return target;
+  if (plan.source !== "cli") return target;
+  const requestedAgent = env.OMP_ACP_AGENT;
+  const hasAgent = target.args.some(arg => arg === "--agent" || arg.startsWith("--agent="));
+  const wrapper = plan.target?.kind === "wrapper";
+  if (requestedAgent) {
+    if (hasAgent || wrapper) return target;
+    return { command: target.command, args: [...target.args, "--agent", requestedAgent] };
+  }
+  if (hasAgent || nativeTools !== "disabled") return target;
   if (plan.cliVersion === undefined || compareVersions(plan.cliVersion, MIN_CLI_BRIDGE_AGENT_VERSION) < 0) return target;
   return { command: target.command, args: [...target.args, "--agent", ensureBridgeAgent(env)] };
 }
