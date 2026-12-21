@@ -583,8 +583,7 @@ export class OmpAuthCoordinator implements CommandAuthCoordinator {
     keychainRemoved: boolean | undefined;
     keyringRemoved: boolean | undefined;
   }): void {
-    if ((keychain.applicable && result.keychainRemoved !== true)
-      || (secretService.applicable && result.keyringRemoved !== true)) {
+    if ((keychain.applicable && result.keychainRemoved !== true) || result.keyringRemoved === false) {
       throw new Error("Unable to confirm removal of the Antigravity credentials");
     }
   }
