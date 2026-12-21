@@ -711,9 +711,14 @@ export class AntigravityRuntime {
 			// The fingerprint hint depends on the routed instruction channel, so
 			// each run path sets it once the binding's routing is known.
 			const route = resolveSessionRoute(options.sessionId, options.parentSessionId);
-			const dispatch = route.kind === "shadow"
-				? this.runShadow(route, model, resolvedContext, options, writer)
-				: this.runQueued(model, resolvedContext, options, writer);
+			// Report positions in the caller's transcript. Only the runtime's
+			// continuation coordinates use the collapsed system message.
+			const invalid = historyInputError(context.messages);
+			const dispatch = invalid
+				? this.rejectInvalidHistory(invalid, route, resolvedContext, options)
+				: route.kind === "shadow"
+					? this.runShadow(route, model, resolvedContext, options, writer)
+					: this.runQueued(model, resolvedContext, options, writer);
 			void dispatch.catch((error: unknown) => {
 				if (error instanceof AcpAuthReplay) {
 					const replay = route.kind === "shadow"
@@ -1707,28 +1712,32 @@ export class AntigravityRuntime {
 		return queue;
 	}
 
+	private async rejectInvalidHistory(
+		error: AntigravityAcpError, route: SessionRoute, context: Context, options: OmpStreamOptions,
+	): Promise<never> {
+		if (route.kind === "shadow") throw error;
+		this.assertNavigation(options.ompNavigation);
+		const key = options.sessionId ? `sid:${options.sessionId}` : this.findContinuationKey(context);
+		const waiting = key && this.ompFindLiveBinding(key);
+		// Only the owner of this particular parked result can fail its wait.
+		// An unrelated bad request must not interrupt the ongoing turn.
+		if (waiting && context.messages.some((m, i) => i >= waiting.pendingContextCount && m.role === "toolResult" &&
+			(m.toolName === PERMISSION_TOOL_NAME && m.toolCallId === waiting.permission?.id ||
+				waiting.pendingTools.get(m.toolCallId)?.invocation.name === m.toolName))) {
+			await claimContinuation(waiting, async () => { throw error; }, () => this.invalidateBinding(waiting));
+		}
+		throw error;
+	}
+
 	private async runQueued(
 		model: AntigravityModel, context: Context, options: OmpStreamOptions, writer: PiEventWriter,
 	): Promise<void> {
 		this.assertActive();
 		const epoch = this.bindingEpoch;
+		if (this.ensureAgent) await ensureAntigravityAcpReady();
 		const key = options.sessionId
 			? `sid:${options.sessionId}`
 			: (this.findContinuationKey(context) ?? `ephemeral:${crypto.randomUUID()}`);
-		const invalid = historyInputError(context.messages);
-		if (invalid) {
-			this.assertNavigation(options.ompNavigation);
-			const waiting = this.ompFindLiveBinding(key);
-			// Only the owner of this particular parked result can fail its wait.
-			// An unrelated bad request must not interrupt the ongoing turn.
-			if (waiting && context.messages.some((m, i) => i >= waiting.pendingContextCount && m.role === "toolResult" &&
-				(m.toolName === PERMISSION_TOOL_NAME && m.toolCallId === waiting.permission?.id ||
-					waiting.pendingTools.get(m.toolCallId)?.invocation.name === m.toolName))) {
-				await claimContinuation(waiting, async () => { throw invalid; }, () => this.invalidateBinding(waiting));
-			}
-			throw invalid;
-		}
-		if (this.ensureAgent) await ensureAntigravityAcpReady();
 		const acpModelId = resolveAcpModelId(model, options.reasoning);
 
 		// Once a prompt returns, its checkpoint may still be saving. Requests
@@ -2372,8 +2381,6 @@ export class AntigravityRuntime {
 		writer: PiEventWriter,
 	): Promise<void> {
 		this.assertActive();
-		const invalid = historyInputError(context.messages);
-		if (invalid) throw invalid;
 		const epoch = this.bindingEpoch;
 		if (this.ensureAgent) await ensureAntigravityAcpReady();
 		await this.modeChanges;

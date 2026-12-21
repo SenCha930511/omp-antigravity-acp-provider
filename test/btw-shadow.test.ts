@@ -229,7 +229,11 @@ test("shadow: timing keeps the delta, an unsupported block stops dispatch, and e
     assert.equal(f.connections.length, 1, "a change to timing alone must not rebuild the shadow");
     assert.doesNotMatch(payload(f.connections[0].prompts[1]), /MAIN_ASK|MAIN_ANSWER/);
     const invalid = { role: "developer", content: [{ type: "future" }] };
-    assert.match(f.failure(await f.side([...main, invalid], "BLOCKED")), /message.*block/i);
+    assert.match(f.failure(await f.side([...main, invalid], "BLOCKED")), /message 3, block 1/i);
+    const sparse = [{ type: "text", text: "valid" }, , { type: "text", text: "after hole" }];
+    const system = { role: "system", content: "delta" };
+    assert.match(f.failure(await f.side([system, ...main, system, { ...invalid, content: sparse }], "BLOCKED")),
+      /message 5, block 2/i, "report original positions before collapsing system messages");
     assert.equal(f.connections.length, 1);
     assert.equal(f.connections[0].prompts.length, 2);
     thought.thinking = "changed";

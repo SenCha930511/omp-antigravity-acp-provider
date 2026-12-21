@@ -75,7 +75,7 @@ test("unknown history after an anchor cannot consume a rewind, dispatch, or repl
   for (let attempt = 0; attempt < 2; attempt++) {
     const result = await f.turn([...root, user("intermediate"), bad, next], { navigation });
     assert.equal(result.stopReason, "error");
-    assert.match(result.errorMessage!, /message.*\d+.*block.*\d+/i);
+    assert.match(result.errorMessage!, /message 4, block 2/i, "the separate system prompt is not a history entry");
     assert.doesNotMatch(result.errorMessage!, /SECRET/);
     assert.deepEqual(await f.checkpoint(), saved);
   }

@@ -43,7 +43,9 @@ const fields = {
 	image: { data: string, mimeType: string, detail: optionalString },
 } satisfies { [B in HistoryBlock as B["type"]]: Record<Exclude<keyof B, "type">, (value: unknown) => boolean> };
 
-function historyBlock(block: unknown): HistoryBlock | undefined {
+type Inspection = "validate" | "project";
+
+function historyBlock(block: unknown, mode: Inspection): HistoryBlock | undefined {
 	if (!block || typeof block !== "object" || types.isProxy(block)) return;
 	const prototype = Object.getPrototypeOf(block);
 	if (prototype !== Object.prototype && prototype !== null) return;
@@ -58,7 +60,7 @@ function historyBlock(block: unknown): HistoryBlock | undefined {
 		if (!shape[key]!(field?.value)) return;
 		if (field?.value !== undefined) count++;
 	}
-	if (Reflect.ownKeys(block).length === count) return block as HistoryBlock;
+	if (mode === "validate" || Reflect.ownKeys(block).length === count) return block as HistoryBlock;
 	const selected: Record<string, unknown> = { type };
 	for (const key in shape) {
 		const value = Object.getOwnPropertyDescriptor(block, key)?.value;
@@ -69,14 +71,15 @@ function historyBlock(block: unknown): HistoryBlock | undefined {
 
 // A numeric result is the offending block index. Keep it for admission errors,
 // never as a digest or a comparable sentinel.
-function inspectContent(content: unknown): readonly HistoryBlock[] | number {
-	if (typeof content === "string") return [{ type: "text", text: content }];
+function inspectBlocks(content: unknown, mode: Inspection): readonly HistoryBlock[] | number {
 	if (types.isProxy(content) || !Array.isArray(content) || Object.getPrototypeOf(content) !== Array.prototype) return 0;
-	if (Reflect.ownKeys(content).length !== content.length + 1) return 0;
+	// Plain arrays have only index properties before length. Check holes at
+	// their actual position below, without invoking custom methods or getters.
+	if (Reflect.ownKeys(content).at(-1) !== "length") return 0;
 	let projected: HistoryBlock[] | undefined;
 	for (let i = 0; i < content.length; i++) {
 		const slot = Object.getOwnPropertyDescriptor(content, i);
-		const block = slot?.enumerable && historyBlock(slot.value);
+		const block = slot?.enumerable && historyBlock(slot.value, mode);
 		if (!block) return i;
 		if (block !== slot.value) projected ??= content.slice(0, i);
 		projected?.push(block);
@@ -85,7 +88,8 @@ function inspectContent(content: unknown): readonly HistoryBlock[] | number {
 }
 
 export function normalizeHistoryContent(content: unknown): readonly HistoryBlock[] | undefined {
-	const result = inspectContent(content);
+	if (typeof content === "string") return [{ type: "text", text: content }];
+	const result = inspectBlocks(content, "project");
 	return typeof result === "number" ? undefined : result;
 }
 
@@ -93,7 +97,9 @@ export function historyInputError(messages: Context["messages"]): AntigravityAcp
 	for (let i = 0; i < messages.length; i++) {
 		const message = messages[i]!;
 		if (message.role === "system") continue;
-		const result = inspectContent(Object.getOwnPropertyDescriptor(message, "content")?.value);
+		const content = Object.getOwnPropertyDescriptor(message, "content")?.value;
+		if (typeof content === "string") continue;
+		const result = inspectBlocks(content, "validate");
 		if (typeof result === "number") {
 			return new AntigravityAcpError("invalid_input", `Unsupported or invalid history at message ${i + 1}, block ${result + 1}`);
 		}
