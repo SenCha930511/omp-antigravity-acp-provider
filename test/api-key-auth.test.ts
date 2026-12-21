@@ -9,6 +9,8 @@ import { CatalogStore } from "../extension/catalog-store.ts";
 import { keychain, secretService } from "../extension/auth-sync.ts";
 import type { OmpCommandContext } from "../extension/auth-sync.ts";
 import { registerOmpAdapter } from "../extension/index.ts";
+import { createAntigravityProvider } from "../extension/runtime/provider.ts";
+import type { AntigravityRuntime } from "../extension/runtime/runtime.ts";
 import { MANAGED_AUTH_MARKER, TierConnection, sharedDaemonCredentialFingerprint, usableApiKey } from "../extension/runtime.mjs";
 import type { SessionCleanup } from "../extension/session-cleanup.ts";
 
@@ -270,4 +272,38 @@ test("the managed marker is not accepted in place of a real key", async () => {
     assert.equal(harness.spawns(), 0);
     assert.deepEqual(requests, []);
   } finally { await harness.restore(); }
+});
+
+test("provider.auth.apiKey check and resolve ignore whitespace and managed marker values", async () => {
+  const prevHome = process.env.GEMINI_HOME;
+  const prevKey = process.env.GEMINI_API_KEY;
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "omp-api-key-provider-"));
+  process.env.GEMINI_HOME = tmp;
+  delete process.env.GEMINI_API_KEY;
+  try {
+    const { provider } = createAntigravityProvider({} as AntigravityRuntime);
+    const apiKeyAuth = provider.auth.apiKey;
+    const ctxWithEnv = (value: string | undefined) => ({ ctx: { env: async () => value } });
+
+    assert.equal(await apiKeyAuth.check({ ...ctxWithEnv("   "), credential: { type: "api_key", key: "   " } } as never), undefined);
+    assert.equal(await apiKeyAuth.check({ ...ctxWithEnv(MANAGED_AUTH_MARKER), credential: { type: "api_key", key: MANAGED_AUTH_MARKER } } as never), undefined);
+    assert.equal(await apiKeyAuth.resolve({ ...ctxWithEnv("   "), credential: { type: "api_key", key: MANAGED_AUTH_MARKER } } as never), undefined);
+
+    assert.deepEqual(
+      await apiKeyAuth.check({ ...ctxWithEnv("  AIza-env  "), credential: { type: "api_key", key: "  " } } as never),
+      { type: "api_key", source: "GEMINI_API_KEY" },
+    );
+    assert.deepEqual(
+      await apiKeyAuth.resolve({ ...ctxWithEnv("  AIza-env  "), credential: { type: "api_key", key: MANAGED_AUTH_MARKER } } as never),
+      { auth: { apiKey: "AIza-env" }, source: "GEMINI_API_KEY" },
+    );
+    assert.deepEqual(
+      await apiKeyAuth.resolve({ ...ctxWithEnv(undefined), credential: { type: "api_key", key: "  AIza-store  " } } as never),
+      { auth: { apiKey: "AIza-store" }, source: "Pi auth store" },
+    );
+  } finally {
+    if (prevHome === undefined) delete process.env.GEMINI_HOME; else process.env.GEMINI_HOME = prevHome;
+    if (prevKey === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = prevKey;
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
 });

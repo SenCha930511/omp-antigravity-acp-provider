@@ -263,7 +263,6 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
         if (frozen) return;
       }
       if (isToolUpdate && !visible) this.noteHiddenActivity(id);
-
       let forward = notification;
       if (isAgentMessage && update.content?.type === "text" && typeof update.content.text === "string") {
         const retriesBefore = this.noticeFilter.retryNotices;
@@ -599,6 +598,10 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
   }
   private async emitHeldNotice(sessionId: string, force = false): Promise<void> {
     if (!force && this.noticeClosed?.has(sessionId)) return;
+    if (this.steerMuted?.has(sessionId)) {
+      if (force) this.noticeFilter?.flush(sessionId);
+      return;
+    }
     const retriesBefore = this.noticeFilter?.retryNotices;
     const held = this.noticeFilter?.flush(sessionId);
     const messageId = this.noticeFilter?.emittedMessageId(sessionId);
@@ -727,7 +730,12 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
   }
 
   async promptWithoutUsageDeltas(request: Parameters<AntigravityAcpConnection["prompt"]>[0], signal?: AbortSignal) {
-    return super.prompt(request, signal);
+    try {
+      return await super.prompt(request, signal);
+    } finally {
+      try { await this.emitHeldNotice(request.sessionId, true); } catch {}
+      this.noticeFilter?.forget(request.sessionId);
+    }
   }
 
   private readUsage(sessionId: string, signal?: AbortSignal): Promise<SessionUsage | undefined> {
@@ -833,10 +841,11 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
   private async promptWithContinuations(
     request: Parameters<AntigravityAcpConnection["prompt"]>[0],
     signal: AbortSignal | undefined,
+    userSignal?: AbortSignal,
     evidence?: OmpModelPromptEvidence,
   ) {
     let response = await this.promptForModel(request, signal, evidence);
-    for (let count = 0; count < this.maxContinuations && !signal?.aborted; count++) {
+    for (let count = 0; count < this.maxContinuations && !signal?.aborted && !userSignal?.aborted && !this.steerMuted?.has(request.sessionId); count++) {
       if (response.stopReason !== "max_tokens" && response.stopReason !== "max_turn_requests") break;
       if (this.noticeFilter.consumeOutputLimitNotice(request.sessionId)) break;
       if (evidence) evidence.continuedPhysicalPrompt = true;
@@ -902,7 +911,7 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
       const dbCursor = dbPath === undefined ? undefined : peekMaxModelStepIdx(dbPath);
       const started = performance.now();
       this.firstOutput?.set(id, started);
-      const response = await this.promptWithContinuations(request, deferred?.signal ?? signal, evidence);
+      const response = await this.promptWithContinuations(request, deferred?.signal ?? signal, signal, evidence);
       this.diagnostics?.record("acp.prompt", performance.now() - started);
       if (abortedAt !== undefined && ["cancelled", "end_turn"].includes(response.stopReason)) this.diagnostics?.record("acp.cancel-confirmation", performance.now() - abortedAt);
       // Observe completion before issuing optional supplemental billing requests.

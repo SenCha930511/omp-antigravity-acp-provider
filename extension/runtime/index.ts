@@ -6,7 +6,7 @@ export { createAntigravityProvider } from "./provider.ts";
 export { AntigravityRuntime, PERMISSION_TOOL_NAME, PERMISSION_RESULT_KIND, authenticateForCredential } from "./runtime.ts";
 export type { OmpSessionContinuity, OmpStreamOptions } from "./runtime.ts";
 export { MANAGED_AUTH_MARKER, sharedDaemonCredentialFingerprint, usableApiKey } from "./constants.ts";
-export { loadConfig, savePermissionMode } from "./config.ts";
+export { loadConfig, migrateLegacyConfig, savePermissionMode } from "./config.ts";
 export {
   inspectAntigravityAuth,
   hasAntigravityAuth,
@@ -20,7 +20,16 @@ export { sessionModes } from "./acp/session-state.ts";
 export { describeCredentialStorage } from "./acp/credential-storage.ts";
 export { FALLBACK_MODELS, projectModels } from "./models.ts";
 export { AcpSessionStore, registerSessionStoreMutationObserver, SESSION_STORE_TTL_MS } from "../session-store.ts";
-export { ensureAntigravityAcpReady, ensureManagedRuntime, prepareManagedRuntime } from "./managed.ts";
+export {
+  checkAntigravityAcpUpdate,
+  ensureAntigravityAcpReady,
+  ensureManagedRuntime,
+  inspectRuntimeSetup,
+  prepareManagedRuntime,
+  updateAntigravityAcpRuntime,
+  type RuntimeSetupStatus,
+  type RuntimeUpdateStatus,
+} from "./managed.ts";
 export { planToolProjection, PiMcpBridge } from "./tools/bridge.ts";
 export { PiEventWriter } from "./stream/pi-events.ts";
 export { usageFromPrompt } from "../usage.ts";

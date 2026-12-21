@@ -22,6 +22,8 @@ import {
 	resolveDaemonMetadataPath,
 	resolveSharedDaemonEntry,
 	SHARED_DAEMON_PROTOCOL_VERSION,
+	SHARED_DAEMON_SHUTDOWN_GRACE_MS,
+	SHARED_DAEMON_STDERR_PREFIX,
 	type SharedDaemonMetadata,
 	type SharedDaemonStatus,
 } from "./shared-daemon-protocol.ts";
@@ -197,6 +199,7 @@ function connectAndAuthenticate(
 			socket.write(`${JSON.stringify({
 				muxAuth: meta.token,
 				version: SHARED_DAEMON_PROTOCOL_VERSION,
+				stderrSideChannel: true,
 			})}\n`);
 		});
 		socket.once("error", (error) => {
@@ -371,6 +374,10 @@ async function ensureDaemonConnected(
 			await forceStopPidTree(current.upstreamPid, current.upstreamStartId, signal);
 			signal.throwIfAborted();
 			removeStaleMetadata(metadataPath, current);
+		} else if (process.platform !== "win32") {
+			// A daemon that crashed between bind() and writing metadata leaves an
+			// orphaned socket that would otherwise wedge future binds with EADDRINUSE.
+			removeDaemonSocket(path.join(resolveDaemonDir(daemonOptions.stateDir), `${key}.sock`));
 		}
 		try { fs.rmSync(errorPath, { force: true }); } catch { /* Ignore missing file. */ }
 
@@ -411,30 +418,46 @@ async function ensureDaemonConnected(
 		});
 		child.unref();
 
-		const deadline = Date.now() + SPAWN_READY_TIMEOUT_MS;
-		while (Date.now() < deadline) {
-			if (signal.aborted) throw new Error("Shared ACP daemon startup aborted");
-			if (spawnFailure) throw new Error(`Failed to spawn shared ACP daemon: ${spawnFailure.message}`);
-			const errDetail = readStartupError(errorPath);
-			if (errDetail) throw new Error(errDetail);
-			const fresh = readMetadata(metadataPath);
-			if (fresh && fresh.key === key && (!child.pid || fresh.pid === child.pid) && isPidAlive(fresh.pid)) {
-				try {
-					const connected = await connectAndAuthenticate(fresh, signal);
-					return { connected, key };
-				} catch {
-					signal.throwIfAborted();
-					// Daemon may still be finishing bind/chmod; retry until deadline.
+		let readyConnected: ConnectedSocket | undefined;
+		try {
+			const deadline = Date.now() + SPAWN_READY_TIMEOUT_MS;
+			while (Date.now() < deadline) {
+				if (signal.aborted) throw new Error("Shared ACP daemon startup aborted");
+				if (spawnFailure) throw new Error(`Failed to spawn shared ACP daemon: ${spawnFailure.message}`);
+				const errDetail = readStartupError(errorPath);
+				if (errDetail) throw new Error(errDetail);
+				const fresh = readMetadata(metadataPath);
+				if (fresh && fresh.key === key && (!child.pid || fresh.pid === child.pid) && isPidAlive(fresh.pid)) {
+					try {
+						readyConnected = await connectAndAuthenticate(fresh, signal);
+						return { connected: readyConnected, key };
+					} catch {
+						signal.throwIfAborted();
+					}
+				}
+				if (child.pid && !isPidAlive(child.pid)) {
+					const detail = readStartupError(errorPath);
+					throw new Error(detail || "Shared ACP daemon exited before becoming ready");
+				}
+				await delay(30, signal);
+			}
+			const detail = readStartupError(errorPath);
+			throw new Error(detail || "Timed out waiting for shared ACP daemon to become ready");
+		} finally {
+			if (!readyConnected && child.pid && isPidAlive(child.pid)) {
+				await signalProcessTree(child.pid, "SIGTERM");
+				if (!(await waitForPidExit(child.pid, SHARED_DAEMON_SHUTDOWN_GRACE_MS + 1_500))) {
+					await signalProcessTree(child.pid, "SIGKILL");
+					await waitForPidExit(child.pid, 500);
 				}
 			}
-			if (child.pid && !isPidAlive(child.pid)) {
-				const detail = readStartupError(errorPath);
-				throw new Error(detail || "Shared ACP daemon exited before becoming ready");
+			if (!readyConnected && child.pid && !isPidAlive(child.pid)) {
+				const stale = readMetadata(metadataPath);
+				if (stale && stale.key === key && stale.pid === child.pid && stale.upstreamPid && stale.upstreamPid !== child.pid) {
+					await forceStopPidTree(stale.upstreamPid, stale.upstreamStartId).catch(() => undefined);
+				}
 			}
-			await delay(30, signal);
 		}
-		const detail = readStartupError(errorPath);
-		throw new Error(detail || "Timed out waiting for shared ACP daemon to become ready");
 	} finally {
 		releaseLock();
 	}
@@ -572,6 +595,8 @@ export class SharedDaemonTransport implements AntigravityTransport {
 	private pendingWrites: Uint8Array[] = [];
 	private stderr = "";
 	private ignoredStdoutNoise = 0;
+	private readonly stderrListeners = new Set<(line: string) => void>();
+	private readonly fallbackStderrUnsubs = new Map<(line: string) => void, () => void>();
 
 	constructor(options: AntigravityProcessOptions, daemonOptions: SharedDaemonClientOptions) {
 		this.options = options;
@@ -648,6 +673,22 @@ export class SharedDaemonTransport implements AntigravityTransport {
 		else this.ignoredStdoutNoise += 1;
 	}
 
+	onStderrLine(listener: (line: string) => void): () => void {
+		this.stderrListeners.add(listener);
+		this.attachFallbackStderr(listener);
+		return () => {
+			this.stderrListeners.delete(listener);
+			this.fallbackStderrUnsubs.get(listener)?.();
+			this.fallbackStderrUnsubs.delete(listener);
+		};
+	}
+
+	private attachFallbackStderr(listener: (line: string) => void): void {
+		if (!this.fallbackProcess || this.fallbackStderrUnsubs.has(listener)) return;
+		const unsubscribe = this.fallbackProcess.onStderrLine?.(listener);
+		if (unsubscribe) this.fallbackStderrUnsubs.set(listener, unsubscribe);
+	}
+
 	get alive(): boolean {
 		return this.fallbackProcess ? this.fallbackProcess.alive : !this.settled;
 	}
@@ -662,6 +703,23 @@ export class SharedDaemonTransport implements AntigravityTransport {
 		this.connectAbort.abort();
 		this.pendingWrites = [];
 		if (this.fallbackProcess) {
+			const writer = this.fallbackWriter;
+			this.fallbackWriter = undefined;
+			if (writer) {
+				let timer: ReturnType<typeof setTimeout> | undefined;
+				try {
+					await Promise.race([
+						writer.close().catch(() => undefined),
+						new Promise<void>((resolve) => {
+							timer = setTimeout(resolve, 1_000);
+							timer.unref?.();
+						}),
+					]);
+				} finally {
+					if (timer) clearTimeout(timer);
+					try { writer.releaseLock(); } catch {}
+				}
+			}
 			await this.fallbackProcess.close();
 			this.closeInput();
 			this.finish(0, null, this.fallbackProcess.stderrTail);
@@ -687,7 +745,16 @@ export class SharedDaemonTransport implements AntigravityTransport {
 			this.connectedDaemonPid = connected.daemonPid;
 			this.connectedUpstreamPid = connected.upstreamPid;
 
-			const enqueueLine = (line: string) => {
+			const handleLine = (line: string) => {
+				if (line.startsWith(SHARED_DAEMON_STDERR_PREFIX)) {
+					try {
+						const parsed: unknown = JSON.parse(line.slice(SHARED_DAEMON_STDERR_PREFIX.length));
+						if (typeof parsed === "string") {
+							for (const listener of [...this.stderrListeners]) listener(parsed);
+						}
+					} catch {}
+					return;
+				}
 				if (this.inputClosed || this.settled) return;
 				try {
 					this.inputController.enqueue(this.encoder.encode(`${line}\n`));
@@ -695,11 +762,11 @@ export class SharedDaemonTransport implements AntigravityTransport {
 					this.inputClosed = true;
 				}
 			};
-			connected.attachLineHandler(enqueueLine, () => {
+			connected.attachLineHandler(handleLine, () => {
 				this.stderr = "Shared ACP daemon frame exceeded limit";
 				connected.socket.destroy();
 			});
-			for (const line of connected.initialLines.splice(0)) enqueueLine(line);
+			for (const line of connected.initialLines.splice(0)) handleLine(line);
 
 			connected.socket.on("error", (error) => {
 				if (!this.closedByCaller) {
@@ -710,6 +777,11 @@ export class SharedDaemonTransport implements AntigravityTransport {
 				this.closeInput();
 				this.finish(this.closedByCaller ? 0 : 1, null, this.stderr);
 			});
+			if (connected.socket.destroyed) {
+				this.closeInput();
+				this.finish(this.closedByCaller ? 0 : 1, null, this.stderr);
+				return;
+			}
 
 			for (const chunk of this.pendingWrites.splice(0)) {
 				if (connected.socket.destroyed || !connected.socket.writable) break;
@@ -736,6 +808,7 @@ export class SharedDaemonTransport implements AntigravityTransport {
 		try {
 			const direct = new AntigravityProcess(this.options);
 			this.fallbackProcess = direct;
+			for (const listener of this.stderrListeners) this.attachFallbackStderr(listener);
 			const writer = direct.output.getWriter();
 			this.fallbackWriter = writer;
 			for (const chunk of this.pendingWrites.splice(0)) {

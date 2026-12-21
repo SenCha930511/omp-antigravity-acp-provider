@@ -16,7 +16,7 @@ export function resolvePiAgentDir(): string {
 	if (custom) {
 		return custom === "~" || custom.startsWith("~/") || custom.startsWith("~\\")
 			? path.join(os.homedir(), custom.slice(2))
-			: custom;
+			: path.resolve(custom);
 	}
 	return path.join(os.homedir(), ".pi", "agent");
 }
@@ -42,6 +42,14 @@ export const LEGACY_GEMINI_CONFIG_PATH = resolveLegacyGeminiConfigPath();
 
 export const CONFIG_PATH = resolveConfigPath();
 
+function normalizePermissionSynonym(value: unknown): unknown {
+	return value === "auto-edit" ? "auto_edit" : value;
+}
+
+function normalizeRuntimeUpdateSynonym(value: unknown): unknown {
+	return value === "off" ? "manual" : value;
+}
+
 export function loadConfig(file = resolveConfigPath()): AntigravityAcpConfig {
 	if (file === resolveConfigPath()) migrateConfig(file);
 	try {
@@ -49,9 +57,11 @@ export function loadConfig(file = resolveConfigPath()): AntigravityAcpConfig {
 			permissions?: unknown;
 			runtimeUpdates?: unknown;
 		};
+		const permissions = normalizePermissionSynonym(parsed.permissions);
+		const runtimeUpdates = normalizeRuntimeUpdateSynonym(parsed.runtimeUpdates);
 		return {
-			permissions: isPermissionMode(parsed.permissions) ? parsed.permissions : "default",
-			runtimeUpdates: isRuntimeUpdateMode(parsed.runtimeUpdates) ? parsed.runtimeUpdates : "automatic",
+			permissions: isPermissionMode(permissions) ? permissions : "default",
+			runtimeUpdates: isRuntimeUpdateMode(runtimeUpdates) ? runtimeUpdates : "automatic",
 		};
 	} catch {
 		// Missing or malformed configuration uses the documented defaults.
@@ -59,15 +69,32 @@ export function loadConfig(file = resolveConfigPath()): AntigravityAcpConfig {
 	return { permissions: "default", runtimeUpdates: "automatic" };
 }
 
+function readExistingConfigObject(file: string): Record<string, unknown> {
+	let raw: string;
+	try {
+		raw = fs.readFileSync(file, "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+		throw error;
+	}
+	const parsed: unknown = JSON.parse(raw);
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+		throw new Error("Config file must be a JSON object");
+	}
+	return parsed as Record<string, unknown>;
+}
+
 export function savePermissionMode(mode: PermissionMode, file = resolveConfigPath()): void {
-	writeConfig({ ...loadConfig(file), permissions: mode }, file);
+	const existing = readExistingConfigObject(file);
+	writeConfig({ ...existing, permissions: mode }, file);
 }
 
 export function saveRuntimeUpdateMode(mode: RuntimeUpdateMode, file = resolveConfigPath()): void {
-	writeConfig({ ...loadConfig(file), runtimeUpdates: mode }, file);
+	const existing = readExistingConfigObject(file);
+	writeConfig({ ...existing, runtimeUpdates: mode }, file);
 }
 
-function writeConfig(config: AntigravityAcpConfig, file: string): void {
+function writeConfig(config: Record<string, unknown>, file: string): void {
 	const directory = path.dirname(file);
 	fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
 	const temporary = `${file}.${randomUUID()}.tmp`;
@@ -77,6 +104,10 @@ function writeConfig(config: AntigravityAcpConfig, file: string): void {
 	} finally {
 		fs.rmSync(temporary, { force: true });
 	}
+}
+
+export function migrateLegacyConfig(targetFile: string): void {
+	migrateConfig(targetFile);
 }
 
 function migrateConfig(targetFile = resolveConfigPath()): void {

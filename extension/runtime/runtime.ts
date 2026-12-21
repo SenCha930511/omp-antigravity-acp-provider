@@ -1,4 +1,4 @@
-import { AcpFailure, acpFailureHint, classifyAcpFailure, type AcpFailureContext } from "../acp-errors.ts";
+import { AcpFailure, acpFailureHint, classifyAcpFailure, isAcpFailure, type AcpFailureContext } from "../acp-errors.ts";
 import { isFixedTerminalNotice } from "../agent-notices.ts";
 import { ToolRelay, resolveRelayConfig, relayControlTool, projectedMcpName, TOOL_RELAY_CONTROL_NAME } from "./tools/relay.ts";
 import { RelayDelivery, RetainedDelivery, pendingDeliveryProofs, hasUndeliveredRelay, relayNoticeCallId,
@@ -58,7 +58,7 @@ import {
 } from "@earendil-works/pi-ai";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { createHash } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -105,11 +105,10 @@ import { PiEventWriter } from "./stream/pi-events.ts";
 import { usageFromPrompt, type PromptUsageResult } from "../usage.ts";
 import { RuntimeMetrics } from "./status.ts";
 
-const QUOTA_WORKDIR = join(tmpdir(), "omp-antigravity-acp-quota");
-
-function quotaWorkingDirectory(): string {
-	try { mkdirSync(QUOTA_WORKDIR, { recursive: true, mode: 0o700 }); } catch { /* The ACP server reports an unusable cwd. */ }
-	return QUOTA_WORKDIR;
+function createQuotaWorkingDirectory(): string {
+	const dir = mkdtempSync(join(tmpdir(), "omp-antigravity-acp-quota-"));
+	try { chmodSync(dir, 0o700); } catch { /* Best effort on Windows. */ }
+	return dir;
 }
 
 interface OmpQuotaRequest {
@@ -275,6 +274,7 @@ interface Binding {
 	toolFingerprint: string;
 	omittedTools: ToolOmission[];
 	turnCompletion: Promise<void> | undefined;
+	ompYieldFinish?: () => void;
 	abortRequested: boolean;
 	piSessionId: string | undefined;
 	restored: boolean;
@@ -660,6 +660,7 @@ export class AntigravityRuntime {
 	private bindingEpoch = 0;
 	private readonly activeConnections = new Set<AntigravityAcpConnection>();
 	private readonly queues = new Map<string, Promise<void>>();
+	private readonly activeShadowKeys = new Set<string>();
 	// A clean checkpoint can outlive its process while the queue drains.
 	private readonly ompCompletedAdmissions = new Map<string, CompletedTurnAdmission>();
 	private readonly queuedAdmissions = new Map<string, AdmissionCursor>();
@@ -763,7 +764,7 @@ export class AntigravityRuntime {
 	async quota(apiKey: string | undefined, signal?: AbortSignal): Promise<AntigravityQuotaSnapshot> {
 		this.assertActive();
 		if (signal?.aborted) throw abortError();
-		const owner = apiKey === undefined ? "managed" : `key:${createHash("sha256").update(apiKey).digest("hex")}`;
+		const owner = sharedDaemonCredentialFingerprint(apiKey);
 		if (this.quotaCacheOwner === owner && this.quotaCache && Date.now() - this.quotaCache.at < 60_000) return this.quotaCache;
 		const epoch = this.bindingEpoch;
 		let request = [...this.quotaInFlights].find(candidate => candidate.epoch === epoch && candidate.owner === owner && !candidate.controller.signal.aborted);
@@ -809,19 +810,25 @@ export class AntigravityRuntime {
 		this.assertEpoch(epoch);
 		let sessionId: string | undefined;
 		let text = "";
-		const quotaCwd = quotaWorkingDirectory();
+		const quotaCwd = createQuotaWorkingDirectory();
 		const quotaOptions = { cwd: quotaCwd, ompPurpose: "quota" as const };
-		const connection = this.createConnection({
-			...quotaOptions,
-			sharedDaemonCredential: sharedDaemonCredentialFingerprint(apiKey),
-			promptIdleTimeoutMs: 30_000,
-			handlers: {
-				onUpdate: ({ sessionId: id, update }) => {
-					if (id === sessionId && update.sessionUpdate === "agent_message_chunk" && update.content.type === "text") text += update.content.text;
+		let connection: ReturnType<typeof this.createConnection>;
+		try {
+			connection = this.createConnection({
+				...quotaOptions,
+				sharedDaemonCredential: sharedDaemonCredentialFingerprint(apiKey),
+				promptIdleTimeoutMs: 30_000,
+				handlers: {
+					onUpdate: ({ sessionId: id, update }) => {
+						if (id === sessionId && update.sessionUpdate === "agent_message_chunk" && update.content.type === "text") text += update.content.text;
+					},
+					onPermission: async () => ({ outcome: { outcome: "cancelled" } }),
 				},
-				onPermission: async () => ({ outcome: { outcome: "cancelled" } }),
-			},
-		});
+			});
+		} catch (error) {
+			try { rmSync(quotaCwd, { recursive: true, force: true }); } catch {}
+			throw error;
+		}
 		try {
 			const initialize = await connection.initialize(signal);
 			this.assertEpoch(epoch);
@@ -860,7 +867,11 @@ export class AntigravityRuntime {
 				} finally {
 					// Cancellation can race with the refresh delay's abort rejection.
 					// Never let that rejection skip closing the short-lived connection.
-					await connection.close();
+					try {
+						await connection.close();
+					} finally {
+						try { rmSync(quotaCwd, { recursive: true, force: true }); } catch {}
+					}
 				}
 			}
 		}
@@ -873,15 +884,18 @@ export class AntigravityRuntime {
 	): Promise<void> {
 		this.assertActive();
 		const epoch = this.bindingEpoch;
+		if (signal?.aborted) throw abortError();
 		if (this.ensureAgent) await ensureAntigravityAcpReady(onProgress);
+		if (signal?.aborted) throw abortError();
 		this.assertEpoch(epoch);
 		const useManualOAuth = manualInteraction !== undefined && shouldUseHeadlessOAuth();
 		const relay = useManualOAuth ? new HeadlessOAuthRelay() : undefined;
-		const connection = this.createConnection({
-			cwd: process.cwd(),
-			...(relay ? { env: relay.env } : {}),
-		});
+		let connection: AntigravityAcpConnection | undefined;
 		try {
+			connection = this.createConnection({
+				cwd: process.cwd(),
+				...(relay ? { env: relay.env } : {}),
+			});
 			const initialize = await connection.initialize(signal);
 			this.assertEpoch(epoch);
 			const method = initialize.authMethods?.find((candidate) =>
@@ -929,7 +943,7 @@ export class AntigravityRuntime {
 			this.assertEpoch(epoch);
 		} finally {
 			relay?.dispose();
-			await connection.close();
+			await connection?.close();
 		}
 	}
 
@@ -940,7 +954,9 @@ export class AntigravityRuntime {
 	): Promise<void> {
 		this.assertActive();
 		const epoch = this.bindingEpoch;
+		if (signal?.aborted) throw abortError();
 		if (this.ensureAgent) await ensureAntigravityAcpReady(onProgress);
+		if (signal?.aborted) throw abortError();
 		this.assertEpoch(epoch);
 		const connection = this.createConnection({
 			cwd: process.cwd(),
@@ -1521,6 +1537,9 @@ export class AntigravityRuntime {
 			binding.lastToolBoundaryUsageSource = "server";
 		}
 		writer.done("toolUse");
+		const notifyYield = binding.ompYieldFinish;
+		binding.ompYieldFinish = undefined;
+		notifyYield?.();
 	}
 
 	private clearServerManagedContext(binding: Binding): void {
@@ -1638,9 +1657,11 @@ export class AntigravityRuntime {
 				binding.pendingContextFingerprint = this.ompMessagesFingerprint(context.messages);
 			binding.pendingConversationFingerprint = this.ompMessagesFingerprint(context.messages.filter(message => message.role !== 'system'));
 				this.ompCaptureHistory(binding, context.messages, true);
+				binding.ompFallbackContextTokens = estimateContextTokens(context);
+				(binding.connection as AntigravityAcpConnection & OmpRoutedConnection).setOmpContextWindow?.(binding.session.sessionId, model.contextWindow);
+				this.ompSyncTools(binding, tools);
 				binding.permission = undefined;
 				clearTimeout(pending.timer);
-				binding.ompFallbackContextTokens = estimateContextTokens(context);
 				if (
 					!result.cancelled &&
 					result.optionId &&
@@ -1651,9 +1672,7 @@ export class AntigravityRuntime {
 					pending.resolve({ outcome: { outcome: "cancelled" } });
 				}
 				}, () => this.invalidateBinding(binding));
-				(binding.connection as AntigravityAcpConnection & OmpRoutedConnection).setOmpContextWindow?.(binding.session.sessionId, model.contextWindow);
-				this.ompSyncTools(binding, tools);
-				await this.awaitContinuation(binding, options.signal);
+				await this.awaitContinuation(binding, writer, options.signal);
 				return { kind: "handled" };
 			}
 		}
@@ -1698,14 +1717,14 @@ export class AntigravityRuntime {
 					this.ompCaptureHistory(binding, context.messages, true);
 					binding.ompFallbackContextTokens = estimateContextTokens(context);
 				}
+				(binding.connection as AntigravityAcpConnection & OmpRoutedConnection).setOmpContextWindow?.(binding.session.sessionId, model.contextWindow);
+				this.ompSyncTools(binding, tools);
 				for (const { pending, message } of results) {
 					binding.pendingTools.delete(pending.invocation.id);
 					pending.resolve(toMcpToolResult(message as ToolResultMessage));
 				}
 				}, () => this.invalidateBinding(binding));
-				(binding.connection as AntigravityAcpConnection & OmpRoutedConnection).setOmpContextWindow?.(binding.session.sessionId, model.contextWindow);
-				this.ompSyncTools(binding, tools);
-				await this.awaitContinuation(binding, options.signal);
+				await this.awaitContinuation(binding, writer, options.signal);
 				return { kind: "handled" };
 			}
 		}
@@ -2382,10 +2401,15 @@ export class AntigravityRuntime {
 	): Promise<void> {
 		this.assertActive();
 		const epoch = this.bindingEpoch;
+		const key = shadowBindingKey(route.parentRoutingId);
+		if (this.activeShadowKeys.has(key)) {
+			throw new AntigravityAcpError("invalid_input", "ACP side request is already in progress for this conversation");
+		}
+		this.activeShadowKeys.add(key);
+		try {
 		if (this.ensureAgent) await ensureAntigravityAcpReady();
 		await this.modeChanges;
 		this.assertEpoch(epoch);
-		const key = shadowBindingKey(route.parentRoutingId);
 		const tools = context.tools ?? [];
 		const instructions = currentSystemInstructions(context);
 		const acpModelId = resolveAcpModelId(model, options.reasoning);
@@ -2415,11 +2439,13 @@ export class AntigravityRuntime {
 				binding.shadow = { ...shadow, fingerprints: [...evicted, ...shadow.fingerprints.slice(shadow.absorbed)] };
 			}
 		}
-		const plan: ShadowPlan = binding.instructionsFingerprint !== undefined && binding.instructionsFingerprint !== instructionsFingerprint
-			? { kind: "rebuild", reason: "instructions" }
-			: binding.cwd === process.cwd()
-				? planShadowDispatch(binding.shadow, layout, current, sideMessages)
-				: { kind: "rebuild", reason: "rewind" };
+		const plan: ShadowPlan = binding.modelId !== acpModelId
+			? { kind: "rebuild", reason: "model-or-mode-change" }
+			: binding.instructionsFingerprint !== undefined && binding.instructionsFingerprint !== instructionsFingerprint
+				? { kind: "rebuild", reason: "instructions" }
+				: binding.cwd === process.cwd()
+					? planShadowDispatch(binding.shadow, layout, current, sideMessages)
+					: { kind: "rebuild", reason: "rewind" };
 		if (plan.kind === "rebuild") {
 			this.recordRebuild({
 				routeKind: "shadow", reason: plan.reason,
@@ -2487,6 +2513,7 @@ export class AntigravityRuntime {
 		const parts = { ...planned, estimatedContextTokens };
 
 		let completeTurn: (() => void) | undefined;
+		let deferredFailure: { writer: PiEventWriter | undefined; error: unknown; aborted: boolean } | undefined;
 		binding.writer = writer;
 		binding.relay.beginTurn();
 		binding.ompExecuting = true;
@@ -2556,7 +2583,10 @@ export class AntigravityRuntime {
 			const authReplay = !binding.ompInvalidated && !binding.abortRequested && !isAbort(error) &&
 				replayWriter === writer && replayWriter.message.content.length === 0 &&
 				!this.authReplayedWriters.has(writer) && isProcessReplayFailure(error);
-			if (!authReplay) binding.writer?.fail(error, isAbort(error));
+			if (!authReplay) {
+				deferredFailure = { writer: binding.writer, error, aborted: isAbort(error) };
+				binding.writer = undefined;
+			}
 			if (authReplay) {
 				// A side turn has no checkpoint worth keeping: drop the expired
 				// binding and let the replay reseed on a fresh process. Detach the
@@ -2583,6 +2613,11 @@ export class AntigravityRuntime {
 			binding.ompSeeding = false;
 			binding.ompSeedGuard = undefined;
 			cancelPiTools(binding, "Side turns do not execute tools");
+			this.activeShadowKeys.delete(key);
+			if (deferredFailure) deferredFailure.writer?.fail(deferredFailure.error, deferredFailure.aborted);
+		}
+		} finally {
+			this.activeShadowKeys.delete(key);
 		}
 	}
 
@@ -2672,29 +2707,43 @@ export class AntigravityRuntime {
 		throw new AntigravityAcpError("quota", `Antigravity quota exceeded for ${binding.modelId}.${quota.resetAt ? ` Resets at ${quota.resetAt}.` : ""}`);
 	}
 
-	private async awaitContinuation(binding: Binding, signal?: AbortSignal): Promise<void> {
+	private async awaitContinuation(binding: Binding, writer: PiEventWriter, signal?: AbortSignal): Promise<void> {
 		const completion = binding.turnCompletion;
-		if (!completion) return;
+		if (!completion || writer.finished) return;
 		if (!signal) {
-			await completion;
+			const yieldSignal = Promise.withResolvers<void>();
+			binding.ompYieldFinish = yieldSignal.resolve;
+			try {
+				await Promise.race([completion, yieldSignal.promise]);
+			} finally {
+				if (binding.ompYieldFinish === yieldSignal.resolve) binding.ompYieldFinish = undefined;
+			}
 			return;
 		}
+		const yieldSignal = Promise.withResolvers<void>();
+		binding.ompYieldFinish = yieldSignal.resolve;
 		let killTimer: ReturnType<typeof setTimeout> | undefined;
 		const abort = () => {
-			if (binding.turnCompletion !== completion || binding.abortRequested) return;
+			if (binding.turnCompletion !== completion || binding.writer !== writer || writer.finished || binding.abortRequested) return;
+			if (steerMode() === "queue" && isSteerAbort(signal) && !binding.ompSeeding && !binding.permission && binding.pendingTools.size === 0) {
+				binding.connection.muteSteerChunks?.(binding.session.sessionId);
+				return;
+			}
 			abortTurn(binding);
 			void binding.connection.cancel(binding.session.sessionId).catch(() => undefined);
 			killTimer = setTimeout(() => {
 				if (binding.turnCompletion === completion) void binding.connection.close();
 			}, 1_500);
+			killTimer.unref?.();
 		};
 		if (signal.aborted) abort();
 		else signal.addEventListener("abort", abort, { once: true });
 		try {
-			await completion;
+			await Promise.race([completion, yieldSignal.promise]);
 		} finally {
 			signal.removeEventListener("abort", abort);
 			if (killTimer) clearTimeout(killTimer);
+			if (binding.ompYieldFinish === yieldSignal.resolve) binding.ompYieldFinish = undefined;
 		}
 	}
 
@@ -2892,10 +2941,18 @@ export class AntigravityRuntime {
               releaseLease = async (wait = false) => {
                 if (connection.process.alive) {
                   if (wait) {
-                    await Promise.race([
-                      connection.process.exited,
-                      new Promise(resolve => setTimeout(resolve, 2000)),
-                    ]).catch(() => {});
+                    let waitTimer: ReturnType<typeof setTimeout> | undefined;
+                    try {
+                      await Promise.race([
+                        connection.process.exited,
+                        new Promise<void>((resolve) => {
+                          waitTimer = setTimeout(resolve, 2000);
+                          waitTimer.unref?.();
+                        }),
+                      ]).catch(() => {});
+                    } finally {
+                      if (waitTimer) clearTimeout(waitTimer);
+                    }
                   } else {
                     void connection.process.exited.then(releaseOwned).catch(() => {});
                     return;
@@ -3142,7 +3199,7 @@ export class AntigravityRuntime {
 				void createdBinding.relayBridge?.close().catch(() => undefined);
 				const current = this.bindings.get(key);
 				if (current) void current.then((value) => {
-					if (value === createdBinding && this.bindings.get(key) === current && !createdBinding.ompInvalidated) this.bindings.delete(key);
+					if (value === createdBinding && this.bindings.get(key) === current && (!createdBinding.ompInvalidated || !createdBinding.ompDropPromise)) this.bindings.delete(key);
 				}).catch(() => undefined);
 			}).catch(() => undefined);
 			return createdBinding;
@@ -3495,7 +3552,7 @@ export class AntigravityRuntime {
 		if (binding?.ompSeedGuard && request.sessionId === binding.session.sessionId) binding.ompSeedGuard.rejectTool();
 		if (binding?.ompPendingForkTurn && request.sessionId === binding.session.sessionId) binding.ompPendingForkTurn.cancellationUnsafe = true;
 		if (!this.ompHasPermissionLoop(binding) || !binding.ompExecuting ||
-			!binding.writer || binding.writer.finished || binding.permission || binding.abortRequested ||
+			!binding.writer || binding.writer.finished || binding.permission || binding.pendingTools.size > 0 || binding.abortRequested ||
 			request.sessionId !== binding.session.sessionId) {
 			return Promise.resolve({ outcome: { outcome: "cancelled" } });
 		}
@@ -4019,7 +4076,7 @@ class AcpAuthReplay extends Error {
 
 function isProcessReplayFailure(error: unknown): boolean {
 	const classified = classifyAcpFailure(error);
-	if (classified instanceof AcpFailure && classified.code === "auth") return true;
+	if (isAcpFailure(classified) && classified.code === "auth") return true;
 	// A long-lived agy process can lose a previously selected model key after a
 	// background fetchAvailableModels refresh (e.g. "unknown model key ...").
 	// Replaying once on a fresh process reloads the model catalog cleanly.
@@ -4062,7 +4119,7 @@ function captureFailure(
 	const detail = capture.refusedDetail ?? capture.apiDetail ?? (fixedTerminal ? "" : capture.terminal ?? "");
 	if (detail) {
 		const classified = classifyAcpFailure(new Error(detail), context);
-		if (classified instanceof AcpFailure) {
+		if (isAcpFailure(classified)) {
 			if (!seed) return classified;
 			// API detail can quote the transcript. Emit only a recognized cause
 			// that the stream writer can still classify without the raw detail.
@@ -4072,12 +4129,12 @@ function captureFailure(
 	}
 	if (fixedTerminal) {
 		const classified = classifyAcpFailure(new Error(fixedTerminal), context);
-		const code = classified instanceof AcpFailure ? classified.code : "server";
+		const code = isAcpFailure(classified) ? classified.code : "server";
 		const message = seed
 			? `Antigravity ended history seed step ${seed.stepIndex}/${seed.stepCount} with its own error banner (${fixedTerminal})`
 			: `Antigravity ended the turn with its own error banner (${fixedTerminal})${hadOutput ? "" : " and produced no output"}`;
 		return new AcpFailure(code, message,
-			classified instanceof AcpFailure && classified.requiresCompaction ? { requiresCompaction: true } : undefined);
+			isAcpFailure(classified) && classified.requiresCompaction ? { requiresCompaction: true } : undefined);
 	}
 	if (seed) {
 		return new AcpFailure("server", `Antigravity ended history seed step ${seed.stepIndex}/${seed.stepCount} with its own error banner`);

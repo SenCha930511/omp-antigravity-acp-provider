@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createAntigravityArgumentCompletions, createAntigravityCommandHandler, type CommandControllerDeps, type RuntimeBundleView } from "../extension/commands.ts";
-import { keychain, secretService, type OmpCommandContext } from "../extension/auth-sync.ts";
+import { createKeychain, keychain, secretService, type OmpCommandContext } from "../extension/auth-sync.ts";
 import { SessionCleanup } from "../extension/session-cleanup.ts";
 import type { TierConnection } from "../extension/tier-connection.ts";
 
@@ -661,7 +661,7 @@ test("argument completions list every subcommand and stay in sync with the handl
   const all = items("");
   const labels = all.map(item => item.label);
   assert.deepEqual(labels,
-    ["status", "account", "login", "logout", "usage", "context", "cleanup", "native-tools", "shared-daemon", "permissions", "refresh"]);
+    ["status", "account", "login", "logout", "usage", "context", "cleanup", "native-tools", "shared-daemon", "permissions", "refresh", "update", "doctor"]);
   for (const item of all) {
     assert.equal(item.value, `${item.label} `);
     assert.ok(item.description.length > 0);
@@ -719,4 +719,250 @@ test("context set completions walk the target and setting-key positions", () => 
   assert.deepEqual(items("context set default maxT").map(item => item.label), ["maxTokens", "maxTransferBytes"]);
   assert.equal(complete("context set default usageMode "), null);
   assert.equal(complete("context settypo default "), null);
+});
+
+test("Windows createKeychain.present checks the requested managed account", async () => {
+  const seen: string[][] = [];
+  const winKeychain = createKeychain(
+    async () => { throw new Error("macOS security must not run on win32"); },
+    "win32",
+    async (args) => {
+      seen.push(args);
+      return "Currently stored credentials for target=gemini:antigravity-acp\n    Target: LegacyGeneric:target=gemini:antigravity-acp\n";
+    },
+  );
+  assert.equal(await winKeychain.present("antigravity-acp"), true);
+  assert.deepEqual(seen, [["/list:LegacyGeneric:target=gemini:antigravity-acp"]]);
+});
+
+test("refresh, status and account honor OMP-stored Gemini API keys", async t => {
+  const fixture = makeHandler();
+  const savedHome = process.env.GEMINI_HOME;
+  const savedKey = process.env.GEMINI_API_KEY;
+  const origKeychain = keychain.present;
+  process.env.GEMINI_HOME = fixture.state;
+  delete process.env.GEMINI_API_KEY;
+  keychain.present = async () => false;
+  const tokenDir = path.join(fixture.state, "antigravity-acp");
+  fs.mkdirSync(tokenDir, { recursive: true });
+  const claims = Buffer.from(JSON.stringify({ email: "stale@example.test" })).toString("base64url");
+  fs.writeFileSync(path.join(tokenDir, "acp_token.json"), JSON.stringify({ refresh_token: "stale-refresh", id_token: `x.${claims}.y` }));
+  t.after(() => {
+    keychain.present = origKeychain;
+    if (savedHome === undefined) delete process.env.GEMINI_HOME; else process.env.GEMINI_HOME = savedHome;
+    if (savedKey === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = savedKey;
+    fs.rmSync(fixture.state, { recursive: true, force: true });
+  });
+  let receivedKey: string | undefined;
+  fixture.deps.catalog = {
+    refresh: async (_settings: unknown, apiKey?: string) => { receivedKey = apiKey; return []; },
+    currentModels: [],
+  } as unknown as CommandControllerDeps["catalog"];
+  fixture.ctx.modelRegistry = {
+    authStorage: {
+      getApiKey: async () => "omp-stored-secret-key",
+    },
+  };
+  await fixture.handler("refresh", fixture.ctx);
+  assert.equal(receivedKey, "omp-stored-secret-key");
+
+  await fixture.handler("status", fixture.ctx);
+  assert.match(fixture.notices.at(-1)!, /Login:\s+ready/);
+
+  await fixture.handler("account", fixture.ctx);
+  assert.match(fixture.notices.at(-1)!, /Google account:\s+signed in · OMP API key/);
+  assert.doesNotMatch(fixture.notices.at(-1)!, /stale@example\.test/);
+});
+
+test("account accurately labels GEMINI_API_KEY and GCP ADC instead of not signed in", async t => {
+  const fixture = makeHandler();
+  const savedHome = process.env.GEMINI_HOME;
+  const savedKey = process.env.GEMINI_API_KEY;
+  const savedProject = process.env.GOOGLE_CLOUD_PROJECT;
+  const savedAdc = process.env.GOOGLE_APPLICATION_CREDENTIALS;
+  const origKeychain = keychain.present;
+  process.env.GEMINI_HOME = path.join(fixture.state, "gemini");
+  keychain.present = async () => false;
+  t.after(() => {
+    keychain.present = origKeychain;
+    if (savedHome === undefined) delete process.env.GEMINI_HOME; else process.env.GEMINI_HOME = savedHome;
+    if (savedKey === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = savedKey;
+    if (savedProject === undefined) delete process.env.GOOGLE_CLOUD_PROJECT; else process.env.GOOGLE_CLOUD_PROJECT = savedProject;
+    if (savedAdc === undefined) delete process.env.GOOGLE_APPLICATION_CREDENTIALS; else process.env.GOOGLE_APPLICATION_CREDENTIALS = savedAdc;
+    fs.rmSync(fixture.state, { recursive: true, force: true });
+  });
+  const tokenDir = path.join(process.env.GEMINI_HOME!, "antigravity-acp");
+  fs.mkdirSync(tokenDir, { recursive: true });
+  const claims = Buffer.from(JSON.stringify({ email: "stale@example.test" })).toString("base64url");
+  const tokenPath = path.join(tokenDir, "acp_token.json");
+  fs.writeFileSync(tokenPath, JSON.stringify({ refresh_token: "stale-refresh", id_token: `x.${claims}.y` }));
+  process.env.GEMINI_API_KEY = "env-secret-key";
+  await fixture.handler("account", fixture.ctx);
+  assert.match(fixture.notices.at(-1)!, /Google account:\s+signed in · GEMINI_API_KEY/);
+  assert.doesNotMatch(fixture.notices.at(-1)!, /stale@example\.test/);
+
+  fs.rmSync(tokenPath, { force: true });
+  delete process.env.GEMINI_API_KEY;
+  const adcFile = path.join(fixture.state, "adc.json");
+  fs.writeFileSync(adcFile, "{}");
+  process.env.GOOGLE_CLOUD_PROJECT = "proj-1";
+  process.env.GOOGLE_APPLICATION_CREDENTIALS = adcFile;
+  await fixture.handler("account", fixture.ctx);
+  assert.match(fixture.notices.at(-1)!, /Google account:\s+signed in · gcloud Application Default Credentials/);
+});
+
+test("update and update check report status and reject invalid arguments", async t => {
+  const fixture = makeHandler();
+  t.after(() => fs.rmSync(fixture.state, { recursive: true, force: true }));
+  const calls: boolean[] = [];
+  fixture.deps.updateManagedRuntime = async ({ checkOnly, onProgress }) => {
+    calls.push(checkOnly);
+    if (!checkOnly) onProgress("Verified signed runtime manifest.");
+    return checkOnly
+      ? {
+        mode: "check",
+        channel: "managed",
+        installedVersion: "1.3.0",
+        approvedVersion: "1.4.5",
+        latestVersion: "1.5.0",
+        updateAvailable: true,
+        approvalPending: true,
+        message: "Managed runtime 1.4.5 is available.",
+      }
+      : {
+        mode: "update",
+        channel: "managed",
+        installedVersion: "1.4.5",
+        changed: true,
+        message: "Managed Antigravity ACP runtime updated to 1.4.5.",
+      };
+  };
+  await fixture.handler("update check", fixture.ctx);
+  assert.match(fixture.notices.at(-1)!, /Antigravity ACP runtime check/);
+  assert.match(fixture.notices.at(-1)!, /Update available:\s+yes/);
+  assert.match(fixture.notices.at(-1)!, /Approval pending:\s+yes/);
+
+  await fixture.handler("update", fixture.ctx);
+  assert.ok(fixture.notices.some(n => n.includes("Verified signed runtime manifest.")));
+  assert.match(fixture.notices.at(-1)!, /Antigravity ACP runtime update/);
+  assert.match(fixture.notices.at(-1)!, /Changed:\s+yes/);
+
+  await assert.rejects(fixture.handler("update force", fixture.ctx), /Usage: \/antigravity-acp update \[check\]/);
+  await assert.rejects(fixture.handler("update check extra", fixture.ctx), /Usage: \/antigravity-acp update \[check\]/);
+  assert.deepEqual(calls, [true, false]);
+  assert.equal(fixture.runtimeCreates(), 0);
+
+  const complete = createAntigravityArgumentCompletions({ catalog: { currentModels: [] } });
+  assert.deepEqual(complete("update ")?.map(item => item.value), ["update check "]);
+});
+
+test("doctor produces a read-only diagnostic report without starting a runtime", async t => {
+  const fixture = makeHandler();
+  t.after(() => fs.rmSync(fixture.state, { recursive: true, force: true }));
+  fixture.deps.inspectLaunchPlan = async () => ({
+    source: "cli",
+    cliPath: "/usr/local/bin/agy",
+    cliVersion: "1.5.30",
+    quota: { kind: "cli", cliPath: "/usr/local/bin/agy" },
+    installManaged: false,
+  });
+  fixture.deps.getRuntimeSourcePreference = () => "auto";
+  fixture.deps.isWarmupEnabled = () => true;
+  fixture.deps.getLastToolAudit = () => ({
+    offered: ["read", "broken_tool"],
+    available: ["read"],
+    omitted: [{ name: "broken_tool", reason: "schema omitted (unsupported)" }],
+  });
+  fixture.deps.getDiagnosticsStatus = () => ({
+    enabled: true,
+    samples: 2,
+    capacity: 128,
+    stages: { "runtime.prepare": { count: 2, medianMs: 12.5, maxMs: 20 } },
+    rebuilds: { count: 1, capacity: 32, byReason: { "main:prefix-mismatch": 1 }, recent: [] },
+  });
+  await fixture.handler("doctor", fixture.ctx);
+  const report = fixture.notices.at(-1)!;
+  assert.match(report, /^Antigravity ACP doctor \(read-only\)/);
+  assert.match(report, /Channel:\s+cli/);
+  assert.match(report, /CLI version:\s+1\.5\.30/);
+  assert.match(report, /Omitted broken_tool:\s+schema omitted \(unsupported\)/);
+  assert.match(report, /runtime\.prepare:\s+2 calls · median 12\.5 ms · max 20 ms/);
+  assert.match(report, /Rebuilds:\s+main:prefix-mismatch=1/);
+  assert.equal(fixture.runtimeCreates(), 0);
+
+  await assert.rejects(fixture.handler("doctor extra", fixture.ctx), /Usage: \/antigravity-acp doctor/);
+});
+
+test("doctor resolves followed permissions without mutating, shows launchPlan target binary for env channel, and hides managed update flag on cli", async t => {
+  const fixture = makeHandler();
+  t.after(() => fs.rmSync(fixture.state, { recursive: true, force: true }));
+  let synced = 0;
+  let permissionMode = "yolo";
+  fixture.deps.getPermissionMode = () => permissionMode;
+  fixture.deps.peekPermissionMode = () => "default";
+  fixture.deps.getPermissionPreference = () => "follow";
+  fixture.deps.syncFollowedPermissions = async () => { synced++; permissionMode = "default"; };
+  fixture.deps.inspectLaunchPlan = async () => ({
+    source: "env",
+    target: { kind: "direct", value: { command: "/opt/custom/agy-acp", args: [] } },
+    quota: { kind: "none" },
+    installManaged: false,
+  });
+  fixture.deps.getRuntimeSetup = () => ({
+    installed: true,
+    launch: { command: "/unused/managed/agy_acp_server.par", args: [], source: "managed" },
+    installedVersion: "1.3.0",
+    approvedVersion: "1.4.5",
+    updateAvailable: true,
+    updateMode: "manual",
+    platform: "darwin-aarch64",
+    musl: false,
+  });
+
+  await fixture.handler("doctor", fixture.ctx);
+  const envReport = fixture.notices.at(-1)!;
+  assert.equal(synced, 0);
+  assert.equal(permissionMode, "yolo");
+  assert.match(envReport, /Permission:\s+default \(follow OMP\)/);
+  assert.match(envReport, /Channel:\s+env/);
+  assert.match(envReport, /Binary:\s+\/opt\/custom\/agy-acp/);
+  assert.doesNotMatch(envReport, /\/unused\/managed\/agy_acp_server\.par/);
+  assert.doesNotMatch(envReport, /Update available:/);
+
+  fixture.deps.inspectLaunchPlan = async () => ({
+    source: "managed",
+    target: { kind: "direct", value: { command: "/managed/agy_acp_server.par", args: [] } },
+    quota: { kind: "none" },
+    installManaged: false,
+  });
+  await fixture.handler("doctor", fixture.ctx);
+  assert.match(fixture.notices.at(-1)!, /Update available:\s+yes/);
+});
+
+test("cleanup budget handles fractional MiB and rejects invalid numeric inputs with usage error", async t => {
+  const fixture = makeHandler();
+  t.after(() => fs.rmSync(fixture.state, { recursive: true, force: true }));
+  const seen: Array<[number, number]> = [];
+  fixture.deps.cleanup.budget = (maxSessions: number, maxBytes: number) => {
+    seen.push([maxSessions, maxBytes]);
+  };
+  fixture.deps.cleanup.start = () => {};
+  fixture.deps.cleanup.collect = async () => 0;
+  await fixture.handler("cleanup budget 50 0.3", fixture.ctx);
+  assert.deepEqual(seen, [[50, Math.round(0.3 * 1024 * 1024)]]);
+
+  for (const bad of [
+    "cleanup budget abc 100",
+    "cleanup budget -1 100",
+    "cleanup budget 1.5 100",
+    "cleanup budget 10 -2",
+    "cleanup budget 10 nope",
+    "cleanup budget 10 NaN",
+  ]) {
+    await assert.rejects(
+      fixture.handler(bad, fixture.ctx),
+      /Usage: \/antigravity-acp cleanup budget MAX_SESSIONS MAX_MIB/,
+    );
+  }
+  assert.equal(seen.length, 1);
 });

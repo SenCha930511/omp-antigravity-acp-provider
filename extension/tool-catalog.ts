@@ -148,7 +148,8 @@ function mergeProperty(schema: unknown, entry: CatalogProperty): unknown {
 }
 
 function restoreTool(tool: Tool, entry: CatalogTool): Tool {
-  const description = tool.description.trim() ? tool.description : entry.description ?? tool.description;
+  const currentDescription = tool.description ?? "";
+  const description = currentDescription.trim() ? currentDescription : entry.description ?? tool.description;
   const parameters = isPlainObject(tool.parameters) ? mergeObject(tool.parameters, entry.parameters) : tool.parameters;
   if (description === tool.description && parameters === tool.parameters) return tool;
   return { ...tool, description, parameters };
