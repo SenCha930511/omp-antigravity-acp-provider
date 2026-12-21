@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -10,7 +11,7 @@ import {
   ensureBridgeAgent,
   withBridgeAgent,
 } from "../extension/runtime/bridge-agent.ts";
-import type { DirectCommand, RuntimeLaunchPlan } from "../extension/runtime/launch.ts";
+import { resolveLaunchSpawn, resolveRuntimeLaunchPlan, type DirectCommand, type RuntimeLaunchPlan } from "../extension/runtime/launch.ts";
 
 async function fixture(): Promise<{ root: string; gemini: string }> {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-bridge-agent-test-"));
@@ -99,6 +100,56 @@ test("withBridgeAgent adds --agent only for a CLI plan with native tools disable
     );
     const existing: DirectCommand = { command: "/fixture/agy", args: ["acp", "--agent", "custom"] };
     assert.equal(withBridgeAgent(cliPlan(), existing, "disabled", env), existing);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("OMP_ACP_AGENT takes precedence over the bridge agent and direct launches forward it", async () => {
+  const { root, gemini } = await fixture();
+  try {
+    const env = { GEMINI_HOME: gemini, OMP_ACP_AGENT: "code-reviewer" };
+    const direct: DirectCommand = { command: "/fixture/agy.exe", args: ["acp"] };
+    assert.deepEqual(
+      withBridgeAgent(cliPlan(), direct, "disabled", env),
+      { command: "/fixture/agy.exe", args: ["acp", "--agent", "code-reviewer"] },
+    );
+    assert.deepEqual(
+      withBridgeAgent(cliPlan(), direct, "prefer", env),
+      { command: "/fixture/agy.exe", args: ["acp", "--agent", "code-reviewer"] },
+    );
+    const wrapperPlan = cliPlan({ target: { kind: "wrapper", path: "/fixture/agy-acp-cli.sh", sha256: "0".repeat(64) } });
+    const wrapperTarget: DirectCommand = { command: "/fixture/agy-acp-cli.sh", args: [] };
+    assert.equal(withBridgeAgent(wrapperPlan, wrapperTarget, "disabled", env), wrapperTarget);
+    const empty = withBridgeAgent(cliPlan(), direct, "disabled", { GEMINI_HOME: gemini, OMP_ACP_AGENT: "" });
+    assert.deepEqual(empty, { command: "/fixture/agy.exe", args: ["acp", "--agent", "omp-acp-bridge"] });
+    const explicit: DirectCommand = { command: "/fixture/agy.exe", args: ["acp", "--agent=explicit"] };
+    assert.equal(withBridgeAgent(cliPlan(), explicit, "disabled", env), explicit);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("OMP_ACP_AGENT wrapper launch forwards one agent flag without the bridge", { skip: process.platform === "win32" }, async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-bridge-wrapper-"));
+  try {
+    const bin = path.join(root, "bin");
+    const stateDir = path.join(root, "state");
+    const argvFile = path.join(root, "argv");
+    await fs.mkdir(bin, { recursive: true });
+    await fs.mkdir(stateDir, { recursive: true });
+    const agy = path.join(bin, "agy");
+    await fs.writeFile(agy, `#!/bin/sh\nif [ "$1" = "acp" ] && [ "$2" = "--version" ]; then echo 9.9.9; exit 0; fi\nprintf '%s\\n' "$@" > '${argvFile}'\n`);
+    await fs.chmod(agy, 0o755);
+    const env = { PATH: `${bin}${path.delimiter}/usr/bin:/bin`, OMP_ACP_AGENT: "code-reviewer" };
+    const plan = await resolveRuntimeLaunchPlan(stateDir, { env, home: root, platform: "darwin" });
+    assert.equal(plan.source, "cli");
+    const target = resolveLaunchSpawn(plan);
+    assert.equal(withBridgeAgent(plan, target, "disabled", env), target);
+    const result = spawnSync(target.command, [...target.args, "--fixture-argument"], { env, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual((await fs.readFile(argvFile, "utf8")).trimEnd().split("\n"),
+      ["acp", "--app_data_dir=antigravity-acp", "--agent", "code-reviewer", "--fixture-argument"]);
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
