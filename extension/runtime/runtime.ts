@@ -4201,7 +4201,7 @@ class AcpAuthReplay extends Error {
 function isQuotaFailure(error: unknown): boolean {
 	if (error instanceof AntigravityAcpError && error.code === "quota") return true;
 	const classified = classifyAcpFailure(error);
-	return classified instanceof AcpFailure && classified.code === "quota";
+	return isAcpFailure(classified) && classified.code === "quota";
 }
 
 function isProcessReplayFailure(error: unknown): boolean {
