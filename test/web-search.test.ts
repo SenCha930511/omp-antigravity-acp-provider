@@ -611,15 +611,71 @@ test("isNonPublicHost rejects IPv4-mapped IPv6 and CGNAT addresses while allowin
     "100.64.0.1",
     "100.127.255.254",
     "169.254.169.254",
+    "192.0.0.1",
+    "198.18.0.1",
+    "224.0.0.1",
+    "255.255.255.255",
+    "localhost.",
+    "sub.localhost.",
+    "printer.local.",
     "[::ffff:7f00:1]",
     "[::ffff:a9fe:a9fe]",
     "::ffff:127.0.0.1",
+    "[::ffff:198.18.0.1]",
     "[0:0:0:0:0:0:0:1]",
     "[::1]",
   ]) {
     assert.equal(isNonPublicHost(host), true, `expected ${host} to be non-public`);
   }
-  for (const host of ["example.org", "8.8.8.8", "100.63.255.254", "100.128.0.1", "[::ffff:0808:0808]"]) {
+  for (const host of ["example.org", "8.8.8.8", "100.63.255.254", "100.128.0.1", "192.0.1.1", "198.17.255.254", "[::ffff:0808:0808]"]) {
     assert.equal(isNonPublicHost(host), false, `expected ${host} to be public`);
   }
+});
+
+test("runWebSearch rejects non-public direct source URLs", async () => {
+  await assert.rejects(
+    runWebSearch({ query: "internal metadata" }, {
+      requireAuth: async () => {},
+      prepareRuntime: async () => {},
+      signal: new AbortController().signal,
+      connect: cwd => {
+        let handlers: Parameters<typeof runWebSearch>[1] extends never ? never : {
+          onUpdate?: (n: { sessionId: string; update: Record<string, unknown> }) => void;
+          onPermission?: (p: Record<string, unknown>) => Promise<unknown>;
+        } = {};
+        return {
+          process: { alive: true, exited: new Promise(() => {}) },
+          async initialize() {
+            return { protocolVersion: 1, agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } } };
+          },
+          async newSession(dir: string) {
+            assert.equal(dir, cwd);
+            return { sessionId: "s-nonpublic", modes: { currentModeId: "default", availableModes: [{ id: "default", name: "Default" }] } };
+          },
+          getSessionState() { return { modes: { currentModeId: "default", availableModes: [{ id: "default", name: "Default" }] } }; },
+          rebindHandlers(next: typeof handlers) { handlers = next ?? {}; },
+          async promptWithoutUsageDeltas() {
+            handlers.onUpdate?.({
+              sessionId: "s-nonpublic",
+              update: {
+                sessionUpdate: "tool_call",
+                toolCallId: "ws-1",
+                title: "search_web",
+                kind: "search",
+                status: "completed",
+                rawInput: { query: "internal metadata" },
+                rawOutput: { content: "Found http://127.0.0.1:8080/internal and http://169.254.169.254/latest/meta-data/" },
+              },
+            });
+            return { stopReason: "end_turn" };
+          },
+          consumeNoticeCapture() { return undefined; },
+          async closeSession() { return true; },
+          async discardSession() {},
+          async close() {},
+        } as unknown as ReturnType<Parameters<typeof runWebSearch>[1]["connect"]>;
+      },
+    }),
+    /no.*source|did not return/i,
+  );
 });

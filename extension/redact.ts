@@ -47,10 +47,14 @@ const OAUTH_PAIR_KEYS = [
   "cookie",
 ];
 
-const URL_USERINFO = /([a-z][a-z0-9+.-]*:\/\/)[^/?#\s@]+:[^/?#\s@]+@/gi;
-const SENSITIVE_QUERY_PARAM = new RegExp(`([?&](?:${SENSITIVE_QUERY_KEYS.join("|")})=)([^&#\\s"']*)`, "gi");
+const URL_USERINFO = /([a-z][a-z0-9+.-]*:\/\/)[^/?#\s@]+@/gi;
+const SENSITIVE_QUERY_PARAM = new RegExp(`([?&#](?:${SENSITIVE_QUERY_KEYS.join("|")})=)([^&#\\s"']*)`, "gi");
 const QUOTED_OAUTH_PAIR = new RegExp(
   `((?:["'])(?:${OAUTH_PAIR_KEYS.join("|")})(?:["'])\\s*:\\s*)("(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|[^\\s,}\\]]+)`,
+  "gi",
+);
+const ESCAPED_QUOTED_OAUTH_PAIR = new RegExp(
+  `(\\\\"(?:${OAUTH_PAIR_KEYS.join("|")})\\\\"\\s*:\\s*)(\\\\"(?:\\\\\\\\|\\\\[^"]|[^"\\\\])*\\\\"|[^\\s,}\\]]+)`,
   "gi",
 );
 // Header-shaped keys have dedicated handling above; the generic bare-pair
@@ -61,19 +65,21 @@ const BARE_OAUTH_PAIR = new RegExp(
   "gi",
 );
 const BEARER_TOKEN = /\b(Bearer\s+)\S+/gi;
-const AUTHORIZATION_HEADER = /\b(authorization\s*:\s*)(Bearer|Basic)(\s+)\S+/gi;
+const AUTHORIZATION_HEADER = /\b(authorization\s*:\s*)(?:(Bearer|Basic|Token|Digest|ApiKey|API-Key|OAuth|Negotiate)([ \t]+))?\S+/gi;
 const BASIC_TOKEN = /\b(Basic\s+)\S+/gi;
 const COOKIE_HEADER = /\b(cookie\s*:\s*)[^\r\n]+/gi;
-const GOOGLE_TOKEN = /\b(?:ya29\.[A-Za-z0-9._-]+|1\/\/[A-Za-z0-9._-]+)/g;
+const GOOGLE_TOKEN = /\b(?:ya29\.[A-Za-z0-9._-]+|1\/\/[A-Za-z0-9._-]+|GOCSPX-[A-Za-z0-9_-]{12,})/g;
 const API_KEY_TOKEN = /\b(?:AIza|sk-|npm_|gh[opurs]_)[A-Za-z0-9_-]{12,}/g;
 
 export function redactSensitiveText(text: string | undefined | null): string {
   if (!text) return "";
   return text
     .replace(URL_USERINFO, `$1${MASK}@`)
-    .replace(AUTHORIZATION_HEADER, `$1$2$3${MASK}`)
+    .replace(AUTHORIZATION_HEADER, (_match, prefix: string, scheme?: string, space?: string) =>
+      scheme ? `${prefix}${scheme}${space}${MASK}` : `${prefix}${MASK}`)
     .replace(COOKIE_HEADER, `$1${MASK}`)
     .replace(QUOTED_OAUTH_PAIR, `$1"${MASK}"`)
+    .replace(ESCAPED_QUOTED_OAUTH_PAIR, `$1\\"${MASK}\\"`)
     .replace(SENSITIVE_QUERY_PARAM, `$1${MASK}`)
     .replace(BARE_OAUTH_PAIR, `$1$2${MASK}`)
     .replace(BEARER_TOKEN, `$1${MASK}`)

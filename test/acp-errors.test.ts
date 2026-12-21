@@ -123,6 +123,10 @@ test("redactTail keeps the newest output and still masks secrets", () => {
 test("redactTail masks JSON Authorization headers, quoted Bearer values, and secondary cookies", () => {
   const jsonHeader = redactTail('{"Authorization":"Bearer my-secret-123456"}');
   assert.doesNotMatch(jsonHeader, /my-secret-123456/u);
+  const escapedJson = redactTail('{\\"access_token\\":\\"esc-tok-123456\\",\\"client_secret\\":\\"GOCSPX-mySecretClientKey12345\\"}');
+  assert.doesNotMatch(escapedJson, /esc-tok-123456|GOCSPX-mySecretClientKey12345/u);
+  const standaloneSecret = redactTail("oauth secret GOCSPX-mySecretClientKey12345 leaked");
+  assert.doesNotMatch(standaloneSecret, /GOCSPX-mySecretClientKey12345/u);
   const quotedBearer = redactTail('Authorization: "Bearer another-secret-654321"');
   assert.doesNotMatch(quotedBearer, /another-secret-654321/u);
   const cookies = redactTail("Cookie: session=abc123; csrf=xyz789\nnext line");

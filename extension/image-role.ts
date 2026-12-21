@@ -138,20 +138,22 @@ function matchesSubagentInput(rawInput: unknown, args: ImageArgs): boolean {
     Object.hasOwn(parsed, key) && JSON.stringify(Reflect.get(parsed, key)) === JSON.stringify(Reflect.get(args, key)));
 }
 
+function matchesDirectImageInput(rawInput: unknown, args: ImageArgs): boolean {
+  if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) return false;
+  // The only grant is for the tool and arguments assembled from this OMP
+  // request. In particular, editable references are the staged copies, not
+  // arbitrary paths invented by the model.
+  const keys = Object.keys(args);
+  return Object.keys(rawInput).length === keys.length && keys.every(key =>
+    Object.hasOwn(rawInput, key) && JSON.stringify(Reflect.get(rawInput, key)) === JSON.stringify(Reflect.get(args, key)));
+}
+
 function matchesImagePermission(request: RequestPermissionRequest, args: ImageArgs): boolean {
   const toolCall = request.toolCall;
   if (!toolCall || toolCall.kind !== "other") return false;
   const name = Reflect.get(toolCall, "name");
   const { title, rawInput } = toolCall;
-  if (isImageTool(name, title)) {
-    if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) return false;
-    // The only grant is for the tool and arguments assembled from this OMP
-    // request. In particular, editable references are the staged copies, not
-    // arbitrary paths invented by the model.
-    const keys = Object.keys(args);
-    return Object.keys(rawInput).length === keys.length && keys.every(key =>
-      Object.hasOwn(rawInput, key) && JSON.stringify(Reflect.get(rawInput, key)) === JSON.stringify(Reflect.get(args, key)));
-  }
+  if (isImageTool(name, title)) return matchesDirectImageInput(rawInput, args);
   // Newer agy releases (e.g. 1.5.30) expose image generation through the
   // built-in `image-generator` subagent via `invoke_subagent`.
   if (isSubagentTool(name, title)) return matchesSubagentInput(rawInput, args);
@@ -296,6 +298,7 @@ export async function generateAcpImage(request: ImageRequest, options: ImageOpti
     unauthorized.abort();
   };
   const grants = new Set<string>();
+  const observedImageCalls = new Set<string>();
   const observedSubagentCalls = new Set<string>();
   try {
     const key = typeof options?.apiKey === "function"
@@ -332,7 +335,18 @@ export async function generateAcpImage(request: ImageRequest, options: ImageOpti
         if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") return;
         const name = Reflect.get(update, "name");
         const { title, rawInput } = update;
-        if (isImageTool(name, title)) return;
+        if (isImageTool(name, title)) {
+          const id = typeof update.toolCallId === "string" && update.toolCallId ? update.toolCallId : undefined;
+          if (!id) { rejectUnauthorized(); return; }
+          if (rawInput === undefined) {
+            if (!observedImageCalls.has(id) && !grants.has(id)) rejectUnauthorized();
+            return;
+          }
+          if (!matchesDirectImageInput(rawInput, args)) { rejectUnauthorized(); return; }
+          observedImageCalls.add(id);
+          if (observedImageCalls.size + observedSubagentCalls.size > count) rejectUnauthorized();
+          return;
+        }
         if (isSubagentTool(name, title)) {
           const id = typeof update.toolCallId === "string" && update.toolCallId ? update.toolCallId : undefined;
           if (!id) { rejectUnauthorized(); return; }
@@ -340,12 +354,12 @@ export async function generateAcpImage(request: ImageRequest, options: ImageOpti
           // call carried the exact staged request. A new id without rawInput
           // cannot be validated and is rejected.
           if (rawInput === undefined) {
-            if (!observedSubagentCalls.has(id)) rejectUnauthorized();
+            if (!observedSubagentCalls.has(id) && !grants.has(id)) rejectUnauthorized();
             return;
           }
           if (!matchesSubagentInput(rawInput, args)) { rejectUnauthorized(); return; }
           observedSubagentCalls.add(id);
-          if (observedSubagentCalls.size > count) rejectUnauthorized();
+          if (observedImageCalls.size + observedSubagentCalls.size > count) rejectUnauthorized();
           return;
         }
         if ((typeof name === "string" && name.trim()) || (typeof title === "string" && title.trim())) {

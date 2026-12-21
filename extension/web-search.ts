@@ -107,18 +107,20 @@ function publicSourceUrl(value: unknown): URL | undefined {
   try {
     const url = new URL(value);
     if (url.username || url.password) return undefined;
+    if (isNonPublicHost(url.hostname)) return undefined;
     url.hash = "";
     return url;
   } catch { return undefined; }
 }
 
-function isNonPublicIpv4(a: number, b: number): boolean {
+function isNonPublicIpv4(a: number, b: number, c = 0): boolean {
   return a === 0 || a === 10 || a === 127 || (a === 100 && b >= 64 && b <= 127)
-    || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+    || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)
+    || (a === 192 && b === 0 && c === 0) || (a === 198 && (b === 18 || b === 19)) || a >= 224;
 }
 
 export function isNonPublicHost(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/g, "");
   if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) return true;
   if (
     host === "::1" || host === "::"
@@ -128,15 +130,16 @@ export function isNonPublicHost(hostname: string): boolean {
   const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(host);
   if (mappedHex) {
     const hi = Number.parseInt(mappedHex[1]!, 16);
-    return isNonPublicIpv4(hi >> 8, hi & 0xff);
+    const lo = Number.parseInt(mappedHex[2]!, 16);
+    return isNonPublicIpv4(hi >> 8, hi & 0xff, lo >> 8);
   }
   const mappedDotted = /^::ffff:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/i.exec(host);
   if (mappedDotted) {
-    return isNonPublicIpv4(Number(mappedDotted[1]), Number(mappedDotted[2]));
+    return isNonPublicIpv4(Number(mappedDotted[1]), Number(mappedDotted[2]), Number(mappedDotted[3]));
   }
   const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
   if (!ipv4) return false;
-  return isNonPublicIpv4(Number(ipv4[1]), Number(ipv4[2]));
+  return isNonPublicIpv4(Number(ipv4[1]), Number(ipv4[2]), Number(ipv4[3]));
 }
 
 function isGroundingRedirect(url: URL): boolean {
