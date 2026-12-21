@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { AntigravityRuntime } from "../extension/runtime.mjs";
+import { normalizeAssistantForBoundary } from "../extension/runtime/history-boundary.ts";
 
-const runtime = new AntigravityRuntime();
-const normalize = (message: unknown) => Reflect.get(runtime, "ompNormalizeAssistantForBoundary").call(runtime, message);
+const normalize = (message: unknown) => normalizeAssistantForBoundary(message as Parameters<typeof normalizeAssistantForBoundary>[0]);
 
 test("assistant boundary accepts string content and preserves real tool calls", () => {
   const text = normalize({ role: "assistant", content: "PLAIN_TEXT" });
+  assert.equal(text.role, "assistant");
   assert.deepEqual(text.content, [{ type: "text", text: "PLAIN_TEXT" }]);
   assert.equal(text.provider, "antigravity-acp-provider");
   assert.equal(text.model, "");

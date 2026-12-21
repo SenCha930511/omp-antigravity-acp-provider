@@ -615,6 +615,7 @@ test("diagnostics excludes private fields and only retains bounded own tool name
     incomingCount: 5,
     restored: false,
     checkpointAvailable: true,
+    forkFallback: "unsupported",
     cwd: "private-cwd",
     sessionId: "private-session",
     firstMismatch: {
@@ -637,6 +638,7 @@ test("diagnostics excludes private fields and only retains bounded own tool name
     incomingCount: 5,
     restored: false,
     checkpointAvailable: true,
+    forkFallback: "unsupported",
     firstMismatch: {
       index: 2,
       expectedRole: "toolResult",
@@ -692,6 +694,23 @@ test("diagnostics rejects private data disguised as rebuild metadata", () => {
       reason: "digest-mismatch",
     },
   }]);
+});
+
+test("diagnostics projects only whitelisted main fork fallbacks and never cold starts", () => {
+  const d = new Diagnostics("", true);
+  const main = { routeKind: "main", reason: "history-shortened", previousCount: 5, incomingCount: 4 } as const;
+  const shadow = { routeKind: "shadow", reason: "rewind", previousCount: 5, incomingCount: 4 } as const;
+
+  d.recordRebuild({ ...main, forkFallback: "suffix-mismatch" });
+  for (const forkFallback of ["/private/project", "constructor", { sessionId: "private-session" }]) {
+    d.recordRebuild({ ...main, forkFallback } as RebuildDiagnosticEvent);
+  }
+  d.recordRebuild({ ...shadow, forkFallback: "suffix-mismatch" });
+  d.recordRebuild({ ...main, reason: "no-saved-session" } as unknown as RebuildDiagnosticEvent);
+
+  assert.deepEqual(d.status().rebuilds.recent, [
+    { ...main, forkFallback: "suffix-mismatch" }, main, main, main, shadow,
+  ]);
 });
 
 test("diagnostics rebuild snapshots are isolated from mutation of inputs and prior results", () => {

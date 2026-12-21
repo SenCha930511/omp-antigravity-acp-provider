@@ -121,7 +121,8 @@ export async function sharedHostFixture(t: TestContext) {
     return connection as unknown as TierConnection;
   };
   async function attach(id: string, options: OmpAdapterOptions = { shared: true }, stateDir = state) {
-    const notices: string[] = [], registrations: Provider[] = [], messages: Message[] = [];
+    const notices: string[] = [], registrations: Provider[] = [];
+    const transcripts = new Map<string, Message[]>();
     const file = path.join(journals, `${id}.jsonl`);
     writeFileSync(file, JSON.stringify({ type: "session", id }) + "\n");
     const context: OmpCommandContext = { ui: { notify: text => { notices.push(text); } },
@@ -145,6 +146,8 @@ export async function sharedHostFixture(t: TestContext) {
     return { owner, context, event, notices, registrations,
       command: (args: string, ctx = context) => command.handler(args, ctx),
       async turn(text: string, routingId = id, tools: Tool[] = []) {
+        const messages = transcripts.get(routingId) ?? [];
+        if (!messages.length) transcripts.set(routingId, messages);
         messages.push({ role: "user", content: text, timestamp: messages.length + 1 });
         const provider = latest();
         let answer: AssistantMessage | undefined;

@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import type { Message } from "@earendil-works/pi-ai";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import fs from "node:fs";
@@ -274,6 +275,13 @@ interface OmpCredentialStore {
   onGeneration?: (listener: () => void) => () => void;
 }
 
+export interface OmpTreeEntry {
+  readonly type: string;
+  readonly id: string;
+  readonly parentId: string | null;
+  readonly message?: Message;
+}
+
 export interface OmpCommandContext {
   ui: {
     notify: (text: string, level?: string) => void;
@@ -283,6 +291,9 @@ export interface OmpCommandContext {
   sessionManager?: {
     getSessionId?: () => string | undefined;
     getSessionFile?: () => string | undefined;
+    getLeafId?: () => string | null;
+    getEntry?: (id: string) => OmpTreeEntry | undefined;
+    getBranch?: (fromId?: string) => readonly OmpTreeEntry[];
   };
   modelRegistry?: {
     refreshProvider?: (provider: string, mode?: string) => Promise<void>;
