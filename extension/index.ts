@@ -73,6 +73,7 @@ import {
   Type,
   checkAntigravityAcpUpdate,
   clearAntigravityCredentials,
+  clearAntigravityLogoutMarker,
   createAntigravityProvider,
   isAntigravityLoggedOut,
   inspectRuntimeSetup,
@@ -934,6 +935,9 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       for (const a of accountStore.list()) accountStore.remove(a.id);
       currentAccountId = undefined;
       for (const b of runtimes.values()) b.runtime.setCurrentAccount(undefined);
+    },
+    clearAccountLogoutMarker: accountId => {
+      try { clearAntigravityLogoutMarker(path.join(accountStore.homeOf(accountId), "antigravity-acp")); } catch {}
     },
     closeAllRuntimes: closePool,
     stopSharedDaemons: async () => { await stopSharedDaemons(stateDir); },

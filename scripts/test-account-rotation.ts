@@ -24,7 +24,9 @@ async function scenario(exhausted: Set<string>, accountIds: string[]) {
     const used = path.basename(options.accountGeminiHome ?? "");
     spawnedHomes.push(used);
     const c: any = { process: { alive: true, exited: exit.promise },
-      initialize: async () => ({ protocolVersion: 1, agentCapabilities: { promptCapabilities: { embeddedContext: true }, sessionCapabilities: { resume: {} } } }),
+      initialize: async () => ({ protocolVersion: 1, agentCapabilities: { promptCapabilities: { embeddedContext: true }, sessionCapabilities: { resume: {} } },
+        authMethods: [{ id: "oauth-personal", name: "Log in with Google" }] }),
+      authenticate: async () => ({}),
       async newSession() { c.id = randomUUID(); return { sessionId: c.id, modes, models }; },
       async resumeSession(id: string) { c.id = id; return { modes, models }; },
       getSessionState: () => ({ modes, models }),
@@ -102,6 +104,16 @@ async function run(runtime: any, sessionId: string) {
   await runtime.closeAccount("acct-a");
   assert.equal(first!.connection.process.alive, false, "closeAccount closes the account's live process");
   assert.equal((await runtime.snapshot()).bindings, 0, "closeAccount drops the account's bindings");
+  await runtime.close();
+}
+
+{
+  const { runtime, store, spawnedHomes } = await scenario(new Set(), ["acct-a", "acct-b"]);
+  store.markQuotaExhausted("acct-a");
+  store.markQuotaExhausted("acct-b");
+  runtime.setCurrentAccount("acct-b");
+  await runtime.loginGoogle(undefined, undefined, undefined, "acct-a");
+  assert.equal(spawnedHomes.at(-1), "acct-a", "explicit login uses the requested account even when every account is cooling");
   await runtime.close();
 }
 

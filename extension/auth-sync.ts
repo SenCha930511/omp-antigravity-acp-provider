@@ -364,6 +364,8 @@ export interface AuthCoordinatorDeps {
   clearSessions: () => Promise<void>;
   /** Remove local token files after the coordinator's marker guard. */
   clearCredentials: (request?: CredentialClearRequest) => void;
+  /** Clear a scoped account's logout marker after its login succeeds. */
+  clearAccountLogoutMarker?: (accountId: string) => void;
   closeAllRuntimes: () => Promise<void>;
   /** Stop any shared ACP daemon for this stateDir before deleting credentials. */
   stopSharedDaemons?: () => Promise<void>;
@@ -376,6 +378,7 @@ const freshGoogleLoginBrand = Symbol("fresh google login attempt");
 
 export type FreshGoogleLoginAttempt = {
   readonly [freshGoogleLoginBrand]: true;
+  readonly accountId?: string;
 };
 
 type CommandLogoutResult = {
@@ -652,7 +655,11 @@ export class OmpAuthCoordinator implements CommandAuthCoordinator {
     if (!this.activeLogins.delete(attempt)) return;
     // A completed sign-in ends the durable logout state; a failed or cancelled
     // one keeps the marker so the next token sync cannot restore the old login.
-    try { clearAntigravityLogoutMarker(); } catch { /* Best effort: the login itself succeeded. */ }
+    if (attempt.accountId) {
+      try { this.deps.clearAccountLogoutMarker?.(attempt.accountId); } catch { /* Best effort: the login itself succeeded. */ }
+    } else {
+      try { clearAntigravityLogoutMarker(); } catch { /* Best effort: the login itself succeeded. */ }
+    }
     if (this.activeLogins.size > 0) {
       this.baseSuppressFollow = false;
       this.disabledUntil = 0;
@@ -704,7 +711,7 @@ export class OmpAuthCoordinator implements CommandAuthCoordinator {
     // That generation change must not be mistaken for a user logout and close
     // the new ACP runtime before the login can finish, so suppress it before
     // the teardown below can yield.
-    const attempt: FreshGoogleLoginAttempt = { [freshGoogleLoginBrand]: true };
+    const attempt: FreshGoogleLoginAttempt = { [freshGoogleLoginBrand]: true, ...(accountId === undefined ? {} : { accountId }) };
     if (this.activeLogins.size === 0) {
       this.baseSuppressFollow = this.suppressFollow;
     }

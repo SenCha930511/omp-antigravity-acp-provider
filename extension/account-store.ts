@@ -294,10 +294,36 @@ export class AccountStore {
 		try {
 			lockFd = fs.openSync(lockPath, "wx");
 		} catch (error) {
-			throw new Error("Antigravity account registry is locked by another writer", { cause: error });
+			if ((error as NodeJS.ErrnoException).code === "EEXIST" && this.clearStaleLock(lockPath)) {
+				try { lockFd = fs.openSync(lockPath, "wx"); } catch (retryError) {
+					throw new Error("Antigravity account registry is locked by another writer", { cause: retryError });
+				}
+			} else {
+				throw new Error("Antigravity account registry is locked by another writer", { cause: error });
+			}
 		}
+		try { fs.writeSync(lockFd!, JSON.stringify({ pid: process.pid, at: Date.now() })); } catch {}
 		try { this.saveLocked(config); } finally {
 			if (lockFd !== undefined) { try { fs.closeSync(lockFd); } catch {} try { fs.rmSync(lockPath, { force: true }); } catch {} }
+		}
+	}
+
+	private clearStaleLock(lockPath: string): boolean {
+		try {
+			const stat = fs.statSync(lockPath);
+			if (Date.now() - stat.mtimeMs > 30_000) {
+				fs.rmSync(lockPath, { force: true });
+				return true;
+			}
+			let pid: unknown;
+			try { pid = (JSON.parse(fs.readFileSync(lockPath, "utf8")) as { pid?: unknown }).pid; } catch {}
+			if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 1) return false;
+			try { process.kill(pid, 0); return false; }
+			catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") return false; }
+			fs.rmSync(lockPath, { force: true });
+			return true;
+		} catch {
+			return false;
 		}
 	}
 

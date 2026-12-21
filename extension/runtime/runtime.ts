@@ -995,7 +995,10 @@ export class AntigravityRuntime {
 		this.assertEpoch(epoch);
 		const useManualOAuth = manualInteraction !== undefined && shouldUseHeadlessOAuth();
 		const relay = useManualOAuth ? new HeadlessOAuthRelay() : undefined;
-		const resolvedAccountId = this.selectAccountForRequest(accountId, tried);
+		if (accountId && tried?.has(accountId)) {
+			throw new AntigravityAcpError("auth", "Antigravity account " + accountId + " was already tried in this login");
+		}
+		const resolvedAccountId = accountId ?? this.currentAccountId;
 		const geminiHome = this.accountGeminiHomeFor(resolvedAccountId);
 		const loginEnv = relay
 			? { ...relay.env, ...(geminiHome ? { GEMINI_HOME: geminiHome } : {}) }

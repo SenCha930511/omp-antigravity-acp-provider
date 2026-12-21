@@ -34,9 +34,3 @@ export function inspectStoreAccount(store: AccountStore, accountId: string) {
 	const health = inspectAntigravityAuth(path.join(store.homeOf(accountId), "antigravity-acp"), accountEnvFor(store, accountId));
 	return { record, email, health };
 }
-
-export function anyAccountReady(store: AccountStore): boolean {
-	if (store.legacyHealth().status === "oauth-refreshable") return true;
-	return store.list().some((account) => inspectStoreAccount(store, account.id).health.status === "oauth-refreshable");
-}
-

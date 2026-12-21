@@ -138,6 +138,8 @@ await assert.rejects(run("login a b", ctx), /Usage:/, "extra words are refused")
     await command.handler("login acct-a", loginCtx);
     assert.ok(loginStore.get("acct-a"), "login registers the requested account");
     assert.equal(existsSync(tokenOf("acct-a")), true, "login stores the account token");
+    assert.equal(existsSync(path.join(loginStore.homeOf("acct-a"), "antigravity-acp", "logged-out")), false,
+      "successful account login clears its logout marker");
 
     await command.handler("login acct-b", loginCtx);
     assert.ok(loginStore.get("acct-a"), "adding a second account keeps the first registration");

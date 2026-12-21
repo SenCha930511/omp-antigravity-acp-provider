@@ -81,5 +81,16 @@ del.register("keep-2");
 assert.equal(del.get("gone-1"), undefined, "later saves do not resurrect a removed account");
 assert.deepEqual(del.list().map(a => a.id).sort(), ["keep-1", "keep-2"]);
 
-console.log("Account store selection, cooldown and registry persistence: PASS");
+const lockDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-account-lock-"));
+const lockStore = new AccountStore(lockDir, { now: () => clock });
+const lockPath = path.join(lockDir, "config.json.lock");
+fs.writeFileSync(lockPath, JSON.stringify({ pid: 99_999_999, at: Date.now() }));
+lockStore.register("after-dead-pid");
+assert.equal(lockStore.get("after-dead-pid")?.id, "after-dead-pid", "a dead-pid lock is cleared");
+fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, at: Date.now() }));
+const old = new Date(Date.now() - 60_000);
+fs.utimesSync(lockPath, old, old);
+lockStore.register("after-stale-lock");
+assert.equal(lockStore.get("after-stale-lock")?.id, "after-stale-lock", "an expired lock is cleared");
 
+console.log("Account store selection, cooldown and registry persistence: PASS");
