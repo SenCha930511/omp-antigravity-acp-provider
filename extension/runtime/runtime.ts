@@ -676,8 +676,6 @@ export class AntigravityRuntime {
 
 	setAccountStore(store: AccountStore | undefined): void { this.accountStore = store; }
 
-	getAccountStore(): AccountStore | undefined { return this.accountStore; }
-
 	anyAccountReady(): boolean {
 		if (!this.accountStore) return false;
 		const ready = (status: string) => status === "oauth-refreshable" || status === "gcp-adc";
@@ -798,7 +796,7 @@ export class AntigravityRuntime {
 			const rotationHint = options.accountId ?? this.currentAccountId;
 			const requestedAccountId = this.selectAccountForRequest(rotationHint, rotationTried);
 			const requestOptions: OmpStreamOptions = { ...options, accountId: requestedAccountId };
-		const route = resolveSessionRoute(options.sessionId, options.parentSessionId);
+			const route = resolveSessionRoute(options.sessionId, options.parentSessionId);
 			const dispatch = route.kind === "shadow"
 				? this.runShadow(route, model, resolvedContext, requestOptions, writer)
 				: this.runQueued(model, resolvedContext, requestOptions, writer);

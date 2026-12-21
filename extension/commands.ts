@@ -128,7 +128,6 @@ export interface CommandControllerDeps {
   accountStore?: AccountStore;
   setCurrentAccount?: (accountId: string | undefined) => void;
   getCurrentAccount?: () => string | undefined;
-  loginAccount?: (accountId: string) => Promise<void>;
   closeAccountProcesses?: (accountId: string) => Promise<void>;
   updateManagedRuntime?: (options: { checkOnly: boolean; onProgress: (message: string) => void }) => Promise<ManagedUpdateCommandResult>;
   inspectLaunchPlan?: () => Promise<RuntimeLaunchPlan | undefined>;

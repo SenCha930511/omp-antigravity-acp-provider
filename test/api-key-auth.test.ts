@@ -281,7 +281,7 @@ test("provider.auth.apiKey check and resolve ignore whitespace and managed marke
   process.env.GEMINI_HOME = tmp;
   delete process.env.GEMINI_API_KEY;
   try {
-    const { provider } = createAntigravityProvider({} as AntigravityRuntime);
+    const { provider } = createAntigravityProvider({ anyAccountReady: () => false } as AntigravityRuntime);
     const apiKeyAuth = provider.auth.apiKey;
     const ctxWithEnv = (value: string | undefined) => ({ ctx: { env: async () => value } });
 
