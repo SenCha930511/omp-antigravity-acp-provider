@@ -29,6 +29,7 @@ import {
   type EffectivePermissionMode,
 } from "./adapter-config.ts";
 import { SessionRuntimePool } from "./runtime-pool.ts";
+import { AccountStore } from "./account-store.ts";
 import { isCompactionSummaryRoutingId, ownerRoutingId, resolveSessionRoute } from "./runtime/routing.ts";
 import { createStructuredFingerprintMemo } from "./runtime/binding.ts";
 import { Diagnostics, instrumentRuntime } from "./diagnostics.ts";
@@ -72,6 +73,7 @@ import {
   Type,
   checkAntigravityAcpUpdate,
   clearAntigravityCredentials,
+  clearAntigravityLogoutMarker,
   createAntigravityProvider,
   isAntigravityLoggedOut,
   inspectRuntimeSetup,
@@ -131,14 +133,14 @@ function adcFileIdentity(env: NodeJS.ProcessEnv, home: string) {
 
 // Role processes inherit local OAuth, API key and Google ADC configuration.
 // Only the digest is retained by the pool or quota cache.
-function roleCredentialKey(apiKey?: string): string {
+function roleCredentialKey(apiKey?: string, geminiHome?: string): string {
   const env = process.env;
   const home = env.HOME?.trim() || env.USERPROFILE?.trim() || os.homedir();
   const inherited = usableApiKey(env.GEMINI_API_KEY);
   return createHash("sha256").update(JSON.stringify([
     sharedDaemonCredentialFingerprint(apiKey),
     inherited ? sharedDaemonCredentialFingerprint(inherited) : "oauth",
-    env.GEMINI_HOME, home, env.AGY_ACP_FORCE_FILE_STORAGE,
+    geminiHome ?? env.GEMINI_HOME, home, env.AGY_ACP_FORCE_FILE_STORAGE,
     env.GOOGLE_CLOUD_PROJECT, env.GOOGLE_CLOUD_PROJECT_ID, env.GCLOUD_PROJECT, env.CLOUDSDK_CORE_PROJECT,
     env.GOOGLE_APPLICATION_CREDENTIALS, env.CLOUDSDK_CONFIG, env.APPDATA, env.XDG_CONFIG_HOME,
     adcFileIdentity(env, home),
@@ -179,6 +181,7 @@ interface WarmupSignature {
   debugToolUpdates: boolean;
   usageMode: "auto" | "off";
   credential: string;
+  account: string;
 }
 
 // Discovery and install can outlive a shutdown request; the standby task stops
@@ -408,12 +411,27 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
   // OMP-stored API key is not guessed at here: the ACP server's advertised
   // api-key method validates the actual secret during session setup. The
   // managed marker is an OMP placeholder, never a substitute credential.
+  const accountStore = new AccountStore(stateDir);
   async function requireAcpAuth(apiKey?: string): Promise<void> {
     if (usableApiKey(apiKey)) return;
     if (await authReady(authRuntimeSource)) return;
+    if (accountStore.list().some(a => {
+      const status = accountStore.healthOf(a.id).status;
+      return status === "oauth-refreshable" || status === "gcp-adc";
+    })) return;
     throw new Error("Antigravity ACP is not signed in. Run /login (or /antigravity-acp login) before sending a message.");
   }
 
+  let currentAccountId: string | undefined;
+  const currentAccountGeminiHome = (): string | undefined => {
+    try {
+      const id = currentAccountId ?? accountStore.selectAccount();
+      return id ? accountStore.homeOf(id) : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const currentRoleCredentialKey = (apiKey?: string): string => roleCredentialKey(apiKey, currentAccountGeminiHome());
   const roleTurns = new Map<AbortController, Promise<unknown>>();
   let managedUpdateActive = false;
   let activeStreams = 0;
@@ -430,8 +448,8 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     // each registration its own copy because hosts can mutate the rows.
     return [...models.filter(model => !roleModels.some(role => role.id === model.id)), ...structuredClone(roleModels)];
   }
-
   const connections = new Set<TierConnection>();
+  const connectionHomes = new WeakMap<TierConnection, string>();
   const idleTimeoutMs = envNumber("OMP_ACP_IDLE_TIMEOUT_MS", 900_000);
   if (!Number.isSafeInteger(idleTimeoutMs) || idleTimeoutMs < 0 || idleTimeoutMs > 2_147_483_647 || (idleTimeoutMs > 0 && idleTimeoutMs < 1000)) {
     throw new Error("OMP_ACP_IDLE_TIMEOUT_MS must be 0 (disabled) or an integer between 1000 and 2147483647");
@@ -464,8 +482,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
   ): PreparedSpawn {
     const autoApproveProcess = !isolated && (bundleAutoApprove ?? currentPermissionProfile().autoApproveProcess);
     const env = ensureLoopbackBypass({
-      ...process.env,
-      ...options.env,
+      ...(options.env ?? process.env),
     });
     if (autoApproveProcess) env.OMP_ACP_DANGEROUSLY_SKIP_PERMISSIONS = "1";
     else delete env.OMP_ACP_DANGEROUSLY_SKIP_PERMISSIONS;
@@ -476,12 +493,13 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       debugToolUpdates: toolPolicy.debugToolUpdates,
       usageMode: contextSettings.defaults.usageMode ?? DEFAULT_USAGE_MODE,
       credential: options.sharedDaemonCredential ?? "managed",
+      account: options.accountGeminiHome ?? "",
     } as const;
     const sharedDaemonEnabled = !isolated && resolveSharedDaemonEnabled(adapterConfig.sharedDaemon, env);
-    const sharedDaemon = options.sharedDaemon
+    const sharedDaemon = options.accountGeminiHome ? undefined : (options.sharedDaemon
       ?? (sharedDaemonEnabled && options.command === undefined && options.entryPath === undefined
         ? { stateDir, idleTimeoutMs: sharedDaemonIdleMs }
-        : undefined);
+        : undefined));
     // `launch` record comes from an inspected plan (quota) and is already the
     // verified target; inference never supplies it and still resolves and
     // verifies the selected plan below.
@@ -510,7 +528,9 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
   // Discovery, quota and fixture callers spawn directly; only the inference
   // path below may consume a warmed standby.
   function spawnConnection(options: ConstructorParameters<typeof TierConnection>[0], isolated = false): TierConnection {
-    const connection = createConnection(prepareSpawn(options, isolated).options);
+    const prepared = prepareSpawn(options, isolated);
+    const connection = createConnection(prepared.options);
+    if (prepared.options.accountGeminiHome) connectionHomes.set(connection, prepared.options.accountGeminiHome);
     if (connection.process?.exited) {
       connections.add(connection);
       void connection.process.exited.finally(() => {
@@ -561,7 +581,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
 
   const warmupKeyOf = (signature: Omit<WarmupSignature, "target" | "credential">): string =>
     [signature.cwd, signature.autoApprove ? "1" : "0", signature.nativeTools,
-      signature.debugToolUpdates ? "1" : "0", signature.usageMode].join("\u0000");
+      signature.debugToolUpdates ? "1" : "0", signature.usageMode, signature.account].join("\u0000");
 
   function currentWarmupKey(): string {
     const profile = currentPermissionProfile();
@@ -571,13 +591,14 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       nativeTools: toolPolicy.nativeTools,
       debugToolUpdates: toolPolicy.debugToolUpdates,
       usageMode: contextSettings.defaults.usageMode ?? DEFAULT_USAGE_MODE,
+      account: currentAccountGeminiHome() ?? "",
     });
   }
 
   function sameWarmupSignature(left: WarmupSignature, right: WarmupSignature): boolean {
     return left.cwd === right.cwd && left.target === right.target && left.autoApprove === right.autoApprove
       && left.nativeTools === right.nativeTools && left.debugToolUpdates === right.debugToolUpdates
-      && left.usageMode === right.usageMode && left.credential === right.credential;
+      && left.usageMode === right.usageMode && left.credential === right.credential && left.account === right.account;
   }
 
   // Drop any ready or in-flight standby. The in-flight task sees the generation
@@ -610,7 +631,11 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       if (stale()) return;
       let prepared: PreparedSpawn;
       try {
-        prepared = prepareSpawn({ cwd: process.cwd(), ompNativeTools: toolPolicy.nativeTools });
+        prepared = prepareSpawn({
+          cwd: process.cwd(),
+          ompNativeTools: toolPolicy.nativeTools,
+          accountGeminiHome: currentAccountGeminiHome(),
+        });
       } catch {
         // No usable provider target: stay silent and let inference report it.
         return;
@@ -624,6 +649,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
         ompCleanup: cleanup,
         ompDiagnostics: diagnostics,
       });
+      if (prepared.options.accountGeminiHome) connectionHomes.set(connection, prepared.options.accountGeminiHome);
       warmupStarting = connection;
       try {
         await connection.initialize(controller.signal);
@@ -761,6 +787,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       // process flag, tool policy and usage mode; otherwise it was closed and
       // this request spawns cold.
       const connection = takeWarmup(prepared.signature, options.handlers) ?? createConnection(prepared.options);
+      if (prepared.options.accountGeminiHome) connectionHomes.set(connection, prepared.options.accountGeminiHome);
       connections.add(connection);
       ownedConnections.add(connection);
       void connection.process.exited.finally(() => {
@@ -770,6 +797,8 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       return connection;
     }, currentPermissionProfile().wireMode, sessionStore);
     instrumentRuntime(runtime, diagnostics);
+    runtime.setAccountStore(accountStore);
+    runtime.setCurrentAccount(currentAccountId);
     return {
       runtime,
       autoApproveProcess: bundleAutoApprove,
@@ -838,9 +867,9 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     const signal = options?.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
     const turn = generateAcpImage(request, { ...options, signal }, {
       async prepare(apiKey) { await requireAcpAuth(apiKey); await prepareRuntime(); },
-      spawn: opts => spawnConnection({ ...opts, ompCleanup: cleanup }, true),
+      spawn: opts => spawnConnection({ ...opts, accountGeminiHome: currentAccountGeminiHome(), ompCleanup: cleanup }, true),
       acpDir: path.resolve(resolveAntigravityAcpDirectory()),
-      credentialKey: roleCredentialKey,
+      credentialKey: currentRoleCredentialKey,
       ...(warmupEnabled ? { reuse: warmImagePool } : {}),
     }).finally(() => roleTurns.delete(controller));
     roleTurns.set(controller, turn);
@@ -883,7 +912,32 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       await sessionStore.clear();
     },
     clearSessions: () => sessionStore.clear(),
-    clearCredentials: clearAntigravityCredentials,
+    clearCredentials: request => {
+      if (request?.kind === "login") {
+        // Only the profile being signed in loses its stored login; every
+        // other registered account and its token files stay intact.
+        if (request.accountId) {
+          clearAntigravityCredentials(path.join(accountStore.homeOf(request.accountId), "antigravity-acp"));
+        } else {
+          clearAntigravityCredentials();
+        }
+        return;
+      }
+      for (const a of accountStore.list()) clearAntigravityCredentials(accountStore.homeOf(a.id) + "/antigravity-acp");
+      clearAntigravityCredentials();
+      try {
+        for (const name of fs.readdirSync(accountStore.accountsRoot)) {
+          if (accountStore.list().some(a => a.id === name)) continue;
+          fs.rmSync(path.join(accountStore.accountsRoot, name), { recursive: true, force: true });
+        }
+      } catch {}
+      for (const a of accountStore.list()) accountStore.remove(a.id);
+      currentAccountId = undefined;
+      for (const b of runtimes.values()) b.runtime.setCurrentAccount(undefined);
+    },
+    clearAccountLogoutMarker: accountId => {
+      try { clearAntigravityLogoutMarker(path.join(accountStore.homeOf(accountId), "antigravity-acp")); } catch {}
+    },
     closeAllRuntimes: closePool,
     stopSharedDaemons: async () => { await stopSharedDaemons(stateDir); },
     onSyncProvider: () => { for (const host of activeHosts) host.syncProviderRegistration(); },
@@ -933,7 +987,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     prepareRuntime,
     offlineFallbackModels,
     requireAcpAuth,
-    opts => spawnConnection({ ...opts, ompNativeTools: toolPolicy.nativeTools }),
+    opts => spawnConnection({ ...opts, accountGeminiHome: currentAccountGeminiHome(), ompNativeTools: toolPolicy.nativeTools }),
   );
   let initialModels: ConfiguredCatalogModel[];
   try {
@@ -999,7 +1053,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
 
   function quotaCacheKey(): string {
     return createHash("sha256").update(JSON.stringify([
-      quotaGeneration, readCurrentRuntimeSource(), process.env.AGY_ACP_BIN, roleCredentialKey(),
+      quotaGeneration, readCurrentRuntimeSource(), process.env.AGY_ACP_BIN, currentRoleCredentialKey(),
     ])).digest("hex");
   }
 
@@ -1145,6 +1199,30 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       await closePool();
     },
     inspectSharedDaemons: () => inspectSharedDaemons(stateDir),
+    accountStore,
+    setCurrentAccount: id => {
+      if (currentAccountId === id) return;
+      currentAccountId = id;
+      invalidateWarmup();
+      invalidateQuota();
+      for (const b of runtimes.values()) b.runtime.setCurrentAccount(id);
+    },
+    getCurrentAccount: () => currentAccountId,
+    closeAccountProcesses: async accountId => {
+      const home = accountStore.homeOf(accountId);
+      const results = await Promise.allSettled(
+        runtimes.values().map(bundle => bundle.runtime.closeAccount?.(accountId) ?? Promise.resolve()),
+      );
+      invalidateWarmup();
+      await Promise.allSettled([...warmupClosings]);
+      await closeRoleTurns();
+      const failed = results.find(result => result.status === "rejected");
+      if (failed) throw failed.reason;
+      const alive = [...connections].filter(connection => connectionHomes.get(connection) === home && connection.process?.alive);
+      if (alive.length > 0) {
+        throw new Error("Antigravity ACP is still running; credentials were not removed. Close it and retry logout.");
+      }
+    },
     inspectLaunchPlan: () => inspectRuntimeLaunchPlan(stateDir),
     getRuntimeSetup: () => inspectRuntimeSetup({ configPath }),
     getRuntimeSourcePreference: readCurrentRuntimeSource,
@@ -1231,8 +1309,8 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       const controller = new AbortController();
       const pending = runWebSearch(params, {
         requireAuth: requireAcpAuth, prepareRuntime, signal: controller.signal,
-        connect: cwd => spawnConnection({ cwd, ompNativeTools: "search", ompDebugToolUpdates: true, ompCleanup: cleanup }, true),
-        credentialKey: roleCredentialKey,
+        connect: cwd => spawnConnection({ cwd, accountGeminiHome: currentAccountGeminiHome(), ompNativeTools: "search", ompDebugToolUpdates: true, ompCleanup: cleanup }, true),
+        credentialKey: currentRoleCredentialKey,
         ...(warmupEnabled ? { reuse: warmSearchPool } : {}),
       });
       roleTurns.set(controller, pending);
@@ -1330,7 +1408,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
             lifecycle.attach(ticket, lease.value);
             await runtime.setPermissionMode(currentPermissionProfile().wireMode);
             const stream = provider.streamSimple(selectRuntimeModel(original, options?.reasoning), routedContext, {
-              ...options, sessionId: routingId, ompSessionContinuity, ompNavigation,
+              ...options, sessionId: routingId, accountId: currentAccountId, ompSessionContinuity, ompNavigation,
             });
             for await (const event of stream) {
               const message = "message" in event ? event.message : "partial" in event ? event.partial : undefined;
@@ -1369,12 +1447,18 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
         await prepareRuntime();
         // Always offer a fresh Google sign-in; without this a new server
         // process silently reuses the saved login and keeps the old account.
-        const loginAttempt = await auth.beginFreshGoogleLogin();
+        let loginAccountId = currentAccountId;
+        if (!loginAccountId) {
+          try { loginAccountId = accountStore.selectAccount(); } catch { loginAccountId = undefined; }
+        }
+        const loginAttempt = await auth.beginFreshGoogleLogin(loginAccountId);
         try {
           const lease = await acquireRuntimeChecked();
           try {
             const result = await lease.value.provider.auth.oauth.login({
               signal: callbacks.signal,
+              accountId: loginAccountId,
+              tried: new Set<string>(),
               notify(event: { message?: string; links?: Array<{ url: string }> }) {
                 if (event.links?.length) {
                   for (const link of event.links) callbacks.onAuth({ url: link.url, instructions: event.message });

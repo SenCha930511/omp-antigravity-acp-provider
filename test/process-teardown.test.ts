@@ -6,6 +6,35 @@ import path from "node:path";
 
 import { AntigravityProcess } from "../extension/runtime/process.ts";
 
+test("account child env sets the account home without inventing SSH markers", async () => {
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "omp-process-account-env-"));
+  const out = path.join(work, "env.json");
+  const accountHome = path.join(work, "accounts", "acct-a");
+  const processUnderTest = new AntigravityProcess({
+    cwd: work,
+    command: process.execPath,
+    args: [
+      "-e",
+      "require('node:fs').writeFileSync(process.argv[1], JSON.stringify({ ssh: process.env.SSH_CONNECTION ?? null, home: process.env.GEMINI_HOME ?? null, storage: process.env.AGY_ACP_FORCE_FILE_STORAGE ?? null })); process.stdin.resume();",
+      out,
+    ],
+    env: { PATH: process.env.PATH },
+    accountGeminiHome: accountHome,
+  });
+  try {
+    const deadline = Date.now() + 2_000;
+    while (!fs.existsSync(out) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.ok(fs.existsSync(out), "the fixture must write the child environment");
+    const child = JSON.parse(fs.readFileSync(out, "utf8")) as { ssh: string | null; home: string | null; storage: string | null };
+    assert.equal(child.ssh, null, "account children must not receive a fabricated SSH_CONNECTION");
+    assert.equal(child.home, accountHome);
+    assert.equal(child.storage, "1");
+  } finally {
+    await processUnderTest.close().catch(() => undefined);
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+});
+
 test("process close ends ACP stdin so a runtime can clean up before any forced kill", async () => {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "omp-process-teardown-"));
   const ready = path.join(work, "ready");

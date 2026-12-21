@@ -20,6 +20,8 @@ export interface AntigravityProvider extends Omit<Provider<"antigravity-acp-prov
 			loginLabel: string;
 			login(interaction: {
 				signal?: AbortSignal;
+				accountId?: string;
+				tried?: ReadonlySet<string>;
 				notify: (event: { type?: "progress" | "info"; message?: string; links?: Array<{ url: string; label?: string }> }) => void;
 				prompt: (prompt: { type?: "secret" | "text" | "manual_code"; message: string; placeholder?: string; signal?: AbortSignal }) => Promise<string>;
 			}): Promise<{
@@ -75,6 +77,8 @@ export function createAntigravityProvider(runtime = new AntigravityRuntime()): A
 									signal,
 								}),
 						},
+						(interaction as { accountId?: string }).accountId ?? runtime.currentAccount(),
+						(interaction as { tried?: ReadonlySet<string> }).tried,
 					);
 					return {
 						type: "oauth",
@@ -110,7 +114,7 @@ export function createAntigravityProvider(runtime = new AntigravityRuntime()): A
 				async check({ ctx, credential }) {
 					if (usableApiKey(credential?.key)) return { type: "api_key", source: "Pi auth store" };
 					if (usableApiKey(await ctx.env("GEMINI_API_KEY"))) return { type: "api_key", source: "GEMINI_API_KEY" };
-					if (hasAntigravityAuth()) {
+					if (hasAntigravityAuth() || runtime.anyAccountReady()) {
 						return { type: "api_key", source: "Antigravity OAuth refresh token" };
 					}
 					return undefined;
@@ -125,7 +129,7 @@ export function createAntigravityProvider(runtime = new AntigravityRuntime()): A
 							source: stored ? "Pi auth store" : "GEMINI_API_KEY",
 						};
 					}
-					if (hasAntigravityAuth()) {
+					if (hasAntigravityAuth() || runtime.anyAccountReady()) {
 						return { auth: { apiKey: MANAGED_AUTH_MARKER }, source: "Antigravity OAuth refresh token" };
 					}
 					return undefined;
@@ -143,7 +147,7 @@ export function createAntigravityProvider(runtime = new AntigravityRuntime()): A
 						: undefined;
 			let discovered;
 			try {
-				discovered = projectModels(await runtime.discoverModels(key, context.signal));
+				discovered = projectModels(await runtime.discoverModels(key, context.signal, runtime.currentAccount(), new Set()));
 			} catch {
 				// Startup refresh must not hide the conservative offline catalog when
 				// authentication is absent, expired, or temporarily unavailable.

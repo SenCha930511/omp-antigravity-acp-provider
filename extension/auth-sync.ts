@@ -345,6 +345,12 @@ export async function removeOmpCredentialRecord(ctx: OmpCommandContext | undefin
   } catch { return "unavailable"; }
 }
 
+/** Login cleanup is scoped to the profile being signed in; only a logout
+ * clears every registered account and the legacy profile. */
+export type CredentialClearRequest =
+  | { readonly kind: "login"; readonly accountId?: string }
+  | { readonly kind: "logout" };
+
 export interface AuthCoordinatorDeps {
   pi?: {
     on: (name: string, handler: (event: unknown, ctx: OmpCommandContext) => unknown) => void;
@@ -357,7 +363,9 @@ export interface AuthCoordinatorDeps {
    * before and after this await before touching credentials. */
   clearSessions: () => Promise<void>;
   /** Remove local token files after the coordinator's marker guard. */
-  clearCredentials: () => void;
+  clearCredentials: (request?: CredentialClearRequest) => void;
+  /** Clear a scoped account's logout marker after its login succeeds. */
+  clearAccountLogoutMarker?: (accountId: string) => void;
   closeAllRuntimes: () => Promise<void>;
   /** Stop any shared ACP daemon for this stateDir before deleting credentials. */
   stopSharedDaemons?: () => Promise<void>;
@@ -370,6 +378,7 @@ const freshGoogleLoginBrand = Symbol("fresh google login attempt");
 
 export type FreshGoogleLoginAttempt = {
   readonly [freshGoogleLoginBrand]: true;
+  readonly accountId?: string;
 };
 
 type CommandLogoutResult = {
@@ -380,7 +389,7 @@ type CommandLogoutResult = {
 
 export interface CommandAuthCoordinator {
   watchOmpCredentials(ctx: OmpCommandContext | undefined): void;
-  beginFreshGoogleLogin(): Promise<FreshGoogleLoginAttempt>;
+  beginFreshGoogleLogin(accountId?: string, tried?: ReadonlySet<string>): Promise<FreshGoogleLoginAttempt>;
   noteLoginSucceeded(attempt: FreshGoogleLoginAttempt): void;
   cancelFreshGoogleLogin(attempt: FreshGoogleLoginAttempt): void;
   performCommandLogout(ctx: OmpCommandContext): Promise<CommandLogoutResult>;
@@ -558,7 +567,7 @@ export class OmpAuthCoordinator implements CommandAuthCoordinator {
   forHost(hostKey: object): CommandAuthCoordinator {
     return {
       watchOmpCredentials: ctx => this.watchOmpCredentials(ctx, hostKey),
-      beginFreshGoogleLogin: () => this.beginFreshGoogleLogin(),
+      beginFreshGoogleLogin: (accountId, tried) => this.beginFreshGoogleLogin(accountId, tried),
       noteLoginSucceeded: attempt => this.noteLoginSucceeded(attempt),
       cancelFreshGoogleLogin: attempt => this.cancelFreshGoogleLogin(attempt),
       performCommandLogout: ctx => this.performCommandLogout(ctx),
@@ -595,6 +604,9 @@ export class OmpAuthCoordinator implements CommandAuthCoordinator {
   async removeCredentialsDurably(options: {
     beforeRemove?: () => void | Promise<void>;
     shouldContinue?: () => boolean;
+    /** Account profiles store credentials in files under GEMINI_HOME; the
+     * platform keychain/keyring belongs to the legacy profile. */
+    removePlatformStores?: boolean;
   } = {}): Promise<{ keychainRemoved: boolean | undefined; keyringRemoved: boolean | undefined }> {
     const shouldContinue = options.shouldContinue ?? (() => true);
     if (!shouldContinue()) return { keychainRemoved: undefined, keyringRemoved: undefined };
@@ -628,6 +640,7 @@ export class OmpAuthCoordinator implements CommandAuthCoordinator {
     // platform-store delete.
     await options.beforeRemove?.();
     if (!shouldContinue()) return { keychainRemoved: undefined, keyringRemoved: undefined };
+    if (options.removePlatformStores === false) return { keychainRemoved: undefined, keyringRemoved: undefined };
     const keychainRemoved = await removeStoreDurably(keychain, shouldContinue);
     if (!shouldContinue()) return { keychainRemoved, keyringRemoved: undefined };
     const keyringRemoved = await removeStoreDurably(secretService, shouldContinue);
@@ -641,7 +654,11 @@ export class OmpAuthCoordinator implements CommandAuthCoordinator {
     if (!this.activeLogins.delete(attempt)) return;
     // A completed sign-in ends the durable logout state; a failed or cancelled
     // one keeps the marker so the next token sync cannot restore the old login.
-    try { clearAntigravityLogoutMarker(); } catch { /* Best effort: the login itself succeeded. */ }
+    if (attempt.accountId) {
+      try { this.deps.clearAccountLogoutMarker?.(attempt.accountId); } catch { /* Best effort: the login itself succeeded. */ }
+    } else {
+      try { clearAntigravityLogoutMarker(); } catch { /* Best effort: the login itself succeeded. */ }
+    }
     if (this.activeLogins.size > 0) {
       this.baseSuppressFollow = false;
       this.disabledUntil = 0;
@@ -680,7 +697,10 @@ export class OmpAuthCoordinator implements CommandAuthCoordinator {
     this.deps.onSyncProvider();
   }
 
-  async beginFreshGoogleLogin(): Promise<FreshGoogleLoginAttempt> {
+  async beginFreshGoogleLogin(accountId?: string, tried?: ReadonlySet<string>): Promise<FreshGoogleLoginAttempt> {
+    if (accountId && tried?.has(accountId)) {
+      throw new Error("Antigravity account " + accountId + " was already tried in this login");
+    }
     await this.awaitFollowedLogout();
     if (this.deps.isPoolBusy()) {
       throw new Error("Wait for active Antigravity requests to finish before logging in.");
@@ -690,7 +710,7 @@ export class OmpAuthCoordinator implements CommandAuthCoordinator {
     // That generation change must not be mistaken for a user logout and close
     // the new ACP runtime before the login can finish, so suppress it before
     // the teardown below can yield.
-    const attempt: FreshGoogleLoginAttempt = { [freshGoogleLoginBrand]: true };
+    const attempt: FreshGoogleLoginAttempt = { [freshGoogleLoginBrand]: true, ...(accountId === undefined ? {} : { accountId }) };
     if (this.activeLogins.size === 0) {
       this.baseSuppressFollow = this.suppressFollow;
     }
@@ -712,10 +732,12 @@ try {
       // unconfirmed removal refuses the login instead of silently reusing it.
       // removeCredentialsDurably first proves every owned process has exited,
       // so a surviving server cannot flush its token back after the delete.
+      const scopedAccount = accountId !== undefined;
       const { keychainRemoved, keyringRemoved } = await this.removeCredentialsDurably({
-        beforeRemove: () => this.deps.clearCredentials(),
+        beforeRemove: () => this.deps.clearCredentials({ kind: "login", accountId }),
+        removePlatformStores: !scopedAccount,
       });
-      this.requirePlatformCredentialsRemoved({ keychainRemoved, keyringRemoved });
+      if (!scopedAccount) this.requirePlatformCredentialsRemoved({ keychainRemoved, keyringRemoved });
       return attempt;
     } catch (error) {
       // A refused or aborted login cleans up its own identity. The caller has
@@ -741,7 +763,7 @@ try {
     await this.deps.logoutAllRuntimes();
     await this.deps.closeAllRuntimes();
     const { keychainRemoved, keyringRemoved } = await this.removeCredentialsDurably({
-      beforeRemove: () => this.deps.clearCredentials(),
+      beforeRemove: () => this.deps.clearCredentials({ kind: "logout" }),
     });
     this.requirePlatformCredentialsRemoved({ keychainRemoved, keyringRemoved });
     this.deps.onCatalogInvalidate?.();
@@ -792,7 +814,7 @@ try {
     const { keychainRemoved, keyringRemoved } = await this.removeCredentialsDurably({ shouldContinue });
     if (!shouldContinue()) return;
     this.requirePlatformCredentialsRemoved({ keychainRemoved, keyringRemoved });
-    this.deps.clearCredentials();
+    this.deps.clearCredentials({ kind: "logout" });
     this.deps.onCatalogInvalidate?.();
     // Keep the confirmation terse; /antigravity-acp account shows the details.
     try {
