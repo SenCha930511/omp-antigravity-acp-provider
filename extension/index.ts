@@ -482,8 +482,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
   ): PreparedSpawn {
     const autoApproveProcess = !isolated && (bundleAutoApprove ?? currentPermissionProfile().autoApproveProcess);
     const env = ensureLoopbackBypass({
-      ...process.env,
-      ...options.env,
+      ...(options.env ?? process.env),
     });
     if (autoApproveProcess) env.OMP_ACP_DANGEROUSLY_SKIP_PERMISSIONS = "1";
     else delete env.OMP_ACP_DANGEROUSLY_SKIP_PERMISSIONS;

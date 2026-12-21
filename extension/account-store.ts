@@ -274,7 +274,6 @@ export class AccountStore {
 			...this.legacyEnv,
 			GEMINI_HOME: this.homeOf(id),
 			AGY_ACP_FORCE_FILE_STORAGE: "1",
-			SSH_CONNECTION: this.legacyEnv.SSH_CONNECTION || "127.0.0.1 0 127.0.0.1 0",
 		});
 	}
 

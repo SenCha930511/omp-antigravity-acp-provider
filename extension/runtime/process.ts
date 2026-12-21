@@ -213,7 +213,6 @@ export class AntigravityProcess implements AntigravityTransport {
 					...baseEnv,
 					GEMINI_HOME: options.accountGeminiHome,
 					AGY_ACP_FORCE_FILE_STORAGE: "1",
-					SSH_CONNECTION: baseEnv.SSH_CONNECTION || "127.0.0.1 0 127.0.0.1 0",
 				}
 			: baseEnv;
 		if (env.AGY_CLI_DISABLE_AUTO_UPDATE === undefined) {

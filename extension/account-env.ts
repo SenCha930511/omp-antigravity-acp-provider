@@ -10,7 +10,6 @@ export function withAccountEnv(baseEnv: NodeJS.ProcessEnv, geminiHome: string): 
 		...baseEnv,
 		GEMINI_HOME: geminiHome,
 		AGY_ACP_FORCE_FILE_STORAGE: "1",
-		SSH_CONNECTION: baseEnv.SSH_CONNECTION || "127.0.0.1 0 127.0.0.1 0",
 	};
 }
 
