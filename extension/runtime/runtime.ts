@@ -212,6 +212,7 @@ interface Binding {
 	toolFingerprint: string;
 	omittedTools: ToolOmission[];
 	turnCompletion: Promise<void> | undefined;
+	ompYieldFinish?: () => void;
 	abortRequested: boolean;
 	piSessionId: string | undefined;
 	restored: boolean;
@@ -637,6 +638,7 @@ export class AntigravityRuntime {
 	private bindingEpoch = 0;
 	private readonly activeConnections = new Set<AntigravityAcpConnection>();
 	private readonly queues = new Map<string, Promise<void>>();
+	private readonly activeShadowKeys = new Set<string>();
 	// A clean checkpoint can outlive its process while the queue drains.
 	private readonly ompCompletedAdmissions = new Map<string, CompletedTurnAdmission>();
 	private modeChanges = Promise.resolve();
@@ -854,15 +856,18 @@ export class AntigravityRuntime {
 	): Promise<void> {
 		this.assertActive();
 		const epoch = this.bindingEpoch;
+		if (signal?.aborted) throw abortError();
 		if (this.ensureAgent) await ensureAntigravityAcpReady(onProgress);
+		if (signal?.aborted) throw abortError();
 		this.assertEpoch(epoch);
 		const useManualOAuth = manualInteraction !== undefined && shouldUseHeadlessOAuth();
 		const relay = useManualOAuth ? new HeadlessOAuthRelay() : undefined;
-		const connection = this.createConnection({
-			cwd: process.cwd(),
-			...(relay ? { env: relay.env } : {}),
-		});
+		let connection: AntigravityAcpConnection | undefined;
 		try {
+			connection = this.createConnection({
+				cwd: process.cwd(),
+				...(relay ? { env: relay.env } : {}),
+			});
 			const initialize = await connection.initialize(signal);
 			this.assertEpoch(epoch);
 			const method = initialize.authMethods?.find((candidate) =>
@@ -910,7 +915,7 @@ export class AntigravityRuntime {
 			this.assertEpoch(epoch);
 		} finally {
 			relay?.dispose();
-			await connection.close();
+			await connection?.close();
 		}
 	}
 
@@ -921,7 +926,9 @@ export class AntigravityRuntime {
 	): Promise<void> {
 		this.assertActive();
 		const epoch = this.bindingEpoch;
+		if (signal?.aborted) throw abortError();
 		if (this.ensureAgent) await ensureAntigravityAcpReady(onProgress);
+		if (signal?.aborted) throw abortError();
 		this.assertEpoch(epoch);
 		const connection = this.createConnection({
 			cwd: process.cwd(),
@@ -1227,6 +1234,9 @@ export class AntigravityRuntime {
 			binding.lastToolBoundaryUsageSource = "server";
 		}
 		writer.done("toolUse");
+		const notifyYield = binding.ompYieldFinish;
+		binding.ompYieldFinish = undefined;
+		notifyYield?.();
 	}
 
 	private clearServerManagedContext(binding: Binding): void {
@@ -1347,7 +1357,7 @@ export class AntigravityRuntime {
 					pending.resolve({ outcome: { outcome: "cancelled" } });
 				}
 				}, () => this.invalidateBinding(binding));
-				await this.awaitContinuation(binding, options.signal);
+				await this.awaitContinuation(binding, writer, options.signal);
 				return true;
 			}
 		}
@@ -1400,7 +1410,7 @@ export class AntigravityRuntime {
 					pending.resolve(toMcpToolResult(message as ToolResultMessage));
 				}
 				}, () => this.invalidateBinding(binding));
-				await this.awaitContinuation(binding, options.signal);
+				await this.awaitContinuation(binding, writer, options.signal);
 				return true;
 			}
 		}
@@ -1889,10 +1899,15 @@ export class AntigravityRuntime {
 	): Promise<void> {
 		this.assertActive();
 		const epoch = this.bindingEpoch;
+		const key = shadowBindingKey(route.parentRoutingId);
+		if (this.activeShadowKeys.has(key)) {
+			throw new AntigravityAcpError("invalid_input", "ACP side request is already in progress for this conversation");
+		}
+		this.activeShadowKeys.add(key);
+		try {
 		if (this.ensureAgent) await ensureAntigravityAcpReady();
 		await this.modeChanges;
 		this.assertEpoch(epoch);
-		const key = shadowBindingKey(route.parentRoutingId);
 		const tools = context.tools ?? [];
 		const instructions = currentSystemInstructions(context);
 		const acpModelId = resolveAcpModelId(model, options.reasoning);
@@ -1922,11 +1937,13 @@ export class AntigravityRuntime {
 				binding.shadow = { ...shadow, fingerprints: [...evicted, ...shadow.fingerprints.slice(shadow.absorbed)] };
 			}
 		}
-		const plan: ShadowPlan = binding.instructionsFingerprint !== undefined && binding.instructionsFingerprint !== instructionsFingerprint
-			? { kind: "rebuild", reason: "instructions" }
-			: binding.cwd === process.cwd()
-				? planShadowDispatch(binding.shadow, layout, current, sideMessages)
-				: { kind: "rebuild", reason: "rewind" };
+		const plan: ShadowPlan = binding.modelId !== acpModelId
+			? { kind: "rebuild", reason: "model-or-mode-change" }
+			: binding.instructionsFingerprint !== undefined && binding.instructionsFingerprint !== instructionsFingerprint
+				? { kind: "rebuild", reason: "instructions" }
+				: binding.cwd === process.cwd()
+					? planShadowDispatch(binding.shadow, layout, current, sideMessages)
+					: { kind: "rebuild", reason: "rewind" };
 		if (plan.kind === "rebuild") {
 			this.recordRebuild({
 				routeKind: "shadow", reason: plan.reason,
@@ -2089,6 +2106,9 @@ export class AntigravityRuntime {
 			binding.ompSeedGuard = undefined;
 			cancelPiTools(binding, "Side turns do not execute tools");
 		}
+		} finally {
+			this.activeShadowKeys.delete(key);
+		}
 	}
 
 	private async runSeedSteps(
@@ -2176,29 +2196,43 @@ export class AntigravityRuntime {
 		throw new AntigravityAcpError("quota", `Antigravity quota exceeded for ${binding.modelId}.${quota.resetAt ? ` Resets at ${quota.resetAt}.` : ""}`);
 	}
 
-	private async awaitContinuation(binding: Binding, signal?: AbortSignal): Promise<void> {
+	private async awaitContinuation(binding: Binding, writer: PiEventWriter, signal?: AbortSignal): Promise<void> {
 		const completion = binding.turnCompletion;
-		if (!completion) return;
+		if (!completion || writer.finished) return;
 		if (!signal) {
-			await completion;
+			const yieldSignal = Promise.withResolvers<void>();
+			binding.ompYieldFinish = yieldSignal.resolve;
+			try {
+				await Promise.race([completion, yieldSignal.promise]);
+			} finally {
+				if (binding.ompYieldFinish === yieldSignal.resolve) binding.ompYieldFinish = undefined;
+			}
 			return;
 		}
+		const yieldSignal = Promise.withResolvers<void>();
+		binding.ompYieldFinish = yieldSignal.resolve;
 		let killTimer: ReturnType<typeof setTimeout> | undefined;
 		const abort = () => {
-			if (binding.turnCompletion !== completion || binding.abortRequested) return;
+			if (binding.turnCompletion !== completion || binding.writer !== writer || writer.finished || binding.abortRequested) return;
+			if (steerMode() === "queue" && isSteerAbort(signal) && !binding.ompSeeding && !binding.permission && binding.pendingTools.size === 0) {
+				binding.connection.muteSteerChunks?.(binding.session.sessionId);
+				return;
+			}
 			abortTurn(binding);
 			void binding.connection.cancel(binding.session.sessionId).catch(() => undefined);
 			killTimer = setTimeout(() => {
 				if (binding.turnCompletion === completion) void binding.connection.close();
 			}, 1_500);
+			killTimer.unref?.();
 		};
 		if (signal.aborted) abort();
 		else signal.addEventListener("abort", abort, { once: true });
 		try {
-			await completion;
+			await Promise.race([completion, yieldSignal.promise]);
 		} finally {
 			signal.removeEventListener("abort", abort);
 			if (killTimer) clearTimeout(killTimer);
+			if (binding.ompYieldFinish === yieldSignal.resolve) binding.ompYieldFinish = undefined;
 		}
 	}
 

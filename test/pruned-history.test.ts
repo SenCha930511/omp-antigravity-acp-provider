@@ -5,6 +5,7 @@ import { test } from "node:test";
 import {
 	capturePrunedHistoryCheckpoint,
 	isHistorySystemMessage,
+	isPlainHistoryMessage,
 	isPrunedToolResultMatch,
 	matchPrunedHistoryCheckpoint,
 	type PrunedHistoryMessage,
@@ -214,4 +215,17 @@ test("the fingerprint callback can supply precomputed digests by position", () =
 	const mismatch = matchPrunedHistoryCheckpoint(saved, messages, (_message, index) => ["first", "different"][index]!);
 	assert.equal(mismatch.kind, "mismatch");
 	assert.equal(mismatch.firstMismatch.index, 1);
+});
+
+test("isPlainHistoryMessage forwards requireEnumerableFields and rejects bigint, symbol, and symbol keys", () => {
+	const hiddenBlock: Record<string, unknown> = { text: "ok" };
+	Object.defineProperty(hiddenBlock, "type", { value: "text", enumerable: false });
+	const nestedHidden = { role: "user", content: [hiddenBlock] };
+	assert.equal(isPlainHistoryMessage(nestedHidden, false), true);
+	assert.equal(isPlainHistoryMessage(nestedHidden, true), false);
+
+	assert.equal(isPlainHistoryMessage({ role: "user", content: 1n }), false);
+	assert.equal(isPlainHistoryMessage({ role: "user", content: Symbol("s") }), false);
+	const withSymKey: Record<PropertyKey, unknown> = { role: "user", content: "ok", [Symbol("x")]: 1 };
+	assert.equal(isPlainHistoryMessage(withSymKey), false);
 });

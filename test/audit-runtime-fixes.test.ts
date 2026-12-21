@@ -252,3 +252,204 @@ test("TierConnection does not flush held AgentNoticeFilter text into a steer-mut
   assert.equal(calls, 1);
 });
 
+test("awaitContinuation honors queue-mode steer after tool return and cleans up yielded signal listeners", async () => {
+  const prevSteer = process.env.OMP_ACP_STEER_MODE;
+  process.env.OMP_ACP_STEER_MODE = "queue";
+  try {
+    const runtime = Object.create(AntigravityRuntime.prototype) as unknown as {
+      awaitContinuation: (binding: Record<string, unknown>, writer: { finished: boolean }, signal?: AbortSignal) => Promise<void>;
+      yieldToolBoundary: (binding: Record<string, unknown>) => void;
+    };
+    const turn = Promise.withResolvers<void>();
+    let muted = 0;
+    let cancelled = 0;
+    let closed = 0;
+    const binding: Record<string, unknown> = {
+      session: { sessionId: "acp-cont-1" },
+      connection: {
+        muteSteerChunks() { muted++; },
+        async cancel() { cancelled++; },
+        async close() { closed++; },
+      },
+      turnCompletion: turn.promise,
+      abortRequested: false,
+      ompSeeding: false,
+      permission: undefined,
+      pendingTools: new Map(),
+      boundaryUsageRev: 0,
+      lastToolBoundaryUsageSource: "none",
+    };
+
+    // Case 1: queue-mode steer after tool results are returned mutes chunks instead of aborting.
+    const writer1 = {
+      finished: false,
+      noteServerContextTokens() {},
+      done() { this.finished = true; },
+    };
+    binding.writer = writer1;
+    const steerController = new AbortController();
+    const wait1 = runtime.awaitContinuation(binding, writer1, steerController.signal);
+    steerController.abort();
+    assert.equal(muted, 1);
+    assert.equal(cancelled, 0);
+    assert.equal(closed, 0);
+    assert.equal(binding.abortRequested, false);
+    turn.resolve();
+    await wait1;
+
+    // Case 2: once writer2 yields a tool boundary, aborting signal2 must not cancel continuation 3.
+    const turn2 = Promise.withResolvers<void>();
+    binding.turnCompletion = turn2.promise;
+    const writer2 = {
+      finished: false,
+      noteServerContextTokens() {},
+      done() { this.finished = true; },
+    };
+    binding.writer = writer2;
+    const controller2 = new AbortController();
+    const wait2 = runtime.awaitContinuation(binding, writer2, controller2.signal);
+    runtime.yieldToolBoundary(binding);
+    await wait2;
+    assert.equal(writer2.finished, true);
+
+    const writer3 = {
+      finished: false,
+      noteServerContextTokens() {},
+      done() { this.finished = true; },
+    };
+    binding.writer = writer3;
+    controller2.abort(new Error("late caller cleanup"));
+    assert.equal(cancelled, 0);
+    assert.equal(closed, 0);
+    assert.equal(binding.abortRequested, false);
+    turn2.resolve();
+  } finally {
+    if (prevSteer === undefined) delete process.env.OMP_ACP_STEER_MODE;
+    else process.env.OMP_ACP_STEER_MODE = prevSteer;
+  }
+});
+
+test("loginGoogle disposes headless relay temp dir if createConnection throws and honors pre-aborted signals", async () => {
+  const prevMode = process.env.PI_ANTIGRAVITY_ACP_OAUTH_MODE;
+  process.env.PI_ANTIGRAVITY_ACP_OAUTH_MODE = "manual";
+  const beforeDirs = new Set(fs.readdirSync(os.tmpdir()).filter(name => name.startsWith("pi-antigravity-oauth-")));
+  try {
+    let spawns = 0;
+    const runtime = new AntigravityRuntime(() => {
+      spawns++;
+      throw new Error("sync spawn boom");
+    }, "default", undefined, { ensureAgent: false });
+
+    const preAborted = AbortSignal.abort(new Error("cancelled"));
+    await assert.rejects(runtime.loginGoogle(preAborted), /abort|cancel/i);
+    await assert.rejects(runtime.verifyApiKey("AIza-test-key", preAborted), /abort|cancel/i);
+    assert.equal(spawns, 0);
+
+    if (process.platform !== "win32") {
+      await assert.rejects(
+        runtime.loginGoogle(undefined, undefined, {
+          showAuthorizationUrl() {},
+          promptForCallback: async () => "http://127.0.0.1:1/cb?code=x&state=y",
+        }),
+        /sync spawn boom/,
+      );
+      const afterDirs = fs.readdirSync(os.tmpdir()).filter(name => name.startsWith("pi-antigravity-oauth-"));
+      const leaked = afterDirs.filter(name => !beforeDirs.has(name));
+      assert.deepEqual(leaked, []);
+    }
+  } finally {
+    if (prevMode === undefined) delete process.env.PI_ANTIGRAVITY_ACP_OAUTH_MODE;
+    else process.env.PI_ANTIGRAVITY_ACP_OAUTH_MODE = prevMode;
+  }
+});
+
+test("runShadow rejects concurrent duplicate side requests and rebuilds unseeded model mismatches", async () => {
+  const modes = { currentModeId: "default", availableModes: [{ id: "default", name: "Default" }] };
+  const models = {
+    currentModelId: "gemini-3.8-flash",
+    availableModels: [
+      { modelId: "gemini-3.8-flash", name: "Gemini 3.8 Flash" },
+      { modelId: "gemini-4-argon", name: "Gemini 4 Argon" },
+    ],
+  };
+  let created = 0;
+  let releasePrompt: (() => void) | undefined;
+  const sessionModels: string[] = [];
+  const runtime = new AntigravityRuntime(() => {
+    const id = `shadow-${++created}`;
+    let alive = true;
+    const conn = {
+      process: { get alive() { return alive; }, pid: created, generation: created, exited: new Promise(() => {}) },
+      async initialize() {
+        return { protocolVersion: 1, agentCapabilities: { sessionCapabilities: {}, promptCapabilities: {} } };
+      },
+      async newSession() { return { sessionId: id, modes, models }; },
+      getSessionState() { return { modes, models }; },
+      async setMode() {},
+      async setModel(_sid: string, modelId: string) { sessionModels.push(`${id}:${modelId}`); },
+      holdPromptWatchdog() { return () => {}; },
+      async prompt() {
+        await new Promise<void>(resolve => { releasePrompt = resolve; });
+        return { stopReason: "end_turn" };
+      },
+      async cancel() {},
+      async closeSession() { return true; },
+      async discardSession() {},
+      async close() { alive = false; },
+    };
+    return conn as unknown as TierConnection;
+  }, "default", undefined, { ensureAgent: false });
+
+  try {
+    const baseModel = (id: string) => ({
+      id, name: id, api: "antigravity-acp-provider" as const, provider: "antigravity-acp-provider" as const,
+      reasoning: false, input: ["text"] as const, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 128_000, maxTokens: 8_192,
+    });
+    const ctx = {
+      messages: [
+        { role: "user" as const, content: "hello", timestamp: 1 },
+        { role: "assistant" as const, content: [{ type: "text" as const, text: "hi" }], api: "antigravity-acp-provider", provider: "antigravity-acp-provider", model: "gemini-3.8-flash", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop" as const, timestamp: 2 },
+        { role: "user" as const, content: "side q", timestamp: 3 },
+      ],
+      tools: [],
+    };
+    const provider = (runtime as unknown as {
+      runShadow: (route: unknown, model: unknown, context: unknown, options: unknown, writer: unknown) => Promise<void>;
+    });
+    const makeWriter = () => ({
+      message: { content: [], usage: {}, stopReason: "pending" },
+      failureContext: {},
+      finished: false,
+      noteFailureContext() {},
+      text() {},
+      thinking() {},
+      done() { this.finished = true; },
+      fail() { this.finished = true; },
+    });
+    const route = { kind: "shadow", routingId: "btw-1", parentRoutingId: "main-parent" };
+
+    // Concurrent calls on same parent reject immediately before racing dropBinding.
+    const first = provider.runShadow(route, baseModel("gemini-3.8-flash"), ctx, { sessionId: "btw-1", parentSessionId: "main-parent" }, makeWriter());
+    await assert.rejects(
+      provider.runShadow(route, baseModel("gemini-3.8-flash"), ctx, { sessionId: "btw-1", parentSessionId: "main-parent" }, makeWriter()),
+      /already in progress/i,
+    );
+    while (!releasePrompt) await new Promise(resolve => setTimeout(resolve, 5));
+    releasePrompt();
+    await first;
+
+    // Simulate an unseeded binding left after a pre-dispatch error for model A, then call with model B.
+    const bindings = (runtime as unknown as { resolvedBindings: Set<{ key: string; shadow?: unknown; modelId: string }> }).resolvedBindings;
+    for (const b of bindings) if (b.key.includes("main-parent")) b.shadow = undefined;
+    releasePrompt = undefined;
+    const second = provider.runShadow(route, baseModel("gemini-4-argon"), ctx, { sessionId: "btw-1", parentSessionId: "main-parent" }, makeWriter());
+    while (!releasePrompt) await new Promise(resolve => setTimeout(resolve, 5));
+    releasePrompt();
+    await second;
+    assert.ok(sessionModels.some(entry => entry.endsWith(":gemini-4-argon")), `expected rebuild for gemini-4-argon, got ${JSON.stringify(sessionModels)}`);
+  } finally {
+    await runtime.close();
+  }
+});
+
