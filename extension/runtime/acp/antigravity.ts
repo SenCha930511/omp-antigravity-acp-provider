@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { AntigravityAcpError } from "./errors.ts";
+import { usableApiKey } from "../constants.ts";
 
 export interface AntigravityLaunch {
 	command: string;
@@ -149,7 +150,7 @@ export function inspectAntigravityAuth(
 			settingsCorrupt = true;
 		}
 	}
-	if (env.GEMINI_API_KEY) return { status: "api-key-env", authType: "gemini-api-key", tokenFile, settingsFile };
+	if (usableApiKey(env.GEMINI_API_KEY)) return { status: "api-key-env", authType: "gemini-api-key", tokenFile, settingsFile };
 	// A recorded logout survives restarts and cannot be undone by a later CLI
 	// token sync. Without a token file it reports the logged-out state instead of
 	// the settings file's stale auth choice; a token stored by a real login
@@ -199,9 +200,8 @@ function gcpAdcAvailable(settingsPath: string, env: NodeJS.ProcessEnv): boolean 
 	if (!project) return false;
 	const explicit = env.GOOGLE_APPLICATION_CREDENTIALS?.trim();
 	if (explicit) return regularFile(expandHome(explicit, effectiveHome(env)));
-	const configDir = process.platform === "win32" && env.APPDATA
-		? path.join(env.APPDATA, "gcloud")
-		: env.CLOUDSDK_CONFIG?.trim() || path.join(effectiveHome(env), ".config", "gcloud");
+	const configDir = env.CLOUDSDK_CONFIG?.trim()
+		|| (process.platform === "win32" && env.APPDATA ? path.join(env.APPDATA, "gcloud") : path.join(effectiveHome(env), ".config", "gcloud"));
 	return regularFile(path.join(configDir, "application_default_credentials.json"));
 }
 

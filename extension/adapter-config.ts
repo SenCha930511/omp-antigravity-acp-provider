@@ -84,12 +84,14 @@ function parseAdapterConfig(parsed: unknown, seed: AdapterConfigSeed): AdapterCo
   if (record.sharedDaemon !== undefined && typeof record.sharedDaemon !== "boolean") {
     throw new Error("sharedDaemon must be boolean");
   }
+  const rawPermissions = record.permissions === "auto-edit" ? "auto_edit" : record.permissions;
+  const rawRuntimeUpdates = record.runtimeUpdates === "off" ? "manual" : record.runtimeUpdates;
   return {
-    permissions: record.permissions === "default" || record.permissions === "auto_edit"
-      || record.permissions === "yolo" || record.permissions === "follow"
-      ? record.permissions : DEFAULTS.permissions,
-    runtimeUpdates: record.runtimeUpdates === "automatic" || record.runtimeUpdates === "notify" || record.runtimeUpdates === "manual"
-      ? record.runtimeUpdates : DEFAULTS.runtimeUpdates,
+    permissions: rawPermissions === "default" || rawPermissions === "auto_edit"
+      || rawPermissions === "yolo" || rawPermissions === "follow"
+      ? rawPermissions : DEFAULTS.permissions,
+    runtimeUpdates: rawRuntimeUpdates === "automatic" || rawRuntimeUpdates === "notify" || rawRuntimeUpdates === "manual"
+      ? rawRuntimeUpdates : DEFAULTS.runtimeUpdates,
     runtimeSource: runtimeSource ?? DEFAULTS.runtimeSource,
     nativeTools: record.nativeTools ?? seed.nativeTools ?? DEFAULTS.nativeTools,
     debugToolUpdates: record.debugToolUpdates ?? seed.debugToolUpdates ?? DEFAULTS.debugToolUpdates,
@@ -225,14 +227,27 @@ function readApprovalMode(file: string): OmpApprovalMode | undefined {
 function approvalModeArg(argv: readonly string[]): OmpApprovalMode | undefined {
   const terminator = argv.indexOf("--");
   if (terminator !== -1) argv = argv.slice(0, terminator);
-  if (argv.includes("--auto-approve")) return "yolo";
+  let matched: OmpApprovalMode | undefined;
   for (let index = 0; index < argv.length; index++) {
     const arg = argv[index]!;
-    const value = arg === "--approval-mode" ? argv[index + 1]
-      : arg.startsWith("--approval-mode=") ? arg.slice("--approval-mode=".length) : undefined;
-    if (value !== undefined) return OMP_APPROVAL_MODES.has(value as OmpApprovalMode) ? value as OmpApprovalMode : undefined;
+    if (arg === "--auto-approve") {
+      matched = "yolo";
+      continue;
+    }
+    let value: string | undefined;
+    if (arg === "--approval-mode") {
+      if (index + 1 < argv.length) {
+        value = argv[index + 1];
+        index++;
+      }
+    } else if (arg.startsWith("--approval-mode=")) {
+      value = arg.slice("--approval-mode=".length);
+    }
+    if (value !== undefined && OMP_APPROVAL_MODES.has(value as OmpApprovalMode)) {
+      matched = value as OmpApprovalMode;
+    }
   }
-  return undefined;
+  return matched;
 }
 
 function configOverlayArgs(argv: readonly string[], cwd: string): string[] {

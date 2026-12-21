@@ -1,4 +1,4 @@
-import { describeCredentialStorage } from "./runtime.mjs";
+import { describeCredentialStorage, usableApiKey } from "./runtime.mjs";
 import { saveAdapterPermissionMode, updateAdapterConfig, type AdapterPermissionMode } from "./adapter-config.ts";
 import { antigravityAccountEmail, authReady, formatLogoutSummary, inspectAcpAuth, keychain, ompCredentialSummary, type CommandAuthCoordinator, type OmpCommandContext } from "./auth-sync.ts";
 import { parseNativeToolMode, type NativeToolMode } from "./tool-routing.ts";
@@ -13,8 +13,22 @@ import type { AssistantMessageEvent, Context, TranscriptContext } from "@earendi
 import type { PermissionMode } from "./runtime/config.ts";
 import type { AntigravityModel } from "./runtime/models.ts";
 import type { OmpStreamOptions } from "./runtime/runtime.ts";
-import type { RuntimeLaunchSource } from "./runtime/launch.ts";
+import type { RuntimeLaunchPlan, RuntimeLaunchSource } from "./runtime/launch.ts";
 import type { SharedDaemonStatus } from "./runtime/acp/shared-daemon-protocol.ts";
+import type { RuntimeSetupStatus } from "./runtime/managed.ts";
+import type { DiagnosticsStatus } from "./diagnostics.ts";
+
+export interface ManagedUpdateCommandResult {
+  mode: "check" | "update";
+  channel: RuntimeLaunchSource | "user-bin" | "path" | "missing";
+  installedVersion?: string;
+  approvedVersion?: string;
+  latestVersion?: string;
+  updateAvailable?: boolean;
+  approvalPending?: boolean;
+  changed?: boolean;
+  message: string;
+}
 
 export interface RuntimeSnapshotProcess {
   mcpHttp: boolean;
@@ -90,7 +104,9 @@ export interface CommandControllerDeps {
   acquireRuntimeForSessionAsync?: (sessionId?: string) => Promise<{ value: RuntimeBundleView; release: () => void }>;
   peekRuntimeForSession: (sessionId?: string) => RuntimeBundleView | undefined;
   getSavedSessionCount: () => number;
+  resolveSessionId?: (sessionId: string) => string;
   getPermissionMode: () => string;
+  peekPermissionMode?: () => string;
   getPermissionPreference?: () => string;
   syncFollowedPermissions?: (cwd?: string) => Promise<void> | void;
   getAllRuntimes: () => RuntimeBundleView[];
@@ -99,6 +115,13 @@ export interface CommandControllerDeps {
   setSharedDaemon?: (enabled: boolean) => Promise<void> | void;
   getSharedDaemonConfigured?: () => boolean;
   inspectSharedDaemons?: () => Promise<SharedDaemonStatus[]>;
+  updateManagedRuntime?: (options: { checkOnly: boolean; onProgress: (message: string) => void }) => Promise<ManagedUpdateCommandResult>;
+  inspectLaunchPlan?: () => Promise<RuntimeLaunchPlan | undefined>;
+  getRuntimeSetup?: () => RuntimeSetupStatus | undefined;
+  getRuntimeSourcePreference?: () => string;
+  getLastToolAudit?: () => ToolAuditSummary | undefined;
+  getDiagnosticsStatus?: () => DiagnosticsStatus | undefined;
+  isWarmupEnabled?: () => boolean;
   onModelsUpdated: (models: ConfiguredCatalogModel[]) => void;
 }
 
@@ -191,6 +214,13 @@ const SUBCOMMANDS: SubcommandSpec[] = [
     ],
   },
   { name: "refresh", description: "Discover and cache advertised models" },
+  {
+    name: "update",
+    description: "Check or update/repair the managed ACP runtime",
+    usage: "[check]",
+    values: [["check", "Check for a newer signed managed runtime without installing"]],
+  },
+  { name: "doctor", description: "Read-only diagnostic check of runtime, auth, tools and config" },
 ];
 const USAGE_ERROR = `Usage: /antigravity-acp [${SUBCOMMANDS.map(spec => spec.name).join("|")}]`;
 
@@ -351,8 +381,19 @@ function formatCleanup(status: CleanupStatusView, removed: number): string {
   return section("ACP session cleanup", fields);
 }
 
+async function resolveOmpApiKey(ctx: OmpCommandContext | undefined, sessionId?: string): Promise<string | undefined> {
+  try {
+    return usableApiKey(await ctx?.modelRegistry?.authStorage?.getApiKey?.("antigravity-acp-provider", sessionId));
+  } catch {
+    return undefined;
+  }
+}
+
 export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
-  const sessionIdOf = (ctx: OmpCommandContext | undefined): string | undefined => ctx?.sessionManager?.getSessionId?.();
+  const sessionIdOf = (ctx: OmpCommandContext | undefined): string | undefined => {
+    const raw = ctx?.sessionManager?.getSessionId?.();
+    return raw && deps.resolveSessionId ? deps.resolveSessionId(raw) : raw;
+  };
 
   return async function handleCommand(args: string, ctx: OmpCommandContext): Promise<void> {
     deps.auth.watchOmpCredentials(ctx);
@@ -361,7 +402,14 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
     if (command === "cleanup") {
       if (value === "budget") {
         if (parts.length !== 4) throw new Error("Usage: /antigravity-acp cleanup budget MAX_SESSIONS MAX_MIB (0 disables a limit)");
-        deps.cleanup.budget(Number(parts[2]), Number(parts[3]) * 1024 * 1024);
+        const maxSessions = Number(parts[2]);
+        const maxMiB = Number(parts[3]);
+        const maxBytes = Math.round(maxMiB * 1024 * 1024);
+        if (!Number.isSafeInteger(maxSessions) || maxSessions < 0 || !Number.isFinite(maxMiB) || maxMiB < 0 ||
+          !Number.isSafeInteger(maxBytes) || maxBytes < 0) {
+          throw new Error("Usage: /antigravity-acp cleanup budget MAX_SESSIONS MAX_MIB (0 disables a limit)");
+        }
+        deps.cleanup.budget(maxSessions, maxBytes);
       } else
       if (value) {
         if (!["off", "conservative", "timeout", "balanced"].includes(value) || parts.length > 3 || (parts[2] !== undefined && !["timeout", "balanced"].includes(value))) {
@@ -442,8 +490,8 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
       const next = { ...deps.getToolPolicy(), nativeTools: mode };
       saveToolPolicy(deps.toolPolicyPath, next);
       updateAdapterConfig(deps.configPath, { nativeTools: mode });
-      await deps.closeAllRuntimes();
       deps.setToolPolicy(next);
+      await deps.closeAllRuntimes();
       ctx.ui.notify(`Native tools: ${mode}. ACP connections will be recreated on the next request with the new policy.`, "info");
       return;
     }
@@ -527,11 +575,25 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
       const snapshot = await bundle?.runtime.snapshot();
       const permissionMode = deps.getPermissionMode();
       const omp = ompCredentialSummary(ctx);
-      const accountEmail = await antigravityAccountEmail();
-      const googleAccount = accountEmail
-        ?? (auth.keyring === true ? "signed in · system keyring entry; email unavailable"
-          : (await keychain.present()) === true ? "signed in · keychain token; email unavailable"
-          : "not signed in");
+      const sessionId = sessionIdOf(ctx);
+      const ompApiKey = await resolveOmpApiKey(ctx, sessionId);
+      const accountEmail = ompApiKey || auth.status === "api-key-env" || auth.status === "gcp-adc"
+        ? undefined
+        : await antigravityAccountEmail();
+      const googleAccount = ompApiKey
+        ? "signed in · OMP API key"
+        : auth.status === "api-key-env"
+          ? "signed in · GEMINI_API_KEY"
+          : auth.status === "gcp-adc"
+            ? "signed in · gcloud Application Default Credentials"
+            : accountEmail
+              ?? (auth.keyring === true ? "signed in · system keyring entry; email unavailable"
+                : auth.status === "oauth-refreshable" ? "signed in · token file; email unavailable"
+                : (await keychain.present()) === true
+                  ? (process.platform === "win32"
+                    ? "signed in · Windows Credential Manager; email unavailable"
+                    : "signed in · keychain token; email unavailable")
+                  : "not signed in");
       const marker = omp.present === undefined ? "unknown; host did not expose the credential store"
         : omp.present ? `present · ${omp.record} · authorized ${omp.authorizedAt ?? "unknown time"}${omp.email && omp.email !== accountEmail ? ` · account ${omp.email}` : ""}`
         : "not stored; run /login or /antigravity-acp login";
@@ -593,7 +655,8 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
     if (command === "refresh") {
       if (value !== undefined) throw new Error("Usage: /antigravity-acp refresh");
       await deps.syncFollowedPermissions?.();
-      const refreshed = await deps.catalog.refresh(deps.getContextSettings());
+      const apiKey = await resolveOmpApiKey(ctx, sessionIdOf(ctx));
+      const refreshed = await deps.catalog.refresh(deps.getContextSettings(), apiKey);
       deps.onModelsUpdated(refreshed);
       const fields: DisplayField[] = [["Models", refreshed.length ? refreshed.map(model => model.id).join(", ") : "none advertised"]];
       // Only a successful catalog makes the selector meaningful; a config
@@ -614,6 +677,129 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
         }
       }
       ctx.ui.notify(section("ACP model cache refreshed", fields), "info");
+      return;
+    }
+
+    if (command === "update") {
+      if (parts.length > 2 || (value !== undefined && value !== "check")) {
+        throw new Error("Usage: /antigravity-acp update [check]");
+      }
+      if (!deps.updateManagedRuntime) {
+        throw new Error("Managed runtime updates are not available in this host.");
+      }
+      const checkOnly = value === "check";
+      const result = await deps.updateManagedRuntime({
+        checkOnly,
+        onProgress: (message) => ctx.ui.notify(message, "info"),
+      });
+      ctx.ui.notify(section(
+        checkOnly ? "Antigravity ACP runtime check" : "Antigravity ACP runtime update",
+        [
+          ["Channel", result.channel],
+          ["Installed", result.installedVersion],
+          ["Approved", result.approvedVersion],
+          ["Latest", result.latestVersion],
+          ["Update available", result.updateAvailable === undefined ? undefined : result.updateAvailable ? "yes" : "no"],
+          ["Approval pending", result.approvalPending ? "yes (official registry is ahead of signed manifest)" : undefined],
+          ["Changed", result.changed === undefined ? undefined : result.changed ? "yes" : "no"],
+          ["Result", result.message],
+        ],
+      ), "info");
+      return;
+    }
+
+    if (command === "doctor") {
+      if (value !== undefined) throw new Error("Usage: /antigravity-acp doctor");
+      const sessionId = sessionIdOf(ctx);
+      const auth = await inspectAcpAuth();
+      const ompApiKey = await resolveOmpApiKey(ctx, sessionId);
+      const omp = ompCredentialSummary(ctx);
+      const ready = Boolean(ompApiKey) || await authReady(deps.authRuntimeSource);
+      const launchPlan = deps.inspectLaunchPlan ? await deps.inspectLaunchPlan().catch(() => undefined) : undefined;
+      let setup: RuntimeSetupStatus | undefined;
+      try { setup = deps.getRuntimeSetup?.(); } catch { setup = undefined; }
+      const policy = deps.getToolPolicy();
+      const requestedPermission = deps.peekPermissionMode?.() ?? deps.getPermissionMode();
+      const requestedLabel = requestedPermission === "auto_edit" ? "auto-edit" : requestedPermission;
+      const permissionDisplay = deps.getPermissionPreference?.() === "follow"
+        ? `${requestedLabel} (follow OMP)` : requestedLabel;
+      const sharedEnabled = deps.isSharedDaemonEnabled?.() === true;
+      const sharedDaemons = deps.inspectSharedDaemons ? await deps.inspectSharedDaemons().catch(() => []) : [];
+      const audit = deps.getLastToolAudit?.();
+      const diagnostics = deps.getDiagnosticsStatus?.();
+      const cleanupStatus = deps.cleanup.status?.();
+      const sections: string[] = [];
+
+      const activeChannel = launchPlan?.source ?? setup?.launch?.source ?? "missing";
+      const activeBinary = launchPlan?.cliPath
+        ?? (launchPlan?.target?.kind === "direct" ? launchPlan.target.value.command : launchPlan?.target?.path)
+        ?? (launchPlan ? undefined : setup?.launch?.command);
+
+      sections.push(section("Runtime", [
+        ["Channel", activeChannel],
+        ["Configured source", deps.getRuntimeSourcePreference?.()],
+        ["Binary", activeBinary],
+        ["CLI version", launchPlan?.cliVersion],
+        ["Managed version", setup?.installedVersion ?? launchPlan?.managedVersion],
+        ["Approved version", setup?.approvedVersion],
+        ["Update mode", setup?.updateMode],
+        ["Update available", activeChannel === "managed" && setup?.installedVersion ? (setup.updateAvailable ? "yes" : "no") : undefined],
+        ["Background error", setup?.backgroundError],
+      ]));
+
+      sections.push(section("Authentication", [
+        ["Ready", ready ? "yes" : "no"],
+        ["ACP status", `${auth.status}${auth.authType ? ` · ${auth.authType}` : ""}`],
+        ["Storage", describeCredentialStorage()],
+        ["OMP API key", ompApiKey ? "present" : undefined],
+        ["OMP marker", omp.present === undefined ? "unknown" : omp.present ? "present" : "missing"],
+        ["Force file storage", process.env.AGY_ACP_FORCE_FILE_STORAGE || undefined],
+      ]));
+
+      sections.push(section("Policies & transport", [
+        ["Permission", permissionDisplay],
+        ["Native tools", policy.nativeTools],
+        ["Tool debug", policy.debugToolUpdates ? "on" : "off"],
+        ["Warmup", deps.isWarmupEnabled === undefined ? undefined : deps.isWarmupEnabled() ? "on" : "off"],
+        ["Shared daemon", `${sharedEnabled ? "on" : "off"}${sharedDaemons.length ? ` · ${sharedDaemons.length} active` : ""}`],
+        ["Saved sessions", deps.getSavedSessionCount()],
+      ]));
+
+      if (audit) {
+        sections.push(section("Tool projection (last turn)", [
+          ["Offered", audit.offered.length],
+          ["Bridged", audit.available.length],
+          ["Omitted", audit.omitted.length],
+          ...audit.omitted.slice(0, 12).map((item): DisplayField => [`Omitted ${item.name}`, item.reason]),
+          ...(audit.omitted.length > 12 ? [["Omitted more", `${audit.omitted.length - 12} additional tools`] as DisplayField] : []),
+        ]));
+      }
+
+      if (cleanupStatus) {
+        sections.push(section("Cleanup", [
+          ["Mode", cleanupStatus.mode],
+          ["Owned sessions", cleanupStatus.owned],
+          ["Failures", cleanupStatus.failures || undefined],
+          ["Warning", cleanupStatus.warning],
+        ]));
+      }
+
+      if (diagnostics && (diagnostics.enabled || diagnostics.samples > 0 || diagnostics.rebuilds.count > 0)) {
+        const stageEntries = Object.entries(diagnostics.stages)
+          .slice(0, 8)
+          .map(([stage, stats]): DisplayField => [stage, `${stats.count} calls · median ${stats.medianMs} ms · max ${stats.maxMs} ms`]);
+        const rebuildSummary = Object.entries(diagnostics.rebuilds.byReason)
+          .map(([reason, count]) => `${reason}=${count}`)
+          .join(", ");
+        sections.push(section("Diagnostics", [
+          ["Enabled", diagnostics.enabled ? "yes" : "no"],
+          ["Samples", `${diagnostics.samples} / ${diagnostics.capacity}`],
+          ["Rebuilds", rebuildSummary || diagnostics.rebuilds.count],
+          ...stageEntries,
+        ]));
+      }
+
+      ctx.ui.notify(["Antigravity ACP doctor (read-only)", ...sections].join("\n\n"), "info");
       return;
     }
 
@@ -656,7 +842,8 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
       const thinking = [...deps.connections].map(connection => connection.confirmedThinking).filter((value): value is { model: string; effort: string } => Boolean(value));
       const stopped = snapshot.processes.filter(process => process.alive === false).length;
       const ignoredNoise = snapshot.processes.reduce((total, process) => total + (process.ignoredStdoutNoiseLines ?? 0), 0);
-      const ready = await authReady(deps.authRuntimeSource);
+      const ompApiKey = await resolveOmpApiKey(ctx, sessionId);
+      const ready = Boolean(ompApiKey) || await authReady(deps.authRuntimeSource);
       const login = ready ? "ready" : `not ready · ${(await inspectAcpAuth()).status}`;
       const sharedEnabled = deps.isSharedDaemonEnabled?.() === true;
       const sharedDaemons = deps.inspectSharedDaemons ? await deps.inspectSharedDaemons().catch(() => []) : [];

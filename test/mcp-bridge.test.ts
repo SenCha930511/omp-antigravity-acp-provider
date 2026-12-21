@@ -249,3 +249,58 @@ test("repeated tools/list reuses the fitted listing and a tool update invalidate
     await bridge.close();
   }
 });
+
+test("tools/call reports structured validation details and updates toolsByName lookup map", async () => {
+  const typedTool = {
+    name: "read_lines",
+    label: "Read lines",
+    description: "Read a range of lines.",
+    parameters: {
+      type: "object",
+      properties: {
+        file_path: { type: "string" },
+        limit: { type: "number" },
+      },
+      required: ["file_path"],
+    },
+  } as Tool;
+  const bridge = new PiMcpBridge({ tools: [typedTool], onCall: async () => ({ content: [{ type: "text", text: "ok" }] }) });
+  const server = await bridge.start();
+  assert.ok(server);
+  try {
+    const wrongType = await bridgeRpc(server, "tools/call", {
+      name: "omp_read_lines",
+      arguments: { file_path: "a.ts", limit: "many" },
+    });
+    assert.equal(wrongType.result?.isError, true);
+    const wrongText = wrongType.result?.content?.[0]?.text ?? "";
+    assert.match(wrongText, /invalid arguments:.*limit/u);
+    assert.match(wrongText, /Expected signature:/u);
+
+    const missingKey = await bridgeRpc(server, "tools/call", {
+      name: "omp_read_lines",
+      arguments: { limit: 5 },
+    });
+    assert.equal(missingKey.result?.isError, true);
+    const missingText = missingKey.result?.content?.[0]?.text ?? "";
+    assert.match(missingText, /missing required file_path/u);
+    assert.match(missingText, /Expected signature:/u);
+
+    const valid = await bridgeRpc(server, "tools/call", {
+      name: "omp_read_lines",
+      arguments: { file_path: "a.ts", limit: 5 },
+    });
+    assert.equal(valid.result?.isError, undefined);
+    assert.equal(valid.result?.content?.[0]?.text, "ok");
+
+    bridge.updateTools([tool]);
+    const removed = await bridgeRpc(server, "tools/call", {
+      name: "omp_read_lines",
+      arguments: { file_path: "a.ts" },
+    });
+    assert.equal(removed.result?.isError, true);
+    assert.match(removed.result?.content?.[0]?.text ?? "", /Unknown or inactive Pi tool/u);
+  } finally {
+    await bridge.close();
+  }
+});
