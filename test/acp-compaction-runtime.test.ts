@@ -39,6 +39,7 @@ function fixture(usagePlan?: readonly (number | undefined)[], routing?: "legacy"
             toolCall: { toolCallId: `ask-${boundary}`, title: "Confirm offline action" },
             options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
           });
+          c.permissionOutcome = result.outcome.outcome;
           if (result.outcome.outcome !== "selected") return { stopReason: "cancelled" };
         }
       }
@@ -243,6 +244,21 @@ function permissionResponse(message: { content: Array<{ id?: string }> }): ToolR
     details: { kind: PERMISSION_RESULT_KIND, requestId: id, optionId: "allow", cancelled: false },
   };
 }
+
+test("an invalid history cannot grant a parked permission or leave it waiting", async () => {
+  const f = fixture([55_000, undefined]);
+  try {
+    const messages = [user("A")];
+    const first = (await f.run(messages, "main")).find(event => event.type === "done")?.message;
+    assert.equal(first?.stopReason, "toolUse");
+    const approval = permissionResponse(first);
+    const invalid = { ...approval, content: [{ type: "unknown" }] } as unknown as ToolResultMessage;
+    const events = await f.run([...messages, first, invalid], "main");
+    assert.match(events.find(event => event.type === "error")?.error.errorMessage ?? "", /message.*block/i);
+    assert.equal(f.connections[0].permissionOutcome, "cancelled");
+    assert.equal(f.requests.length, 1);
+  } finally { await f.runtime.close(); }
+});
 
 for (const occupancy of [undefined, 62_000]) {
   test(`parked ACP continuation ${occupancy === undefined ? "rejects stale" : "accepts fresh"} final occupancy`, async () => {
