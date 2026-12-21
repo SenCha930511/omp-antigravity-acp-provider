@@ -211,8 +211,25 @@ export class CatalogStore {
       if (!models.length) throw new Error("Antigravity did not advertise any models");
       return models;
     } finally {
-      try { if (discoveredSession) await connection.discardSession(discoveredSession); }
-      finally { await connection.close(); }
+      try {
+        if (discoveredSession) {
+          if (typeof connection.closeSession === "function") {
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            try {
+              await Promise.race([
+                Promise.resolve(connection.closeSession(discoveredSession)).catch(() => false),
+                new Promise<void>((resolve) => {
+                  timer = setTimeout(resolve, 500);
+                  timer.unref?.();
+                }),
+              ]);
+            } finally {
+              if (timer) clearTimeout(timer);
+            }
+          }
+          await connection.discardSession(discoveredSession);
+        }
+      } finally { await connection.close(); }
     }
   }
 

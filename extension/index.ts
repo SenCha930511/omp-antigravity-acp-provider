@@ -21,6 +21,7 @@ import {
 } from "./runtime/launch.ts";
 import {
   loadAdapterConfig,
+  loadRuntimeSourcePreference,
   parseSharedDaemonIdleMs,
   resolveAdapterPermissionMode,
   resolveSharedDaemonEnabled,
@@ -69,11 +70,14 @@ import {
   SessionCleanup,
   TierConnection,
   Type,
+  checkAntigravityAcpUpdate,
   clearAntigravityCredentials,
   createAntigravityProvider,
   isAntigravityLoggedOut,
+  inspectRuntimeSetup,
   inspectSharedDaemons,
   loadConfig,
+  migrateLegacyConfig,
   planToolProjection,
   prepareManagedRuntime,
   registerSessionStoreMutationObserver,
@@ -81,6 +85,7 @@ import {
   resolveAntigravityCliTokenPath,
   sharedDaemonCredentialFingerprint,
   stopSharedDaemons,
+  updateAntigravityAcpRuntime,
   usableApiKey,
   type OmpStreamOptions,
 } from "./runtime.mjs";
@@ -113,9 +118,8 @@ const defaultConnectionFactory = (options: ConstructorParameters<typeof TierConn
 // in-place rotation or atomic replacement must also retire the old identity.
 function adcFileIdentity(env: NodeJS.ProcessEnv, home: string) {
   const explicit = env.GOOGLE_APPLICATION_CREDENTIALS?.trim();
-  const config = process.platform === "win32" && env.APPDATA
-    ? path.join(env.APPDATA, "gcloud")
-    : env.CLOUDSDK_CONFIG?.trim() || path.join(home, ".config", "gcloud");
+  const config = env.CLOUDSDK_CONFIG?.trim()
+    || (process.platform === "win32" && env.APPDATA ? path.join(env.APPDATA, "gcloud") : path.join(home, ".config", "gcloud"));
   const file = explicit || path.join(config, "application_default_credentials.json");
   const resolved = path.resolve(file === "~" || file.startsWith("~/") || file.startsWith("~\\")
     ? path.join(home, file.slice(2)) : file);
@@ -315,6 +319,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
   const toolPolicyPath = path.join(stateDir, "omp-tools.json");
   const contextPath = path.join(stateDir, "context.json");
   // Preserve restrictive legacy permissions before merged defaults are derived.
+  migrateLegacyConfig(configPath);
   loadConfig(configPath);
   let legacyContextSettings: ContextSettings;
   try {
@@ -383,7 +388,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     });
     readiness ??= launchPlan.then(async plan => {
       if (!plan) throw new Error("ACP runtime launch plan is not ready.");
-      selectedLaunchPlan = await prepareManagedRuntime(plan);
+      selectedLaunchPlan = await prepareManagedRuntime(plan, { configPath });
     }).catch((error: unknown) => {
       readiness = undefined;
       launchPlan = undefined;
@@ -410,6 +415,8 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
   }
 
   const roleTurns = new Map<AbortController, Promise<unknown>>();
+  let managedUpdateActive = false;
+  let activeStreams = 0;
 
   async function closeRoleTurns() {
     for (const controller of roleTurns.keys()) controller.abort();
@@ -825,6 +832,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
 
   async function generateImage(model: { id: string }, request: ImageRequest, options?: ImageOptions) {
     if (engine.disposed) throw new Error("Antigravity ACP is shutting down.");
+    if (managedUpdateActive) throw new Error("Antigravity ACP runtime update is in progress. Retry when it finishes.");
     if (model.id !== IMAGE_MODEL.id) throw new Error(`Unsupported Antigravity image model: ${model.id}`);
     const controller = new AbortController();
     const signal = options?.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
@@ -839,13 +847,17 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     return turn;
   }
 
+  async function stopQuotaProbe(): Promise<void> {
+    const probe = managedQuota?.probe;
+    probe?.controller.abort();
+    await probe?.promise;
+  }
+
   // Logout, policy changes and a full shutdown all land here: a standby must
   // never outlive the pool it would serve.
   async function closePool() {
     await stopWarmup();
-    const probe = managedQuota?.probe;
-    probe?.controller.abort();
-    await probe?.promise;
+    await stopQuotaProbe();
     lifecycle.clearAllServerManagedMarks();
     await lifecycle.closeAll();
     await runtimes.closeAll();
@@ -888,7 +900,8 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
   const notifyAcpCompactions = async (ctx: OmpCommandContext) => {
     const transcriptId = ctx?.sessionManager?.getSessionId?.();
     if (!transcriptId) return;
-    const saved = await sessionStore.get(ownerRoutingId(transcriptId) ?? transcriptId).catch(() => undefined);
+    const routedId = routing.resolve(transcriptId);
+    const saved = await sessionStore.get(ownerRoutingId(routedId) ?? routedId).catch(() => undefined);
     if (!saved) return;
     for (const connection of connections) {
       for (const notice of connection.takeCompactionNotices?.(saved.acpSessionId) ?? []) {
@@ -920,7 +933,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     prepareRuntime,
     offlineFallbackModels,
     requireAcpAuth,
-    spawnConnection,
+    opts => spawnConnection({ ...opts, ompNativeTools: toolPolicy.nativeTools }),
   );
   let initialModels: ConfiguredCatalogModel[];
   try {
@@ -976,9 +989,17 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
   let managedQuota: ManagedQuota | undefined;
   let quotaGeneration = 0;
 
+  const readCurrentRuntimeSource = () => {
+    try {
+      return loadRuntimeSourcePreference(stateDir);
+    } catch {
+      return adapterConfig.runtimeSource;
+    }
+  };
+
   function quotaCacheKey(): string {
     return createHash("sha256").update(JSON.stringify([
-      quotaGeneration, adapterConfig.runtimeSource, process.env.AGY_ACP_BIN, roleCredentialKey(),
+      quotaGeneration, readCurrentRuntimeSource(), process.env.AGY_ACP_BIN, roleCredentialKey(),
     ])).digest("hex");
   }
 
@@ -999,7 +1020,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     let runtime: AntigravityRuntime | undefined;
     try {
       runtime = new AntigravityRuntime(
-        options => spawnConnection({ ...options, launch, ompCleanup: cleanup }),
+        options => spawnConnection({ ...options, launch, ompCleanup: cleanup }, true),
         currentPermissionProfile().wireMode,
       );
       const snapshot = await runtime.quota(undefined, signal);
@@ -1108,7 +1129,11 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     acquireRuntimeForSessionAsync: acquireRuntimeChecked,
     peekRuntimeForSession: sessionId => runtimes.peek(sessionId),
     getSavedSessionCount: savedSessionCount,
+    resolveSessionId: id => routing.resolve(id),
     getPermissionMode: () => permissionMode,
+    peekPermissionMode: () => permissionPreference === "follow"
+      ? resolveAdapterPermissionMode("follow", path.dirname(stateDir), process.cwd())
+      : permissionMode,
     getPermissionPreference: () => permissionPreference,
     getAllRuntimes: () => runtimes.values(),
     closeAllRuntimes: closePool,
@@ -1120,6 +1145,72 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       await closePool();
     },
     inspectSharedDaemons: () => inspectSharedDaemons(stateDir),
+    inspectLaunchPlan: () => inspectRuntimeLaunchPlan(stateDir),
+    getRuntimeSetup: () => inspectRuntimeSetup({ configPath }),
+    getRuntimeSourcePreference: readCurrentRuntimeSource,
+    getLastToolAudit: () => lastToolAudit,
+    getDiagnosticsStatus: () => diagnostics.status(),
+    isWarmupEnabled: () => warmupEnabled,
+    async updateManagedRuntime({ checkOnly, onProgress }) {
+      const runtimeSource = loadAdapterConfig(configPath).runtimeSource;
+      let plan: RuntimeLaunchPlan | undefined;
+      try {
+        plan = await inspectRuntimeLaunchPlan(stateDir);
+      } catch (error) {
+        if (runtimeSource === "cli") throw error;
+      }
+      if (plan && plan.source !== "managed") {
+        return {
+          mode: checkOnly ? "check" : "update",
+          channel: plan.source,
+          ...(plan.cliVersion ? { installedVersion: plan.cliVersion } : {}),
+          message: `The active runtime is managed externally (${plan.source}). Update it with its own installer; no managed runtime was downloaded.`,
+        };
+      }
+      if (checkOnly) {
+        const status = await checkAntigravityAcpUpdate(true, { configPath, mode: "managed" });
+        return {
+          mode: "check",
+          channel: status.managed ? "managed" : (status.launch?.source ?? "missing"),
+          ...(status.installedVersion ? { installedVersion: status.installedVersion } : {}),
+          approvedVersion: status.approvedVersion,
+          latestVersion: status.latestVersion,
+          updateAvailable: status.updateAvailable,
+          approvalPending: status.approvalPending,
+          message: status.updateAvailable
+            ? `Managed runtime ${status.approvedVersion} is available. Run /antigravity-acp update to install it.`
+            : "Managed runtime is up to date with the signed manifest.",
+        };
+      }
+      if (managedUpdateActive) throw new Error("An Antigravity ACP runtime update is already in progress.");
+      managedUpdateActive = true;
+      try {
+        if (roleTurns.size > 0 || activeStreams > 0 || runtimes.values().some(bundle => bundle.isBusy())) {
+          throw new Error("Wait for active Antigravity requests to finish before updating the managed runtime.");
+        }
+        const updated = await updateAntigravityAcpRuntime(onProgress, { configPath, mode: "managed" });
+        if (updated.changed) {
+          await closePool();
+          await stopSharedDaemons(stateDir);
+          invalidateQuota();
+          invalidateCatalog();
+          readiness = undefined;
+          launchPlan = undefined;
+          selectedLaunchPlan = undefined;
+        }
+        return {
+          mode: "update",
+          channel: "managed",
+          installedVersion: updated.version,
+          changed: updated.changed,
+          message: updated.changed
+            ? `Managed Antigravity ACP runtime updated to ${updated.version}. Subsequent turns will launch the updated binary.`
+            : `Managed Antigravity ACP runtime ${updated.version} is already installed and verified.`,
+        };
+      } finally {
+        managedUpdateActive = false;
+      }
+    },
     onModelsUpdated: models => {
       initialModels = models;
       registerAllHostProviders();
@@ -1136,6 +1227,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     baseUrl: "acp://antigravity",
     async webSearch(params: WebSearchParams) {
       if (engine.disposed) throw new Error("Antigravity ACP adapter is closed.");
+      if (managedUpdateActive) throw new Error("Antigravity ACP runtime update is in progress. Retry when it finishes.");
       const controller = new AbortController();
       const pending = runWebSearch(params, {
         requireAuth: requireAcpAuth, prepareRuntime, signal: controller.signal,
@@ -1194,6 +1286,10 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       // OMP needs a stream synchronously. Defer runtime setup behind it so
       // loading/selecting/listing models performs no ACP process activity.
       const deferred = new PiEventWriter(model);
+      if (managedUpdateActive) {
+        deferred.fail(classifyAcpFailure(new Error("Antigravity ACP runtime update is in progress. Retry when it finishes.")), false);
+        return deferred.stream;
+      }
       const routingId = options?.sessionId;
       const route = resolveSessionRoute(routingId, options?.parentSessionId);
       const ownerId = route.kind === "shadow" ? route.parentRoutingId : route.routingId || undefined;
@@ -1205,6 +1301,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       const ompNavigation = lifecycle.captureNavigation(ticket, routedContext, streamNavigationSource(activeHosts, routing, routingAttempt));
       const ompSessionContinuity = lifecycle.continuity(ticket);
       let routingFailed = false;
+      activeStreams++;
       void (async () => {
         try {
           if (options?.signal?.aborted) throw new Error("ACP request cancelled before startup");
@@ -1255,6 +1352,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
         } finally {
           if (routingFailed) routing.noteFailure(routingAttempt);
           lifecycle.finish(ticket);
+          activeStreams--;
         }
       })();
       return deferred.stream;
@@ -1267,6 +1365,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
         onProgress?: (message?: string) => void;
         onPrompt: (prompt: { message: string; placeholder?: string }) => Promise<string>;
       }) {
+        if (managedUpdateActive) throw new Error("Antigravity ACP runtime update is in progress. Retry when it finishes.");
         await prepareRuntime();
         // Always offer a fresh Google sign-in; without this a new server
         // process silently reuses the saved login and keeps the old account.
@@ -1297,6 +1396,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
         }
       },
       refreshToken: async (credentials: unknown) => {
+        if (managedUpdateActive) throw new Error("Antigravity ACP runtime update is in progress. Retry when it finishes.");
         // A refresh can be the first thing that needs a connection, and
         // every spawn uses the resolved launch plan.
         await prepareRuntime();
@@ -1346,7 +1446,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       stopObservingSessionStore();
       lifecycle.clearAllServerManagedMarks();
       if (sharedEngines.get(stateDir) === engine) sharedEngines.delete(stateDir);
-      await closeRoleTurns();
+      await Promise.allSettled([closeRoleTurns(), stopQuotaProbe()]);
     },
   };
   const stopObservingSessionStore = registerSessionStoreMutationObserver(stateDir, {

@@ -21,7 +21,9 @@ async function ready(root: string): Promise<boolean> {
     await fs.access(path.join(installed, "extension/runtime.mjs"));
     if (metadata.ompAcpBundle === 1) {
       await fs.access(path.join(installed, "extension/assets/src/acp/supervisor.mjs"));
+      await fs.access(path.join(installed, "extension/assets/src/acp/shared-daemon.mjs"));
       await fs.access(path.join(installed, "extension/assets/runtime-manifest.json"));
+      await fs.access(path.join(installed, "extension/assets/zip-archive.mjs"));
     }
     return true;
   } catch {

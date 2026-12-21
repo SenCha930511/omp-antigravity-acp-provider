@@ -1,6 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { CatalogStore } from "../extension/catalog-store.ts";
 import { PARTNER_FALLBACK_MODELS, knownModelMetadata, projectCatalog, readModels, thoughtRoute, parseThoughtRoute, selectRuntimeModel } from "../extension/model-catalog.ts";
+import type { TierConnection } from "../extension/tier-connection.ts";
+import type { SessionCleanup } from "../extension/session-cleanup.ts";
 import { offlineFallbackModels } from "../extension/index.ts";
 import { advertisedRecord, choices, resolveSelection } from "../extension/selectors.ts";
 
@@ -171,4 +177,32 @@ test("local routes reject removed models and malformed payloads", () => {
   assert.throws(() => resolveSelection(state(["other"]), thoughtRoute("removed", "high")), /no longer advertises/);
   assert.throws(() => parseThoughtRoute("__omp_acp_thought__:bad-data"), /Invalid local/);
   assert.deepEqual(resolveSelection(state(["claude"]), thoughtRoute("claude", "max")), { modelId: "claude", effort: "max" });
+});
+
+test("CatalogStore closes discovery session before discarding and closing the connection", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-catalog-close-"));
+  const events: string[] = [];
+  try {
+    const store = new CatalogStore(
+      path.join(dir, "models-cache.json"),
+      {} as SessionCleanup,
+      async () => {},
+      () => [],
+      async () => {},
+      () => ({
+        async initialize() { return { protocolVersion: 1, agentCapabilities: {}, authMethods: [] }; },
+        async authenticate() {},
+        async newSession() { return { sessionId: "disc-1", models: { availableModels: [{ modelId: "m1", name: "M1" }] } }; },
+        getSessionState() { return {}; },
+        async closeSession(id: string) { events.push(`closeSession:${id}`); return true; },
+        async discardSession(id: string) { events.push(`discardSession:${id}`); },
+        async close() { events.push("close"); },
+      }) as unknown as TierConnection,
+    );
+    const models = await store.discoverModels();
+    assert.equal(models.length, 1);
+    assert.deepEqual(events, ["closeSession:disc-1", "discardSession:disc-1", "close"]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

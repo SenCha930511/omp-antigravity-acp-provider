@@ -19,6 +19,10 @@ const agentArgs = genericCommand ? forwardedArgs : [entryOrCommand, ...forwarded
 
 const parentPid = process.ppid;
 const windowsBatch = process.platform === "win32" && /\.(?:cmd|bat)$/iu.test(agentCommand);
+if (windowsBatch && /["%\r\n]/u.test(agentCommand)) {
+	process.stderr.write("Antigravity ACP supervisor: Windows batch executable paths may not contain quotes, percent signs, or newlines\n");
+	process.exit(64);
+}
 const agent = windowsBatch
 	? spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/e:on", "/v:off", "/c", `call "${agentCommand}"`, ...agentArgs], {
 		stdio: ["pipe", "pipe", "pipe"],
@@ -42,7 +46,23 @@ const agent = windowsBatch
 const AGENT_GRACE_MS = process.platform === "win32" ? 10_000 : 750;
 
 let shuttingDown = false;
+let shutdownExitCode;
 let hardKillTimer;
+
+agent.stdin.on("error", () => {});
+process.stdout.on("error", () => shutdown("ACP stdout failed", 0));
+process.stderr.on("error", () => shutdown("ACP stderr failed", 0));
+
+const stdoutDone = new Promise((resolve) => {
+	agent.stdout.once("end", resolve);
+	agent.stdout.once("close", resolve);
+	agent.stdout.once("error", resolve);
+});
+const stderrDone = new Promise((resolve) => {
+	agent.stderr.once("end", resolve);
+	agent.stderr.once("close", resolve);
+	agent.stderr.once("error", resolve);
+});
 
 process.stdin.pipe(agent.stdin);
 agent.stdout.pipe(process.stdout);
@@ -74,19 +94,34 @@ agent.once("exit", (code, signal) => {
 	process.stdin.destroy();
 	if (!shuttingDown && signal) process.stderr.write(`Antigravity ACP agent exited on ${signal}\n`);
 	const exitCode = code ?? (signal ? 1 : 0);
+	const finalExitCode = shuttingDown && shutdownExitCode === 0 ? 0 : exitCode;
+	// Wait briefly for piped stdout/stderr to finish draining before ending
+	// forwarded stdout, so trailing RPC frames and crash diagnostics survive.
+	const drain = Promise.race([
+		Promise.allSettled([stdoutDone, stderrDone]),
+		new Promise((resolve) => {
+			const timer = setTimeout(resolve, 250);
+			timer.unref();
+		}),
+	]);
 	// The agent can exit while tool subprocesses keep its process group alive.
 	// Kill the remaining group before closing the supervisor, otherwise those
 	// children are reparented and survive logout/shutdown.
-	void signalAgent("SIGKILL").finally(() => {
+	void Promise.allSettled([drain, signalAgent("SIGKILL")]).finally(() => {
+		if (process.stdout.destroyed || !process.stdout.writable) {
+			process.exit(finalExitCode);
+			return;
+		}
 		// End forwarded stdout so the parent SDK closes immediately, then exit even
 		// though the original parent may still hold its pipe descriptors open.
-		process.stdout.end(() => process.exit(exitCode));
+		process.stdout.end(() => process.exit(finalExitCode));
 	});
 });
 
 function shutdown(_reason, exitCode) {
 	if (shuttingDown) return;
 	shuttingDown = true;
+	shutdownExitCode = exitCode;
 	clearInterval(parentWatch);
 	process.exitCode = exitCode;
 	try {

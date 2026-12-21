@@ -52,7 +52,8 @@ test("CLI quota disables agy auto-update by default and runs in the isolated quo
     await fetchCliQuota(cli);
     const [disableUpdate, probeCwd] = fs.readFileSync(recordFile, "utf8").trim().split("\n");
     assert.equal(disableUpdate, "true");
-    assert.equal(fs.realpathSync(probeCwd!), fs.realpathSync(path.join(os.tmpdir(), "omp-antigravity-acp-quota")));
+    assert.ok(path.basename(probeCwd!).startsWith("omp-antigravity-acp-quota-"), `expected ephemeral quota dir, got ${probeCwd}`);
+    assert.equal(fs.existsSync(probeCwd!), false, "ephemeral quota dir must be removed after fetchCliQuota");
 
     process.env.AGY_CLI_DISABLE_AUTO_UPDATE = "false";
     await fetchCliQuota(cli);

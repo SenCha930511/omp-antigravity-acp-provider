@@ -8,7 +8,15 @@ import { loadAdapterConfig, loadRuntimeSourcePreference, parseSharedDaemonIdleMs
 import { registerOmpAdapter } from "../extension/index.ts";
 import { keychain, secretService, type OmpCommandContext } from "../extension/auth-sync.ts";
 import { createAntigravityArgumentCompletions, createAntigravityCommandHandler, type CommandControllerDeps, type RuntimeBundleView } from "../extension/commands.ts";
-import { loadConfig, resolveDefaultPiConfigPath, resolveLegacyGeminiConfigPath, savePermissionMode } from "../extension/runtime/config.ts";
+import {
+  loadConfig,
+  migrateLegacyConfig,
+  resolveDefaultPiConfigPath,
+  resolveLegacyGeminiConfigPath,
+  resolvePiAgentDir,
+  savePermissionMode,
+  saveRuntimeUpdateMode,
+} from "../extension/runtime/config.ts";
 
 test("runtime permission config round-trips every supported mode", () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "omp-runtime-config-"));
@@ -97,6 +105,8 @@ test("OMP approval mode loads CLI config overlays in order", async t => {
   await t.test("explicit approval flags override overlays", () => {
     assert.equal(readOmpApprovalMode(agent, project, ["omp", "--approval-mode", "write", "--config=a.yml"]), "write");
     assert.equal(readOmpApprovalMode(agent, project, ["omp", "--config=a.yml", "--auto-approve"]), "yolo");
+    assert.equal(readOmpApprovalMode(agent, project, ["omp", "--auto-approve", "--approval-mode", "always-ask"]), "always-ask");
+    assert.equal(readOmpApprovalMode(agent, project, ["omp", "--approval-mode", "write", "--approval-mode=always-ask"]), "always-ask");
   });
 
   await t.test("missing and unreadable overlays leave earlier settings intact", () => {
@@ -420,4 +430,68 @@ test("the bare command and explicit status await followed permissions before lea
   deps.syncFollowedPermissions = async () => { throw new Error("Unable to sync followed permissions"); };
   await assert.rejects(handler("status", ctx), /Unable to sync followed permissions/);
   assert.deepEqual(events, []);
+});
+
+test("config normalizes off/auto-edit synonyms, preserves sibling keys, and migrates relative PI_CODING_AGENT_DIR", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "omp-config-synonyms-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "config.json");
+
+  fs.writeFileSync(file, JSON.stringify({
+    permissions: "auto-edit",
+    runtimeUpdates: "off",
+    runtimeSource: "cli",
+    nativeTools: "search",
+    sharedDaemon: true,
+  }));
+  assert.deepEqual(loadConfig(file), { permissions: "auto_edit", runtimeUpdates: "manual" });
+  const adapter = loadAdapterConfig(file);
+  assert.equal(adapter.permissions, "auto_edit");
+  assert.equal(adapter.runtimeUpdates, "manual");
+  assert.equal(adapter.runtimeSource, "cli");
+  assert.equal(adapter.nativeTools, "search");
+  assert.equal(adapter.sharedDaemon, true);
+
+  savePermissionMode("yolo", file);
+  saveRuntimeUpdateMode("notify", file);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), {
+    permissions: "yolo",
+    runtimeUpdates: "notify",
+    runtimeSource: "cli",
+    nativeTools: "search",
+    sharedDaemon: true,
+  });
+
+  fs.writeFileSync(file, "{bad");
+  assert.throws(() => savePermissionMode("default", file), SyntaxError);
+  assert.equal(fs.readFileSync(file, "utf8"), "{bad");
+  assert.throws(() => saveRuntimeUpdateMode("manual", file), SyntaxError);
+  assert.equal(fs.readFileSync(file, "utf8"), "{bad");
+
+  const prevDir = process.env.PI_CODING_AGENT_DIR;
+  try {
+    process.env.PI_CODING_AGENT_DIR = path.join(".", "relative-agent-dir");
+    assert.equal(path.isAbsolute(resolvePiAgentDir()), true);
+    assert.equal(resolvePiAgentDir(), path.resolve(path.join(".", "relative-agent-dir")));
+  } finally {
+    if (prevDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevDir;
+  }
+
+  const target = path.join(root, "omp-profile", "config.json");
+  const prevHome = process.env.HOME;
+  const fakeHome = path.join(root, "fake-home");
+  try {
+    process.env.HOME = fakeHome;
+    if (os.homedir() === fakeHome) {
+      const legacy = resolveDefaultPiConfigPath();
+      fs.mkdirSync(path.dirname(legacy), { recursive: true });
+      fs.writeFileSync(legacy, JSON.stringify({ permissions: "default" }));
+      migrateLegacyConfig(target);
+      assert.deepEqual(JSON.parse(fs.readFileSync(target, "utf8")), { permissions: "default" });
+    }
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+  }
 });
