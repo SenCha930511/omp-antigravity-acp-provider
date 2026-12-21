@@ -555,7 +555,7 @@ export class AntigravityAcpConnection {
 				new Promise<never>((_resolve, reject) => {
 					timer = setTimeout(() => {
 						void this.close();
-						reject(new AcpOperationTimeoutError(phase, timeoutMs, this.process.stderrTail));
+						reject(new AcpOperationTimeoutError(phase, timeoutMs, this.process?.stderrTail ?? ""));
 					}, timeoutMs);
 					timer.unref?.();
 				}),

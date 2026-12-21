@@ -2011,6 +2011,7 @@ export class AntigravityRuntime {
 		const parts = { ...planned, estimatedContextTokens };
 
 		let completeTurn: (() => void) | undefined;
+		let deferredFailure: { writer: PiEventWriter | undefined; error: unknown; aborted: boolean } | undefined;
 		binding.writer = writer;
 		binding.relay.beginTurn();
 		binding.turnCompletion = new Promise<void>((resolve) => { completeTurn = resolve; });
@@ -2079,7 +2080,10 @@ export class AntigravityRuntime {
 			const authReplay = !binding.ompInvalidated && !binding.abortRequested && !isAbort(error) &&
 				replayWriter === writer && replayWriter.message.content.length === 0 &&
 				!this.authReplayedWriters.has(writer) && isProcessReplayFailure(error);
-			if (!authReplay) binding.writer?.fail(error, isAbort(error));
+			if (!authReplay) {
+				deferredFailure = { writer: binding.writer, error, aborted: isAbort(error) };
+				binding.writer = undefined;
+			}
 			if (authReplay) {
 				// A side turn has no checkpoint worth keeping: drop the expired
 				// binding and let the replay reseed on a fresh process. Detach the
@@ -2105,6 +2109,8 @@ export class AntigravityRuntime {
 			binding.ompSeeding = false;
 			binding.ompSeedGuard = undefined;
 			cancelPiTools(binding, "Side turns do not execute tools");
+			this.activeShadowKeys.delete(key);
+			if (deferredFailure) deferredFailure.writer?.fail(deferredFailure.error, deferredFailure.aborted);
 		}
 		} finally {
 			this.activeShadowKeys.delete(key);
