@@ -64,9 +64,12 @@ const BARE_OAUTH_PAIR = new RegExp(
   `\\b(${BARE_PAIR_KEYS.join("|")})(\\s*[:=]\\s*)("[^"]*"|'[^']*'|[^\\s,;&)"'}\\]]+)`,
   "gi",
 );
-const BEARER_TOKEN = /\b(Bearer\s+)\S+/gi;
-const AUTHORIZATION_HEADER = /\b(authorization\s*:\s*)(?:(Bearer|Basic|Token|Digest|ApiKey|API-Key|OAuth|Negotiate)([ \t]+))?\S+/gi;
-const BASIC_TOKEN = /\b(Basic\s+)\S+/gi;
+const BEARER_TOKEN = /\b(Bearer\s+)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"']+)/gi;
+const AUTHORIZATION_DIGEST = /\b(authorization\s*:\s*)(["']?)(Digest)([ \t]+)[^\r\n]*/gi;
+const AUTHORIZATION_QUOTED = /\b(authorization\s*:\s*)(["'])(?:(Bearer|Basic|Token|ApiKey|API-Key|OAuth|Negotiate)([ \t]+))?[^"'\r\n]*\2?/gi;
+const AUTHORIZATION_SCHEME = /\b(authorization\s*:\s*)(Bearer|Basic|Token|ApiKey|API-Key|OAuth|Negotiate)([ \t]+)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"']+)/gi;
+const AUTHORIZATION_HEADER = /\b(authorization\s*:\s*)(?!["']|(?:Bearer|Basic|Token|Digest|ApiKey|API-Key|OAuth|Negotiate)\b)[^\s"']+/gi;
+const BASIC_TOKEN = /\b(Basic\s+)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"']+)/gi;
 const COOKIE_HEADER = /\b(cookie\s*:\s*)[^\r\n]+/gi;
 const GOOGLE_TOKEN = /\b(?:ya29\.[A-Za-z0-9._-]+|1\/\/[A-Za-z0-9._-]+|GOCSPX-[A-Za-z0-9_-]{12,})/g;
 const API_KEY_TOKEN = /\b(?:AIza|sk-|npm_|gh[opurs]_)[A-Za-z0-9_-]{12,}/g;
@@ -75,8 +78,11 @@ export function redactSensitiveText(text: string | undefined | null): string {
   if (!text) return "";
   return text
     .replace(URL_USERINFO, `$1${MASK}@`)
-    .replace(AUTHORIZATION_HEADER, (_match, prefix: string, scheme?: string, space?: string) =>
-      scheme ? `${prefix}${scheme}${space}${MASK}` : `${prefix}${MASK}`)
+    .replace(AUTHORIZATION_DIGEST, `$1$2$3$4${MASK}`)
+    .replace(AUTHORIZATION_QUOTED, (_match, prefix: string, quote: string, scheme?: string, space?: string) =>
+      scheme ? `${prefix}${quote}${scheme}${space}${MASK}${quote}` : `${prefix}${quote}${MASK}${quote}`)
+    .replace(AUTHORIZATION_SCHEME, `$1$2$3${MASK}`)
+    .replace(AUTHORIZATION_HEADER, `$1${MASK}`)
     .replace(COOKIE_HEADER, `$1${MASK}`)
     .replace(QUOTED_OAUTH_PAIR, `$1"${MASK}"`)
     .replace(ESCAPED_QUOTED_OAUTH_PAIR, `$1\\"${MASK}\\"`)

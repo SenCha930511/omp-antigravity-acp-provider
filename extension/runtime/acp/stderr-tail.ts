@@ -1,15 +1,15 @@
-// Bounded ring buffer for child-process stderr diagnostics. Drops upstream
-// `RAW WS MSG:` debug flood lines (unless OMP_ACP_TRACE=1) so they cannot
-// evict real crash diagnostics from the fixed-size tail buffer.
 const RAW_WS_MSG_LINE = /^(?:\[[^\]]*\]\s*)*RAW WS MSG:/u;
+const RAW_WS_NOISE_PREFIX_CHARS = 64;
 
 export interface BoundedStderrTailOptions {
 	filterRawWsMsg?: boolean;
+	onLine?: (line: string) => void;
 }
 
 export class BoundedStderrTail {
 	private readonly limit: number;
 	private readonly filterRawWsMsg: boolean;
+	private readonly onLine?: (line: string) => void;
 	private retained = "";
 	private partial = "";
 	private dropped = 0;
@@ -17,6 +17,7 @@ export class BoundedStderrTail {
 	constructor(limit = 16 * 1024, options: BoundedStderrTailOptions = {}) {
 		this.limit = Math.max(0, limit);
 		this.filterRawWsMsg = options.filterRawWsMsg ?? process.env.OMP_ACP_TRACE !== "1";
+		this.onLine = options.onLine;
 	}
 
 	get droppedNoiseLines(): number {
@@ -38,8 +39,7 @@ export class BoundedStderrTail {
 				this.partial += chunk.slice(start);
 				if (this.partial.length > this.limit) {
 					if (this.filterRawWsMsg && RAW_WS_MSG_LINE.test(this.partial)) {
-						// Keep only enough prefix to continue recognizing this noise line.
-						this.partial = this.partial.slice(0, 64);
+						this.partial = this.partial.slice(0, RAW_WS_NOISE_PREFIX_CHARS);
 					} else {
 						this.partial = this.partial.slice(-this.limit);
 					}
@@ -54,6 +54,7 @@ export class BoundedStderrTail {
 				continue;
 			}
 			this.retained = this.tail(this.retained + lineWithNewline);
+			this.onLine?.(lineWithNewline.replace(/\r?\n$/u, ""));
 		}
 	}
 

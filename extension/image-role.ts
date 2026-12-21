@@ -138,11 +138,8 @@ function matchesSubagentInput(rawInput: unknown, args: ImageArgs): boolean {
     Object.hasOwn(parsed, key) && JSON.stringify(Reflect.get(parsed, key)) === JSON.stringify(Reflect.get(args, key)));
 }
 
-function matchesDirectImageInput(rawInput: unknown, args: ImageArgs): boolean {
+function hasExactStagedImageArguments(rawInput: unknown, args: ImageArgs): boolean {
   if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) return false;
-  // The only grant is for the tool and arguments assembled from this OMP
-  // request. In particular, editable references are the staged copies, not
-  // arbitrary paths invented by the model.
   const keys = Object.keys(args);
   return Object.keys(rawInput).length === keys.length && keys.every(key =>
     Object.hasOwn(rawInput, key) && JSON.stringify(Reflect.get(rawInput, key)) === JSON.stringify(Reflect.get(args, key)));
@@ -153,7 +150,7 @@ function matchesImagePermission(request: RequestPermissionRequest, args: ImageAr
   if (!toolCall || toolCall.kind !== "other") return false;
   const name = Reflect.get(toolCall, "name");
   const { title, rawInput } = toolCall;
-  if (isImageTool(name, title)) return matchesDirectImageInput(rawInput, args);
+  if (isImageTool(name, title)) return hasExactStagedImageArguments(rawInput, args);
   // Newer agy releases (e.g. 1.5.30) expose image generation through the
   // built-in `image-generator` subagent via `invoke_subagent`.
   if (isSubagentTool(name, title)) return matchesSubagentInput(rawInput, args);
@@ -342,7 +339,7 @@ export async function generateAcpImage(request: ImageRequest, options: ImageOpti
             if (!observedImageCalls.has(id) && !grants.has(id)) rejectUnauthorized();
             return;
           }
-          if (!matchesDirectImageInput(rawInput, args)) { rejectUnauthorized(); return; }
+          if (!hasExactStagedImageArguments(rawInput, args)) { rejectUnauthorized(); return; }
           observedImageCalls.add(id);
           if (observedImageCalls.size + observedSubagentCalls.size > count) rejectUnauthorized();
           return;

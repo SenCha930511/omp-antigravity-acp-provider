@@ -26,7 +26,7 @@ export interface ResourceExhaustionOptions {
 /** Counts 429 RESOURCE_EXHAUSTED retries from agy's stderr; only a retry that follows the
  * exact 429 error counts, so prompt text, model names and other retryable errors do not. */
 export class ResourceExhaustionTracker {
-	private exhausted = false;
+	private retryFollowsResourceExhausted = false;
 	private retries = 0;
 	private nextDelayMs: number | undefined;
 	private waitedMs = 0;
@@ -58,11 +58,10 @@ export class ResourceExhaustionTracker {
 
 	noteStderrLine(line: string): void {
 		if (this.done) return;
-		// Each retry follows its own error line; another API error supersedes a 429.
-		if (API_ERROR.test(line)) this.exhausted = EXHAUSTED.test(line);
+		if (API_ERROR.test(line)) this.retryFollowsResourceExhausted = EXHAUSTED.test(line);
 		const retry = RETRY.exec(line);
-		if (!retry || !this.exhausted) return;
-		this.exhausted = false;
+		if (!retry || !this.retryFollowsResourceExhausted) return;
+		this.retryFollowsResourceExhausted = false;
 		this.retries += 1;
 		this.nextDelayMs = undefined;
 		if (retry[1]) {
@@ -85,7 +84,7 @@ export class ResourceExhaustionTracker {
 	/** The model answered: earlier retries recovered. */
 	noteProgress(): void {
 		if (this.done) return;
-		this.exhausted = false;
+		this.retryFollowsResourceExhausted = false;
 		this.retries = 0;
 		this.waitedMs = 0;
 		this.clearTimer();
@@ -108,8 +107,6 @@ export class ResourceExhaustionTracker {
 		const next = this.nextDelayMs === undefined
 			? "next retry delay unknown"
 			: `next retry in ${Number((this.nextDelayMs / 1_000).toFixed(2))}s`;
-		// Deliberately omit "quota exceeded" so classifyAcpFailure keeps prompt_rejected
-		// classification when promptFingerprinted is true and appends the hint otherwise.
 		this.onExhausted(
 			`Antigravity HTTP 429 RESOURCE_EXHAUSTED (rate limit or entitlement); ` +
 				`agy retried ${this.retries} ${times}, ${next}, without a reply. ` +

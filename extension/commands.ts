@@ -106,6 +106,7 @@ export interface CommandControllerDeps {
   getSavedSessionCount: () => number;
   resolveSessionId?: (sessionId: string) => string;
   getPermissionMode: () => string;
+  peekPermissionMode?: () => string;
   getPermissionPreference?: () => string;
   syncFollowedPermissions?: (cwd?: string) => Promise<void> | void;
   getAllRuntimes: () => RuntimeBundleView[];
@@ -574,20 +575,25 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
       const snapshot = await bundle?.runtime.snapshot();
       const permissionMode = deps.getPermissionMode();
       const omp = ompCredentialSummary(ctx);
-      const accountEmail = await antigravityAccountEmail();
       const sessionId = sessionIdOf(ctx);
       const ompApiKey = await resolveOmpApiKey(ctx, sessionId);
-      const googleAccount = accountEmail
-        ?? (auth.status === "gcp-adc" ? "signed in · gcloud Application Default Credentials"
-          : auth.status === "api-key-env" ? "signed in · GEMINI_API_KEY"
-          : auth.keyring === true ? "signed in · system keyring entry; email unavailable"
-          : auth.status === "oauth-refreshable" ? "signed in · token file; email unavailable"
-          : (await keychain.present()) === true
-            ? (process.platform === "win32"
-              ? "signed in · Windows Credential Manager; email unavailable"
-              : "signed in · keychain token; email unavailable")
-          : ompApiKey ? "signed in · OMP API key"
-          : "not signed in");
+      const accountEmail = ompApiKey || auth.status === "api-key-env" || auth.status === "gcp-adc"
+        ? undefined
+        : await antigravityAccountEmail();
+      const googleAccount = ompApiKey
+        ? "signed in · OMP API key"
+        : auth.status === "api-key-env"
+          ? "signed in · GEMINI_API_KEY"
+          : auth.status === "gcp-adc"
+            ? "signed in · gcloud Application Default Credentials"
+            : accountEmail
+              ?? (auth.keyring === true ? "signed in · system keyring entry; email unavailable"
+                : auth.status === "oauth-refreshable" ? "signed in · token file; email unavailable"
+                : (await keychain.present()) === true
+                  ? (process.platform === "win32"
+                    ? "signed in · Windows Credential Manager; email unavailable"
+                    : "signed in · keychain token; email unavailable")
+                  : "not signed in");
       const marker = omp.present === undefined ? "unknown; host did not expose the credential store"
         : omp.present ? `present · ${omp.record} · authorized ${omp.authorizedAt ?? "unknown time"}${omp.email && omp.email !== accountEmail ? ` · account ${omp.email}` : ""}`
         : "not stored; run /login or /antigravity-acp login";
@@ -704,7 +710,6 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
 
     if (command === "doctor") {
       if (value !== undefined) throw new Error("Usage: /antigravity-acp doctor");
-      await deps.syncFollowedPermissions?.();
       const sessionId = sessionIdOf(ctx);
       const auth = await inspectAcpAuth();
       const ompApiKey = await resolveOmpApiKey(ctx, sessionId);
@@ -714,7 +719,7 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
       let setup: RuntimeSetupStatus | undefined;
       try { setup = deps.getRuntimeSetup?.(); } catch { setup = undefined; }
       const policy = deps.getToolPolicy();
-      const requestedPermission = deps.getPermissionMode();
+      const requestedPermission = deps.peekPermissionMode?.() ?? deps.getPermissionMode();
       const requestedLabel = requestedPermission === "auto_edit" ? "auto-edit" : requestedPermission;
       const permissionDisplay = deps.getPermissionPreference?.() === "follow"
         ? `${requestedLabel} (follow OMP)` : requestedLabel;

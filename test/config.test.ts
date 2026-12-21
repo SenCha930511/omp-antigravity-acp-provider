@@ -462,14 +462,12 @@ test("config normalizes off/auto-edit synonyms, preserves sibling keys, and migr
     sharedDaemon: true,
   });
 
-  // Malformed JSON fails closed instead of being overwritten.
   fs.writeFileSync(file, "{bad");
   assert.throws(() => savePermissionMode("default", file), SyntaxError);
   assert.equal(fs.readFileSync(file, "utf8"), "{bad");
   assert.throws(() => saveRuntimeUpdateMode("manual", file), SyntaxError);
   assert.equal(fs.readFileSync(file, "utf8"), "{bad");
 
-  // Relative PI_CODING_AGENT_DIR resolves to an absolute path.
   const prevDir = process.env.PI_CODING_AGENT_DIR;
   try {
     process.env.PI_CODING_AGENT_DIR = path.join(".", "relative-agent-dir");
@@ -480,7 +478,6 @@ test("config normalizes off/auto-edit synonyms, preserves sibling keys, and migr
     else process.env.PI_CODING_AGENT_DIR = prevDir;
   }
 
-  // migrateLegacyConfig copies from legacy Pi path when target is missing.
   const target = path.join(root, "omp-profile", "config.json");
   const prevHome = process.env.HOME;
   const fakeHome = path.join(root, "fake-home");

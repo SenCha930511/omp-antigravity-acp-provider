@@ -743,6 +743,10 @@ test("refresh, status and account honor OMP-stored Gemini API keys", async t => 
   process.env.GEMINI_HOME = fixture.state;
   delete process.env.GEMINI_API_KEY;
   keychain.present = async () => false;
+  const tokenDir = path.join(fixture.state, "antigravity-acp");
+  fs.mkdirSync(tokenDir, { recursive: true });
+  const claims = Buffer.from(JSON.stringify({ email: "stale@example.test" })).toString("base64url");
+  fs.writeFileSync(path.join(tokenDir, "acp_token.json"), JSON.stringify({ refresh_token: "stale-refresh", id_token: `x.${claims}.y` }));
   t.after(() => {
     keychain.present = origKeychain;
     if (savedHome === undefined) delete process.env.GEMINI_HOME; else process.env.GEMINI_HOME = savedHome;
@@ -767,6 +771,7 @@ test("refresh, status and account honor OMP-stored Gemini API keys", async t => 
 
   await fixture.handler("account", fixture.ctx);
   assert.match(fixture.notices.at(-1)!, /Google account:\s+signed in · OMP API key/);
+  assert.doesNotMatch(fixture.notices.at(-1)!, /stale@example\.test/);
 });
 
 test("account accurately labels GEMINI_API_KEY and GCP ADC instead of not signed in", async t => {
@@ -786,10 +791,17 @@ test("account accurately labels GEMINI_API_KEY and GCP ADC instead of not signed
     if (savedAdc === undefined) delete process.env.GOOGLE_APPLICATION_CREDENTIALS; else process.env.GOOGLE_APPLICATION_CREDENTIALS = savedAdc;
     fs.rmSync(fixture.state, { recursive: true, force: true });
   });
+  const tokenDir = path.join(process.env.GEMINI_HOME!, "antigravity-acp");
+  fs.mkdirSync(tokenDir, { recursive: true });
+  const claims = Buffer.from(JSON.stringify({ email: "stale@example.test" })).toString("base64url");
+  const tokenPath = path.join(tokenDir, "acp_token.json");
+  fs.writeFileSync(tokenPath, JSON.stringify({ refresh_token: "stale-refresh", id_token: `x.${claims}.y` }));
   process.env.GEMINI_API_KEY = "env-secret-key";
   await fixture.handler("account", fixture.ctx);
   assert.match(fixture.notices.at(-1)!, /Google account:\s+signed in · GEMINI_API_KEY/);
+  assert.doesNotMatch(fixture.notices.at(-1)!, /stale@example\.test/);
 
+  fs.rmSync(tokenPath, { force: true });
   delete process.env.GEMINI_API_KEY;
   const adcFile = path.join(fixture.state, "adc.json");
   fs.writeFileSync(adcFile, "{}");
@@ -881,12 +893,13 @@ test("doctor produces a read-only diagnostic report without starting a runtime",
   await assert.rejects(fixture.handler("doctor extra", fixture.ctx), /Usage: \/antigravity-acp doctor/);
 });
 
-test("doctor syncs followed permissions, shows launchPlan target binary for env channel, and hides managed update flag on cli", async t => {
+test("doctor resolves followed permissions without mutating, shows launchPlan target binary for env channel, and hides managed update flag on cli", async t => {
   const fixture = makeHandler();
   t.after(() => fs.rmSync(fixture.state, { recursive: true, force: true }));
   let synced = 0;
   let permissionMode = "yolo";
   fixture.deps.getPermissionMode = () => permissionMode;
+  fixture.deps.peekPermissionMode = () => "default";
   fixture.deps.getPermissionPreference = () => "follow";
   fixture.deps.syncFollowedPermissions = async () => { synced++; permissionMode = "default"; };
   fixture.deps.inspectLaunchPlan = async () => ({
@@ -908,14 +921,14 @@ test("doctor syncs followed permissions, shows launchPlan target binary for env 
 
   await fixture.handler("doctor", fixture.ctx);
   const envReport = fixture.notices.at(-1)!;
-  assert.equal(synced, 1);
+  assert.equal(synced, 0);
+  assert.equal(permissionMode, "yolo");
   assert.match(envReport, /Permission:\s+default \(follow OMP\)/);
   assert.match(envReport, /Channel:\s+env/);
   assert.match(envReport, /Binary:\s+\/opt\/custom\/agy-acp/);
   assert.doesNotMatch(envReport, /\/unused\/managed\/agy_acp_server\.par/);
   assert.doesNotMatch(envReport, /Update available:/);
 
-  // Managed channel surfaces update availability.
   fixture.deps.inspectLaunchPlan = async () => ({
     source: "managed",
     target: { kind: "direct", value: { command: "/managed/agy_acp_server.par", args: [] } },

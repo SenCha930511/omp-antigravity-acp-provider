@@ -23,6 +23,7 @@ import {
 	MAX_PENDING_HANDSHAKES,
 	resolveDaemonLockPath,
 	resolveDaemonMetadataPath,
+	SHARED_DAEMON_STDERR_PREFIX,
 	timingSafeTokenEqual,
 	type SharedDaemonMetadata,
 } from "../extension/runtime/acp/shared-daemon-protocol.ts";
@@ -115,6 +116,26 @@ test("AcpMuxServer coalesces concurrent and late initialize requests without cac
 	mux.handleClientLine(idC, JSON.stringify({ jsonrpc: "2.0", id: 99, method: "initialize", params: { protocolVersion: 1 } }));
 	assert.equal(upstream.length, 2, "cached initialize must not hit upstream again");
 	assert.deepEqual(peerC.sent[0], { jsonrpc: "2.0", id: 99, result: { protocolVersion: 1, agentInfo: { name: "agy" } } });
+	mux.shutdown();
+});
+
+test("AcpMuxServer forwards stderr side-channel lines only to subscribed clients with active prompts", () => {
+	const mux = new AcpMuxServer({ writeUpstream: () => true });
+	const subscribed: string[] = [];
+	const plain: string[] = [];
+	const idA = mux.attachClient({
+		send: (line) => { subscribed.push(line); return true; },
+		close() {},
+	}, { stderrSideChannel: true });
+	const idB = mux.attachClient({
+		send: (line) => { plain.push(line); return true; },
+		close() {},
+	});
+	mux.handleClientLine(idA, JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/prompt", params: { sessionId: "s1", prompt: [] } }));
+	mux.handleClientLine(idB, JSON.stringify({ jsonrpc: "2.0", id: 2, method: "session/prompt", params: { sessionId: "s2", prompt: [] } }));
+	mux.broadcastStderrLine("Error 429, Message: quota, Status: RESOURCE_EXHAUSTED");
+	assert.equal(subscribed.filter(line => line.startsWith(SHARED_DAEMON_STDERR_PREFIX)).length, 1);
+	assert.equal(plain.filter(line => line.startsWith(SHARED_DAEMON_STDERR_PREFIX)).length, 0);
 	mux.shutdown();
 });
 
@@ -724,6 +745,53 @@ test("shared daemon exits automatically after idle timeout when all clients disc
 	await client.close();
 	await waitUntil(() => !isPidAlive(daemonPid) && (!upstreamPid || !isPidAlive(upstreamPid)), 5_000);
 	await waitUntil(() => !fs.existsSync(metaPath), 2_000);
+});
+
+test("shared daemon forwards upstream 429 retry stderr to the active prompt", { skip: !BUILT }, async (t) => {
+	const stateDir = makeTempDir("omp-shared-429-");
+	const agentScript = `
+		let buffer = "";
+		process.stdin.setEncoding("utf8");
+		process.stdin.on("data", (chunk) => {
+			buffer += chunk;
+			let idx;
+			while ((idx = buffer.indexOf("\\n")) >= 0) {
+				const line = buffer.slice(0, idx).trim();
+				buffer = buffer.slice(idx + 1);
+				if (!line) continue;
+				const msg = JSON.parse(line);
+				if (msg.method === "initialize") {
+					process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } }) + "\\n");
+				} else if (msg.method === "session/new") {
+					process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-shared-429" } }) + "\\n");
+				} else if (msg.method === "session/prompt") {
+					for (let i = 0; i < 3; i++) {
+						process.stderr.write("Error 429, Message: exhausted, Status: RESOURCE_EXHAUSTED\\n");
+						process.stderr.write("Encountered retryable api error. retrying in 1s\\n");
+					}
+				}
+			}
+		});
+	`;
+	const client = new TierConnection({
+		cwd: process.cwd(),
+		command: process.execPath,
+		args: ["-e", agentScript],
+		sharedDaemon: { stateDir, idleTimeoutMs: 60_000, daemonEntryPath: BUILT_DAEMON, fallbackToDirect: false },
+	});
+	t.after(async () => {
+		await client.close().catch(() => undefined);
+		await stopSharedDaemons(stateDir).catch(() => undefined);
+		fs.rmSync(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+	});
+	await client.initialize();
+	const session = await client.newSession(stateDir);
+	const started = Date.now();
+	await assert.rejects(
+		client.prompt({ sessionId: session.sessionId, prompt: [{ type: "text", text: "hi" }] }),
+		/HTTP 429 RESOURCE_EXHAUSTED/,
+	);
+	assert.ok(Date.now() - started < 5_000, "429 stall must fail rapidly over the shared daemon");
 });
 
 test("SharedDaemonTransport falls back to direct AntigravityProcess when daemon cannot start", async (t) => {

@@ -24,13 +24,14 @@ import {
 	resolveDaemonMetadataPath,
 	resolveDaemonSocketPath,
 	SHARED_DAEMON_PROTOCOL_VERSION,
+	SHARED_DAEMON_SHUTDOWN_GRACE_MS,
+	SHARED_DAEMON_STDERR_LINE_MAX_BYTES,
 	timingSafeTokenEqual,
 	type SharedDaemonMetadata,
 	type SharedDaemonStatus,
 } from "./shared-daemon-protocol.ts";
 
 const STDERR_LIMIT = 16 * 1024;
-const SHUTDOWN_GRACE_MS = process.platform === "win32" ? 10_000 : 750;
 const HANDSHAKE_TIMEOUT_MS = 5_000;
 
 interface ParsedArgs {
@@ -165,7 +166,10 @@ async function main(): Promise<void> {
 	try { fs.rmSync(errorPath, { force: true }); } catch { /* Ignore missing file. */ }
 	const socketPath = resolveDaemonSocketPath(parsed.stateDir, parsed.key);
 
-	const stderr = new BoundedStderrTail(STDERR_LIMIT);
+	let mux: AcpMuxServer;
+	const stderr = new BoundedStderrTail(STDERR_LIMIT, {
+		onLine: (line) => mux?.broadcastStderrLine(line.slice(0, SHARED_DAEMON_STDERR_LINE_MAX_BYTES)),
+	});
 	let ready = false;
 	let shuttingDown = false;
 	let shutdownExitCode: number | undefined;
@@ -173,14 +177,19 @@ async function main(): Promise<void> {
 	let hardKillTimer: NodeJS.Timeout | undefined;
 	let server: net.Server | undefined;
 
-	const agent = spawnUpstreamAgent(parsed.command, parsed.commandArgs, parsed.cwd);
+	let agent: ChildProcessWithoutNullStreams;
+	try {
+		agent = spawnUpstreamAgent(parsed.command, parsed.commandArgs, parsed.cwd);
+	} catch (error) {
+		writeStartupError(errorPath, error instanceof Error ? error.message : String(error));
+		process.exit(64);
+		return;
+	}
 	agent.stdin.on("error", () => { /* Ignore EPIPE during teardown. */ });
 	agent.stderr.setEncoding("utf8");
 	agent.stderr.on("data", (chunk: string) => {
 		stderr.push(chunk);
 	});
-
-	let mux: AcpMuxServer;
 
 	const signalAgent = async (signal: "SIGTERM" | "SIGKILL"): Promise<void> => {
 		if (!agent.pid) return;
@@ -219,7 +228,7 @@ async function main(): Promise<void> {
 		try { agent.stdin.end(); } catch { /* Already ended. */ }
 		void signalAgent("SIGTERM");
 		// Only the child's exit confirms shutdown and releases its record.
-		hardKillTimer = setTimeout(() => void signalAgent("SIGKILL"), SHUTDOWN_GRACE_MS);
+		hardKillTimer = setTimeout(() => void signalAgent("SIGKILL"), SHARED_DAEMON_SHUTDOWN_GRACE_MS);
 	};
 
 	agent.once("error", (error) => {
@@ -395,7 +404,7 @@ async function main(): Promise<void> {
 						close: () => {
 							if (!socket.destroyed) socket.destroy();
 						},
-					});
+					}, { stderrSideChannel: hello.stderrSideChannel === true });
 					if (clientId === -1) {
 						socket.destroy();
 						return;

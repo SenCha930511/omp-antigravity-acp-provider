@@ -51,7 +51,7 @@ interface SearchDeps {
   signal: AbortSignal;
   reuse?: WarmSearchPool;
   credentialKey?: (apiKey?: string) => string;
-  resolveRedirect?: (url: URL, signal: AbortSignal) => Promise<URL | undefined>;
+  resolveRedirect?: (url: URL, signal: AbortSignal) => Promise<URL | null | undefined>;
 }
 
 type ToolUpdate = Extract<SessionUpdate, { sessionUpdate: "tool_call" | "tool_call_update" }>;
@@ -116,12 +116,17 @@ function publicSourceUrl(value: unknown): URL | undefined {
 function isNonPublicIpv4(a: number, b: number, c = 0): boolean {
   return a === 0 || a === 10 || a === 127 || (a === 100 && b >= 64 && b <= 127)
     || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)
-    || (a === 192 && b === 0 && c === 0) || (a === 198 && (b === 18 || b === 19)) || a >= 224;
+    || (a === 192 && b === 0 && (c === 0 || c === 2)) || (a === 192 && b === 88 && c === 99)
+    || (a === 198 && (b === 18 || b === 19)) || (a === 198 && b === 51 && c === 100)
+    || (a === 203 && b === 0 && c === 113) || a >= 224;
 }
 
 export function isNonPublicHost(hostname: string): boolean {
   const host = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/g, "");
-  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) return true;
+  if (!host) return true;
+  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")
+    || host.endsWith(".internal") || host.endsWith(".localdomain") || host.endsWith(".home.arpa")) return true;
+  if (!host.includes(".") && !host.includes(":")) return true;
   if (
     host === "::1" || host === "::"
     || host === "0:0:0:0:0:0:0:1" || host === "0:0:0:0:0:0:0:0"
@@ -148,7 +153,7 @@ function isGroundingRedirect(url: URL): boolean {
     && url.pathname.startsWith(GROUNDING_REDIRECT_PREFIX);
 }
 
-async function defaultResolveRedirect(url: URL, signal: AbortSignal): Promise<URL | undefined> {
+async function defaultResolveRedirect(url: URL, signal: AbortSignal): Promise<URL | null | undefined> {
   if (!isGroundingRedirect(url)) return undefined;
   const timeout = AbortSignal.timeout(REDIRECT_TIMEOUT_MS);
   const combined = AbortSignal.any([signal, timeout]);
@@ -159,7 +164,8 @@ async function defaultResolveRedirect(url: URL, signal: AbortSignal): Promise<UR
       const location = response.headers.get("location");
       if (!location) return undefined;
       const resolved = publicSourceUrl(new URL(location, url).href);
-      if (!resolved || isGroundingRedirect(resolved) || isNonPublicHost(resolved.hostname)) return undefined;
+      if (!resolved || isNonPublicHost(resolved.hostname)) return null;
+      if (isGroundingRedirect(resolved)) return undefined;
       return resolved;
     } finally {
       await response.body?.cancel().catch(() => undefined);
@@ -171,9 +177,9 @@ async function defaultResolveRedirect(url: URL, signal: AbortSignal): Promise<UR
 
 async function resolveGroundingRedirects(
   urls: Iterable<URL>,
-  resolveRedirect: (url: URL, signal: AbortSignal) => Promise<URL | undefined>,
+  resolveRedirect: (url: URL, signal: AbortSignal) => Promise<URL | null | undefined>,
   signal: AbortSignal,
-): Promise<Map<string, URL>> {
+): Promise<{ resolved: Map<string, URL>; rejected: Set<string> }> {
   const redirects = new Map<string, URL>();
   for (const url of urls) {
     if (isGroundingRedirect(url) && !redirects.has(url.href)) {
@@ -182,18 +188,20 @@ async function resolveGroundingRedirects(
     }
   }
   const resolved = new Map<string, URL>();
-  if (!redirects.size) return resolved;
+  const rejected = new Set<string>();
+  if (!redirects.size) return { resolved, rejected };
   const entries = [...redirects.entries()];
   let next = 0;
   const workers = Array.from({ length: Math.min(REDIRECT_CONCURRENCY, entries.length) }, async () => {
     while (!signal.aborted && next < entries.length) {
       const [href, url] = entries[next++];
       const target = await resolveRedirect(url, signal).catch(() => undefined);
-      if (target) resolved.set(href, target);
+      if (target === null) rejected.add(href);
+      else if (target) resolved.set(href, target);
     }
   });
   await Promise.all(workers);
-  return resolved;
+  return { resolved, rejected };
 }
 
 function matchesSite(url: URL, site: string): boolean {
@@ -346,7 +354,7 @@ async function searchResult(
   calls: SearchCall[],
   limit: number,
   filters: WebSearchParams["parsedQuery"],
-  resolveRedirect: (url: URL, signal: AbortSignal) => Promise<URL | undefined>,
+  resolveRedirect: (url: URL, signal: AbortSignal) => Promise<URL | null | undefined>,
   signal: AbortSignal,
 ) {
   // Older ACP servers sometimes omit the programmatic tool name. Accept the
@@ -398,8 +406,9 @@ async function searchResult(
       addRedirect(publicSourceUrl(record(value)?.url));
     }
   }
-  const resolvedRedirects = await resolveGroundingRedirects(redirectInputs, resolveRedirect, signal);
-  const canonical = (url: URL): URL => resolvedRedirects.get(url.href) ?? url;
+  const { resolved: resolvedRedirects, rejected: rejectedRedirects } = await resolveGroundingRedirects(redirectInputs, resolveRedirect, signal);
+  const canonical = (url: URL): URL | undefined =>
+    rejectedRedirects.has(url.href) ? undefined : resolvedRedirects.get(url.href) ?? url;
   const provenance = hasNativeOutputs ? "native" : "model";
 
   const verified = new Set<string>();
@@ -408,6 +417,7 @@ async function searchResult(
   const excluded = filters?.excludedSites?.filter(site => site.trim()) ?? [];
   for (const rawUrl of rawCandidates) {
     const url = canonical(rawUrl);
+    if (!url) continue;
     if ((included.length && !included.some(site => matchesSite(url, site))) || excluded.some(site => matchesSite(url, site))) {
       mixedScope = true;
       continue;
@@ -424,7 +434,7 @@ async function searchResult(
     const rawUrl = publicSourceUrl(source?.url);
     if (!rawUrl) continue;
     const url = canonical(rawUrl);
-    if (!verified.has(url.href) || sources.has(url.href)) continue;
+    if (!url || !verified.has(url.href) || sources.has(url.href)) continue;
     sources.set(url.href, { url: url.href, title: nonempty(source?.title) ?? url.hostname,
       ...(nonempty(source?.snippet) ? { snippet: nonempty(source?.snippet) } : {}),
       ...(nonempty(source?.publishedDate) ? { publishedDate: nonempty(source?.publishedDate) } : {}),
@@ -444,7 +454,7 @@ async function searchResult(
     const rawUrl = publicSourceUrl(citation?.url);
     if (!rawUrl) continue;
     const url = canonical(rawUrl);
-    if (!returnedUrls.has(url.href) || citations.has(url.href)) continue;
+    if (!url || !returnedUrls.has(url.href) || citations.has(url.href)) continue;
     const citedText = nonempty(citation?.citedText);
     citations.set(url.href, { url: url.href, title: nonempty(citation?.title) ?? sources.get(url.href)!.title,
       ...(citedText ? { citedText } : {}),

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { getEventListeners } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -137,7 +138,6 @@ test("SharedDaemonTransport direct fallback releases output lock and closes prom
     { stateDir, daemonEntryPath: missingDaemon, fallbackToDirect: true },
   );
   try {
-    // Wait until connect() fails and starts the direct fallback process.
     const deadline = Date.now() + 3_000;
     let fallback: { output: WritableStream<Uint8Array> } | undefined;
     while (Date.now() < deadline) {
@@ -154,6 +154,26 @@ test("SharedDaemonTransport direct fallback releases output lock and closes prom
     assert.ok(exit.code === 0 || exit.signal === "SIGTERM", `unexpected exit: ${JSON.stringify(exit)}`);
     assert.ok(Date.now() - closeStarted < 5_000, "direct fallback should exit promptly");
   } finally {
+    await transport.close().catch(() => undefined);
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("SharedDaemonTransport direct fallback forwards stderr lines to subscribers", async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-fallback-stderr-"));
+  const script = "process.stderr.write('Error 429, Message: quota, Status: RESOURCE_EXHAUSTED\\n'); setInterval(() => {}, 1000);";
+  const transport = new SharedDaemonTransport(
+    { cwd: stateDir, command: process.execPath, args: ["-e", script] },
+    { stateDir, daemonEntryPath: path.join(stateDir, "missing-daemon.mjs"), fallbackToDirect: true },
+  );
+  const lines: string[] = [];
+  const unsubscribe = transport.onStderrLine((line) => lines.push(line));
+  try {
+    const deadline = Date.now() + 3_000;
+    while (Date.now() < deadline && lines.length === 0) await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(lines, ["Error 429, Message: quota, Status: RESOURCE_EXHAUSTED"]);
+  } finally {
+    unsubscribe();
     await transport.close().catch(() => undefined);
     fs.rmSync(stateDir, { recursive: true, force: true });
   }
@@ -245,7 +265,6 @@ test("TierConnection does not flush held AgentNoticeFilter text into a steer-mut
   await conn.emitHeldNotice("s1", true);
   assert.deepEqual(emitted, []);
 
-  // Also verify promptWithContinuations stops when userSignal is aborted.
   let calls = 0;
   conn.maxContinuations = 3;
   conn.promptForModel = async () => { calls++; return { stopReason: "max_tokens" }; };
@@ -281,7 +300,6 @@ test("awaitContinuation honors queue-mode steer after tool return and cleans up 
       lastToolBoundaryUsageSource: "none",
     };
 
-    // Case 1: queue-mode steer after tool results are returned mutes chunks instead of aborting.
     const writer1 = {
       finished: false,
       noteServerContextTokens() {},
@@ -298,7 +316,6 @@ test("awaitContinuation honors queue-mode steer after tool return and cleans up 
     turn.resolve();
     await wait1;
 
-    // Case 2: once writer2 yields a tool boundary, aborting signal2 must not cancel continuation 3.
     const turn2 = Promise.withResolvers<void>();
     binding.turnCompletion = turn2.promise;
     const writer2 = {
@@ -312,6 +329,7 @@ test("awaitContinuation honors queue-mode steer after tool return and cleans up 
     runtime.yieldToolBoundary(binding);
     await wait2;
     assert.equal(writer2.finished, true);
+    assert.equal(getEventListeners(controller2.signal, "abort").length, 0);
 
     const writer3 = {
       finished: false,
@@ -430,7 +448,6 @@ test("runShadow rejects concurrent duplicate side requests and rebuilds unseeded
     });
     const route = { kind: "shadow", routingId: "btw-1", parentRoutingId: "main-parent" };
 
-    // Concurrent calls on same parent reject immediately before racing dropBinding.
     const first = provider.runShadow(route, baseModel("gemini-3.8-flash"), ctx, { sessionId: "btw-1", parentSessionId: "main-parent" }, makeWriter());
     await assert.rejects(
       provider.runShadow(route, baseModel("gemini-3.8-flash"), ctx, { sessionId: "btw-1", parentSessionId: "main-parent" }, makeWriter()),
@@ -440,7 +457,6 @@ test("runShadow rejects concurrent duplicate side requests and rebuilds unseeded
     releasePrompt();
     await first;
 
-    // Simulate an unseeded binding left after a pre-dispatch error for model A, then call with model B.
     const bindings = (runtime as unknown as { resolvedBindings: Set<{ key: string; shadow?: unknown; modelId: string }> }).resolvedBindings;
     for (const b of bindings) if (b.key.includes("main-parent")) b.shadow = undefined;
     releasePrompt = undefined;

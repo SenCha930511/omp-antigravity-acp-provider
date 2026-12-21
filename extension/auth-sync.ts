@@ -322,7 +322,12 @@ export async function removeOmpCredentialRecord(ctx: OmpCommandContext | undefin
   try {
     const credentials = ompCredentialStore(ctx);
     if (!credentials?.remove || !credentials.getOAuth) return "unavailable";
-    if (!credentials.getOAuth("antigravity-acp-provider")) return "absent";
+    let hasApiKey = false;
+    try {
+      const apiKey = await ctx?.modelRegistry?.authStorage?.getApiKey?.("antigravity-acp-provider");
+      hasApiKey = typeof apiKey === "string" && apiKey.trim().length > 0;
+    } catch {}
+    if (!credentials.getOAuth("antigravity-acp-provider") && !hasApiKey) return "absent";
     await credentials.remove("antigravity-acp-provider");
     try { await ctx?.modelRegistry?.refreshProvider?.("antigravity-acp-provider", "online"); } catch { /* advisory only */ }
     return "removed";

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { AcpFailure, classifyAcpFailure } from "../extension/acp-errors.ts";
-import { AntigravityAcpError, redactTail } from "../extension/runtime/acp/errors.ts";
+import { AcpOperationTimeoutError, AntigravityAcpError, redactTail } from "../extension/runtime/acp/errors.ts";
 import { cloakText, turnsAway } from "../extension/prompt-cloak.ts";
 import { cleanOmpSystemInstructions } from "../extension/tool-routing.ts";
 import { ColdRebuildSeedOverflowError } from "../extension/runtime/prompt.ts";
@@ -132,6 +132,19 @@ test("redactTail masks JSON Authorization headers, quoted Bearer values, and sec
   const cookies = redactTail("Cookie: session=abc123; csrf=xyz789\nnext line");
   assert.doesNotMatch(cookies, /abc123|xyz789/u);
   assert.match(cookies, /next line$/u);
+  const digest = redactTail('Authorization: Digest username="u", response="secret"');
+  assert.doesNotMatch(digest, /response="secret"/u);
+  const tokenHeader = redactTail("Authorization: Token my_secret_token");
+  assert.doesNotMatch(tokenHeader, /my_secret_token/u);
+});
+
+test("AcpOperationTimeoutError keeps timeout classification with rule-matching stderr", () => {
+  const failure = classifyAcpFailure(new AcpOperationTimeoutError("initialize", 90_000,
+    "Error 429, Message: exhausted, Status: RESOURCE_EXHAUSTED")) as AcpFailure;
+  assert.equal(failure.code, "timeout");
+  assert.match(failure.message, /timed out/u);
+  const authTail = classifyAcpFailure(new AcpOperationTimeoutError("initialize", 90_000, "authentication required")) as AcpFailure;
+  assert.equal(authTail.code, "timeout");
 });
 
 test("OAuth token refresh EOF is a transport failure with proxy guidance", () => {

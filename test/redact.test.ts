@@ -62,6 +62,16 @@ test("masks camelCase, hyphenated, header and bare token shapes", () => {
     "http://localhost:8080/callback#code=***&state=***");
 });
 
+test("masks quoted, Digest, Token, and ApiKey Authorization headers", () => {
+  assert.equal(redactSensitiveText('Authorization: "Bearer another-secret-654321"'), 'Authorization: "Bearer ***"');
+  assert.equal(redactSensitiveText("Authorization: 'Basic dXNlcjpwYXNz'"), "Authorization: 'Basic ***'");
+  assert.equal(redactSensitiveText('Authorization: "raw_secret" x'), 'Authorization: "***" x');
+  assert.equal(redactSensitiveText('Authorization: Digest username="u", response="secret"'), "Authorization: Digest ***");
+  assert.equal(redactSensitiveText("Authorization: Token my_secret_token"), "Authorization: Token ***");
+  assert.equal(redactSensitiveText("Authorization: ApiKey secret123"), "Authorization: ApiKey ***");
+  assert.equal(redactSensitiveText('Authorization: Bearer "secret with space"'), "Authorization: Bearer ***");
+});
+
 test("keeps diagnostics with ambiguous keys intact", () => {
   assert.equal(redactSensitiveText("process exited with failure, exit code=1"), "process exited with failure, exit code=1");
   assert.equal(redactSensitiveText("state=running"), "state=running");

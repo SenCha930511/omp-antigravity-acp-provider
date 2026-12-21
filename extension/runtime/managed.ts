@@ -266,9 +266,14 @@ export async function checkAntigravityAcpUpdate(
 	};
 }
 
+export interface ManagedUpdateOptions extends ManagedConfigOptions {
+	resolveLatestRelease?: ManagedInstallSeams["resolveLatestRelease"];
+	installRuntime?: ManagedInstallSeams["installRuntime"];
+}
+
 export async function updateAntigravityAcpRuntime(
 	onProgress?: (message: string) => void,
-	options: ManagedConfigOptions = {},
+	options: ManagedUpdateOptions = {},
 ): Promise<{ version: string; changed: boolean; binary: string }> {
 	configureDefaultAuth();
 	const mode = options.mode ?? "auto";
@@ -279,15 +284,13 @@ export async function updateAntigravityAcpRuntime(
 			"The selected Antigravity ACP runtime is externally managed. Update it with its own installer; no managed runtime was installed.",
 		);
 	}
-	const { release, officialVersion } = await resolveLatestRelease(platformKey(), true);
-	if (compareRuntimeVersions(release.version, officialVersion) < 0) {
-		throw new AntigravityAcpError(
-			"spawn",
-			`Antigravity ACP ${officialVersion} is in the official registry but its signed runtime manifest is not available yet`,
-		);
-	}
-	onProgress?.(`Verified signed runtime manifest for Antigravity ACP ${release.version}.`);
-	return installRuntime(release, onProgress);
+	const latestRelease = options.resolveLatestRelease ?? resolveLatestRelease;
+	const install = options.installRuntime ?? installRuntime;
+	const { release, officialVersion } = await latestRelease(platformKey(), true);
+	onProgress?.(compareRuntimeVersions(release.version, officialVersion) < 0
+		? `Signed runtime manifest approves Antigravity ACP ${release.version}; the official registry lists ${officialVersion} without a signed manifest yet.`
+		: `Verified signed runtime manifest for Antigravity ACP ${release.version}.`);
+	return install(release, onProgress);
 }
 
 async function ensureOnce(
@@ -311,9 +314,6 @@ async function ensureOnce(
 			hasEnvOverride = false;
 		}
 	}
-	// Repair lost execute bits BEFORE launch resolution so a non-executable
-	// agy_acp_server.par neither bypasses manual/notify policies nor falls
-	// through to an unverified PATH executable in auto mode.
 	let repairedDir: string | undefined;
 	if ((mode === "managed" || !hasEnvOverride) && fs.existsSync(currentDir)) {
 		repairedDir = currentDir;
@@ -327,8 +327,6 @@ async function ensureOnce(
 	}
 	let managedLaunch: AntigravityLaunch | undefined;
 	if (mode === "managed") {
-		// Never let AGY_ACP_BIN (e.g. a stale adapter wrapper) blind managed
-		// integrity checks or update policy enforcement.
 		managedLaunch = resolveManagedLaunch();
 	} else {
 		let launch: AntigravityLaunch | undefined;
@@ -1135,11 +1133,22 @@ function pointCurrentAt(root: string, destination: string): void {
 	try {
 		fs.renameSync(temporary, current);
 	} catch (error) {
-		try { fs.rmSync(temporary, { recursive: true, force: true }); } catch { /* Best effort cleanup. */ }
+		try { fs.rmSync(temporary, { recursive: true, force: true }); } catch {}
 		if (moved) fs.renameSync(backup, current);
 		throw error;
 	}
 	if (moved) fs.rmSync(backup, { recursive: true, force: true });
+}
+
+function readWritableAuthSettings(settingsFile: string): Record<string, unknown> | undefined {
+	if (!fs.existsSync(settingsFile)) return {};
+	try {
+		const parsed: unknown = JSON.parse(fs.readFileSync(settingsFile, "utf8"));
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+		return parsed as Record<string, unknown>;
+	} catch {
+		return undefined;
+	}
 }
 
 function configureDefaultAuth(): void {
@@ -1149,18 +1158,9 @@ function configureDefaultAuth(): void {
 	const tokenFile = path.join(directory, "acp_token.json");
 	const cliTokenFile = path.join(directory, "antigravity-oauth-token");
 	if (fs.existsSync(tokenFile) || fs.existsSync(cliTokenFile)) return;
-	let settings: Record<string, unknown> = {};
-	if (fs.existsSync(settingsFile)) {
-		try {
-			const parsed: unknown = JSON.parse(fs.readFileSync(settingsFile, "utf8"));
-			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
-			settings = parsed as Record<string, unknown>;
-			if (settings.auth && typeof settings.auth === "object") return;
-		} catch {
-			// Never overwrite a corrupt settings.json file.
-			return;
-		}
-	}
+	const settings = readWritableAuthSettings(settingsFile);
+	if (settings === undefined) return;
+	if (settings.auth && typeof settings.auth === "object") return;
 	if (inspectAntigravityAuth(directory).status === "gcp-adc") return;
 	fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
 	const type = usableApiKey(process.env.GEMINI_API_KEY) ? "gemini-api-key" : "oauth-personal";
@@ -1169,7 +1169,7 @@ function configureDefaultAuth(): void {
 		fs.writeFileSync(temporary, `${JSON.stringify({ ...settings, auth: { type } }, null, 2)}\n`, { mode: 0o600 });
 		fs.renameSync(temporary, settingsFile);
 	} finally {
-		try { fs.rmSync(temporary, { force: true }); } catch { /* Best effort cleanup. */ }
+		try { fs.rmSync(temporary, { force: true }); } catch {}
 	}
 }
 

@@ -18,28 +18,23 @@ test("ResourceExhaustionTracker counts only retries following 429 RESOURCE_EXHAU
     startupMarginMs: 60_000,
   });
   try {
-    // Retry without preceding 429 RESOURCE_EXHAUSTED is ignored.
     tracker.noteStderrLine("Encountered retryable api error. retrying in 4s");
     assert.equal(tracker.retryCount, 0);
 
-    // Another HTTP error supersedes a prior 429.
     tracker.noteStderrLine("Error 429, Message: quota, Status: RESOURCE_EXHAUSTED");
     tracker.noteStderrLine("Error 503, Message: unavailable, Status: UNAVAILABLE");
     tracker.noteStderrLine("Encountered retryable api error. retrying in 2s");
     assert.equal(tracker.retryCount, 0);
 
-    // First valid 429 retry (750ms).
     tracker.noteStderrLine("Error 429, Message: quota, Status: RESOURCE_EXHAUSTED");
     tracker.noteStderrLine("Encountered retryable api error. retrying in 750ms");
     assert.equal(tracker.retryCount, 1);
     assert.equal(tracker.nextRetryDelayMs, 750);
     assert.equal(fired.length, 0);
 
-    // Model progress resets retry accounting.
     tracker.noteProgress();
     assert.equal(tracker.retryCount, 0);
 
-    // Duration parsing across compound units and firing past maxRetries.
     tracker.noteStderrLine("Error 429, Message: quota, Status: RESOURCE_EXHAUSTED");
     tracker.noteStderrLine("Encountered retryable api error. retrying in 1s");
     assert.equal(tracker.retryCount, 1);
@@ -126,7 +121,6 @@ test("AntigravityAcpConnection fast-fails 429 RESOURCE_EXHAUSTED retry stalls an
             process.stderr.write("Error 429, Message: exhausted, Status: RESOURCE_EXHAUSTED\\n");
             process.stderr.write("Encountered retryable api error. retrying in 1s\\n");
           }
-          // Never answer session/prompt; without fast-fail this hangs until watchdog.
         }
       }
     });
@@ -152,7 +146,6 @@ test("AntigravityAcpConnection fast-fails 429 RESOURCE_EXHAUSTED retry stalls an
     await connection.process.exited;
     assert.equal(connection.process.alive, false);
 
-    // Ensure OMP failure classification still distinguishes genuine quota from fingerprinted 429.
     const normal = classifyAcpFailure(err) as AcpFailure;
     assert.equal(normal.code, "quota");
     assert.match(normal.message, /quota exceeded/iu);

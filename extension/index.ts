@@ -425,6 +425,8 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
   }
 
   const roleTurns = new Map<AbortController, Promise<unknown>>();
+  let managedUpdateActive = false;
+  let activeStreams = 0;
 
   async function closeRoleTurns() {
     for (const controller of roleTurns.keys()) controller.abort();
@@ -840,6 +842,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
 
   async function generateImage(model: { id: string }, request: ImageRequest, options?: ImageOptions) {
     if (engine.disposed) throw new Error("Antigravity ACP is shutting down.");
+    if (managedUpdateActive) throw new Error("Antigravity ACP runtime update is in progress. Retry when it finishes.");
     if (model.id !== IMAGE_MODEL.id) throw new Error(`Unsupported Antigravity image model: ${model.id}`);
     const controller = new AbortController();
     const signal = options?.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
@@ -1138,6 +1141,9 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     getSavedSessionCount: savedSessionCount,
     resolveSessionId: id => routing.resolve(id),
     getPermissionMode: () => permissionMode,
+    peekPermissionMode: () => permissionPreference === "follow"
+      ? resolveAdapterPermissionMode("follow", path.dirname(stateDir), process.cwd())
+      : permissionMode,
     getPermissionPreference: () => permissionPreference,
     getAllRuntimes: () => runtimes.values(),
     closeAllRuntimes: closePool,
@@ -1186,28 +1192,34 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
             : "Managed runtime is up to date with the signed manifest.",
         };
       }
-      if (roleTurns.size > 0 || runtimes.values().some(bundle => bundle.isBusy())) {
-        throw new Error("Wait for active Antigravity requests to finish before updating the managed runtime.");
+      if (managedUpdateActive) throw new Error("An Antigravity ACP runtime update is already in progress.");
+      managedUpdateActive = true;
+      try {
+        if (roleTurns.size > 0 || activeStreams > 0 || runtimes.values().some(bundle => bundle.isBusy())) {
+          throw new Error("Wait for active Antigravity requests to finish before updating the managed runtime.");
+        }
+        const updated = await updateAntigravityAcpRuntime(onProgress, { configPath, mode: "managed" });
+        if (updated.changed) {
+          await closePool();
+          await stopSharedDaemons(stateDir);
+          invalidateQuota();
+          invalidateCatalog();
+          readiness = undefined;
+          launchPlan = undefined;
+          selectedLaunchPlan = undefined;
+        }
+        return {
+          mode: "update",
+          channel: "managed",
+          installedVersion: updated.version,
+          changed: updated.changed,
+          message: updated.changed
+            ? `Managed Antigravity ACP runtime updated to ${updated.version}. Subsequent turns will launch the updated binary.`
+            : `Managed Antigravity ACP runtime ${updated.version} is already installed and verified.`,
+        };
+      } finally {
+        managedUpdateActive = false;
       }
-      const updated = await updateAntigravityAcpRuntime(onProgress, { configPath, mode: "managed" });
-      if (updated.changed) {
-        await closePool();
-        await stopSharedDaemons(stateDir);
-        invalidateQuota();
-        invalidateCatalog();
-        readiness = undefined;
-        launchPlan = undefined;
-        selectedLaunchPlan = undefined;
-      }
-      return {
-        mode: "update",
-        channel: "managed",
-        installedVersion: updated.version,
-        changed: updated.changed,
-        message: updated.changed
-          ? `Managed Antigravity ACP runtime updated to ${updated.version}. Subsequent turns will launch the updated binary.`
-          : `Managed Antigravity ACP runtime ${updated.version} is already installed and verified.`,
-      };
     },
     onModelsUpdated: models => {
       initialModels = models;
@@ -1225,6 +1237,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     baseUrl: "acp://antigravity",
     async webSearch(params: WebSearchParams) {
       if (engine.disposed) throw new Error("Antigravity ACP adapter is closed.");
+      if (managedUpdateActive) throw new Error("Antigravity ACP runtime update is in progress. Retry when it finishes.");
       const controller = new AbortController();
       const pending = runWebSearch(params, {
         requireAuth: requireAcpAuth, prepareRuntime, signal: controller.signal,
@@ -1283,6 +1296,10 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       // OMP needs a stream synchronously. Defer runtime setup behind it so
       // loading/selecting/listing models performs no ACP process activity.
       const deferred = new PiEventWriter(model);
+      if (managedUpdateActive) {
+        deferred.fail(classifyAcpFailure(new Error("Antigravity ACP runtime update is in progress. Retry when it finishes.")), false);
+        return deferred.stream;
+      }
       const routingId = options?.sessionId;
       const route = resolveSessionRoute(routingId, options?.parentSessionId);
       const ownerId = route.kind === "shadow" ? route.parentRoutingId : route.routingId || undefined;
@@ -1292,6 +1309,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
         previous => { replacedOwner = previous; }, { foreground });
       const routingAttempt: RoutingAttempt | undefined = routing.noteStream(routingId, ticket.scope, replacedOwner);
       let routingFailed = false;
+      activeStreams++;
       void (async () => {
         try {
           if (options?.signal?.aborted) throw new Error("ACP request cancelled before startup");
@@ -1341,6 +1359,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
         } finally {
           if (routingFailed) routing.noteFailure(routingAttempt);
           lifecycle.finish(ticket);
+          activeStreams--;
         }
       })();
       return deferred.stream;
@@ -1353,6 +1372,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
         onProgress?: (message?: string) => void;
         onPrompt: (prompt: { message: string; placeholder?: string }) => Promise<string>;
       }) {
+        if (managedUpdateActive) throw new Error("Antigravity ACP runtime update is in progress. Retry when it finishes.");
         await prepareRuntime();
         // Always offer a fresh Google sign-in; without this a new server
         // process silently reuses the saved login and keeps the old account.
@@ -1383,6 +1403,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
         }
       },
       refreshToken: async (credentials: unknown) => {
+        if (managedUpdateActive) throw new Error("Antigravity ACP runtime update is in progress. Retry when it finishes.");
         // A refresh can be the first thing that needs a connection, and
         // every spawn uses the resolved launch plan.
         await prepareRuntime();

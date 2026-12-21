@@ -185,7 +185,7 @@ export async function fetchCliQuota(cliPath: string, signal?: AbortSignal): Prom
       signal,
     }));
   } finally {
-    try { fs.rmSync(cwd, { recursive: true, force: true }); } catch { /* Best effort cleanup. */ }
+    try { fs.rmSync(cwd, { recursive: true, force: true }); } catch {}
   }
 }
 

@@ -31,7 +31,6 @@ export class AcpOperationTimeoutError extends AntigravityAcpError {
 			"timeout",
 			`Antigravity ACP ${phase} timed out after ${timeoutMs}ms${detail ? `: ${detail}` : ""}`,
 		);
-		this.name = "AcpOperationTimeoutError";
 	}
 }
 
@@ -56,8 +55,15 @@ function redactAll(text: string): string {
 			/(\\"(?:authorization|cookie|set-cookie|access_token|refresh_token|id_token|client_secret|api[-_]?key)\\"\s*:\s*)(?:\\"(?:\\\\|\\[^"]|[^"\\])*\\"|[^\s,}\]]+)/giu,
 			'$1\\"<redacted>\\"',
 		)
-		.replace(/(\bauthorization\s*[:=]\s*["']?(?:(?:bearer|basic)\s+)?)[^"'\s,;]+/giu, "$1<redacted>")
+		.replace(/(\bauthorization\s*[:=]\s*)(["']?)(digest)([ \t]+)[^\r\n]*/giu, "$1$2$3$4<redacted>")
+		.replace(/(\bauthorization\s*[:=]\s*)(["'])(?:(bearer|basic|token|apikey|api-key|oauth|negotiate)([ \t]+))?[^"'\r\n]*\2?/giu,
+			(_match, prefix: string, quote: string, scheme?: string, space?: string) =>
+				scheme ? `${prefix}${quote}${scheme}${space}<redacted>${quote}` : `${prefix}${quote}<redacted>${quote}`)
+		.replace(/(\bauthorization\s*[:=]\s*)(bearer|basic|token|apikey|api-key|oauth|negotiate)([ \t]+)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"']+)/giu,
+			"$1$2$3<redacted>")
+		.replace(/(\bauthorization\s*[:=]\s*)(?!["']|(?:bearer|basic|token|digest|apikey|api-key|oauth|negotiate)\b)[^\s"']+/giu, "$1<redacted>")
 		.replace(/(\b(?:set-)?cookie\s*[:=]\s*)[^\r\n"']+/giu, "$1<redacted>")
+		.replace(/\b(bearer|basic)([ \t]+)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"']+)/giu, "$1$2<redacted>")
 		.replace(
 			/((?:["']?(?:access_token|refresh_token|id_token|client_secret|api[-_]?key)["']?)\s*[:=]\s*["']?)[^"'\s,;&}]+/giu,
 			"$1<redacted>",

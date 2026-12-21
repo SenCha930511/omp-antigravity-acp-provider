@@ -798,7 +798,7 @@ export class AntigravityRuntime {
 				},
 			});
 		} catch (error) {
-			try { rmSync(quotaCwd, { recursive: true, force: true }); } catch { /* Best effort cleanup. */ }
+			try { rmSync(quotaCwd, { recursive: true, force: true }); } catch {}
 			throw error;
 		}
 		try {
@@ -842,7 +842,7 @@ export class AntigravityRuntime {
 					try {
 						await connection.close();
 					} finally {
-						try { rmSync(quotaCwd, { recursive: true, force: true }); } catch { /* Best effort cleanup. */ }
+						try { rmSync(quotaCwd, { recursive: true, force: true }); } catch {}
 					}
 				}
 			}
@@ -1342,11 +1342,11 @@ export class AntigravityRuntime {
 				binding.pendingContextFingerprint = this.ompMessagesFingerprint(context.messages);
 			binding.pendingConversationFingerprint = this.ompMessagesFingerprint(context.messages.filter(message => message.role !== 'system'));
 				this.ompCaptureHistory(binding, context.messages, true);
-				binding.permission = undefined;
-				clearTimeout(pending.timer);
 				binding.ompFallbackContextTokens = estimateContextTokens(context);
 				(binding.connection as AntigravityAcpConnection & OmpRoutedConnection).setOmpContextWindow?.(binding.session.sessionId, model.contextWindow);
 				this.ompSyncTools(binding, tools);
+				binding.permission = undefined;
+				clearTimeout(pending.timer);
 				if (
 					!result.cancelled &&
 					result.optionId &&

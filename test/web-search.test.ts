@@ -618,6 +618,14 @@ test("isNonPublicHost rejects IPv4-mapped IPv6 and CGNAT addresses while allowin
     "localhost.",
     "sub.localhost.",
     "printer.local.",
+    "metadata.google.internal.",
+    "host.docker.internal",
+    "printer.localdomain",
+    "router.home.arpa",
+    "metadata",
+    "192.0.2.10",
+    "198.51.100.20",
+    "203.0.113.30",
     "[::ffff:7f00:1]",
     "[::ffff:a9fe:a9fe]",
     "::ffff:127.0.0.1",
@@ -630,6 +638,55 @@ test("isNonPublicHost rejects IPv4-mapped IPv6 and CGNAT addresses while allowin
   for (const host of ["example.org", "8.8.8.8", "100.63.255.254", "100.128.0.1", "192.0.1.1", "198.17.255.254", "[::ffff:0808:0808]"]) {
     assert.equal(isNonPublicHost(host), false, `expected ${host} to be public`);
   }
+});
+
+test("runWebSearch excludes grounding redirects whose destination is rejected as non-public", async () => {
+  await assert.rejects(
+    runWebSearch({ query: "redirect to metadata" }, {
+      requireAuth: async () => {},
+      prepareRuntime: async () => {},
+      signal: new AbortController().signal,
+      resolveRedirect: async () => null,
+      connect: cwd => {
+        let handlers: Parameters<typeof runWebSearch>[1] extends never ? never : {
+          onUpdate?: (n: { sessionId: string; update: Record<string, unknown> }) => void;
+          onPermission?: (p: Record<string, unknown>) => Promise<unknown>;
+        } = {};
+        return {
+          process: { alive: true, exited: new Promise(() => {}) },
+          async initialize() {
+            return { protocolVersion: 1, agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } } };
+          },
+          async newSession(dir: string) {
+            assert.equal(dir, cwd);
+            return { sessionId: "s-redirect", modes: { currentModeId: "default", availableModes: [{ id: "default", name: "Default" }] } };
+          },
+          getSessionState() { return { modes: { currentModeId: "default", availableModes: [{ id: "default", name: "Default" }] } }; },
+          rebindHandlers(next: typeof handlers) { handlers = next ?? {}; },
+          async promptWithoutUsageDeltas() {
+            handlers.onUpdate?.({
+              sessionId: "s-redirect",
+              update: {
+                sessionUpdate: "tool_call",
+                toolCallId: "ws-redirect",
+                title: "search_web",
+                kind: "search",
+                status: "completed",
+                rawInput: { query: "redirect to metadata" },
+                rawOutput: { content: "Found https://vertexaisearch.cloud.google.com/grounding-api-redirect/TOKEN_BAD" },
+              },
+            });
+            return { stopReason: "end_turn" };
+          },
+          consumeNoticeCapture() { return undefined; },
+          async closeSession() { return true; },
+          async discardSession() {},
+          async close() {},
+        } as unknown as ReturnType<Parameters<typeof runWebSearch>[1]["connect"]>;
+      },
+    }),
+    /no.*source|did not return/i,
+  );
 });
 
 test("runWebSearch rejects non-public direct source URLs", async () => {

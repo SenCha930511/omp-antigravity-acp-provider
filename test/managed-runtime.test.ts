@@ -12,6 +12,7 @@ import {
   isStaleLock,
   platformKey,
   tryClaimStaleLock,
+  updateAntigravityAcpRuntime,
   withInstallLock,
 } from "../extension/runtime/managed.ts";
 
@@ -301,6 +302,44 @@ test("managed lock takes over a dead owner and releases only its own token", asy
   }
 });
 
+test("updateAntigravityAcpRuntime installs the signed approved release when the official registry is ahead", async () => {
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "omp-managed-update-"));
+  const prevGeminiHome = process.env.GEMINI_HOME;
+  process.env.GEMINI_HOME = path.join(work, "gemini");
+  try {
+    const progress: string[] = [];
+    let installedVersion = "";
+    const result = await updateAntigravityAcpRuntime(message => progress.push(message), {
+      mode: "managed",
+      resolveLatestRelease: async () => ({
+        release: {
+          version: "1.4.5",
+          platform: platformKey(),
+          archive: "fixture.zip",
+          archiveSha256: "0".repeat(64),
+          archiveBytes: 1,
+          binaryName: process.platform === "win32" ? "agy_acp_server.exe" : "agy_acp_server.par",
+          binaryBytes: 1,
+          harnessName: process.platform === "win32" ? "localharness_external.exe" : "localharness_external",
+          harnessBytes: 1,
+          args: [],
+        },
+        officialVersion: "1.5.0",
+      }),
+      installRuntime: async (release) => {
+        installedVersion = release.version;
+        return { version: release.version, changed: true, binary: "/tmp/fixture" };
+      },
+    });
+    assert.equal(installedVersion, "1.4.5");
+    assert.deepEqual(result, { version: "1.4.5", changed: true, binary: "/tmp/fixture" });
+    assert.match(progress.join("\n"), /official registry lists 1\.5\.0/);
+  } finally {
+    if (prevGeminiHome === undefined) delete process.env.GEMINI_HOME; else process.env.GEMINI_HOME = prevGeminiHome;
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+});
+
 test("ensureManagedRuntime honors explicit configPath and is not blinded by stale AGY_ACP_BIN", async (t) => {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "omp-managed-config-path-"));
   const home = path.join(work, "home");
@@ -319,8 +358,6 @@ test("ensureManagedRuntime honors explicit configPath and is not blinded by stal
     process.env.GEMINI_HOME = path.join(work, "gemini-home");
     process.env.PI_CODING_AGENT_DIR = path.join(work, "pi-agent");
     process.env.PATH = "";
-    // Point AGY_ACP_BIN at an unrelated executable so resolveAntigravityAcpLaunch()
-    // would report source="env" instead of source="managed".
     process.env.AGY_ACP_BIN = process.execPath;
     if (os.homedir() !== home) {
       t.skip("os.homedir() does not follow HOME in this runtime");
@@ -372,7 +409,6 @@ test("ensureManagedRuntime honors explicit configPath and is not blinded by stal
     await ensureManagedRuntime(undefined, seams);
     assert.equal(networkCalls, 0);
 
-    // Corrupted payload in manual mode must fail closed with update hint instead of reinstalling.
     fs.writeFileSync(binary, "#!/bin/sh\nexit 1\n");
     await assert.rejects(ensureManagedRuntime(undefined, seams), /\/antigravity-acp update/);
     assert.equal(networkCalls, 0);
@@ -436,14 +472,12 @@ test("ensureManagedRuntime repairs lost execute bit on agy_acp_server.par before
       installedAt: new Date().toISOString(),
     }));
 
-    // inspectRuntimeSetup in managed mode reports installedVersion even before +x is restored.
     fs.writeFileSync(ompConfigPath, JSON.stringify({ runtimeUpdates: "manual" }));
     process.env.AGY_ACP_BIN = process.execPath;
     const managedSetup = inspectRuntimeSetup({ configPath: ompConfigPath, mode: "managed" });
     assert.equal(managedSetup.installedVersion, "1.4.5");
     delete process.env.AGY_ACP_BIN;
 
-    // Manual mode must repair +x offline without calling resolveLatestRelease.
     let networkCalls = 0;
     const seams = {
       configPath: ompConfigPath,
@@ -460,7 +494,6 @@ test("ensureManagedRuntime repairs lost execute bit on agy_acp_server.par before
     assert.notEqual(fs.statSync(binary).mode & 0o111, 0);
     assert.notEqual(fs.statSync(harness).mode & 0o111, 0);
 
-    // Automatic mode also repairs +x and validates before scheduling any background check.
     fs.writeFileSync(ompConfigPath, JSON.stringify({ runtimeUpdates: "automatic" }));
     fs.chmodSync(binary, 0o644);
     await ensureManagedRuntime(undefined, { ...seams, now: () => 0 });
@@ -534,12 +567,10 @@ test("configureDefaultAuth preserves GCP ADC, corrupt settings.json, and logged-
 
     const settingsPath = path.join(acpDir, "settings.json");
 
-    // 1. Corrupt settings.json must not be overwritten.
     fs.writeFileSync(settingsPath, "{not valid json");
     await ensureManagedRuntime(undefined, { configPath: ompConfigPath });
     assert.equal(fs.readFileSync(settingsPath, "utf8"), "{not valid json");
 
-    // 2. GCP ADC settings must not have oauth-personal injected.
     const adcFile = path.join(work, "adc.json");
     fs.writeFileSync(adcFile, "{}");
     process.env.GOOGLE_APPLICATION_CREDENTIALS = adcFile;
@@ -548,7 +579,6 @@ test("configureDefaultAuth preserves GCP ADC, corrupt settings.json, and logged-
     await ensureManagedRuntime(undefined, { configPath: ompConfigPath });
     assert.equal(fs.readFileSync(settingsPath, "utf8"), adcSettings);
 
-    // 3. Logged-out marker must prevent rewriting settings.auth.
     delete process.env.GOOGLE_APPLICATION_CREDENTIALS;
     fs.writeFileSync(path.join(acpDir, "logged-out"), "{}");
     fs.writeFileSync(settingsPath, JSON.stringify({ theme: "dark" }));

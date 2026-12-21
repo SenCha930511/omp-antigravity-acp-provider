@@ -11,6 +11,9 @@ export const MAX_DAEMON_HANDSHAKE_BYTES = 4 * 1024;
 export const MAX_PENDING_HANDSHAKES = 32;
 export const MAX_DAEMON_FRAME_BYTES = 64 * 1024 * 1024;
 export const MAX_CLIENT_BACKPRESSURE_BYTES = 16 * 1024 * 1024;
+export const SHARED_DAEMON_STDERR_PREFIX = "\u0000omp-acp-stderr:";
+export const SHARED_DAEMON_STDERR_LINE_MAX_BYTES = 4 * 1024;
+export const SHARED_DAEMON_SHUTDOWN_GRACE_MS = process.platform === "win32" ? 10_000 : 750;
 
 // macOS sun_path is 104 bytes (Linux 108); stay comfortably under both.
 const MAX_UNIX_SOCKET_PATH_BYTES = 96;

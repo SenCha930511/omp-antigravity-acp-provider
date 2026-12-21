@@ -15,6 +15,7 @@ import {
   inspectAcpAuth,
   keychain,
   logoutFollow,
+  removeOmpCredentialRecord,
   runCmdKey,
   runSecurity,
   secretService,
@@ -1897,6 +1898,34 @@ test("credential removal refuses to run while an owned ACP process is alive", as
   } finally {
     t.mock.timers.reset();
   }
+});
+
+test("removeOmpCredentialRecord removes an API-key-only OMP credential", async () => {
+  const removed: string[] = [];
+  const ctx = {
+    ui: { notify() {} },
+    modelRegistry: {
+      authStorage: {
+        credentials: {
+          getOAuth: () => undefined,
+          remove: async (provider: string) => { removed.push(provider); },
+        },
+        getApiKey: async () => "omp-stored-key",
+      },
+    },
+  } as unknown as OmpCommandContext;
+  assert.equal(await removeOmpCredentialRecord(ctx), "removed");
+  assert.deepEqual(removed, ["antigravity-acp-provider"]);
+  const empty = {
+    ui: { notify() {} },
+    modelRegistry: {
+      authStorage: {
+        credentials: { getOAuth: () => undefined, remove: async () => {} },
+        getApiKey: async () => undefined,
+      },
+    },
+  } as unknown as OmpCommandContext;
+  assert.equal(await removeOmpCredentialRecord(empty), "absent");
 });
 
 test("a live login lock from another process blocks a second login", async () => {

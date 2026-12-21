@@ -293,7 +293,6 @@ test("tools/call reports structured validation details and updates toolsByName l
     assert.equal(valid.result?.isError, undefined);
     assert.equal(valid.result?.content?.[0]?.text, "ok");
 
-    // Removing the tool must remove it from toolsByName immediately.
     bridge.updateTools([tool]);
     const removed = await bridgeRpc(server, "tools/call", {
       name: "omp_read_lines",

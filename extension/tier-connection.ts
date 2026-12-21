@@ -233,10 +233,6 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
         return;
       }
       if (this.steerMuted.has(notification.sessionId)) {
-        // The turn cannot be cancelled and is draining towards its natural
-        // end: the update proves it is alive and extends the steering grace,
-        // while output-mutating updates stay frozen so the checkpointed
-        // fingerprint still matches what OMP retained at the boundary.
         for (const listener of [...this.steerActivity.get(notification.sessionId) ?? []]) listener();
         if (STEER_FROZEN_UPDATES.has(update.sessionUpdate ?? "")) return;
       }
@@ -584,7 +580,7 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
     try {
       return await super.prompt(request, signal);
     } finally {
-      try { await this.emitHeldNotice(request.sessionId, true); } catch { /* Best effort flush. */ }
+      try { await this.emitHeldNotice(request.sessionId, true); } catch {}
       this.noticeFilter?.forget(request.sessionId);
     }
   }
