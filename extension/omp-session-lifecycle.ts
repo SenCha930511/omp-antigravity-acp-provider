@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import type { Context, Message } from "@earendil-works/pi-ai";
 import type { OmpCommandContext, OmpTreeEntry } from "./auth-sync.ts";
-import { readBoundaryId, type HistoryBoundary } from "./runtime/history-boundary.ts";
+import { normalizeHistoryContent, readBoundaryId, type HistoryBoundary } from "./runtime/history-boundary.ts";
 import type { RuntimePoolCloseReason } from "./runtime-pool.ts";
 import { SESSION_STORE_TTL_MS, type OmpSessionContinuity } from "./runtime.mjs";
 import type { PermissionMode } from "./runtime/config.ts";
@@ -137,17 +137,14 @@ function sameMessage(journal: Message, actual: Message, firstUser: boolean): boo
     (journal.toolCallId !== actual.toolCallId || journal.toolName !== actual.toolName || journal.isError !== actual.isError)) return false;
   if (journal.role === "assistant" && actual.role === "assistant" &&
     (journal.provider !== actual.provider || journal.model !== actual.model)) return false;
-  const expected = journal.content, blocks = actual.content;
-  if (expected === blocks) return true;
-  if (actual.role !== "user" || !Array.isArray(blocks)) return isDeepStrictEqual(expected, blocks);
-  const length = typeof expected === "string" ? 1 : expected.length;
-  const offset = blocks.length - length;
-  if (offset !== 0 && !(firstUser && offset === 1 && blocks[0].type === "text" && DATE_CWD_BLOCK.test(blocks[0].text))) return false;
-  if (typeof expected === "string") {
-    const block = blocks[offset];
-    return block.type === "text" && block.text === expected;
-  }
-  return expected.every((block, index) => isDeepStrictEqual(block, blocks[index + offset]));
+  const expected = normalizeHistoryContent(journal.content);
+  const blocks = normalizeHistoryContent(actual.content);
+  if (!expected || !blocks) return false;
+  if (expected.length === blocks.length) return isDeepStrictEqual(expected, blocks);
+  const reminder = blocks[0];
+  return firstUser && actual.role === "user" && blocks.length === expected.length + 1 &&
+    reminder?.type === "text" && reminder.textSignature === undefined && DATE_CWD_BLOCK.test(reminder.text) &&
+    expected.every((block, index) => isDeepStrictEqual(block, blocks[index + 1]));
 }
 
 interface BranchProjection {

@@ -113,6 +113,9 @@ async function handle({ id, method, params = {} }) {
         await readWitness(session);
         log({ kind: "tool-delivered", id: sessionId });
       }
+      if (label === "RW_TIMED") {
+        update({ sessionUpdate: "agent_thought_chunk", messageId, content: { type: "text", text: "Offline thought." } });
+      }
       turn.completed = true;
       writeFileSync(file(sessionId), JSON.stringify(session.turns));
       update({ sessionUpdate: "agent_message_chunk", messageId, content: { type: "text", text: hiddenSeed ? "OK" : "Offline answer." } });

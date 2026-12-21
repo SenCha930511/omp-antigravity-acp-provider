@@ -159,15 +159,20 @@ test("journal identity is only evidence for an aligned assistant on the verified
   const question = user("first"), answer = await f.request([question]);
   const id = "41d108c9-3341-4e63-9d23-32208c1fb2dd";
   const other = "b36bb19d-3f0e-4d91-bda3-379754385cab";
-  f.append("u", question); f.append("a", { ...answer, ompAcpBoundaryId: id } as Message);
+  const thought = { type: "thinking" as const, thinking: "reason" };
+  const retained = { ...answer, content: [thought, ...answer.content] };
+  f.append("u", question); f.append("a", { ...retained, ompAcpBoundaryId: id } as Message);
   await f.host.event("agent_end");
   const { ompAcpBoundaryId: _removed, ...visible } = answer as typeof answer & { ompAcpBoundaryId?: string };
-  await f.request([question, visible, user("next")]);
+  const timed = { ...visible, content: [{ ...thought, duration: 123 }, ...visible.content] };
+  await f.request([question, timed, user("next")]);
   const evidence = stream.mock.calls.at(-1)?.arguments[2]?.ompNavigation;
   assert.ok(evidence);
   const boundary = { messageCount: 1, boundaryId: id } as HistoryBoundary;
   assert.equal(evidence.identity(boundary), "confirmed");
   assert.equal(evidence.identity({ ...boundary, boundaryId: other }), "conflict");
+  await f.request([question, { ...visible, content: [{ ...thought, thinking: "edited" }, ...visible.content] }, user("edit")]);
+  assert.equal(stream.mock.calls.at(-1)?.arguments[2]?.ompNavigation?.identity(boundary), "unknown");
   await f.host.event("session_switch", { reason: "btw" }, {
     ...f.host.context, sessionManager: { getSessionId: () => "main:side:short", getSessionFile: () => "side.jsonl" },
   });
