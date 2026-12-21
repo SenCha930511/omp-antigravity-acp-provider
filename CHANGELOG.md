@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep warm ACP sessions when OMP adds thinking time to a completed reply. Preserve signatures and tool arguments when comparing history, and report unsupported content before sending a request.
+
 - Restore saved conversation branches and replay only missing history after edits or menu Retry, including after partial answers, on explicitly verified Antigravity ACP builds. Keep pending tool results with their original branch across restarts.
 
 - Keep long conversations warm when you cancel before any output and edit the last request on compatible Antigravity ACP servers. Cold replay errors now explain why the adapter had to rebuild and why a warm fork was unavailable.

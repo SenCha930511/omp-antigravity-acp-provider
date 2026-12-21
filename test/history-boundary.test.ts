@@ -3,7 +3,7 @@ import { test } from "node:test";
 import type { Context } from "@earendil-works/pi-ai";
 import type { SavedBranch, SavedSessionRecord } from "../extension/session-store.ts";
 import {
-  matchHistory, messageFingerprint, messagesFingerprint, mintTurnAnchor, normalizeAssistantForBoundary,
+  matchHistory, messageFingerprint, messagesFingerprint, mintTurnAnchor, visibleAssistantFingerprint,
   planRecovery, readBoundaryId, type HistoryBoundary, type TurnAnchor,
 } from "../extension/runtime/history-boundary.ts";
 import { captureImageHistoryCheckpoint } from "../extension/runtime/image-history.ts";
@@ -31,7 +31,7 @@ function anchor(turn: unknown[], boundaryId: string, messageId: string): TurnAnc
     messageCount: messages.length, historyFingerprint: messagesFingerprint(messages),
     conversationFingerprint: messagesFingerprint(messages.filter(m => m.role !== "system")),
     expectedAssistantFingerprint: messageFingerprint(answer),
-    expectedAssistantNormalized: messageFingerprint(normalizeAssistantForBoundary(answer)),
+    expectedAssistantNormalized: visibleAssistantFingerprint(answer.content)!,
     pruned: capturePrunedHistoryCheckpoint(messages, m => messageFingerprint(m)),
     images: captureImageHistoryCheckpoint(messages, m => messageFingerprint(m)),
   };
@@ -149,6 +149,34 @@ test("identity does not override content, a conflicting marker, or a contradicto
   }
   assert.equal(readBoundaryId(context({ ...user("one"), ompAcpBoundaryId: first }).messages[0]!), undefined);
   assert.equal(readBoundaryId(context(assistant("result", "not-a-uuid")).messages[0]!), undefined);
+});
+
+test("timed answers match but visible compatibility retains signatures and opaque JSON payloads", () => {
+  const thought = { type: "thinking", thinking: "private", thinkingSignature: "proof" };
+  const signed = { ...text("result"), textSignature: "text-proof" };
+  const payload = (duration: number) => ({ blocks: [{ ...thought, duration }] });
+  const call = { type: "toolCall", id: "call", name: "read", thoughtSignature: "tool-proof",
+    arguments: payload(1), providerMetadata: payload(2) };
+  const head = anchor([user("one"), assistant([thought, signed, call])], first, "step-2");
+  const record = directory(branch("A", head));
+  const matches = (content: unknown[]) => matchHistory(record, context(user("one"), assistant(content, first)), 2, "policy");
+  assert.equal(matches([{ ...thought, duration: 100 }, signed, call]).length, 1);
+  assert.equal(matches([text(""), signed, call]).length, 1);
+  assert.deepEqual(matches([{ ...thought, thinkingSignature: "different" }, signed, call]), []);
+  for (const blocks of [
+    [text("result"), call], [signed, { ...call, thoughtSignature: "different" }],
+    [signed, { ...call, arguments: payload(7) }], [signed, { ...call, providerMetadata: payload(7) }],
+    [signed, call, { type: "future" }],
+  ]) {
+    assert.deepEqual(matches(blocks), []);
+    assert.deepEqual(matches([thought, ...blocks]), []);
+  }
+  // Before scoped visible hashes the provider discarded both signatures.
+  record.ompExpectedAssistantNormalized = messageFingerprint(context({
+    ...assistant([text("result"), { type: "toolCall", id: "call", name: "read", arguments: payload(1) }]),
+    provider: "antigravity-acp-provider", model: "",
+  }).messages[0]!);
+  assert.deepEqual(matches([text("result"), { type: "toolCall", id: "call", name: "read", arguments: payload(1) }]), []);
 });
 
 test("a malformed tool argument cannot alias a valid null in the serialized digest", () => {

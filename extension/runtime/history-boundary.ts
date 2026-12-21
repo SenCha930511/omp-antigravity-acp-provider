@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
+import { types } from "node:util";
 import type { PromptResponse } from "@agentclientprotocol/sdk/unstable";
-import type { Context, TextContent, ToolCall } from "@earendil-works/pi-ai";
+import type { Context, JsonObject } from "@earendil-works/pi-ai";
 import type { SavedBranchCheckpoint, SavedBranchHistory, SavedForkBase, SavedSessionRecord } from "../session-store.ts";
 import { isCanonicalForkMessageId } from "../tool-routing.ts";
+import { AntigravityAcpError } from "./acp/errors.ts";
 import { createHistoryFingerprintMemo } from "./binding.ts";
 import { matchesImageHistoryCheckpoint, type ImageHistoryCheckpoint } from "./image-history.ts";
 import {
@@ -17,6 +19,87 @@ type FingerprintMemo = (value: unknown, compute: () => string) => string;
 
 export const ompMessageFingerprintMemo = createHistoryFingerprintMemo();
 
+type HistoryBlock =
+	| { type: "text"; text: string; textSignature?: string }
+	| { type: "thinking"; thinking: string; thinkingSignature?: string; itemId?: string;
+		summary?: boolean; narration?: boolean; redacted?: boolean }
+	| { type: "toolCall"; id: string; name: string; arguments: JsonObject; thoughtSignature?: string;
+		namespace?: string; customWireName?: string; rawBlock?: string; argumentsError?: string; providerMetadata?: JsonObject }
+	| { type: "image"; data: string; mimeType: string; detail?: string };
+
+const string = (v: unknown) => typeof v === "string";
+const optionalString = (v: unknown) => v === undefined || string(v);
+const optionalBoolean = (v: unknown) => v === undefined || typeof v === "boolean";
+
+// Only direct blocks use this vocabulary. Tool payloads are opaque JSON, not
+// another layer of content (even if they contain objects that look like blocks).
+const fields = {
+	text: { text: string, textSignature: optionalString },
+	thinking: { thinking: string, thinkingSignature: optionalString, itemId: optionalString,
+		summary: optionalBoolean, narration: optionalBoolean, redacted: optionalBoolean },
+	toolCall: { id: string, name: string, arguments: isJsonObject, thoughtSignature: optionalString,
+		namespace: optionalString, customWireName: optionalString, rawBlock: optionalString, argumentsError: optionalString,
+		providerMetadata: (v: unknown) => v === undefined || isJsonObject(v) },
+	image: { data: string, mimeType: string, detail: optionalString },
+} satisfies { [B in HistoryBlock as B["type"]]: Record<Exclude<keyof B, "type">, (value: unknown) => boolean> };
+
+function historyBlock(block: unknown): HistoryBlock | undefined {
+	if (!block || typeof block !== "object" || types.isProxy(block)) return;
+	const prototype = Object.getPrototypeOf(block);
+	if (prototype !== Object.prototype && prototype !== null) return;
+	const tag = Object.getOwnPropertyDescriptor(block, "type");
+	const type = tag?.value;
+	if (!tag?.enumerable || typeof type !== "string" || !Object.hasOwn(fields, type)) return;
+	const shape: Record<string, (value: unknown) => boolean> = fields[type as HistoryBlock["type"]];
+	let count = 1;
+	for (const key in shape) {
+		const field = Object.getOwnPropertyDescriptor(block, key);
+		if (field && (!field.enumerable || !("value" in field))) return;
+		if (!shape[key]!(field?.value)) return;
+		if (field?.value !== undefined) count++;
+	}
+	if (Reflect.ownKeys(block).length === count) return block as HistoryBlock;
+	const selected: Record<string, unknown> = { type };
+	for (const key in shape) {
+		const value = Object.getOwnPropertyDescriptor(block, key)?.value;
+		if (value !== undefined) selected[key] = value;
+	}
+	return selected as HistoryBlock;
+}
+
+// A numeric result is the offending block index. Keep it for admission errors,
+// never as a digest or a comparable sentinel.
+function inspectContent(content: unknown): readonly HistoryBlock[] | number {
+	if (typeof content === "string") return [{ type: "text", text: content }];
+	if (types.isProxy(content) || !Array.isArray(content) || Object.getPrototypeOf(content) !== Array.prototype) return 0;
+	if (Reflect.ownKeys(content).length !== content.length + 1) return 0;
+	let projected: HistoryBlock[] | undefined;
+	for (let i = 0; i < content.length; i++) {
+		const slot = Object.getOwnPropertyDescriptor(content, i);
+		const block = slot?.enumerable && historyBlock(slot.value);
+		if (!block) return i;
+		if (block !== slot.value) projected ??= content.slice(0, i);
+		projected?.push(block);
+	}
+	return projected ?? content;
+}
+
+export function normalizeHistoryContent(content: unknown): readonly HistoryBlock[] | undefined {
+	const result = inspectContent(content);
+	return typeof result === "number" ? undefined : result;
+}
+
+export function historyInputError(messages: Context["messages"]): AntigravityAcpError | undefined {
+	for (let i = 0; i < messages.length; i++) {
+		const message = messages[i]!;
+		if (message.role === "system") continue;
+		const result = inspectContent(Object.getOwnPropertyDescriptor(message, "content")?.value);
+		if (typeof result === "number") {
+			return new AntigravityAcpError("invalid_input", `Unsupported or invalid history at message ${i + 1}, block ${result + 1}`);
+		}
+	}
+}
+
 export function messagesFingerprint(messages: Context["messages"], systemMemo?: FingerprintMemo): string {
 	const fingerprints = messages.map(message => messageFingerprint(message, systemMemo));
 	return createHash("sha256").update(fingerprints.join("\n")).digest("hex");
@@ -24,16 +107,7 @@ export function messagesFingerprint(messages: Context["messages"], systemMemo?: 
 
 export function messageFingerprint(message: Message, systemMemo?: FingerprintMemo): string {
 	let value: unknown;
-	if (message.role === "user") {
-		value = { role: message.role, content: message.content };
-	} else if (message.role === "assistant") {
-		value = {
-			role: message.role,
-			provider: message.provider,
-			model: message.model,
-			content: message.content,
-		};
-	} else if (message.role === "system") {
+	if (message.role === "system") {
 		value = {
 			role: message.role,
 			content: message.content,
@@ -42,13 +116,12 @@ export function messageFingerprint(message: Message, systemMemo?: FingerprintMem
 			toolsRemoved: message.toolsRemoved,
 		};
 	} else {
-		value = {
-			role: message.role,
-			toolCallId: message.toolCallId,
-			toolName: message.toolName,
-			content: message.content,
-			isError: message.isError,
-		};
+		const content = normalizeHistoryContent(message.content);
+		if (!content) throw new AntigravityAcpError("invalid_input", "Invalid history content");
+		const { role } = message;
+		if (role === "assistant") value = { role, provider: message.provider, model: message.model, content };
+		else if (role === "toolResult") value = { role, toolCallId: message.toolCallId, toolName: message.toolName, content, isError: message.isError };
+		else value = { role, content };
 	}
 	const compute = () => createHash("sha256").update(canonicalJson(value)).digest("hex");
 	return message.role === "system" && systemMemo ? systemMemo(value, compute) : ompMessageFingerprintMemo(message, value, compute);
@@ -66,30 +139,31 @@ export function canonicalJson(value: unknown): string {
 	return JSON.stringify(value) ?? "null";
 }
 
-export function normalizeBoundaryContentBlock(block: unknown): Array<TextContent | ToolCall> {
-	if (typeof block !== "object" || block === null) return [];
-	const type = Reflect.get(block, "type");
-	if (type === "text") {
-		const text = Reflect.get(block, "text");
-		return typeof text === "string" && text.length > 0 ? [{ type: "text", text }] : [];
-	}
-	if (type === "toolCall") {
-		const id = Reflect.get(block, "id"), name = Reflect.get(block, "name"), args = Reflect.get(block, "arguments");
-		if (typeof id !== "string" || typeof name !== "string" || !isJsonObject(args)) return [];
-		return [{ type: "toolCall", id, name, arguments: args }];
-	}
-	return [];
+function substantive(block: HistoryBlock): boolean {
+	return block.type === "toolCall" || block.type === "text" && /\S/u.test(block.text);
 }
 
-export function normalizeAssistantForBoundary(message: Message): Message {
-	if (message.role !== "assistant") return message;
-	const raw: unknown = message.content;
-	const blocks = typeof raw === "string" ? [{ type: "text", text: raw }] : Array.isArray(raw) ? raw : [];
-	const filtered = blocks.flatMap(normalizeBoundaryContentBlock);
-	return {
-		...message, provider: "antigravity-acp-provider", model: "",
-		content: filtered.length ? filtered : [{ type: "text", text: "" }],
-	};
+function visibleDigest(blocks: readonly HistoryBlock[]): string {
+	const visible = blocks.filter(b => b.type !== "thinking" &&
+		!(b.type === "text" && b.text === "" && b.textSignature === undefined));
+	return createHash("sha256").update("assistant-visible\n").update(canonicalJson(visible)).digest("hex");
+}
+
+export function visibleAssistantFingerprint(content: unknown): string | undefined {
+	const blocks = normalizeHistoryContent(content);
+	return blocks?.some(substantive) ? visibleDigest(blocks) : undefined;
+}
+
+// All candidates at a depth compare the same incoming answer. Only compute a
+// visible digest if exact matching failed and the host supplied no thinking.
+export function assistantMatcher(message: Message, fingerprint = messageFingerprint) {
+	const blocks = message.role === "assistant" && normalizeHistoryContent(message.content);
+	if (!blocks || !blocks.some(substantive)) return;
+	const full = fingerprint(message);
+	const exactOnly = blocks.some(block => block.type === "thinking");
+	let visible: string | undefined;
+	return (expected: string, compatible?: string) => full === expected ||
+		(!exactOnly && compatible !== undefined && compatible === (visible ??= visibleDigest(blocks)));
 }
 
 // OMP's per-provider image budget floor (session/provider-image-budget.ts).
@@ -188,23 +262,6 @@ function candidatesAtDepth(record: SavedSessionRecord, retainedEnd: number): Map
 	collect(record, directory.active);
 	for (const branch of directory.parked) collect(branch, branch.history);
 	return byDepth;
-}
-
-// A host may drop Thinking or change provider/model metadata. If it still
-// supplies a thought, only the full fingerprint can verify that thought.
-function answerComparison(content: unknown): "exact-only" | "normalizable" | undefined {
-	if (typeof content === "string") return /\S/u.test(content) ? "normalizable" : undefined;
-	if (!Array.isArray(content)) return undefined;
-	let substantive = false;
-	let thinking = false;
-	for (const block of content) {
-		if (block?.type === "thinking") thinking = true;
-		else if (block?.type === "text" && typeof block.text === "string") substantive ||= /\S/u.test(block.text);
-		else if (block?.type === "toolCall" && normalizeBoundaryContentBlock(block).length) substantive = true;
-		else return undefined;
-	}
-	if (!substantive) return undefined;
-	return thinking ? "exact-only" : "normalizable";
 }
 
 // Decoded snapshots can have different wrappers around the same versioned
@@ -311,24 +368,18 @@ export function matchHistory(
 		if (!layer) continue;
 		const answer = messages[n]!;
 		if (answer.role !== "assistant") continue;
-		const comparison = answerComparison(answer.content);
-		if (!comparison) continue;
-		const answerDigest = fingerprint(answer);
+		const matchesAnswer = assistantMatcher(answer, fingerprint);
+		if (!matchesAnswer) continue;
 		const marker = readBoundaryId(answer);
 		const historyDigest = full.copy().digest("hex");
 		let conversationDigest: string | undefined;
-		let normalized: string | undefined;
 		let prefix: Context["messages"] | undefined;
 		const positions: VerifiedPosition[] = [];
 		let rewrite: { boundary: HistoryBoundary; matched: boolean } | undefined;
 		for (const candidate of layer) {
 			const { checkpoint, boundary } = candidate;
 			if (conflicts.has(checkpoint.acpSessionId)) continue;
-			if (boundary.expectedAssistantFingerprint !== answerDigest) {
-				if (comparison === "exact-only") continue;
-				normalized ??= messageFingerprint(normalizeAssistantForBoundary(answer));
-				if (boundary.expectedAssistantNormalized !== normalized) continue;
-			}
+			if (!matchesAnswer(boundary.expectedAssistantFingerprint, boundary.expectedAssistantNormalized)) continue;
 			const compatible = boundary.instructionsFingerprint === instructionsFingerprint || checkpoint.ompCheckpointVersion === 2;
 			let matchedBy: HistoryMatch["matchedBy"];
 			if (boundary.historyFingerprint === historyDigest) matchedBy = "exact";

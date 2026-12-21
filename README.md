@@ -247,7 +247,7 @@ Managed quota discovery waits up to 20 seconds for the official `/usage` adverti
 
 On servers that support Antigravity's system-instruction append channel and session resume, a persistent main conversation can adopt edited instructions (for example, changes to `AGENTS.md`) without replaying its history. The adapter installs the new instructions before the next idle turn, including after an OMP restart. A parked tool or permission call finishes under its original instructions. The first turn after upgrading may rebuild an older saved session once; a changed conversation boundary still requires a rebuild.
 
-When OMP removes the **oldest** image blocks to meet its image budget, the adapter recognizes the proven one-way eviction and can retain the warm ACP session. Checkpoints retain bounded positions and digests, not image bytes. Text edits, image substitutions, changed tool identities and unsupported message shapes force a clean rebuild instead of preserving a mismatched history.
+When OMP removes the **oldest** image blocks to meet its image budget, the adapter recognizes the proven one-way eviction and can retain the warm ACP session. Checkpoints retain bounded positions and digests, not image bytes. Text edits, image substitutions and changed tool identities prevent reuse of a mismatched history.
 
 When OMP prunes an old tool result, the main session and a warm `/btw` session can also keep running without replay. The adapter requires a valid prune marker and the same tool call ID, name, and error status. The rest of the accepted prefix must still match, except that the main session can also accept proven oldest-image eviction and system updates that leave instructions unchanged. These checkpoints are in memory only. If OMP prunes a result while the adapter is stopped or the checkpoint is no longer available, the adapter rebuilds rather than guessing.
 
@@ -324,6 +324,10 @@ If you cancel before any answer, reasoning or tool activity and edit just the la
 On a verified server build, you can also edit after reasoning, a partial answer or several completed turns. Returning to a saved branch reuses its ACP session when the history matches. Otherwise, the adapter forks at the latest verified common answer and sends only the missing history and your new request. OMP's menu Retry can undo and rerun the same text when the host supplies navigation evidence. It is distinct from `/retry` after a failed request. Rewinding a conversation does not undo changes already made by tools.
 
 The adapter keeps up to four inactive branches per conversation and 32 fork points per branch. The usual 30-day history retention applies. The adapter stores fingerprints and tool-delivery proofs, not copies of prompts, answers or tool results. If a result is still owed to a branch, the adapter keeps it separate and stops rather than guessing when it cannot verify delivery.
+
+OMP can add timing to a thinking block without forcing a replay. The adapter still checks the thought itself, signatures, and complete tool arguments, including any `duration` inside them. If OMP omits thinking from the last answer, the remaining text or tool calls must still match. An older checkpoint may require a one-time rebuild.
+
+If a non-system message contains an unsupported content block or invalid tool arguments, the adapter reports the message and block position instead of sending incomplete history. This can happen after switching providers. Return to a point before the unsupported message or continue with a provider that supports it.
 
 If no safe position is available, the adapter rebuilds from OMP history. Both a missing history suffix and a full replay use the same `maxColdSeedSteps` limit (default 6). A replay over the limit asks OMP to compact before sending any history. A timeout or an unknown fork outcome stops the request rather than risking duplicate execution.
 

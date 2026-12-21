@@ -9,7 +9,7 @@ const recovery = (rows: TraceEntry[]) => rows.filter(row => ["new", "resume", "f
 
 // A real OMP process and the built adapter use stdio ACP and loopback MCP.
 // Only the external model is replaced; the host owns its tree and compaction.
-export async function exerciseRewind(source: string | undefined, scenario: "tree" | "long") {
+export async function exerciseRewind(source: string | undefined, scenario: "tree" | "long" | "timed") {
   const home = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "omp-acp-rewind-")));
   const state = path.join(home, "agent/antigravity-acp-provider");
   const start = (resume?: string) => openOmp(home, state, source, {}, resume);
@@ -100,6 +100,36 @@ export async function exerciseRewind(source: string | undefined, scenario: "tree
       assert.ok(interrupted.some(row => row.kind === "cancel" && row.id === base.id));
       assert.deepEqual(prompts(interrupted).map(row => row.label), [label, `${label}_EDIT`]);
       return edit;
+    }
+
+    if (scenario === "timed") {
+      const base = await send("RW_TIMED");
+      const answer = (await last("assistant")).message!;
+      assert.equal(answer.stopReason, "stop");
+      const blocks = answer.content;
+      assert.ok(Array.isArray(blocks));
+      assert.ok(Number.isFinite(blocks[0]?.duration) && blocks[0].duration >= 0, JSON.stringify(blocks));
+      assert.deepEqual(blocks, [
+        { type: "thinking", thinking: "Offline thought.", duration: blocks[0].duration },
+        { type: "text", text: "Offline answer." },
+      ]);
+      let target: string | undefined;
+      for (const label of ["RW_FOLLOW", "RW_AGAIN"]) {
+        const appended = await send(label);
+        assert.equal(appended.id, base.id);
+        assert.deepEqual(recovery(appended.turn), []);
+        target ??= (await last("user")).id;
+      }
+      const file = (await rpc.command("get_state")).data?.sessionFile;
+      assert.ok(file && target);
+      await rpc.close();
+      rpc = host = start(file);
+      const resumed = await send("RW_REOPEN");
+      assert.equal(resumed.id, base.id);
+      assert.deepEqual(recovery(resumed.turn).map(row => [row.kind, row.id]), [["resume", base.id]]);
+      await forkFrom(target, "RW_FOLLOW", "RW_REVISED", base);
+      assert.deepEqual((await rows()).filter(row => row.kind === "execution" || row.kind === "tool-delivered"), []);
+      return;
     }
 
     if (scenario === "tree") {

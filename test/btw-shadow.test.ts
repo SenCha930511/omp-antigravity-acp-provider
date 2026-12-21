@@ -218,6 +218,26 @@ test("shadow: two BTW ids in one owner reuse one ACP session and send only the n
   } finally { await f.close(); }
 });
 
+test("shadow: timing keeps the delta, an unsupported block stops dispatch, and edited thinking rebuilds", async () => {
+  const f = await fixture();
+  try {
+    const thought = { type: "thinking", thinking: "reason", duration: 1 };
+    const main = [user("MAIN_ASK"), { ...assistant(""), content: [thought, { type: "text", text: "MAIN_ANSWER" }] }];
+    assert.ok(f.reply(await f.side(main, "ONE")));
+    thought.duration = 2;
+    assert.ok(f.reply(await f.side(main, "TWO")));
+    assert.equal(f.connections.length, 1, "a change to timing alone must not rebuild the shadow");
+    assert.doesNotMatch(payload(f.connections[0].prompts[1]), /MAIN_ASK|MAIN_ANSWER/);
+    const invalid = { role: "developer", content: [{ type: "future" }] };
+    assert.match(f.failure(await f.side([...main, invalid], "BLOCKED")), /message.*block/i);
+    assert.equal(f.connections.length, 1);
+    assert.equal(f.connections[0].prompts.length, 2);
+    thought.thinking = "changed";
+    assert.ok(f.reply(await f.side(main, "THREE")));
+    assert.match(payload(f.connections.at(-1).prompts.at(-1)), /MAIN_ASK/);
+  } finally { await f.close(); }
+});
+
 test("shadow: main growth sends only the main delta and the new question", async () => {
   const f = await fixture();
   try {
