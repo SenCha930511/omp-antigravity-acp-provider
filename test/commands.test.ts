@@ -880,3 +880,76 @@ test("doctor produces a read-only diagnostic report without starting a runtime",
 
   await assert.rejects(fixture.handler("doctor extra", fixture.ctx), /Usage: \/antigravity-acp doctor/);
 });
+
+test("doctor syncs followed permissions, shows launchPlan target binary for env channel, and hides managed update flag on cli", async t => {
+  const fixture = makeHandler();
+  t.after(() => fs.rmSync(fixture.state, { recursive: true, force: true }));
+  let synced = 0;
+  let permissionMode = "yolo";
+  fixture.deps.getPermissionMode = () => permissionMode;
+  fixture.deps.getPermissionPreference = () => "follow";
+  fixture.deps.syncFollowedPermissions = async () => { synced++; permissionMode = "default"; };
+  fixture.deps.inspectLaunchPlan = async () => ({
+    source: "env",
+    target: { kind: "direct", value: { command: "/opt/custom/agy-acp", args: [] } },
+    quota: { kind: "none" },
+    installManaged: false,
+  });
+  fixture.deps.getRuntimeSetup = () => ({
+    installed: true,
+    launch: { command: "/unused/managed/agy_acp_server.par", args: [], source: "managed" },
+    installedVersion: "1.3.0",
+    approvedVersion: "1.4.5",
+    updateAvailable: true,
+    updateMode: "manual",
+    platform: "darwin-aarch64",
+    musl: false,
+  });
+
+  await fixture.handler("doctor", fixture.ctx);
+  const envReport = fixture.notices.at(-1)!;
+  assert.equal(synced, 1);
+  assert.match(envReport, /Permission:\s+default \(follow OMP\)/);
+  assert.match(envReport, /Channel:\s+env/);
+  assert.match(envReport, /Binary:\s+\/opt\/custom\/agy-acp/);
+  assert.doesNotMatch(envReport, /\/unused\/managed\/agy_acp_server\.par/);
+  assert.doesNotMatch(envReport, /Update available:/);
+
+  // Managed channel surfaces update availability.
+  fixture.deps.inspectLaunchPlan = async () => ({
+    source: "managed",
+    target: { kind: "direct", value: { command: "/managed/agy_acp_server.par", args: [] } },
+    quota: { kind: "none" },
+    installManaged: false,
+  });
+  await fixture.handler("doctor", fixture.ctx);
+  assert.match(fixture.notices.at(-1)!, /Update available:\s+yes/);
+});
+
+test("cleanup budget handles fractional MiB and rejects invalid numeric inputs with usage error", async t => {
+  const fixture = makeHandler();
+  t.after(() => fs.rmSync(fixture.state, { recursive: true, force: true }));
+  const seen: Array<[number, number]> = [];
+  fixture.deps.cleanup.budget = (maxSessions: number, maxBytes: number) => {
+    seen.push([maxSessions, maxBytes]);
+  };
+  fixture.deps.cleanup.start = () => {};
+  fixture.deps.cleanup.collect = async () => 0;
+  await fixture.handler("cleanup budget 50 0.3", fixture.ctx);
+  assert.deepEqual(seen, [[50, Math.round(0.3 * 1024 * 1024)]]);
+
+  for (const bad of [
+    "cleanup budget abc 100",
+    "cleanup budget -1 100",
+    "cleanup budget 1.5 100",
+    "cleanup budget 10 -2",
+    "cleanup budget 10 nope",
+    "cleanup budget 10 NaN",
+  ]) {
+    await assert.rejects(
+      fixture.handler(bad, fixture.ctx),
+      /Usage: \/antigravity-acp cleanup budget MAX_SESSIONS MAX_MIB/,
+    );
+  }
+  assert.equal(seen.length, 1);
+});

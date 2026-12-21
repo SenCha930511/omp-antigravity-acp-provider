@@ -401,7 +401,14 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
     if (command === "cleanup") {
       if (value === "budget") {
         if (parts.length !== 4) throw new Error("Usage: /antigravity-acp cleanup budget MAX_SESSIONS MAX_MIB (0 disables a limit)");
-        deps.cleanup.budget(Number(parts[2]), Number(parts[3]) * 1024 * 1024);
+        const maxSessions = Number(parts[2]);
+        const maxMiB = Number(parts[3]);
+        const maxBytes = Math.round(maxMiB * 1024 * 1024);
+        if (!Number.isSafeInteger(maxSessions) || maxSessions < 0 || !Number.isFinite(maxMiB) || maxMiB < 0 ||
+          !Number.isSafeInteger(maxBytes) || maxBytes < 0) {
+          throw new Error("Usage: /antigravity-acp cleanup budget MAX_SESSIONS MAX_MIB (0 disables a limit)");
+        }
+        deps.cleanup.budget(maxSessions, maxBytes);
       } else
       if (value) {
         if (!["off", "conservative", "timeout", "balanced"].includes(value) || parts.length > 3 || (parts[2] !== undefined && !["timeout", "balanced"].includes(value))) {
@@ -697,6 +704,7 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
 
     if (command === "doctor") {
       if (value !== undefined) throw new Error("Usage: /antigravity-acp doctor");
+      await deps.syncFollowedPermissions?.();
       const sessionId = sessionIdOf(ctx);
       const auth = await inspectAcpAuth();
       const ompApiKey = await resolveOmpApiKey(ctx, sessionId);
@@ -717,15 +725,20 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
       const cleanupStatus = deps.cleanup.status?.();
       const sections: string[] = [];
 
+      const activeChannel = launchPlan?.source ?? setup?.launch?.source ?? "missing";
+      const activeBinary = launchPlan?.cliPath
+        ?? (launchPlan?.target?.kind === "direct" ? launchPlan.target.value.command : launchPlan?.target?.path)
+        ?? (launchPlan ? undefined : setup?.launch?.command);
+
       sections.push(section("Runtime", [
-        ["Channel", launchPlan?.source ?? setup?.launch?.source ?? "missing"],
+        ["Channel", activeChannel],
         ["Configured source", deps.getRuntimeSourcePreference?.()],
-        ["Binary", launchPlan?.cliPath ?? setup?.launch?.command],
+        ["Binary", activeBinary],
         ["CLI version", launchPlan?.cliVersion],
         ["Managed version", setup?.installedVersion ?? launchPlan?.managedVersion],
         ["Approved version", setup?.approvedVersion],
         ["Update mode", setup?.updateMode],
-        ["Update available", setup?.installedVersion ? (setup.updateAvailable ? "yes" : "no") : undefined],
+        ["Update available", activeChannel === "managed" && setup?.installedVersion ? (setup.updateAvailable ? "yes" : "no") : undefined],
         ["Background error", setup?.backgroundError],
       ]));
 

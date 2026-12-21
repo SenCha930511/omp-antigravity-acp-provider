@@ -20,6 +20,7 @@ import {
 } from "./runtime/launch.ts";
 import {
   loadAdapterConfig,
+  loadRuntimeSourcePreference,
   parseSharedDaemonIdleMs,
   resolveAdapterPermissionMode,
   resolveSharedDaemonEnabled,
@@ -939,7 +940,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     prepareRuntime,
     offlineFallbackModels,
     requireAcpAuth,
-    spawnConnection,
+    opts => spawnConnection({ ...opts, ompNativeTools: toolPolicy.nativeTools }),
   );
   let initialModels: ConfiguredCatalogModel[];
   try {
@@ -995,9 +996,17 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
   let managedQuota: ManagedQuota | undefined;
   let quotaGeneration = 0;
 
+  const readCurrentRuntimeSource = () => {
+    try {
+      return loadRuntimeSourcePreference(stateDir);
+    } catch {
+      return adapterConfig.runtimeSource;
+    }
+  };
+
   function quotaCacheKey(): string {
     return createHash("sha256").update(JSON.stringify([
-      quotaGeneration, adapterConfig.runtimeSource, process.env.AGY_ACP_BIN, roleCredentialKey(),
+      quotaGeneration, readCurrentRuntimeSource(), process.env.AGY_ACP_BIN, roleCredentialKey(),
     ])).digest("hex");
   }
 
@@ -1018,7 +1027,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     let runtime: AntigravityRuntime | undefined;
     try {
       runtime = new AntigravityRuntime(
-        options => spawnConnection({ ...options, launch, ompCleanup: cleanup }),
+        options => spawnConnection({ ...options, launch, ompCleanup: cleanup }, true),
         currentPermissionProfile().wireMode,
       );
       const snapshot = await runtime.quota(undefined, signal);
@@ -1142,7 +1151,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     inspectSharedDaemons: () => inspectSharedDaemons(stateDir),
     inspectLaunchPlan: () => inspectRuntimeLaunchPlan(stateDir),
     getRuntimeSetup: () => inspectRuntimeSetup({ configPath }),
-    getRuntimeSourcePreference: () => adapterConfig.runtimeSource,
+    getRuntimeSourcePreference: readCurrentRuntimeSource,
     getLastToolAudit: () => lastToolAudit,
     getDiagnosticsStatus: () => diagnostics.status(),
     isWarmupEnabled: () => warmupEnabled,

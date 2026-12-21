@@ -18,6 +18,7 @@ import { TranscriptRouting } from "../extension/transcript-routing.ts";
 import { steerTimings } from "../extension/turn-cancellation.ts";
 import { TierConnection } from "../extension/tier-connection.ts";
 import { AgentNoticeFilter } from "../extension/agent-notices.ts";
+import { registerOmpAdapter } from "../extension/index.ts";
 import type { Tool } from "@earendil-works/pi-ai";
 
 test("canonicalJson uses locale-independent code-unit key ordering and verifies bundled manifest", () => {
@@ -450,6 +451,37 @@ test("runShadow rejects concurrent duplicate side requests and rebuilds unseeded
     assert.ok(sessionModels.some(entry => entry.endsWith(":gemini-4-argon")), `expected rebuild for gemini-4-argon, got ${JSON.stringify(sessionModels)}`);
   } finally {
     await runtime.close();
+  }
+});
+
+test("/antigravity-acp update fails closed when runtimeSource is pinned to cli and agy is missing", async () => {
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "omp-update-cli-pin-"));
+  const state = path.join(work, "state");
+  fs.mkdirSync(state, { recursive: true });
+  fs.writeFileSync(path.join(state, "config.json"), JSON.stringify({ runtimeSource: "cli" }));
+  const prevPath = process.env.PATH;
+  const prevBin = process.env.AGY_ACP_BIN;
+  process.env.PATH = "";
+  delete process.env.AGY_ACP_BIN;
+  const hooks = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+  let command: ((args: string, ctx: unknown) => Promise<void>) | undefined;
+  try {
+    await registerOmpAdapter({
+      on(name, handler) { hooks.set(name, handler); },
+      registerTool() {},
+      registerProvider() {},
+      registerCommand(_name, value) { command = value.handler; },
+    }, state);
+    assert.ok(command);
+    await assert.rejects(
+      command!("update", { ui: { notify() {} } }),
+      /agy/i,
+    );
+  } finally {
+    await hooks.get("session_shutdown")?.({}, { ui: { notify() {} } });
+    if (prevPath === undefined) delete process.env.PATH; else process.env.PATH = prevPath;
+    if (prevBin === undefined) delete process.env.AGY_ACP_BIN; else process.env.AGY_ACP_BIN = prevBin;
+    fs.rmSync(work, { recursive: true, force: true });
   }
 });
 
