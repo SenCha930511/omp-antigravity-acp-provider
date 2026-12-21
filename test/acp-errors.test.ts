@@ -1,12 +1,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { AcpFailure, classifyAcpFailure } from "../extension/acp-errors.ts";
-import { AntigravityAcpError, redactTail } from "../extension/runtime/acp/errors.ts";
+import { AcpOperationTimeoutError, AntigravityAcpError, redactTail } from "../extension/runtime/acp/errors.ts";
 import { cloakText, turnsAway } from "../extension/prompt-cloak.ts";
 import { cleanOmpSystemInstructions } from "../extension/tool-routing.ts";
-import { ColdRebuildSeedOverflowError } from "../extension/runtime/prompt.ts";
+import { buildPromptParts, ColdRebuildSeedOverflowError } from "../extension/runtime/prompt.ts";
+import type { ColdRebuildAttribution } from "../extension/runtime/rebuild-diagnostic.ts";
 import { PiEventWriter } from "../extension/runtime/stream/pi-events.ts";
+import { PiEventWriter as BundledPiEventWriter } from "../extension/runtime.mjs";
 import { usageFromPrompt } from "../extension/usage.ts";
+import { contextOverflow } from "../extension/usage-accounting.ts";
 
 function classify(message: string): AcpFailure {
   const failure = classifyAcpFailure(new Error(message));
@@ -31,11 +34,29 @@ test("quota exhaustion stays non-retryable while throttling stays retryable", ()
 });
 
 test("context, timeout, server and transport failures remain distinguishable", () => {
-  assert.equal(classify("prompt is too long for this model").code, "context");
+  const context = classify("prompt is too long for this model");
+  assert.equal(context.code, "context");
+  assert.equal(context.requiresCompaction, true);
+  const wrapped = classifyAcpFailure(new AntigravityAcpError("protocol", "prompt is too long for this model"));
+  assert.equal(wrapped.code, "context");
+  assert.equal((wrapped as AcpFailure).requiresCompaction, true);
+  const overflow = classifyAcpFailure(new AntigravityAcpError("protocol",
+    "The input token count exceeds the maximum number of tokens allowed (1048576)"));
+  assert.equal(overflow.code, "context");
+  assert.equal((overflow as AcpFailure).requiresCompaction, true);
   assert.equal(classify("request timed out after 5000ms").code, "timeout");
   assert.equal(classify("Antigravity ACP error 503: service unavailable").code, "server");
   assert.equal(classify("socket hang up").code, "transport");
   assert.equal(classify("ACP session ownership was lost").code, "protocol");
+});
+
+test("contextOverflow matches only the whole plain-text overflow notice", () => {
+  const notice = "The input token count exceeds the maximum number of tokens allowed (1048576); input token count: 1098935.";
+  assert.equal(contextOverflow(notice), `Antigravity context overflow: ${notice}`);
+  assert.equal(contextOverflow(`\n  ${notice}\n`), `Antigravity context overflow: ${notice}`, "surrounding whitespace is trimmed");
+  assert.equal(contextOverflow(notice.replace(/\.$/u, "")), `Antigravity context overflow: ${notice.replace(/\.$/u, "")}`, "the trailing period is optional");
+  assert.equal(contextOverflow(`Normal explanation follows\n${notice}`), undefined, "a prefixed quotation is an answer");
+  assert.equal(contextOverflow(`${notice} Extra trailing text`), undefined, "a suffixed quotation is an answer");
 });
 
 test("vendor codes survive when the message is ambiguous", () => {
@@ -98,6 +119,33 @@ test("redactTail keeps the newest output and still masks secrets", () => {
   assert.equal(tail.length <= 4_096, true);
   assert.match(tail, /crash access_token=<redacted>$/u);
   assert.doesNotMatch(tail, /BEGIN/u);
+});
+
+test("redactTail masks JSON Authorization headers, quoted Bearer values, and secondary cookies", () => {
+  const jsonHeader = redactTail('{"Authorization":"Bearer my-secret-123456"}');
+  assert.doesNotMatch(jsonHeader, /my-secret-123456/u);
+  const escapedJson = redactTail('{\\"access_token\\":\\"esc-tok-123456\\",\\"client_secret\\":\\"GOCSPX-mySecretClientKey12345\\"}');
+  assert.doesNotMatch(escapedJson, /esc-tok-123456|GOCSPX-mySecretClientKey12345/u);
+  const standaloneSecret = redactTail("oauth secret GOCSPX-mySecretClientKey12345 leaked");
+  assert.doesNotMatch(standaloneSecret, /GOCSPX-mySecretClientKey12345/u);
+  const quotedBearer = redactTail('Authorization: "Bearer another-secret-654321"');
+  assert.doesNotMatch(quotedBearer, /another-secret-654321/u);
+  const cookies = redactTail("Cookie: session=abc123; csrf=xyz789\nnext line");
+  assert.doesNotMatch(cookies, /abc123|xyz789/u);
+  assert.match(cookies, /next line$/u);
+  const digest = redactTail('Authorization: Digest username="u", response="secret"');
+  assert.doesNotMatch(digest, /response="secret"/u);
+  const tokenHeader = redactTail("Authorization: Token my_secret_token");
+  assert.doesNotMatch(tokenHeader, /my_secret_token/u);
+});
+
+test("AcpOperationTimeoutError keeps timeout classification with rule-matching stderr", () => {
+  const failure = classifyAcpFailure(new AcpOperationTimeoutError("initialize", 90_000,
+    "Error 429, Message: exhausted, Status: RESOURCE_EXHAUSTED")) as AcpFailure;
+  assert.equal(failure.code, "timeout");
+  assert.match(failure.message, /timed out/u);
+  const authTail = classifyAcpFailure(new AcpOperationTimeoutError("initialize", 90_000, "authentication required")) as AcpFailure;
+  assert.equal(authTail.code, "timeout");
 });
 
 test("OAuth token refresh EOF is a transport failure with proxy guidance", () => {
@@ -206,22 +254,66 @@ for (const steps of [7, 64, 429, 500]) {
     writer.fail(new ColdRebuildSeedOverflowError(steps, 6));
     const message = await writer.stream.result() as typeof writer.message;
     assert.equal(message.stopReason, "error");
-    const text = message.errorMessage!;
-    assert.ok(text.includes(`${steps} hidden history seed steps (safe limit is 6)`), text);
-    assert.match(text, /\/compact\b/);
-    assert.match(text, /\/shake\b/);
-    assert.match(text, /\/new\b/);
-    assert.doesNotMatch(text, /\/fresh\b/);
-    if (steps <= 64) {
-      assert.ok(text.includes(`context set default maxColdSeedSteps ${steps}`), text);
-      assert.match(text, /OMP_ACP_MAX_COLD_SEED_STEPS/);
-    } else {
-      assert.match(text, /highest configurable limit is 64 steps/);
-      assert.doesNotMatch(text, /context set default maxColdSeedSteps/);
-    }
+    const guidance = steps <= 64
+      ? `You can also raise the limit with /antigravity-acp context set default maxColdSeedSteps ${steps} (or set it for the current model). ` +
+        `If OMP_ACP_MAX_COLD_SEED_STEPS is set, change it to ${steps} instead.`
+      : "The highest configurable limit is 64 steps.";
+    assert.equal(message.errorMessage,
+      `Maximum context length exceeded: cold ACP session rebuild requires ${steps} hidden history seed steps (safe limit is 6). ` +
+      `Shorten the conversation with /compact or /shake, or start a new conversation with /new. ${guidance} ` +
+      "No history or current request was sent or silently truncated.");
     assert.equal(message.errorRequiresCompaction, true);
   });
 }
+
+test("cold prompt overflow explains the rebuild and why warm fork was unavailable", t => {
+  const previous = process.env.OMP_ACP_MAX_COLD_SEED_STEPS;
+  delete process.env.OMP_ACP_MAX_COLD_SEED_STEPS;
+  t.after(() => {
+    if (previous !== undefined) process.env.OMP_ACP_MAX_COLD_SEED_STEPS = previous;
+  });
+  // Each of these two 150 kB history records fits alone, but they cannot share a step.
+  const history = { role: "user", content: "私".repeat(50_000) };
+  const messages = [history, history, { role: "user", content: "private-current-request" }];
+  assert.throws(() => buildPromptParts({ messages }, true, undefined, {
+    policy: { maxColdSeedSteps: 0 },
+    coldRebuild: { reason: "prefix-mismatch", forkFallback: "rpc-failed" },
+  }), {
+    code: "context",
+    requiresCompaction: true,
+    requiredSteps: 1,
+    maxColdSeedSteps: 0,
+    rebuildReason: "prefix-mismatch",
+    forkFallback: "rpc-failed",
+    message: /^Maximum context length exceeded: cold ACP session rebuild \(reason: prefix-mismatch; warm fork unavailable: rpc-failed\) requires 1 hidden history seed steps .*\/antigravity-acp context set default maxColdSeedSteps 1/,
+  });
+});
+
+test("cold start overflow explains the missing session to OMP without a fork fallback", async () => {
+  const writer = new PiEventWriter({ id: "fixture" });
+  writer.fail(new ColdRebuildSeedOverflowError(7, 6, { reason: "no-saved-session" }));
+  const message = await writer.stream.result() as typeof writer.message;
+  assert.equal(message.errorRequiresCompaction, true);
+  assert.match(message.errorMessage!,
+    /^Maximum context length exceeded: cold ACP session rebuild \(reason: no-saved-session\) requires 7 hidden history seed steps/);
+});
+
+test("cold rebuild overflow validates attribution before exposing either field", () => {
+  for (const reason of ["/private/history", "rewind", "constructor", { session: "private-session" }]) {
+    const error = new ColdRebuildSeedOverflowError(7, 6, { reason, forkFallback: "unsupported" } as ColdRebuildAttribution);
+    assert.equal(error.rebuildReason, undefined);
+    assert.equal(error.forkFallback, undefined);
+    assert.match(error.message, /^Maximum context length exceeded: cold ACP session rebuild requires /);
+  }
+  for (const forkFallback of ["private-session", "__proto__", { digest: "private-digest" }]) {
+    const error = new ColdRebuildSeedOverflowError(7, 6, {
+      reason: "prefix-mismatch", forkFallback,
+    } as ColdRebuildAttribution);
+    assert.equal(error.rebuildReason, "prefix-mismatch");
+    assert.equal(error.forkFallback, undefined);
+    assert.match(error.message, /^Maximum context length exceeded: cold ACP session rebuild \(reason: prefix-mismatch\) requires /);
+  }
+});
 
 test("an aborted cold rebuild does not request compaction", async () => {
   const writer = new PiEventWriter({ id: "fixture" });
@@ -269,4 +361,23 @@ test("agy 1.5.27 quota, credits, model, and 404 banners classify cleanly even wh
   assert.ok(notFound instanceof AcpFailure);
   assert.equal(notFound.code, "server");
   assert.match(notFound.message, /server error/i);
+});
+
+test("AcpFailure identity survives across the runtime.mjs bundle boundary", async () => {
+  const writer = new BundledPiEventWriter({ id: "fixture" });
+  writer.fail(new AcpFailure("protocol", "code 429 context detail", { requiresCompaction: true }));
+  const message = await writer.stream.result() as { stopReason: string; errorMessage?: string; errorRequiresCompaction?: boolean };
+  assert.equal(message.stopReason, "error");
+  assert.equal(message.errorRequiresCompaction, true);
+  assert.doesNotMatch(message.errorMessage ?? "", /quota exceeded/iu);
+});
+
+test("wrapped JSON-RPC protocol errors classify specific upstream failures while keeping ambiguous ones protocol", () => {
+  assert.equal((classifyAcpFailure(new AntigravityAcpError("protocol", "Antigravity ACP error -32001: 503 service unavailable")) as AcpFailure).code, "server");
+  assert.equal((classifyAcpFailure(new AntigravityAcpError("protocol", "Antigravity ACP error -32001: RESOURCE_EXHAUSTED (code 429)")) as AcpFailure).code, "quota");
+  assert.equal((classifyAcpFailure(new AntigravityAcpError("protocol", "Antigravity ACP error -32001: RESOURCE_EXHAUSTED (code 429)"), { promptFingerprinted: true }) as AcpFailure).code, "prompt_rejected");
+  assert.equal((classifyAcpFailure(new AntigravityAcpError("protocol", "Antigravity ACP error -32001: authentication required")) as AcpFailure).code, "auth");
+  assert.equal((classifyAcpFailure(new AntigravityAcpError("protocol", "Antigravity ACP error -32001: unknown model key foo")) as AcpFailure).code, "model");
+  assert.equal((classifyAcpFailure(new AntigravityAcpError("protocol", "Antigravity ACP error -32001: request timed out")) as AcpFailure).code, "timeout");
+  assert.equal((classifyAcpFailure(new AntigravityAcpError("protocol", "malformed frame")) as AcpFailure).code, "protocol");
 });

@@ -22,6 +22,18 @@ To verify warm context and cold-rebuild recovery against a matching OMP source c
 
 Keep live tests separate and explicit. They consume account quota and create Antigravity sessions. Never commit or upload credentials, OAuth callbacks, user configuration, session history, downloaded Google runtimes, or generated bundles.
 
+### Probe Antigravity's ACP versions
+
+With the official `agy` binary (`agy.exe` on Windows) on `PATH`, run:
+
+```sh
+npm run probe:acp-versions -- --probe
+```
+
+The opt-in diagnostic sends one `initialize` request to each of two fresh `agy acp` processes, first requesting ACP v1, then draft v2. Each process gets a temporary home and work directory without inheriting credential or configuration variables. The report gives the selected version, identifies a v2-to-v1 fallback, and summarizes selected advertised capabilities without echoing server details or logs. A fallback is a valid result; a failed handshake returns a nonzero exit code. The probe never sends auth, session, or prompt requests and is not a test of turn support.
+
+To exercise the diagnostic offline with a fake ACP child, run `node scripts/test.mjs acp-version-probe`.
+
 ## Pull requests
 
 Open a real pull request against `main`. A real pull request is required to validate the GitHub workflow, required check, and review rules. Local CI emulators do not prove those settings.

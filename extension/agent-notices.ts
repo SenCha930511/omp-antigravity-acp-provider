@@ -138,6 +138,8 @@ type LineKind = "emit" | "hold" | "fence" | NoticeKind;
 interface LineState {
   // Trailing line that may still grow into a notice.
   pending: string;
+  pendingMessageId?: string;
+  emittedMessageId?: string;
   // The open line already reached the transcript as model text.
   midLine: boolean;
   // Whether any model text has already been emitted on this turn.
@@ -192,10 +194,15 @@ export class AgentNoticeFilter {
   dropped = 0;
   retryNotices = 0;
 
-  accept(sessionId: string, text: string): string | undefined {
+  accept(sessionId: string, text: string, messageId?: string): string | undefined {
     const state = this.lineState(sessionId);
+    const pendingLength = state.pending.length;
+    const pendingMessageId = state.pendingMessageId;
     let rest = state.pending + text;
+    const length = rest.length;
     state.pending = "";
+    state.pendingMessageId = undefined;
+    state.emittedMessageId = undefined;
     let out = "";
     let pendingLead = "";
     let consumed = false;
@@ -207,10 +214,14 @@ export class AgentNoticeFilter {
         if (end < 0) {
           out += rest;
           state.emitted = true;
+          state.emittedMessageId = length > pendingLength ? messageId : pendingMessageId;
           break;
         }
         out += rest.slice(0, end);
-        if (end > 0) state.emitted = true;
+        if (end > 0) {
+          state.emitted = true;
+          state.emittedMessageId = length - rest.length + end > pendingLength ? messageId : pendingMessageId;
+        }
         rest = rest.slice(end);
         state.midLine = false;
         continue;
@@ -225,9 +236,13 @@ export class AgentNoticeFilter {
       }
       const end = body.indexOf("\n");
       const line = end < 0 ? body : body.slice(0, end);
+      // A line can combine held and incoming text. Attribute its final
+      // content character, not a newline copied while formatting a notice.
+      const lineMessageId = length - body.length + line.length > pendingLength ? messageId : pendingMessageId;
       const kind = this.classify(state, line, end >= 0);
       if (kind === "hold") {
         state.pending = pendingLead && !lead ? pendingLead + rest : rest;
+        state.pendingMessageId = lineMessageId;
         consumed = true;
         break;
       }
@@ -239,6 +254,7 @@ export class AgentNoticeFilter {
         out += pendingLead + lead + line;
         pendingLead = "";
         state.emitted = true;
+        if (line.length > 0) state.emittedMessageId = lineMessageId;
         if (end < 0) {
           state.midLine = true;
           break;
@@ -265,12 +281,19 @@ export class AgentNoticeFilter {
   flush(sessionId: string): string | undefined {
     const state = this.lines.get(sessionId);
     if (state === undefined) return undefined;
+    state.emittedMessageId = undefined;
     const held = state.pending;
     if (held === "") return undefined;
     if (this.capturePendingNotice(sessionId, state)) return undefined;
+    state.emittedMessageId = state.pendingMessageId;
     state.pending = "";
+    state.pendingMessageId = undefined;
     state.emitted = true;
     return held;
+  }
+
+  emittedMessageId(sessionId: string): string | undefined {
+    return this.lines.get(sessionId)?.emittedMessageId;
   }
 
   // Failure evidence may be needed before prompt settlement. Leave any
@@ -287,6 +310,7 @@ export class AgentNoticeFilter {
     const kind = this.classify(state, line, true);
     if (kind === "emit" || kind === "fence" || kind === "hold") return false;
     state.pending = "";
+    state.pendingMessageId = undefined;
     this.recordNotice(sessionId, line, kind);
     return true;
   }

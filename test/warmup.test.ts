@@ -33,6 +33,17 @@ async function waitFor(context: TestContext, predicate: () => boolean, label: st
   throw new Error(`no progress waiting for ${label}`);
 }
 
+// Real I/O (the CLI version probe or the MCP server listen) needs real time as
+// well as the fake clock used by the rest of the warmup harness.
+async function waitForReal(context: TestContext, predicate: () => boolean, label: string): Promise<void> {
+  for (let iteration = 0; iteration < 128; iteration++) {
+    if (predicate()) return;
+    context.mock.timers.tick(2_000);
+    await new Promise<void>(resolve => realSetTimeout(resolve, 10));
+  }
+  throw new Error(`no progress waiting for ${label}`);
+}
+
 async function driveToSettlement(context: TestContext, pending: Promise<unknown>, label: string): Promise<void> {
   let state: "pending" | "fulfilled" | "rejected" = "pending";
   void pending.then(
@@ -82,6 +93,9 @@ class FakeConnection {
   sessionId = `warmup-fixture-${++sessionCounter}`;
   currentModel = MODEL_ID;
   currentMode = "yolo";
+  mcpHttp = false;
+  mcpServers: unknown[] = [];
+  promptGate?: Promise<void>;
   private readonly settled = Promise.withResolvers<void>();
   private abortInitialize?: () => void;
 
@@ -129,11 +143,15 @@ class FakeConnection {
       }
     }
     this.settled.resolve();
-    return { protocolVersion: 1, agentCapabilities: {} };
+    return {
+      protocolVersion: 1,
+      agentCapabilities: this.mcpHttp ? { mcpCapabilities: { http: true } } : {},
+    };
   }
 
-  async newSession() {
+  async newSession(_cwd?: string, _signal?: AbortSignal, mcpServers: unknown[] = []) {
     this.newSessionCalls += 1;
+    this.mcpServers = mcpServers;
     await this.sessionGate;
     return { sessionId: this.sessionId, ...this.state() };
   }
@@ -152,6 +170,7 @@ class FakeConnection {
 
   async prompt(request: { sessionId: string }) {
     this.promptCalls += 1;
+    await this.promptGate;
     this.handlers?.onUpdate?.({
       sessionId: request.sessionId,
       update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ANSWER" } },
@@ -325,12 +344,14 @@ async function startAdapter(context: TestContext, config: {
   };
 }
 
-async function streamOnce(handle: AdapterHandle): Promise<Array<{ type: string }>> {
+async function streamOnce(
+  handle: AdapterHandle,
+  context: unknown = { messages: [{ role: "user", content: "synthetic", timestamp: 1 }], tools: [] },
+): Promise<Array<{ type: string }>> {
   const model = handle.provider.models[0];
   if (!model) throw new Error("fixture catalog did not expose a model");
   const events: Array<{ type: string }> = [];
-  for await (const event of handle.provider.streamSimple(model,
-    { messages: [{ role: "user", content: "synthetic", timestamp: 1 }], tools: [] }, {})) {
+  for await (const event of handle.provider.streamSimple(model, context, {})) {
     events.push(event as { type: string });
   }
   return events;
@@ -694,8 +715,10 @@ test("quota discovery never consumes a standby", async t => {
     assert.ok(report && report.limits.length > 0, "the fixture quota reply must parse");
     const quota = handle.created.find(connection => connection.options.ompPurpose === "quota");
     assert.ok(quota, "quota must run on its own connection");
-    assert.equal(quota.options.cwd, path.join(os.tmpdir(), "omp-antigravity-acp-quota"),
-      "quota must run outside the project workspace");
+    assert.ok(quota.options.cwd && path.basename(quota.options.cwd).startsWith("omp-antigravity-acp-quota-"),
+      "quota must run in an ephemeral directory outside the project workspace");
+    await assert.rejects(fs.stat(quota.options.cwd), { code: "ENOENT" },
+      "ephemeral quota working directory must be cleaned up after close");
     assert.notEqual(quota, warm);
     assert.equal(warm.rebound, 0, "quota must not take the standby handlers");
     assert.equal(warm.closed, false, "quota must leave the standby warm");
@@ -787,6 +810,172 @@ test("shutdown closes a published standby without creating a session", async t =
     assert.equal(warm.newSessionCalls, 0, "warmup never opens a session, even at shutdown");
     assert.equal(handle.created.length, 1, "shutdown must not spawn replacement connections");
   } finally {
+    await handle.restore();
+  }
+});
+
+function isLaunchCommand(value: unknown): value is { command: string; args: string[] } {
+  if (value === null || typeof value !== "object") return false;
+  const command = Reflect.get(value, "command");
+  const args = Reflect.get(value, "args");
+  return typeof command === "string" && Array.isArray(args) && args.every(arg => typeof arg === "string");
+}
+
+interface CliRuntimeFixture {
+  root: string;
+  gemini: string;
+  env: Record<string, string | undefined>;
+}
+
+async function cliRuntimeFixture(): Promise<CliRuntimeFixture> {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-bridge-agent-"));
+  const bin = path.join(root, "bin");
+  const gemini = path.join(root, "gemini");
+  await fs.mkdir(bin, { recursive: true });
+  await fs.mkdir(gemini, { recursive: true });
+  const posix = path.join(bin, "agy");
+  const windows = path.join(bin, "agy.cmd");
+  await fs.writeFile(posix, "#!/bin/sh\nif [ \"$1\" = \"acp\" ] && [ \"$2\" = \"--version\" ]; then echo 1.5.30; exit 0; fi\nexit 0\n");
+  await fs.writeFile(windows, "@echo off\r\nif \"%~1\"==\"acp\" if \"%~2\"==\"--version\" echo 1.5.30\r\nexit /b 0\r\n");
+  await fs.chmod(posix, 0o755);
+  return {
+    root,
+    gemini,
+    env: {
+      AGY_ACP_BIN: undefined,
+      GEMINI_HOME: gemini,
+      PATH: `${bin}${path.delimiter}${process.env.PATH ?? "/usr/bin:/bin"}`,
+    },
+  };
+}
+
+test("native tools disabled launches the agy CLI with the tool-less bridge agent", async t => {
+  const fixture = await cliRuntimeFixture();
+  const handle = await startAdapter(t, { env: fixture.env });
+  try {
+    const events = await streamOnce(handle);
+    assert.ok(events.some(event => event.type === "text_delta"));
+    const inference = handle.created.find(connection => connection.options.ompNativeTools === "disabled");
+    assert.ok(inference, "the inference connection must run with native tools disabled");
+    const launch = inference.options.launch;
+    assert.ok(isLaunchCommand(launch), "the inference connection must carry a launch command");
+    assert.deepEqual(launch.args.slice(-2), ["--agent", "omp-acp-bridge"]);
+    const definition = await fs.readFile(path.join(fixture.gemini, "config", "agents", "omp-acp-bridge.md"), "utf8");
+    assert.match(definition, /^tools: \[\]$/m);
+    assert.match(definition, /^inheritMcp: true$/m);
+    assert.match(definition, /^excludeDefaultComponents: true$/m);
+  } finally {
+    await handle.restore();
+    await fs.rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("native tools disabled warmup reuses the CLI launch with the bridge agent", async t => {
+  const fixture = await cliRuntimeFixture();
+  const handle = await startAdapter(t, { env: fixture.env });
+  try {
+    handle.hooks.get("model_select")?.({ provider: "antigravity-acp-provider" }, {});
+    await waitForReal(t, () => handle.created.length === 1, "the CLI warmup connection");
+    const warm = handle.created[0]!;
+    await warm.initialized();
+    await settle(t);
+    const launch = warm.options.launch;
+    assert.ok(isLaunchCommand(launch), "the warm connection must carry a launch command");
+    assert.deepEqual(launch.args.slice(-2), ["--agent", "omp-acp-bridge"]);
+    const events = await streamOnce(handle);
+    assert.ok(events.some(event => event.type === "text_delta"));
+    assert.equal(handle.created.length, 1, "the warm CLI standby must serve the turn");
+    assert.equal(warm.newSessionCalls, 1);
+  } finally {
+    await handle.restore();
+    await fs.rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+interface BridgeDescriptor {
+  type: string;
+  name: string;
+  url: string;
+  headers?: Array<{ name: string; value: string }>;
+}
+
+function isBridgeDescriptor(value: unknown): value is BridgeDescriptor {
+  if (value === null || typeof value !== "object") return false;
+  return Reflect.get(value, "type") === "http"
+    && typeof Reflect.get(value, "name") === "string"
+    && typeof Reflect.get(value, "url") === "string";
+}
+
+async function listBridgeTools(server: BridgeDescriptor): Promise<Array<{ name?: string; description?: string; inputSchema?: unknown }>> {
+  const authorization = server.headers?.find(header => header.name.toLowerCase() === "authorization")?.value;
+  assert.ok(authorization, "the bridge descriptor must carry its bearer token");
+  const response = await fetch(server.url, {
+    method: "POST",
+    headers: { authorization, "content-type": "application/json", accept: "application/json, text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+  });
+  assert.equal(response.status, 200);
+  const text = await response.text();
+  const events = text.split("\n").filter(line => line.startsWith("data: ")).map(line => line.slice("data: ".length));
+  assert.ok(events.length > 0, "the bridge must answer tools/list with a data event");
+  const body = JSON.parse(events[events.length - 1]!) as {
+    result?: { tools?: Array<{ name?: string; description?: string; inputSchema?: unknown }> };
+  };
+  return body.result?.tools ?? [];
+}
+
+test("restores inlined OMP tool descriptions on the MCP bridge", async t => {
+  const gate = Promise.withResolvers<void>();
+  const handle = await startAdapter(t, {
+    configure: connection => {
+      connection.mcpHttp = true;
+      connection.promptGate = gate.promise;
+    },
+  });
+  try {
+    const pending = streamOnce(handle, {
+      messages: [{ role: "user", content: "synthetic", timestamp: 1 }],
+      tools: [{
+        name: "read",
+        description: "",
+        parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+      }],
+      systemPrompt: [
+        "Session instructions",
+        "## functions",
+        "namespace functions {",
+        "// Read a file.",
+        "//",
+        "// Examples:",
+        "// read(path=\"x\")",
+        "type read = (_: {",
+        "// File path.",
+        "path: string,",
+        "});",
+        "} // namespace functions",
+      ].join("\n"),
+    });
+    await waitForReal(t, () => handle.created.some(connection => connection.mcpServers.length > 0), "the MCP bridge descriptor");
+    const connection = handle.created.find(candidate => candidate.mcpServers.length > 0);
+    assert.ok(connection, "the inference connection must pass an MCP server to the ACP session");
+    const bridge = connection.mcpServers.find(isBridgeDescriptor);
+    assert.ok(bridge, "the pi-bridge descriptor must reach the ACP session");
+    const listed = await listBridgeTools(bridge);
+    const read = listed.find(entry => entry.name === "omp_read");
+    assert.ok(read, "the bridge must list the projected read tool");
+    assert.equal(read.description, "Read a file.\n\nExamples:\nread(path=\"x\")");
+    const schema = read.inputSchema;
+    assert.ok(schema && typeof schema === "object" && !Array.isArray(schema));
+    const properties = Reflect.get(schema, "properties");
+    assert.ok(properties && typeof properties === "object" && !Array.isArray(properties));
+    const path = Reflect.get(properties, "path");
+    assert.ok(path && typeof path === "object" && !Array.isArray(path));
+    assert.equal(Reflect.get(path, "description"), "File path.");
+    gate.resolve();
+    const events = await pending;
+    assert.ok(events.some(event => event.type === "text_delta"));
+  } finally {
+    gate.resolve();
     await handle.restore();
   }
 });

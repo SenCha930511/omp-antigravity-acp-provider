@@ -9,9 +9,8 @@ const LOOPBACK_ENTRIES = ["localhost", "127.0.0.1", "::1"] as const;
 export function ensureLoopbackBypass(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const proxied = PROXY_VARIABLES.some((name) => (env[name] ?? "").trim() !== "");
   if (!proxied) return env;
-  const source = env.NO_PROXY ?? env.no_proxy;
   const entries: string[] = [];
-  for (const part of (source ?? "").split(",")) {
+  for (const part of [...(env.NO_PROXY ?? "").split(","), ...(env.no_proxy ?? "").split(",")]) {
     const entry = part.trim();
     if (entry !== "" && !entries.includes(entry)) entries.push(entry);
   }

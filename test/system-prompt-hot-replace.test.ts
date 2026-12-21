@@ -8,6 +8,7 @@ import { setImmediate as tick } from "node:timers/promises";
 import type { AssistantMessage, AssistantMessageEvent, Context, Message } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { Diagnostics, instrumentRuntime } from "../extension/diagnostics.ts";
+import { PERMISSION_TOOL_NAME } from "../extension/runtime/constants.ts";
 import type { AntigravityModel } from "../extension/runtime/models.ts";
 import { AntigravityRuntime, type OmpStreamOptions } from "../extension/runtime/runtime.ts";
 import { SessionCleanup } from "../extension/session-cleanup.ts";
@@ -29,6 +30,7 @@ const read: NonNullable<Context["tools"]>[number] = {
   name: "read", description: "Read the synthetic fixture path.",
   parameters: Type.Object({ path: Type.String() }),
 };
+const search = { ...read, name: "search", description: "Search a synthetic fixture path." };
 const user = (content: string): Message => ({ role: "user", content, timestamp: 1 });
 const result = (toolCallId: string, text: string) => ({
   role: "toolResult" as const, toolName: "read", toolCallId, isError: false, timestamp: 2,
@@ -42,7 +44,7 @@ interface Rpc extends SessionRpcRequest {
   method: string;
   sessionId?: string;
   seed?: boolean;
-  prompt?: { type: string; text?: string }[];
+  prompt?: { type: string; text?: string; resource?: { uri: string; text?: string } }[];
   modeAtPrompt?: string;
   modelAtPrompt?: string;
   modelId?: string;
@@ -50,7 +52,10 @@ interface Rpc extends SessionRpcRequest {
   value?: string;
   serverNames?: string[];
 }
-interface Wire { requests(): Rpc[] }
+interface Wire {
+  requests(): Rpc[];
+  compact(sessionId: string): Promise<void>;
+}
 
 class FixtureStore extends AcpSessionStore {
   failDispatch = false;
@@ -89,7 +94,13 @@ async function fixture(t: TestContext) {
         ompSteerMode: "queue", operationTimeoutMs: script.onResume?.includes("timeout") ? 500 : 5_000,
         initializeTimeoutMs: 10_000, promptIdleTimeoutMs: 5_000, promptWorkIdleTimeoutMs: 5_000,
       });
-      wires.push({ requests: () => readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line) as Rpc) });
+      wires.push({
+        requests: () => readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line) as Rpc),
+        async compact(sessionId) {
+          await options.handlers?.onUpdate?.({ sessionId,
+            update: { sessionUpdate: "compaction_update", compactionId: "wire-compaction", status: "completed" } });
+        },
+      });
       configure?.(connection);
       return connection;
     }, "yolo", store);
@@ -171,6 +182,18 @@ function assertWarmDelta(wire: Wire, previous: number, sessionId: string, curren
   return delta;
 }
 
+test("ACP v1 wire turns preserve prompt billing and streamed server occupancy", async t => {
+  const f = await fixture(t);
+  const events = await turn(f.start(), [user("ACP_USAGE_WIRE")], OLD, { routing: {} });
+  const { usage } = completed(events);
+  assert.equal(usage.input, 31, "the SDK must preserve session/prompt's input usage");
+  assert.equal(usage.output, 7, "the SDK must preserve session/prompt's output usage");
+  assert.equal(usage.totalTokens, 38);
+  assert.equal(usage.contextTokens, 12_345, "the streamed usage_update is independent of billing usage");
+  assert.equal(usage.contextTokensSource, "server");
+  assert.equal(events.flatMap(event => event.type === "text_delta" ? [event.delta] : []).join(""), "WIRE_USAGE_ANSWER");
+});
+
 test("persistent main creation keeps Slot 1 empty and installs policy through resume without losing routing metadata", async t => {
   const f = await fixture(t);
   completed(await turn(f.start(), [user("FIRST_TURN")], OLD, { tools: [read] }));
@@ -213,6 +236,41 @@ test("standard ACP systemPrompt capability prevents private Slot 1 deferral and 
   assert.equal((await f.checkpoint()).ompCheckpointVersion, 1);
 });
 
+for (const compacted of [false, true]) {
+  test(`standard ACP systemPrompt: refreshes tools without replacing policy${compacted ? " after compaction" : ""}`, async t => {
+    const f = await fixture(t);
+    let connection!: TierConnection;
+    const runtime = f.start({ standard: true, resume: true }, peer => { connection = peer; });
+    const history = [user("FIRST_TURN")];
+    const answer = completed(await turn(runtime, history, OLD, { tools: [read] }));
+    const wire = f.wires[0];
+    const id = (await f.checkpoint()).acpSessionId;
+    const [created] = lifecycle(wire);
+    assertNewWithPolicy(created, OLD);
+    assert.ok(created.serverNames?.includes("pi-bridge"));
+    const setInstructions = t.mock.method(connection, "setOmpSystemInstructions");
+    const offset = wire.requests().length;
+    if (compacted) await wire.compact(id);
+    const tools = [read, search];
+    history.push(answer, user("UPDATED_TOOLS"));
+    const next = completed(await turn(runtime, history, OLD, { tools }));
+    const delta = wire.requests().slice(offset);
+    assert.deepEqual(delta.map(rpc => [rpc.method, rpc.sessionId]), [["session/resume", id], ["session/prompt", id]]);
+    const [resumed, prompt] = delta;
+    assert.ok(resumed.serverNames?.includes("pi-bridge"));
+    assert.equal(append(resumed), append(created));
+    const instructions = prompt.prompt?.find(block => block.resource?.uri === "urn:omp:antigravity-acp:instructions");
+    if (compacted) assert.ok(instructions?.resource?.text?.includes(OLD));
+    else assert.equal(instructions, undefined);
+
+    const beforeUnchanged = wire.requests().length;
+    completed(await turn(runtime, [...history, next, user("UNCHANGED_TOOLS")], OLD, { tools }));
+    assertWarmDelta(wire, beforeUnchanged, id, "UNCHANGED_TOOLS", ["session/prompt"]);
+    assert.equal(setInstructions.mock.callCount(), 0);
+    assert.equal(f.wires.length, 1);
+  });
+}
+
 for (const scenario of ["policy only", "last tool removed", "model switched", "resume already selected the requested model", "tool result pruned"] as const) {
   test(`${scenario}: an instruction edit replaces Slot 2 in place with no history seed`, async t => {
     const f = await fixture(t);
@@ -248,6 +306,128 @@ for (const scenario of ["policy only", "last tool removed", "model switched", "r
     assert.ok(saved.ompInstructionsFingerprint);
     assert.notEqual(saved.ompInstructionsFingerprint, previous.ompInstructionsFingerprint);
     assert.equal(saved.ompCheckpointVersion, 2);
+  });
+}
+
+for (const scenario of ["tools", "tools refused", "tools + policy + compaction"] as const) {
+  test(`${scenario}: refreshes once with the new projection, then sends only deltas`, async t => {
+    const f = await fixture(t);
+    const projections: string[][] = [];
+    const runtime = f.start({ onResume: ["ok", scenario === "tools refused" ? "method-not-found" : "ok"] }, connection => {
+      const setNames = t.mock.method(connection, "setOmpProjectedToolNames");
+      const resume = connection.resumeSession.bind(connection);
+      t.mock.method(connection, "resumeSession", (...args: Parameters<TierConnection["resumeSession"]>) => {
+        projections.push([...(setNames.mock.calls.at(-1)?.arguments[0] ?? [])]);
+        return resume(...args);
+      });
+    });
+    const history = [user("FIRST_TURN")];
+    const answer = completed(await turn(runtime, history, OLD, { tools: [read] }));
+    const wire = f.wires[0];
+    const id = (await f.checkpoint()).acpSessionId;
+    const offset = wire.requests().length;
+    const compound = scenario === "tools + policy + compaction";
+    if (compound) await wire.compact(id);
+    const policy = compound ? NEW : OLD;
+    const tools = [read, search];
+    history.push(answer, user("UPDATED_TOOLS"));
+    const next = completed(await turn(runtime, history, policy, { tools }));
+    const [refreshed] = assertWarmDelta(wire, offset, id, "UPDATED_TOOLS");
+    assert.ok(append(refreshed)?.includes(policy));
+    assert.deepEqual(projections, [["read"], ["read", "search"]]);
+    const beforeUnchanged = wire.requests().length;
+    completed(await turn(runtime, [...history, next, user("UNCHANGED_TOOLS")], policy, { tools: [read, { ...search }] }));
+    assertWarmDelta(wire, beforeUnchanged, id, "UNCHANGED_TOOLS", ["session/prompt"]);
+    assert.equal(f.wires.length, 1);
+    assert.equal(f.diagnostics.status().rebuilds.count, 0);
+  });
+}
+
+test("a failed dispatch checkpoint leaves an already-synced tool refresh pending for retry", async t => {
+  const f = await fixture(t);
+  const runtime = f.start();
+  const first = user("FIRST_TURN");
+  const answer = completed(await turn(runtime, [first], OLD, { tools: [read] }));
+  const wire = f.wires[0];
+  const id = (await f.checkpoint()).acpSessionId;
+  const offset = wire.requests().length;
+  const next = [first, answer, user("RETRY_TOOLS")];
+  const tools = [read, search];
+  f.store.failDispatch = true;
+  assert.match(failureMessage(await turn(runtime, next, OLD, { tools })) ?? "", /before replacing sessions\.json/);
+  assert.deepEqual(wire.requests().slice(offset).map(entry => entry.method), ["session/resume"]);
+  const retryOffset = wire.requests().length;
+  completed(await turn(runtime, next, OLD, { tools }));
+  assertWarmDelta(wire, retryOffset, id, "RETRY_TOOLS");
+  assert.equal(f.wires.length, 1);
+});
+
+for (const reason of ["instructions-changed", "mode-changed"] as const) {
+  test(`refresh rebuilds on ${reason} instead of silently continuing with stale policy or mode`, async t => {
+    const f = await fixture(t);
+    const edit = reason === "instructions-changed";
+    const runtime = f.start({ onResume: ["ok", edit ? "method-not-found" : "unsupported-mode"] });
+    const question = user("FIRST_TURN");
+    const answer = completed(await turn(runtime, [question], OLD, { tools: [read] }));
+    const wire = f.wires[0];
+    const id = (await f.checkpoint()).acpSessionId;
+    const offset = wire.requests().length;
+    if (edit) await wire.compact(id);
+    const policy = edit ? NEW : OLD;
+    completed(await turn(runtime, [question, answer, user("REFRESH")], policy, { tools: [read, search] }));
+    assert.deepEqual(wire.requests().slice(offset).map(entry => [entry.method, entry.sessionId]), [["session/resume", id]]);
+    assert.equal(f.wires.length, 2);
+    assert.notEqual(assertEmptyNewThenResume(f.wires[1], policy), id);
+    assert.deepEqual(f.diagnostics.status().rebuilds.byReason, { [`main:${reason}`]: 1 });
+  });
+}
+
+test("a parked first-turn tool change stays pending until the next idle admission", async t => {
+  const f = await fixture(t);
+  const runtime = f.start();
+  const question = user("PARK_ON_READ");
+  const partial = completed(await turn(runtime, [question], OLD, { tools: [read] }), "toolUse");
+  const call = partial.content.find(block => block.type === "toolCall");
+  assert.ok(call);
+  const wire = f.wires[0];
+  const id = (await f.checkpoint()).acpSessionId;
+  const offset = wire.requests().length;
+  const tools = [read, search];
+  const history = [question, partial, result(call.id, "READ_SUCCEEDED")];
+  const reply = completed(await turn(runtime, history, OLD, { tools }));
+  assert.ok(reply.content.some(block => block.type === "text" && block.text.includes("TOOL_REPLY:READ_SUCCEEDED")));
+  assert.deepEqual(wire.requests().slice(offset), [], "do not resume a prompt parked on its MCP result");
+  history.push(reply, user("AFTER_TOOL_CHANGE"));
+  const next = completed(await turn(runtime, history, OLD, { tools }));
+  assertWarmDelta(wire, offset, id, "AFTER_TOOL_CHANGE");
+  const unchanged = wire.requests().length;
+  completed(await turn(runtime, [...history, next, user("AFTER_REFRESH")], OLD, { tools }));
+  assertWarmDelta(wire, unchanged, id, "AFTER_REFRESH", ["session/prompt"]);
+  assert.equal(f.wires.length, 1);
+});
+
+for (const initial of ["permission only", "all omitted"] as const) {
+  test(`${initial}: adding read registers a live pi-bridge on a replacement session`, async t => {
+    const f = await fixture(t);
+    const runtime = f.start();
+    const tools = initial === "permission only"
+      ? [{ ...read, name: PERMISSION_TOOL_NAME }]
+      : [{ ...read, name: "omitted", parameters: Type.String() }];
+    const question = user("FIRST_TURN");
+    const answer = completed(await turn(runtime, [question], OLD, { tools }));
+    const oldId = (await f.checkpoint()).acpSessionId;
+    assert.ok(!lifecycle(f.wires[0])[0].serverNames?.includes("pi-bridge"));
+    const history = [question, answer, user("PARK_ON_READ")];
+    const partial = completed(await turn(runtime, history, OLD, { tools: [read] }), "toolUse");
+    const call = partial.content.find(block => block.type === "toolCall");
+    assert.ok(call);
+    assert.equal(call.name, "read");
+    assert.equal(f.wires.length, 2);
+    assert.notEqual(assertEmptyNewThenResume(f.wires[1], OLD), oldId);
+    assert.ok(lifecycle(f.wires[1]).every(entry => entry.serverNames?.includes("pi-bridge")));
+    assert.deepEqual(f.diagnostics.status().rebuilds.byReason, { "main:tools-incompatible": 1 });
+    const reply = completed(await turn(runtime, [...history, partial, result(call.id, "READ_SUCCEEDED")], OLD, { tools: [read] }));
+    assert.ok(reply.content.some(block => block.type === "text" && block.text.includes("TOOL_REPLY:READ_SUCCEEDED")));
   });
 }
 
@@ -357,7 +537,7 @@ for (const [failure, expectedError] of [
 }
 
 for (const origin of ["initial resume rejected", "server did not advertise resume"] as const) {
-  test(`${origin}: a later resume-capable process retires v1 exactly once and installs fresh v2`, async t => {
+  test(`${origin}: a later resume-capable process parks v1 and installs fresh v2`, async t => {
     const f = await fixture(t);
     const first = f.start(origin === "initial resume rejected" ? { onResume: ["method-not-found"] } : { resume: false });
     const firstQuestion = user("FIRST_TURN");
@@ -386,7 +566,8 @@ for (const origin of ["initial resume rejected", "server did not advertise resum
 
     completed(await turn(f.start(), [...followup, answer, user("AFTER_REOPEN")], NEW));
     assertWarmDelta(f.wires[2], 1, id!, "AFTER_REOPEN");
-    assert.equal(f.retire.mock.calls.filter(call => call.arguments[1] === old.acpSessionId).length, 1);
+    assert.equal(f.retire.mock.calls.filter(call => call.arguments[1] === old.acpSessionId).length, 0);
+    assert.deepEqual((await f.checkpoint()).ompDirectory?.parked.map(branch => branch.acpSessionId), [old.acpSessionId]);
   });
 }
 

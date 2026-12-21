@@ -12,6 +12,14 @@ test("Argon uses undiscounted list prices for all effort variants", () => {
 test("Flash announced price change uses the UTC boundary", () => {
   assert.equal(officialApiCost("gemini-3.8-flash", Date.UTC(2027, 0, 1) - 1)?.input, 0.75);
   assert.equal(officialApiCost("gemini-3.8-flash", Date.UTC(2027, 0, 1))?.input, 1.5);
+  assert.deepEqual(
+    officialApiCost("gemini-3.8-flash-tiered", Date.UTC(2027, 0, 1) - 1),
+    officialApiCost("gemini-3.8-flash", Date.UTC(2027, 0, 1) - 1),
+  );
+  assert.deepEqual(
+    officialApiCost("gemini-3.8-flash-tiered-high", Date.UTC(2027, 0, 1)),
+    officialApiCost("gemini-3.8-flash", Date.UTC(2027, 0, 1)),
+  );
 });
 
 test("newly advertised models resolve to API-equivalent list rates", () => {
@@ -55,4 +63,38 @@ test("missing token counts do not invent billable usage", () => {
   const unknown = { input: 10 };
   applyApiCostEstimate("unknown-model", unknown);
   assert.equal("cost" in unknown, false);
+});
+test("carbon, neon, and orchestrator variants resolve to exact rates and cost totals", () => {
+  assert.deepEqual(officialApiCost("gemini-4-carbon"), { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 });
+  assert.deepEqual(officialApiCost("models/gemini-4-carbon"), { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 });
+  assert.deepEqual(officialApiCost("gemini-4-neon"), { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 3.75 });
+  assert.deepEqual(officialApiCost("gemini-4-neon-high"), { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 3.75 });
+  assert.deepEqual(officialApiCost("gemini-pro-orchestrator"), { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 });
+  assert.deepEqual(officialApiCost("gemini-pro-orchestrator-high"), { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 });
+  assert.deepEqual(officialApiCost("gemini-pro-orchestrator-neon"), { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 3.75 });
+  assert.deepEqual(officialApiCost("models/gemini-pro-orchestrator-neon-medium"), {
+    input: 3,
+    output: 15,
+    cacheRead: 0.15,
+    cacheWrite: 3.75,
+  });
+  assert.deepEqual(officialApiCost("gemini-pro-orchestrator-argon"), { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 0 });
+  assert.deepEqual(officialApiCost("gemini-pro-orchestrator-argon-low"), {
+    input: 4,
+    output: 20,
+    cacheRead: 0.2,
+    cacheWrite: 0,
+  });
+
+  const carbonUsage: any = { input: 1_000_000, output: 1_000_000, cacheRead: 1_000_000, cacheWrite: 1_000_000 };
+  applyApiCostEstimate("models/gemini-4-carbon", carbonUsage);
+  assert.deepEqual(carbonUsage.cost, { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5, total: 29.2 });
+
+  const neonUsage: any = { input: 1_000_000, output: 1_000_000, cacheRead: 1_000_000, cacheWrite: 1_000_000 };
+  applyApiCostEstimate("gemini-4-neon-high", neonUsage);
+  assert.deepEqual(neonUsage.cost, { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 3.75, total: 21.9 });
+
+  const orchArgonUsage: any = { input: 1_000_000, output: 1_000_000, cacheRead: 1_000_000, cacheWrite: 1_000_000 };
+  applyApiCostEstimate("gemini-pro-orchestrator-argon", orchArgonUsage);
+  assert.deepEqual(orchArgonUsage.cost, { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 0, total: 24.2 });
 });

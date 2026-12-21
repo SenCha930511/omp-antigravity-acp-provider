@@ -8,11 +8,12 @@ import { TierConnection } from "../extension/runtime.mjs";
 type CloseCapability = {} | true | false | undefined;
 
 interface CloseFixture {
+  process: { shared: false };
   initialize: () => Promise<unknown>;
   operationTimeoutMs: number;
   protocolFailure: Promise<never>;
   processFailure: Promise<never>;
-  connection: { closeSession: () => Promise<unknown> };
+  connection: { agent: { request: (method: string, params: { sessionId: string }) => Promise<unknown> } };
   sessions: Map<string, { sessionId: string }>;
   close: () => Promise<void>;
   closeSession: (sessionId: string) => Promise<boolean>;
@@ -20,11 +21,16 @@ interface CloseFixture {
 
 function fixture(capability: CloseCapability, close: () => Promise<unknown>, operationTimeoutMs = 1_000): CloseFixture {
   const connection = Object.create(TierConnection.prototype) as CloseFixture;
+  connection.process = { shared: false };
   connection.initialize = async () => ({ agentCapabilities: { sessionCapabilities: { close: capability } } });
   connection.operationTimeoutMs = operationTimeoutMs;
   connection.protocolFailure = Promise.withResolvers<never>().promise;
   connection.processFailure = Promise.withResolvers<never>().promise;
-  connection.connection = { closeSession: close };
+  connection.connection = { agent: { request: async (method, params) => {
+    assert.equal(method, "session/close");
+    assert.deepEqual(params, { sessionId: "fixture-session" });
+    return close();
+  } } };
   connection.sessions = new Map([["fixture-session", { sessionId: "fixture-session" }]]);
   return connection;
 }

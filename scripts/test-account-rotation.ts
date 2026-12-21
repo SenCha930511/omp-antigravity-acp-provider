@@ -18,6 +18,7 @@ async function scenario(exhausted: Set<string>, accountIds: string[]) {
   const store = new AccountStore(dir, { legacyGeminiHome: home, legacyEnv: { HOME: home } as NodeJS.ProcessEnv });
   for (const id of accountIds) store.register(id, id + "@example.com");
   const spawnedHomes: string[] = [];
+  const spawned: Array<{ home: string; connection: any }> = [];
   const factory = (options: any) => {
     const exit = Promise.withResolvers<any>();
     const used = path.basename(options.accountGeminiHome ?? "");
@@ -37,11 +38,12 @@ async function scenario(exhausted: Set<string>, accountIds: string[]) {
       },
       async cancel() {}, async close() { c.process.alive = false; exit.resolve({ code: 0 }); },
     };
+    spawned.push({ home: used, connection: c });
     return c;
   };
   const runtime: any = new AntigravityRuntime(factory, "yolo", { get: () => undefined, save: () => undefined, remove: () => undefined } as any);
   runtime.setAccountStore(store);
-  return { runtime, store, spawnedHomes };
+  return { runtime, store, spawnedHomes, spawned };
 }
 
 async function run(runtime: any, sessionId: string) {
@@ -73,4 +75,34 @@ async function run(runtime: any, sessionId: string) {
   await runtime.close();
 }
 
-console.log("Account quota rotation, cooldown and exhaustion: PASS");
+{
+  const { runtime, spawned } = await scenario(new Set(), ["acct-a", "acct-b"]);
+  runtime.setCurrentAccount("acct-a");
+  const firstEvents = await run(runtime, "switch-1");
+  assert.match(JSON.stringify(firstEvents), /OK from acct-a/, "the first turn uses the active account");
+  const first = spawned.find(entry => entry.home === "acct-a");
+  assert.ok(first?.connection.process.alive, "the first account connection is live after its turn");
+  runtime.setCurrentAccount("acct-b");
+  await first!.connection.process.exited;
+  assert.equal(first!.connection.process.alive, false, "switching accounts closes the old account connection");
+  const secondEvents = await run(runtime, "switch-1");
+  const secondText = JSON.stringify(secondEvents);
+  assert.match(secondText, /OK from acct-b/, "the same conversation continues on the newly active account");
+  assert.doesNotMatch(secondText, /OK from acct-a/, "the cached binding for the old account is not reused");
+  assert.ok(spawned.some(entry => entry.home === "acct-b"), "a fresh connection was spawned for the new account");
+  await runtime.close();
+}
+
+{
+  const { runtime, spawned } = await scenario(new Set(), ["acct-a", "acct-b"]);
+  runtime.setCurrentAccount("acct-a");
+  await run(runtime, "close-1");
+  const first = spawned.find(entry => entry.home === "acct-a");
+  assert.ok(first?.connection.process.alive, "the binding process is live before logout");
+  await runtime.closeAccount("acct-a");
+  assert.equal(first!.connection.process.alive, false, "closeAccount closes the account's live process");
+  assert.equal((await runtime.snapshot()).bindings, 0, "closeAccount drops the account's bindings");
+  await runtime.close();
+}
+
+console.log("Account quota rotation, cooldown, account switching and logout close: PASS");

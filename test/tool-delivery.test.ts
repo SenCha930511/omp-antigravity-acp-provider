@@ -43,13 +43,36 @@ test("a completed unawaited result becomes one prompt envelope and is committed 
   assert.deepEqual(delivery.open(), []);
 });
 
-test("a result already in the prompt delta is history, not an envelope", () => {
+test("a delta result is not an envelope and is only consumed by successful dispatch", () => {
   const outcomes = new Map<string, RelayOutcome>([
     ["call-1", { kind: "settled", state: "fulfilled", result: result("done") }],
   ]);
   const delivery = setup(outcomes);
   const decision = delivery.decide(boundary({ arriving: new Set(["call-1"]) }));
-  assert.equal(decision.batch, undefined);
+  assert.deepEqual(decision.batch?.blocks, []);
+  assert.deepEqual(delivery.open(), ["call-1"]);
+  delivery.abandon(decision.batch!);
+  const retry = delivery.decide(boundary());
+  assert.match(String(retry.batch?.blocks[0]?.text), /<tool_result id="call-1"/);
+  delivery.abandon(retry.batch!);
+  const consumed = delivery.decide(boundary({ arriving: new Set(["call-1"]) }));
+  delivery.commit(consumed.batch!);
+  assert.deepEqual(delivery.open(), []);
+});
+
+test("a mixed batch sends only the missing envelope and commits both delivery paths together", () => {
+  const delivery = setup(new Map([
+    ["call-1", { kind: "settled", state: "fulfilled", result: result("in delta") }],
+    ["call-2", { kind: "settled", state: "fulfilled", result: result("envelope only") }],
+  ]));
+  delivery.observe({ id: "call-2", name: "read", arguments: { path: "/b" } }, "call-2");
+  const { batch } = delivery.decide(boundary({ arriving: new Set(["call-1"]) }));
+  assert.ok(batch);
+  const outgoing = JSON.stringify(batch.blocks);
+  assert.match(outgoing, /envelope only/);
+  assert.doesNotMatch(outgoing, /in delta|call-1/);
+  assert.deepEqual(delivery.open(), ["call-1", "call-2"]);
+  delivery.commit(batch);
   assert.deepEqual(delivery.open(), []);
 });
 

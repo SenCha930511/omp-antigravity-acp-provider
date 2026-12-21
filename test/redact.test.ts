@@ -41,13 +41,35 @@ test("masks bare and quoted OAuth pairs", () => {
 
 test("masks camelCase, hyphenated, header and bare token shapes", () => {
   assert.equal(redactSensitiveText('{"apiKey":"secret"}'), '{"apiKey":"***"}');
+  assert.equal(redactSensitiveText('{\\"access_token\\":\\"ya29.esc\\",\\"refresh_token\\":\\"ref_esc\\",\\"client_secret\\":\\"GOCSPX-mySecretClientKey12345\\"}'),
+    '{\\"access_token\\":\\"***\\",\\"refresh_token\\":\\"***\\",\\"client_secret\\":\\"***\\"}');
   assert.equal(redactSensitiveText("api-key=secret"), "api-key=***");
   assert.equal(redactSensitiveText("accessToken: secret"), "accessToken: ***");
   assert.equal(redactSensitiveText("Authorization: Basic dXNlcjpwYXNz"), "Authorization: Basic ***");
+  assert.equal(redactSensitiveText("Authorization: Token my_secret_token"), "Authorization: Token ***");
+  assert.equal(redactSensitiveText("Authorization: raw_secret failed"), "Authorization: *** failed");
   assert.equal(redactSensitiveText("Cookie: SID=abc; HSID=def"), "Cookie: ***");
   assert.equal(redactSensitiveText('{"authorization":"Bearer ya29.secret"}'), '{"authorization":"***"}');
   assert.equal(redactSensitiveText("upstream returned ya29.a0ARrdaM-9x"), "upstream returned ***");
   assert.equal(redactSensitiveText("refresh 1//0g-abc_DEF"), "refresh ***");
+  assert.equal(redactSensitiveText("secret GOCSPX-mySecretClientKey12345"), "secret ***");
+  assert.equal(redactSensitiveText("key AIzaSyDUMMYKEY1234567890"), "key ***");
+  assert.equal(redactSensitiveText("tok sk-antigravity123456"), "tok ***");
+  assert.equal(redactSensitiveText("npm npm_1234567890abcdef"), "npm ***");
+  assert.equal(redactSensitiveText("gh ghp_1234567890abcdef"), "gh ***");
+  assert.equal(redactSensitiveText("https://oauth_secret_token@example.com/api"), "https://***@example.com/api");
+  assert.equal(redactSensitiveText("http://localhost:8080/callback#code=4/0AeanS0secret&state=xyz123"),
+    "http://localhost:8080/callback#code=***&state=***");
+});
+
+test("masks quoted, Digest, Token, and ApiKey Authorization headers", () => {
+  assert.equal(redactSensitiveText('Authorization: "Bearer another-secret-654321"'), 'Authorization: "Bearer ***"');
+  assert.equal(redactSensitiveText("Authorization: 'Basic dXNlcjpwYXNz'"), "Authorization: 'Basic ***'");
+  assert.equal(redactSensitiveText('Authorization: "raw_secret" x'), 'Authorization: "***" x');
+  assert.equal(redactSensitiveText('Authorization: Digest username="u", response="secret"'), "Authorization: Digest ***");
+  assert.equal(redactSensitiveText("Authorization: Token my_secret_token"), "Authorization: Token ***");
+  assert.equal(redactSensitiveText("Authorization: ApiKey secret123"), "Authorization: ApiKey ***");
+  assert.equal(redactSensitiveText('Authorization: Bearer "secret with space"'), "Authorization: Bearer ***");
 });
 
 test("keeps diagnostics with ambiguous keys intact", () => {

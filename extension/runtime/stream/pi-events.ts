@@ -1,4 +1,4 @@
-import { AcpFailure, classifyAcpFailure, type AcpFailureContext } from "../../acp-errors.ts";
+import { classifyAcpFailure, isAcpFailure, type AcpFailureContext } from "../../acp-errors.ts";
 import type { PromptUsageResult } from "../../usage.ts";
 import {
 	type Api,
@@ -16,6 +16,7 @@ import { emptyUsage } from "./usage.ts";
 
 // OMP consumes these fields, but the pinned Pi API predates their declarations.
 export type OmpAssistantMessage = AssistantMessage & {
+	ompAcpBoundaryId?: string;
 	usage: PromptUsageResult;
 	errorRequiresCompaction?: boolean;
 };
@@ -123,7 +124,7 @@ export class PiEventWriter {
 		this.message.stopReason = aborted ? "aborted" : "error";
 		const classified = classifyAcpFailure(cause, this.context);
 		this.message.errorMessage = errorMessage(classified);
-		if (!aborted && classified instanceof AcpFailure && classified.requiresCompaction === true) {
+		if (!aborted && isAcpFailure(classified) && classified.requiresCompaction === true) {
 			this.message.errorRequiresCompaction = true;
 		}
 		this.stream.push({

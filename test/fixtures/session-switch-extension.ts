@@ -6,13 +6,13 @@ import { randomUUID } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { McpServer as AcpMcpServer } from "@agentclientprotocol/sdk";
-import type { PromptRequest } from "@agentclientprotocol/sdk";
 import { registerOmpAdapter } from "../../extension/index.ts";
+import { TierConnection } from "../../extension/runtime.mjs";
 import { bridgeExecutionSchema } from "../../extension/runtime/tools/bridge.ts";
 import type { Tool } from "@earendil-works/pi-ai";
 
 async function connectMcp(descriptor: AcpMcpServer) {
-  if (descriptor.type !== "http" || typeof descriptor.url !== "string") return undefined;
+  if (!("type" in descriptor) || descriptor.type !== "http") return undefined;
   const headers = Object.fromEntries((descriptor.headers ?? []).map(header => [header.name, header.value]));
   const transport = new StreamableHTTPClientTransport(new URL(descriptor.url), { requestInit: { headers } });
   const client = new Client({ name: "offline-fixture", version: "1.0.0" }, { capabilities: {} });
@@ -33,10 +33,17 @@ export default async function(pi: any) {
   let autoCompactionTriggered = false;
   let cleanupConfigured = false;
   const quotaText = process.env.OMP_ACP_SESSION_TEST_QUOTA_TEXT;
-  const continuityTest = process.env.OMP_ACP_SESSION_TEST_CONTINUITY === "1";
+  const wirePeer = process.env.OMP_ACP_SESSION_TEST_PEER;
+  const observedScopes = new WeakSet<object>();
   const models = ["gemini-3.8-flash", "fixture-other"];
   const modes = ["yolo", "default", "auto_edit"];
   const createConnection = (options: any): any => {
+    if (wirePeer) {
+      const connection = new TierConnection({ ...options, command: process.env.AGY_ACP_BIN,
+        args: [wirePeer, state], sharedDaemon: undefined });
+      void connection.process.exited.then(() => log({ kind: "peer-exit", pid: connection.process.pid }));
+      return connection;
+    }
     if (!cleanupConfigured) { options.ompCleanup.configure("balanced"); cleanupConfigured = true; }
     const exit = Promise.withResolvers<any>();
     let cleanupLease: string | undefined;
@@ -44,19 +51,8 @@ export default async function(pi: any) {
     const mcpClients: Client[] = [];
     const mcpTools = new Map<string, Client>();
     let contextNotesCallStarted = false;
-    let revision = 0;
-    let occupancy: number | undefined;
     const c: any = { process: { alive: true, pid: process.pid, exited: exit.promise, generation: ++serial }, activePrompts: 0,
       contextUsage: new Map(), usageStatus: new Map(),
-      getContextUsageRevision() { return revision; },
-      getFreshContextTokens(_id: string, minimum: number) {
-        return revision > minimum ? occupancy : undefined;
-      },
-      async promptWithMinUsageRev(request: PromptRequest, signal: AbortSignal | undefined, minimum: () => number) {
-        const response = await c.prompt(request, signal);
-        const fresh = c.getFreshContextTokens(request.sessionId, minimum());
-        return fresh === undefined ? response : { ...response, _meta: { ompContextTokens: fresh } };
-      },
       async initialize() { return { protocolVersion: 1, agentInfo: { name: "offline-fixture", version: "1.0.0" },
         agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} }, promptCapabilities: { embeddedContext: true, image: true }, mcpCapabilities: { http: true } } }; },
       getSessionState() { return server[c.id]; },
@@ -80,10 +76,6 @@ export default async function(pi: any) {
         return { sessionId: c.id, ...server[c.id] };
       },
       async resumeSession(id: string) {
-        if (continuityTest && fs.existsSync(path.join(state, "reject-resume"))) {
-          log({ kind: "resume-rejected", id });
-          throw new Error("Fixture session expired");
-        }
         if (!server[id]) throw new Error("Unknown fixture session");
         cleanupLease = await options.ompCleanup.acquire(id, false, process.pid);
         c.id = id; log({ kind: "resume", id }); return server[id];
@@ -97,11 +89,8 @@ export default async function(pi: any) {
       async prompt(request: any, signal?: AbortSignal) {
         c.activePrompts++;
         const currentText = request.prompt.filter((b: { type: string }) => b.type === "text").at(-1)?.text?.trim() ?? "";
-        const hiddenSeed = currentText.endsWith("Reply only with: OK");
         log({ kind: "prompt", id: c.id, model: server[c.id].models.currentModelId,
-          mode: server[c.id].modes.currentModeId, ...(continuityTest
-            ? { label: currentText.match(/CONTINUITY_[A-Z0-9_]+/)?.[0], hiddenSeed }
-            : { prompt: request.prompt }) });
+          mode: server[c.id].modes.currentModeId, prompt: request.prompt });
         const abort = () => { void c.cancel(c.id); };
         try {
           if (quotaText !== undefined && currentText === "/usage") {
@@ -133,17 +122,14 @@ export default async function(pi: any) {
               log({ kind: "mcp-call", id: c.id, activePrompts: c.activePrompts,
                 name: "omp_context_notes", purpose: call.purpose, arguments: call.arguments });
               const result = await client.callTool({ name: "omp_context_notes", arguments: call.arguments });
+              if (!Array.isArray(result.content)) throw new Error("Missing context_notes MCP result content");
               log({ kind: "mcp-result", name: "omp_context_notes", purpose: call.purpose, isError: result.isError === true,
-                content: (result.content ?? []).filter(block => block.type === "text")
+                content: result.content.filter(block => block.type === "text")
                   .map(block => block.text.slice(0, 4000)) });
             }
           }
-          if (continuityTest) {
-            occupancy = currentText.startsWith("CONTINUITY_WARM_0") ? 60_000 : 5_000;
-            revision++;
-          }
           await options.handlers.onUpdate({ sessionId: c.id, update: { sessionUpdate: "agent_message_chunk",
-            content: { type: "text", text: continuityTest && hiddenSeed ? "OK" : "Completed offline fixture request." } } });
+            content: { type: "text", text: "Completed offline fixture request." } } });
           return {
             stopReason: "end_turn",
             ...(process.env.OMP_ACP_SESSION_TEST_BILLING_USAGE === "1"
@@ -169,7 +155,11 @@ export default async function(pi: any) {
       ...(name === "session_compact" ? { details: event.compactionEntry?.details } : {}),
       transcriptId: ctx.sessionManager.getSessionId(), file: ctx.sessionManager.getSessionFile() }));
   }
-  if (continuityTest && process.env.OMP_ACP_SESSION_TEST_RECOVERY_CAP === "1") {
+  if (wirePeer) {
+    pi.on("tool_execution_start", (event: { toolName: string }) => log({ kind: "execution", label: event.toolName }));
+    pi.on("session_before_compact", () => log({ kind: "before-compact" }));
+  }
+  if (wirePeer && process.env.OMP_ACP_SESSION_TEST_RECOVERY_CAP === "1") {
     let compactedTurns = 0;
     // Make each compaction real but deliberately partial: after two cuts enough
     // of the warm transcript remains to trip the real adapter gate a third time.
@@ -204,16 +194,32 @@ export default async function(pi: any) {
       provider.streamSimple = (model: any, context: any, options: any) => {
         log({ kind: "stream", model: model.id, sessionId: options?.sessionId, parentSessionId: options?.parentSessionId,
           promptCacheKey: options?.promptCacheKey, systemPrompt: context.systemPrompt, cwd: process.cwd(),
-          ...(continuityTest ? { messageCount: context.messages.length } : { messages: context.messages }),
+          ...(wirePeer ? { messageCount: context.messages.length,
+            boundaries: context.messages.flatMap((message: { role: string; ompAcpBoundaryId?: string }) =>
+              message.role === "assistant" && message.ompAcpBoundaryId ? [message.ompAcpBoundaryId] : []) } : { messages: context.messages }),
           tools: (context.tools ?? [])
             .filter((tool: { name: string }) => tool.name === "context_notes" || tool.name === "new_context")
             .map((tool: { name: string; description: string; parameters: Tool["parameters"] }) => ({
               name: tool.name, description: tool.description, parameters: tool.parameters,
               executionSchema: bridgeExecutionSchema(tool),
             })) });
-        const autoTrigger = JSON.stringify(context.messages.at(-1)?.content).includes("REQ_AUTO_COMPACT");
+        const autoTrigger = !wirePeer && JSON.stringify(context.messages.at(-1)?.content).includes("REQ_AUTO_COMPACT");
         return (async function*() {
-          for await (const event of original(model, context, options)) {
+          const stream = original(model, context, options);
+          const scope = wirePeer && options?.providerSessionState?.get(id);
+          if (scope?.managesServerContext && !observedScopes.has(scope)) {
+            observedScopes.add(scope);
+            const probe = scope.managesServerContext.bind(scope);
+            scope.managesServerContext = (query: { sessionId: string }) => {
+              const managed = probe(query);
+              log({ kind: "probe", sessionId: query.sessionId, managed });
+              return managed;
+            };
+          }
+          for await (const event of stream) {
+            if (wirePeer && (event.type === "thinking_delta" || event.type === "text_delta")) {
+              log({ kind: event.type, sessionId: options?.sessionId });
+            }
             if (event.type === "toolcall_end" && (event.toolCall.name === "context_notes" || event.toolCall.name === "new_context")) {
               log({ kind: "tool-call", toolCall: event.toolCall });
             }
@@ -222,8 +228,9 @@ export default async function(pi: any) {
               event.message.usage.contextTokens = 50000;
               log({ kind: "synthetic-auto-compaction-trigger", used: 50000 });
             }
-            if (event.type === "done") log({ kind: "done-usage", sessionId: options?.sessionId, usage: event.message.usage });
-            if (continuityTest && event.type === "error") log({
+            if (event.type === "done") log({ kind: "done-usage", sessionId: options?.sessionId, usage: event.message.usage,
+              boundaryId: event.message.ompAcpBoundaryId });
+            if (wirePeer && event.type === "error") log({
               kind: "adapter-error", sessionId: options?.sessionId,
               requiresCompaction: event.error.errorRequiresCompaction, message: event.error.errorMessage,
             });

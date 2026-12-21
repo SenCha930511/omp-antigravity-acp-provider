@@ -156,6 +156,55 @@ test("provider caches successful reports for the TTL and coalesces concurrent re
   assert.equal(calls, 2);
 });
 
+test("a new quota cache key bypasses the TTL and replaces a different in-flight route", async () => {
+  let cacheKey = "oauth";
+  const loads: string[] = [];
+  const pending = Promise.withResolvers<AntigravityQuotaSnapshot>();
+  let staleSignal: AbortSignal | undefined;
+  const provider = createQuotaUsageProvider({
+    cacheKey: () => cacheKey,
+    now: () => AT,
+    loadSnapshot: async signal => {
+      loads.push(cacheKey);
+      if (cacheKey === "key-a") {
+        staleSignal = signal;
+        return pending.promise; // Ignore abort and try to overwrite the new report later.
+      }
+      return { ...snapshot, at: cacheKey === "oauth" ? AT : AT + 2 };
+    },
+  });
+  assert.equal((await provider.fetchUsage({}, {}))?.fetchedAt, AT);
+  cacheKey = "key-a";
+  const stale = provider.fetchUsage({}, {});
+  assert.equal(staleSignal?.aborted, false, "the OAuth report cannot satisfy a new API key");
+  cacheKey = "key-b";
+  const fresh = provider.fetchUsage({}, {});
+  assert.equal(staleSignal?.aborted, true);
+  const concurrent = provider.fetchUsage({}, {});
+  const report = await fresh;
+  assert.equal(report?.fetchedAt, AT + 2);
+  assert.equal(await concurrent, report);
+  pending.resolve({ ...snapshot, at: AT + 1 });
+  assert.equal(await stale, null);
+  assert.equal(await provider.fetchUsage({}, {}), report);
+  assert.deepEqual(loads, ["oauth", "key-a", "key-b"]);
+});
+
+test("identity-bound snapshots never consult a later account, even when email is omitted", async () => {
+  let lookups = 0;
+  for (const email of ["dispatch@example.test", undefined]) {
+    const provider = createQuotaUsageProvider({
+      loadSnapshot: async () => email ? { snapshot, email } : { snapshot },
+      accountEmail: () => { lookups++; return "later@example.test"; },
+    });
+    const report = await provider.fetchUsage({}, {});
+    assert.ok(report?.metadata);
+    assert.equal(report.metadata.email, email);
+    assert.equal("email" in report.metadata, email !== undefined);
+  }
+  assert.equal(lookups, 0);
+});
+
 test("provider returns null when the snapshot is missing", async () => {
   const provider = createQuotaUsageProvider({ loadSnapshot: async () => undefined });
   assert.equal(await provider.fetchUsage({}, {}), null);
@@ -239,4 +288,102 @@ test("the last cancelled subscriber aborts the shared quota request without poll
   const results = await Promise.allSettled(requests);
   assert.ok(results.every(result => result.status === "rejected" && result.reason?.name === "AbortError"));
   pending.resolve(snapshot);
+});
+test("quotaSnapshotToUsageReport includes trimmed metadata.email when non-empty and omits it when blank", () => {
+  const withEmail = quotaSnapshotToUsageReport(snapshot, { email: "  user@example.com  " });
+  assert.deepEqual(withEmail.metadata, {
+    source: "antigravity-acp-quota",
+    groups: 3,
+    email: "user@example.com",
+  });
+
+  const withUndefined = quotaSnapshotToUsageReport(snapshot, { email: undefined });
+  assert.deepEqual(withUndefined.metadata, { source: "antigravity-acp-quota", groups: 3 });
+  assert.equal("email" in withUndefined.metadata!, false);
+
+  const withBlank = quotaSnapshotToUsageReport(snapshot, { email: "   \t  " });
+  assert.deepEqual(withBlank.metadata, { source: "antigravity-acp-quota", groups: 3 });
+  assert.equal("email" in withBlank.metadata!, false);
+});
+
+test("provider attaches accountEmail to metadata.email and ignores accountEmail rejection", async () => {
+  const providerWithEmail = createQuotaUsageProvider({
+    loadSnapshot: async () => snapshot,
+    accountEmail: async () => "  acct@example.com ",
+  });
+  const report = await providerWithEmail.fetchUsage({}, {});
+  assert.deepEqual(report?.metadata, {
+    source: "antigravity-acp-quota",
+    groups: 3,
+    email: "acct@example.com",
+  });
+
+  const providerWithRejection = createQuotaUsageProvider({
+    loadSnapshot: async () => snapshot,
+    accountEmail: async () => {
+      throw new Error("email lookup failed");
+    },
+  });
+  const fallbackReport = await providerWithRejection.fetchUsage({}, {});
+  assert.equal(fallbackReport?.limits.length, 4);
+  assert.deepEqual(fallbackReport?.metadata, {
+    source: "antigravity-acp-quota",
+    groups: 3,
+  });
+});
+
+test("invalidate clears cache, detaches in-flight load, and fences abort-insensitive snapshot and slow accountEmail", async () => {
+  let calls = 0;
+  const firstSnapshot = Promise.withResolvers<AntigravityQuotaSnapshot>();
+  const secondSnapshot = Promise.withResolvers<AntigravityQuotaSnapshot>();
+  const secondEmail = Promise.withResolvers<string>();
+  const thirdSnapshot: AntigravityQuotaSnapshot = {
+    at: AT + 1_000,
+    groups: [{ displayName: "Gemini 4 Argon", buckets: [{ window: "5h", remainingFraction: 0.9 }] }],
+  };
+  let currentEmail = "old@example.com";
+  const provider = createQuotaUsageProvider({
+    loadSnapshot: async () => {
+      calls++;
+      // Intentionally ignore signal to test generation fencing on abort-insensitive loads.
+      if (calls === 1) return firstSnapshot.promise;
+      if (calls === 2) return secondSnapshot.promise;
+      return thirdSnapshot;
+    },
+    accountEmail: () => (calls === 2 ? secondEmail.promise : currentEmail),
+    ttlMs: 60_000,
+  });
+
+  // 1. Invalidate while an abort-insensitive loadSnapshot is still pending.
+  const staleSnapshotFetch = provider.fetchUsage({}, {});
+  provider.invalidate?.();
+
+  // 2. Start a second fetch that receives its snapshot, then stalls on slow accountEmail.
+  const staleEmailFetch = provider.fetchUsage({}, {});
+  secondSnapshot.resolve(snapshot);
+  await Promise.resolve();
+
+  // Invalidate while second fetch is awaiting accountEmail, then start a third fetch.
+  currentEmail = "new@example.com";
+  provider.invalidate?.();
+  const freshReport = await provider.fetchUsage({}, {});
+  assert.equal(freshReport?.fetchedAt, AT + 1_000);
+  assert.equal(freshReport?.metadata?.email, "new@example.com");
+
+  // Resolve both stale fetches; neither may publish data or overwrite cache.
+  firstSnapshot.resolve(snapshot);
+  secondEmail.resolve("old@example.com");
+  assert.equal(await staleSnapshotFetch, null);
+  assert.equal(await staleEmailFetch, null);
+
+  // Cached value remains the fresh report.
+  const cachedReport = await provider.fetchUsage({}, {});
+  assert.equal(cachedReport, freshReport);
+  assert.equal(calls, 3);
+
+  // Invalidate clears the 60s cache so the next fetch reloads.
+  provider.invalidate?.();
+  const reloaded = await provider.fetchUsage({}, {});
+  assert.equal(calls, 4);
+  assert.notEqual(reloaded, freshReport);
 });

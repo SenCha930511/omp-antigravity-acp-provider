@@ -1,9 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import type { Message } from "@earendil-works/pi-ai";
 import { OmpSessionLifecycle, type LifecycleCloseEvent, type OmpProviderSessionState, type ServerManagedSessionMark } from "../extension/omp-session-lifecycle.ts";
 import type { RuntimePoolCloseReason } from "../extension/runtime-pool.ts";
 import { toolDeclarations, normalizeOmpSystemDeltas } from "../extension/omp-context.ts";
-import { AntigravityRuntime, Type } from "../extension/runtime.mjs";
+import { Type } from "../extension/runtime.mjs";
+import { messageFingerprint } from "../extension/runtime/history-boundary.ts";
 import { ownerRoutingId, resolveSessionRoute, sessionOwnerId } from "../extension/runtime/routing.ts";
 import { TranscriptRouting } from "../extension/transcript-routing.ts";
 
@@ -183,20 +185,16 @@ test("normalization reuses ordinary message arrays and only allocates for system
   assert.deepEqual(normalized.at(-1), { role: "system", content: "rules", toolsAdded: [{ name: "read", description: undefined, parameters: undefined }] });
 });
 
-test("OMP tool host state and cycles cannot change accepted history, but schema changes still do", async () => {
-  const runtime: any = new AntigravityRuntime(() => {}, "yolo");
-  const host: any = { requests: 1 }; host.self = host;
+test("OMP tool host state and cycles cannot change accepted history, but schema changes still do", () => {
+  const host: { requests: number; self?: object } = { requests: 1 }; host.self = host;
   const tool = { name: "read", description: "read", parameters: Type.Object({ path: Type.String() }), host };
-  const fingerprint = () => runtime.ompMessageFingerprint(normalizeOmpSystemDeltas([
-    { role: "system", content: "rules", toolsAdded: [tool] },
-  ])[0]);
-  try {
-    const initial = fingerprint(); host.requests++;
-    assert.equal(fingerprint(), initial);
-    tool.parameters.properties.path.description = "changed schema";
-    assert.notEqual(fingerprint(), initial);
-    assert.deepEqual(Object.keys(toolDeclarations([tool])[0]), ["name", "description", "parameters"]);
-  } finally { await runtime.close(); }
+  const messages: Message[] = [{ role: "system", content: "rules", timestamp: 1, toolsAdded: [tool] }];
+  const fingerprint = () => messageFingerprint(normalizeOmpSystemDeltas(messages)[0]);
+  const initial = fingerprint(); host.requests++;
+  assert.equal(fingerprint(), initial);
+  Object.assign(tool.parameters.properties.path, { description: "changed schema" });
+  assert.notEqual(fingerprint(), initial);
+  assert.deepEqual(Object.keys(toolDeclarations([tool])[0]), ["name", "description", "parameters"]);
 });
 
 test("a failed runtime teardown still releases the one-shot registration", async () => {
@@ -336,7 +334,8 @@ for (const rotateTwice of [false, true]) {
 const serverModel = { api: "antigravity-acp-provider", provider: "antigravity-acp-provider", id: "server" };
 const query = { model: serverModel, sessionId: "main" };
 const mark = (lastActive = Date.now()): ServerManagedSessionMark =>
-  ({ lastActive, catalogModelId: "server", cwd: "/workspace", wireMode: "yolo" });
+  ({ lastActive, catalogModelId: "server", cwd: "/workspace", wireMode: "yolo",
+    acpSessionId: "acp-main", generation: 1, navigationEpoch: 0 });
 
 test("only the owning scope can publish or clear a retained session mark", async () => {
   const f = fixture(), ticket = f.bind("main", f.scope()), other = f.bind("other", f.scope());
@@ -344,6 +343,8 @@ test("only the owning scope can publish or clear a retained session mark", async
   const managed = () => ticket.scope.managesServerContext!(query);
   unrelated.setServerManagedMark("main", mark());
   assert.equal(managed(), false);
+  continuity.setServerManagedMark("main", { ...mark(), navigationEpoch: 1 });
+  assert.equal(managed(), false, "a publication for a different navigation must not establish occupancy");
   continuity.setServerManagedMark("main", mark());
   unrelated.clearServerManagedMark("main");
   assert.equal(managed(), true);
@@ -388,6 +389,31 @@ test("idle retention checks TTL synchronously and cannot be claimed by a foreign
     assert.equal(managed(), false, "an expired checkpoint fails closed without a store read");
   } finally { Date.now = clock; }
   assert.equal(managed(), false, "an expired mark is discarded, not revived by the clock");
+  await f.lifecycle.closeAll();
+});
+
+test("navigation invalidates retained occupancy even after idle eviction and discards stale publishers", async () => {
+  const f = fixture(), host = f.scope(), initial = f.bind("main", host);
+  const journal = { token: {}, manager: {}, isCurrent: () => true };
+  const managed = () => initial.scope.managesServerContext!(query);
+  const before = f.lifecycle.continuity(initial);
+  before.setServerManagedMark("main", mark());
+  const bundle = f.bundles.get("main")!;
+  f.bundles.delete("main");
+  await f.lifecycle.disposeRuntime("main", bundle, async () => {}, "idle-cap");
+  assert.equal(managed(), true);
+  f.lifecycle.commitNavigation("main", initial.scope, journal, null);
+  assert.equal(managed(), false);
+  const active = f.bind("main", host);
+  const first = f.lifecycle.continuity(active);
+  first.setServerManagedMark("main", { ...mark(), navigationEpoch: 1 });
+  assert.equal(managed(), true);
+  f.lifecycle.commitNavigation("main", active.scope, journal, "other-branch");
+  first.setServerManagedMark("main", { ...mark(), navigationEpoch: 1 });
+  assert.equal(managed(), false, "late usage cannot restore the previous branch");
+  f.lifecycle.continuity(active).setServerManagedMark("main", { ...mark(), navigationEpoch: 2, acpSessionId: "acp-other" });
+  first.clearServerManagedMark("main");
+  assert.equal(managed(), true, "an older callback cannot erase the current usage");
   await f.lifecycle.closeAll();
 });
 

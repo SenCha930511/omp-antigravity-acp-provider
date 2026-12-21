@@ -26,7 +26,10 @@ export interface AcpFailureOptions extends ErrorOptions {
   readonly requiresCompaction?: boolean;
 }
 
+const ACP_FAILURE_BRAND = Symbol.for("omp-antigravity-acp-provider.AcpFailure");
+
 export class AcpFailure extends Error {
+  readonly [ACP_FAILURE_BRAND] = true;
   readonly code: AcpFailureCode;
   readonly requiresCompaction?: boolean;
 
@@ -38,6 +41,12 @@ export class AcpFailure extends Error {
     this.requiresCompaction = options?.requiresCompaction;
     if (this.stack !== undefined) this.stack = redactSensitiveText(this.stack);
   }
+}
+
+export function isAcpFailure(error: unknown): error is AcpFailure {
+  return error instanceof Error
+    && (Reflect.get(error, ACP_FAILURE_BRAND) === true
+      || (error.name === "AcpFailure" && typeof (error as { code?: unknown }).code === "string"));
 }
 
 interface FailureRule {
@@ -171,7 +180,7 @@ function sanitizedError(error: unknown): Error {
 }
 
 export function classifyAcpFailure(error: unknown, context: AcpFailureContext = {}): Error {
-  if (error instanceof AcpFailure) return error;
+  if (isAcpFailure(error)) return error;
   if (isAntigravityAcpError(error)) {
     if (error.code === "aborted") return error;
     const cause = { cause: error };
@@ -188,7 +197,21 @@ export function classifyAcpFailure(error: unknown, context: AcpFailureContext = 
       && OAUTH_NETWORK_REFRESH.test(error.message) && !/invalid_grant/i.test(error.message)) {
       return new AcpFailure("transport", appendHint(error.message, TRANSPORT_RULE), cause);
     }
-    if (error.code === "protocol" || error.code === "invalid_input") return new AcpFailure("protocol", appendHint(error.message, PROTOCOL_RULE), cause);
+    if ((error.code === "protocol" || error.code === "invalid_input") && CONTEXT_RULE.match.test(error.message)) {
+      return new AcpFailure("context", appendHint(error.message, CONTEXT_RULE), { ...cause, requiresCompaction: true });
+    }
+    if (error.code === "protocol") {
+      if (context.promptFingerprinted && !EXPLICIT_QUOTA.test(error.message) && PROMPT_REJECTED_RULE.match.test(error.message)) {
+        return new AcpFailure("prompt_rejected", appendHint(error.message, PROMPT_REJECTED_RULE), cause);
+      }
+      for (const rule of [AUTH_RULE, QUOTA_RULE, RATE_LIMIT_RULE, TIMEOUT_RULE, MODEL_RULE, SERVER_RULE]) {
+        if (rule.match.test(error.message)) {
+          return new AcpFailure(rule.code, appendHint(error.message, rule), cause);
+        }
+      }
+      return new AcpFailure("protocol", appendHint(error.message, PROTOCOL_RULE), cause);
+    }
+    if (error.code === "invalid_input") return new AcpFailure("protocol", appendHint(error.message, PROTOCOL_RULE), cause);
     if (error.code === "model") return new AcpFailure("model", error.message, cause);
   }
   const message = error instanceof Error ? error.message : String(error);
@@ -201,7 +224,10 @@ export function classifyAcpFailure(error: unknown, context: AcpFailureContext = 
   }
   for (const rule of RULES) {
     if (rule.match.test(message)) {
-      return new AcpFailure(rule.code, appendHint(message, rule), { cause: error });
+      return new AcpFailure(rule.code, appendHint(message, rule), {
+        cause: error,
+        ...(rule.code === "context" ? { requiresCompaction: true } : {}),
+      });
     }
   }
   const redacted = redactSensitiveText(message);

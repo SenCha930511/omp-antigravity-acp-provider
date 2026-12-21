@@ -93,6 +93,33 @@ test("flush releases a prefix that was model text and counts a complete held not
   assert.equal(filter.dropped, 1);
 });
 
+test("attributes flushed text to its own chunk, not another session or a discarded notice", () => {
+  const filter = new AgentNoticeFilter();
+  assert.equal(filter.accept("a", "Your previous", "step-10"), undefined);
+  assert.equal(filter.accept("b", "hello", "step-11"), "hello");
+  assert.equal(filter.emittedMessageId("b"), "step-11");
+  assert.equal(filter.flush("a"), "Your previous");
+  assert.equal(filter.emittedMessageId("a"), "step-10");
+  assert.equal(filter.accept("a", "\n⚠ API error (attempt 1): 503\n", "step-12"), "\n");
+  assert.equal(filter.emittedMessageId("a"), undefined, "the retained newline is not model text from the warning");
+});
+
+test("preserves held provenance when a later chunk contributes only formatting", () => {
+  const filter = new AgentNoticeFilter();
+  filter.accept("a", "Your previous", "step-10");
+  assert.equal(filter.accept("a", "\n⚠ API error (attempt 1): 503\n", "step-12"), "Your previous\n");
+  assert.equal(filter.emittedMessageId("a"), "step-10");
+});
+
+test("uses the provenance of the last emitted model text, not still-held text", () => {
+  const filter = new AgentNoticeFilter();
+  filter.accept("a", "Your previous", "step-10");
+  assert.equal(filter.accept("a", " model answered\nYour previous", "step-11"), "Your previous model answered");
+  assert.equal(filter.emittedMessageId("a"), "step-11");
+  assert.equal(filter.flush("a"), "\nYour previous");
+  assert.equal(filter.emittedMessageId("a"), "step-11");
+});
+
 test("keeps hold state isolated per session", () => {
   const filter = new AgentNoticeFilter();
   assert.equal(filter.accept("a", "your previous response was cut off"), undefined);

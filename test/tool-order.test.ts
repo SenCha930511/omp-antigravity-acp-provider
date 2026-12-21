@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Type } from "typebox";
 import { stableTools } from "../extension/tool-order.ts";
-import { OMP_TASK_TOOL_NAME, piToolFingerprint } from "../extension/runtime/tools/bridge.ts";
+import { piToolFingerprint } from "../extension/runtime/tools/bridge.ts";
 import { PERMISSION_TOOL_NAME } from "../extension/runtime/constants.ts";
 
 type Schema = ReturnType<typeof Type.Object>;
@@ -17,9 +17,10 @@ const VALID_SCHEMA = Type.Object({ value: Type.String() });
 const INVALID_SCHEMA = {
   type: "object", properties: { value: { type: "string" } }, unsupportedKeyword: true,
 } as unknown as Schema;
+const TASK_TOOL_NAME = "task";
 
 const tool = (name: string, parameters: Schema = VALID_SCHEMA): TestTool => ({ name, description: `Tool ${name}`, parameters });
-const task = (parameters: Schema = VALID_SCHEMA): TestTool => tool(OMP_TASK_TOOL_NAME, parameters);
+const task = (parameters: Schema = VALID_SCHEMA): TestTool => tool(TASK_TOOL_NAME, parameters);
 
 interface Projection {
   names: string[];
@@ -49,42 +50,29 @@ test("the MCP projection keeps OMP input order", () => {
   assert.deepEqual(projected.omissions, []);
 });
 
-test("a 70-tool list keeps task beyond the cap with the 63-plus-task rule", () => {
-  const others = Array.from({ length: 69 }, (_, index) => tool(`other_${String(index).padStart(2, "0")}`));
-  const tools = [...others, task()];
+test("a 96-tool list is projected whole with no omissions", () => {
+  const tools = Array.from({ length: 96 }, (_, index) => tool(`other_${String(index).padStart(2, "0")}`));
   const projected = projection(tools);
-  assert.deepEqual(projected.names, [...others.slice(0, 63).map(item => `omp_${item.name}`), "omp_task"]);
-  assert.deepEqual(projected.omissions.map(item => item.name), others.slice(63).map(item => item.name));
-  assert.ok(projected.omissions.every(item => item.reason === "Tool limit 64 reached"));
+  assert.deepEqual(projected.names, tools.map(item => `omp_${item.name}`));
+  assert.deepEqual(projected.omissions, []);
 });
 
-test("task already inside the accepted prefix is not moved", () => {
-  const others = Array.from({ length: 69 }, (_, index) => tool(`other_${String(index).padStart(2, "0")}`));
-  const tools = [...others.slice(0, 10), task(), ...others.slice(10)];
+test("task keeps its input position among many tools", () => {
+  const others = Array.from({ length: 95 }, (_, index) => tool(`other_${String(index).padStart(2, "0")}`));
+  const tools = [...others.slice(0, 50), task(), ...others.slice(50)];
   const projected = projection(tools);
-  assert.deepEqual(projected.names, tools.slice(0, 64).map(item => `omp_${item.name}`));
-  assert.equal(projected.names[10], "omp_task");
-  assert.equal(projected.omissions.length, 6);
+  assert.deepEqual(projected.names, tools.map(item => `omp_${item.name}`));
+  assert.equal(projected.names[50], "omp_task");
+  assert.deepEqual(projected.omissions, []);
 });
 
-test("without task the ordinary first 64 tools are retained", () => {
-  const tools = Array.from({ length: 70 }, (_, index) => tool(`other_${String(index).padStart(2, "0")}`));
-  const projected = projection(tools);
-  assert.deepEqual(projected.names, tools.slice(0, 64).map(item => `omp_${item.name}`));
-  assert.deepEqual(projected.omissions.map(item => item.name), tools.slice(64).map(item => item.name));
-});
-
-test("an invalid task does not waste the reserved slot", () => {
-  const others = Array.from({ length: 69 }, (_, index) => tool(`other_${String(index).padStart(2, "0")}`));
+test("an invalid task is omitted by schema without dropping other tools", () => {
+  const others = Array.from({ length: 96 }, (_, index) => tool(`other_${String(index).padStart(2, "0")}`));
   const tools = [...others.slice(0, 5), task(INVALID_SCHEMA), ...others.slice(5)];
   const projected = projection(tools);
-  const expected = others.slice(0, 64).map(item => `omp_${item.name}`);
-  assert.deepEqual(projected.names, expected);
-  assert.equal(projected.names.length, 64);
-  assert.ok(!projected.names.includes("omp_task"));
-  assert.match(projected.omissions.find(item => item.name === OMP_TASK_TOOL_NAME)?.reason ?? "", /schema omitted/);
-  assert.deepEqual(projected.omissions.filter(item => item.reason === "Tool limit 64 reached").map(item => item.name),
-    others.slice(64).map(item => item.name));
+  assert.deepEqual(projected.names, others.map(item => `omp_${item.name}`));
+  assert.equal(projected.omissions.length, 1);
+  assert.match(projected.omissions.find(item => item.name === TASK_TOOL_NAME)?.reason ?? "", /schema omitted/);
 });
 
 test("permission and whole-tool omissions keep their existing records and order", () => {

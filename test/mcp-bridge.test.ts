@@ -126,21 +126,97 @@ test("fitToolsToBudget returns an already-fitting list unchanged", () => {
   assert.equal(fitToolsToBudget(tools, 18000), tools);
 });
 
-async function listTools(server: { url: string; headers?: Array<{ name: string; value: string }> }): Promise<Array<{ name?: string; description?: string }>> {
+interface BridgeEndpoint { url: string; headers?: Array<{ name: string; value: string }> }
+
+async function bridgeRpc(server: BridgeEndpoint, method: string, params?: object) {
   const authorization = server.headers?.find(header => header.name === "Authorization")?.value;
   assert.ok(authorization);
   const response = await fetch(server.url, {
     method: "POST",
     headers: { authorization, "content-type": "application/json", accept: "application/json, text/event-stream" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
   });
   assert.equal(response.status, 200);
   const text = await response.text();
   const events = text.split("\n").filter(line => line.startsWith("data: ")).map(line => line.slice("data: ".length));
-  assert.ok(events.length > 0, "the bridge must answer tools/list with a data event");
-  const body = JSON.parse(events[events.length - 1]!) as { result?: { tools?: Array<{ name?: string; description?: string }> } };
+  assert.ok(events.length > 0, `the bridge must answer ${method} with a data event`);
+  return JSON.parse(events[events.length - 1]!);
+}
+
+async function listTools(server: BridgeEndpoint): Promise<Array<{ name?: string; description?: string }>> {
+  const body = await bridgeRpc(server, "tools/list");
   return body.result?.tools ?? [];
 }
+
+test("MCP advertises listChanged and notifies SSE subscribers only for changed projections", async () => {
+  const bridge = new PiMcpBridge({ tools: [tool], onCall: async () => ({ content: [] }) });
+  const server = await bridge.start();
+  assert.ok(server);
+  try {
+    const init = await bridgeRpc(server, "initialize", {
+      protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "bridge-test", version: "1" },
+    });
+    assert.equal(init.result?.capabilities?.tools?.listChanged, true);
+    const authorization = server.headers?.find(header => header.name === "Authorization")?.value;
+    assert.ok(authorization);
+    const signal = AbortSignal.timeout(5_000);
+    const response = await fetch(server.url, { headers: { authorization, accept: "text/event-stream" }, signal });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("content-type"), "text/event-stream");
+    assert.equal(response.headers.get("cache-control"), "no-cache");
+    const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+    let buffered = "";
+    async function frame() {
+      while (!buffered.includes("\n\n")) {
+        const chunk = await reader.read();
+        assert.equal(chunk.done, false, "the notification stream closed prematurely");
+        buffered += chunk.value;
+      }
+      const end = buffered.indexOf("\n\n");
+      const event = buffered.slice(0, end);
+      buffered = buffered.slice(end + 2);
+      return event;
+    }
+    assert.equal(await frame(), ": ok");
+    bridge.updateTools([{ ...tool }]);
+    const next = [tool, { ...tool, name: "search" }];
+    bridge.updateTools(next);
+    assert.equal(await frame(), 'event: message\ndata: {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}');
+    bridge.updateTools(next);
+    assert.deepEqual((await listTools(server)).map(entry => entry.name), ["omp_read", "omp_search"]);
+    assert.equal(buffered, "", "no duplicate notification in the same chunk");
+    // Destroying a socket can surface as EOF or a terminated fetch. A queued
+    // extra frame, or a stream left open until the timeout, is not shutdown.
+    const closed = reader.read().then(chunk => chunk.done, error => error instanceof TypeError && !signal.aborted);
+    await bridge.close();
+    assert.equal(await closed, true, "only one list change should arrive before shutdown");
+  } finally { await bridge.close(); }
+});
+
+test("MCP SSE authenticates before negotiation, bounds subscribers and releases disconnected slots", async () => {
+  const bridge = new PiMcpBridge({ tools: [tool], onCall: async () => ({ content: [] }) });
+  const server = await bridge.start();
+  assert.ok(server);
+  try {
+    const authorization = server.headers?.find(header => header.name === "Authorization")?.value;
+    assert.ok(authorization);
+    const accept = "application/json, text/event-stream";
+    const signal = AbortSignal.timeout(5_000);
+    const subscribe = () => fetch(server.url, { headers: { authorization, accept }, signal });
+    assert.equal((await fetch(server.url)).status, 401);
+    assert.equal((await fetch(server.url, { headers: { authorization: "Bearer invalid", accept } })).status, 401);
+    assert.equal((await fetch(server.url, { headers: { authorization } })).status, 406);
+    const subscribers = await Promise.all(Array.from({ length: 8 }, subscribe));
+    assert.deepEqual(subscribers.map(response => response.status), Array(8).fill(200));
+    assert.equal((await subscribe()).status, 503);
+    await subscribers[0]!.body!.cancel();
+    // Complete a round trip so the server can process the disconnect, and
+    // prove the separate POST transport remains usable at capacity.
+    assert.equal((await listTools(server)).length, 1);
+    assert.equal((await subscribe()).status, 200);
+    assert.equal((await subscribe()).status, 503);
+  } finally { await bridge.close(); }
+});
 
 test("repeated tools/list reuses the fitted listing and a tool update invalidates it", async () => {
   const bigTool = (name: string) => ({
@@ -169,6 +245,61 @@ test("repeated tools/list reuses the fitted listing and a tool update invalidate
     const third = await listTools(server);
     assert.equal(third.length, 11, "a tool update must invalidate the fitted listing");
     assert.equal(third.at(-1)?.name, "omp_tool_10");
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("tools/call reports structured validation details and updates toolsByName lookup map", async () => {
+  const typedTool = {
+    name: "read_lines",
+    label: "Read lines",
+    description: "Read a range of lines.",
+    parameters: {
+      type: "object",
+      properties: {
+        file_path: { type: "string" },
+        limit: { type: "number" },
+      },
+      required: ["file_path"],
+    },
+  } as Tool;
+  const bridge = new PiMcpBridge({ tools: [typedTool], onCall: async () => ({ content: [{ type: "text", text: "ok" }] }) });
+  const server = await bridge.start();
+  assert.ok(server);
+  try {
+    const wrongType = await bridgeRpc(server, "tools/call", {
+      name: "omp_read_lines",
+      arguments: { file_path: "a.ts", limit: "many" },
+    });
+    assert.equal(wrongType.result?.isError, true);
+    const wrongText = wrongType.result?.content?.[0]?.text ?? "";
+    assert.match(wrongText, /invalid arguments:.*limit/u);
+    assert.match(wrongText, /Expected signature:/u);
+
+    const missingKey = await bridgeRpc(server, "tools/call", {
+      name: "omp_read_lines",
+      arguments: { limit: 5 },
+    });
+    assert.equal(missingKey.result?.isError, true);
+    const missingText = missingKey.result?.content?.[0]?.text ?? "";
+    assert.match(missingText, /missing required file_path/u);
+    assert.match(missingText, /Expected signature:/u);
+
+    const valid = await bridgeRpc(server, "tools/call", {
+      name: "omp_read_lines",
+      arguments: { file_path: "a.ts", limit: 5 },
+    });
+    assert.equal(valid.result?.isError, undefined);
+    assert.equal(valid.result?.content?.[0]?.text, "ok");
+
+    bridge.updateTools([tool]);
+    const removed = await bridgeRpc(server, "tools/call", {
+      name: "omp_read_lines",
+      arguments: { file_path: "a.ts" },
+    });
+    assert.equal(removed.result?.isError, true);
+    assert.match(removed.result?.content?.[0]?.text ?? "", /Unknown or inactive Pi tool/u);
   } finally {
     await bridge.close();
   }

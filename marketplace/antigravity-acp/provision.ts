@@ -4,7 +4,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 
 export const ADAPTER_NAME = "omp-antigravity-acp-provider";
-export const ADAPTER_VERSION = "0.4.2";
+export const ADAPTER_VERSION = "0.4.4";
 const execute = promisify(execFile);
 const pending = new Map<string, Promise<string>>();
 
@@ -21,7 +21,9 @@ async function ready(root: string): Promise<boolean> {
     await fs.access(path.join(installed, "extension/runtime.mjs"));
     if (metadata.ompAcpBundle === 1) {
       await fs.access(path.join(installed, "extension/assets/src/acp/supervisor.mjs"));
+      await fs.access(path.join(installed, "extension/assets/src/acp/shared-daemon.mjs"));
       await fs.access(path.join(installed, "extension/assets/runtime-manifest.json"));
+      await fs.access(path.join(installed, "extension/assets/zip-archive.mjs"));
     }
     return true;
   } catch {

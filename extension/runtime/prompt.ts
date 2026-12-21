@@ -7,6 +7,11 @@ import {
   estimateTransferTokens, resolveContextOptions, resolveEffectiveMaxColdSeedSteps,
   type ContextOptions, type ResolvedContextOptions,
 } from "../context-settings.ts";
+import {
+  projectColdRebuildReason, projectForkFallbackReason, type ColdRebuildAttribution,
+  type ColdStartReason, type ForkFallbackReason, type MainRebuildReason,
+} from "./rebuild-diagnostic.ts";
+
 export interface TransferBlock {
   type: string;
   text?: string;
@@ -41,6 +46,7 @@ export interface TransferContext {
 
 export interface PromptParts {
   prompt: TransferBlock[];
+  historySeedSteps?: number;
   seedSteps?: TransferBlock[][];
   messageCount: number;
   // Full OMP context estimate, not just the unseen delta. OMP uses this as a
@@ -80,20 +86,27 @@ export const ACP_STEP_TEXT_BYTES = 188_000;
 export class ColdRebuildSeedOverflowError extends AcpFailure {
   readonly requiredSteps: number;
   readonly maxColdSeedSteps: number;
+  readonly rebuildReason?: MainRebuildReason | ColdStartReason;
+  readonly forkFallback?: ForkFallbackReason;
 
-  constructor(requiredSteps: number, maxColdSeedSteps: number) {
+  constructor(requiredSteps: number, maxColdSeedSteps: number, attribution?: ColdRebuildAttribution) {
+    const reason = projectColdRebuildReason(attribution?.reason);
+    const forkFallback = reason ? projectForkFallbackReason(attribution?.forkFallback) : undefined;
+    const detail = reason ? ` (reason: ${reason}${forkFallback ? `; warm fork unavailable: ${forkFallback}` : ""})` : "";
     const max = MAX_COLD_HISTORY_SEED_STEPS_RANGE[1];
     const guidance = requiredSteps <= max
       ? `You can also raise the limit with /antigravity-acp context set default maxColdSeedSteps ${requiredSteps} ` +
         `(or set it for the current model). If OMP_ACP_MAX_COLD_SEED_STEPS is set, change it to ${requiredSteps} instead.`
       : `The highest configurable limit is ${max} steps.`;
-    super("context", `Maximum context length exceeded: cold ACP session rebuild requires ${
+    super("context", `Maximum context length exceeded: cold ACP session rebuild${detail} requires ${
       requiredSteps} hidden history seed steps (safe limit is ${maxColdSeedSteps}). ` +
       `Shorten the conversation with /compact or /shake, or start a new conversation with /new. ${guidance} ` +
       "No history or current request was sent or silently truncated.", { requiresCompaction: true });
     this.name = "ColdRebuildSeedOverflowError";
     this.requiredSteps = requiredSteps;
     this.maxColdSeedSteps = maxColdSeedSteps;
+    this.rebuildReason = reason;
+    this.forkFallback = forkFallback;
   }
 }
 
@@ -579,14 +592,23 @@ function splitOversizedRequest(
     const overhead = resource
       ? Buffer.byteLength(`Embedded resource (${resource.uri}):\n`, "utf8") + 2
       : 2;
+    if (maxSeedContent - overhead <= 0) {
+      throw new Error("Maximum context length exceeded: ACP request framing leaves no room for a user message part");
+    }
     while (offset < text.length) {
       const capacity = maxSeedContent - currentBytes - overhead;
       if (capacity <= 0) {
+        if (!current.length) {
+          throw new Error("Maximum context length exceeded: ACP request framing leaves no room for a user message part");
+        }
         flush();
         continue;
       }
       const span = takeTextChunkSpan(text, capacity, offset);
       if (span.end <= offset) {
+        if (!current.length) {
+          throw new Error("Maximum context length exceeded: ACP request framing leaves no room for a user message part");
+        }
         flush();
         continue;
       }
@@ -768,8 +790,56 @@ function historyRecordItems(
   }
 }
 
+interface HistoryReplayRange {
+  readonly start: number;
+  readonly end: number;
+}
+
+// A historical tool result is data, not permission to repeat the operation.
+// Require complete call batches and a final answer before replaying a suffix.
+function validateReplay(messages: TransferMessage[], { start, end }: HistoryReplayRange): void {
+  const pending = new Map<string, string>();
+  let awaitingAnswer = false;
+  const invalid = () => new Error("Cannot safely replay an incomplete or conflicting historical tool batch");
+  for (let i = start; i < end; i++) {
+    const message = messages[i]!;
+    if (message.role === "system") continue;
+    if (message.role === "toolResult") {
+      const id = message.toolCallId;
+      if (!id || !message.toolName || pending.get(id) !== message.toolName || isPrunedToolResult(message)) throw invalid();
+      pending.delete(id);
+      continue;
+    }
+    if (pending.size || (awaitingAnswer && message.role === "user")) throw invalid();
+    if (message.role !== "assistant") continue;
+    const content = message.content;
+    if (Array.isArray(content)) for (const block of content) {
+      if (block.type !== "toolCall") continue;
+      if (!block.id || !block.name || pending.has(block.id)) throw invalid();
+      pending.set(block.id, block.name);
+    }
+    if (pending.size) awaitingAnswer = true;
+    else if (typeof content === "string" ? content.trim() : content.some(b => b.type === "text" && b.text?.trim())) {
+      awaitingAnswer = false;
+    }
+  }
+  if (awaitingAnswer) throw invalid();
+}
+
 export function buildPromptParts(context: TransferContext, fresh: boolean, unseenStart?: number,
-  limits: { contextWindow?: number; maxTokens?: number; policy?: ContextOptions; sessionRouting?: boolean; sessionGuidance?: string; promptKind?: PromptKind; deliveryBlocks?: readonly TransferBlock[]; estimatedContextTokens?: number } = {}, retryResend = false): PromptParts {
+  limits: {
+    contextWindow?: number;
+    maxTokens?: number;
+    policy?: ContextOptions;
+    sessionRouting?: boolean;
+    sessionGuidance?: string;
+    reapplyInstructions?: boolean;
+    promptKind?: PromptKind;
+    deliveryBlocks?: readonly TransferBlock[];
+    estimatedContextTokens?: number;
+    coldRebuild?: ColdRebuildAttribution;
+    historyReplay?: HistoryReplayRange;
+  } = {}, retryResend = false): PromptParts {
   // catalog-store attaches ompContextPolicy to discovered models; re-resolution
   // is only needed for partial input in tests and standalone callers.
   const policy = limits.policy;
@@ -801,11 +871,16 @@ export function buildPromptParts(context: TransferContext, fresh: boolean, unsee
   }
   const end = messages.length > latest + 1 ? messages.length : latest;
   const start = fresh ? 0 : unseenStart!;
-  // The append channel already carried the complete OMP system instruction on
-  // session/new, session/load or session/resume. A second copy in the first
-  // user prompt would duplicate policy text and consume the step budget.
-  const instructions = fresh && !limits.sessionRouting ? currentSystemInstructions(context) : "";
-  const guidance = fresh && !limits.sessionRouting ? limits.sessionGuidance ?? "" : "";
+  const replay = limits.historyReplay;
+  if (replay) {
+    if (replay.start !== start || replay.end !== latest || start > latest) throw new Error("Invalid ACP history replay range");
+    validateReplay(messages, replay);
+  }
+  // Normally the append channel already carried policy and routing guidance.
+  // After compaction a refused refresh needs policy in the prompt even on that
+  // channel, but its routing guidance must not be duplicated.
+  const instructions = (fresh && !limits.sessionRouting) || limits.reapplyInstructions === true ? currentSystemInstructions(context) : "";
+  const guidance = (fresh || limits.reapplyInstructions === true) && !limits.sessionRouting ? limits.sessionGuidance ?? "" : "";
   const deliveryBlocks = limits.deliveryBlocks ?? [];
   checkStepTextBytes(Buffer.byteLength(instructions, "utf8"));
   const instructionParts = [instructions, guidance].filter(Boolean);
@@ -922,8 +997,8 @@ export function buildPromptParts(context: TransferContext, fresh: boolean, unsee
   }
   const maxColdSeedSteps = resolveEffectiveMaxColdSeedSteps(options.maxColdSeedSteps);
   const requiredSteps = historySeedSteps?.length ?? 0;
-  if (fresh && recordItems.length > 0 && requiredSteps > maxColdSeedSteps) {
-    throw new ColdRebuildSeedOverflowError(requiredSteps, maxColdSeedSteps);
+  if ((fresh || replay) && recordItems.length > 0 && requiredSteps > maxColdSeedSteps) {
+    throw new ColdRebuildSeedOverflowError(requiredSteps, maxColdSeedSteps, limits.coldRebuild);
   }
   const seedSteps = historySeedSteps?.length
     ? requestSeedSteps.length ? historySeedSteps.concat(requestSeedSteps) : historySeedSteps
@@ -966,5 +1041,6 @@ export function buildPromptParts(context: TransferContext, fresh: boolean, unsee
   if (bytes > budget) throw new Error(`Request payload too large (413): local ACP transfer needs ${bytes} bytes; budget is ${budget}. Use OMP /compact or raise maxTransferBytes. No history was silently truncated.`);
   if (estimatedTokens > options.inputTokenBudget) throw new Error(`Maximum context length exceeded: local ACP estimate is ${estimatedTokens} tokens; input budget is ${options.inputTokenBudget}. Use OMP /compact. This is a heuristic estimate, not a server token count. No history was silently truncated.`);
   const estimatedContextTokens = limits.estimatedContextTokens ?? estimateContextTokens(context);
-  return seedSteps.length ? { prompt, seedSteps, messageCount: messages.length, estimatedContextTokens } : { prompt, messageCount: messages.length, estimatedContextTokens };
+  return { prompt, ...(seedSteps.length ? { seedSteps } : {}), ...(requiredSteps ? { historySeedSteps: requiredSteps } : {}),
+    messageCount: messages.length, estimatedContextTokens };
 }

@@ -9,6 +9,7 @@ import type {
 } from "@earendil-works/pi-ai";
 
 import { hasAntigravityAuth } from "./acp/antigravity.ts";
+import { usableApiKey } from "./constants.ts";
 import { type AntigravityModel, FALLBACK_MODELS, projectModels, PROVIDER_ID } from "./models.ts";
 import { AntigravityRuntime, MANAGED_AUTH_MARKER, type OmpStreamOptions } from "./runtime.ts";
 
@@ -111,19 +112,21 @@ export function createAntigravityProvider(runtime = new AntigravityRuntime()): A
 					return { type: "api_key", key: key.trim() };
 				},
 				async check({ ctx, credential }) {
-					if (credential?.key) return { type: "api_key", source: "Pi auth store" };
-					if (await ctx.env("GEMINI_API_KEY")) return { type: "api_key", source: "GEMINI_API_KEY" };
+					if (usableApiKey(credential?.key)) return { type: "api_key", source: "Pi auth store" };
+					if (usableApiKey(await ctx.env("GEMINI_API_KEY"))) return { type: "api_key", source: "GEMINI_API_KEY" };
 					if (hasAntigravityAuth() || runtime.anyAccountReady()) {
 						return { type: "api_key", source: "Antigravity OAuth refresh token" };
 					}
 					return undefined;
 				},
 				async resolve({ ctx, credential }) {
-					const key = credential?.key ?? (await ctx.env("GEMINI_API_KEY"));
+					const stored = usableApiKey(credential?.key);
+					const envKey = usableApiKey(await ctx.env("GEMINI_API_KEY"));
+					const key = stored ?? envKey;
 					if (key) {
 						return {
 							auth: { apiKey: key },
-							source: credential?.key ? "Pi auth store" : "GEMINI_API_KEY",
+							source: stored ? "Pi auth store" : "GEMINI_API_KEY",
 						};
 					}
 					if (hasAntigravityAuth() || runtime.anyAccountReady()) {

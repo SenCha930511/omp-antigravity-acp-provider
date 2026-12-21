@@ -38,7 +38,15 @@ const RATE_RULES: readonly RateRule[] = [
     rates: { input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0 },
   },
   {
-    match: "gemini-3.8-flash",
+    match: "gemini-4-carbon",
+    rates: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
+  },
+  {
+    match: "gemini-4-neon",
+    rates: { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 3.75 },
+  },
+  {
+    match: /^gemini-3\.8-flash(?:-tiered)?$/,
     // Flash retains its published current rate, then the announced 2027 rate.
     rates: at => {
       const multiplier = at < Date.UTC(2027, 0, 1) ? 1 : 2;
@@ -55,6 +63,21 @@ const RATE_RULES: readonly RateRule[] = [
     // Orchestrator (Argon) mixes Argon planning with Hydrogen execution. A
     // single token rate cannot be exact; use the Argon planner rate as a
     // conservative API-equivalent estimate.
+    rates: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 0 },
+  },
+  {
+    match: "gemini-pro-orchestrator",
+    // Orchestrator Carbon — planner rate estimate.
+    rates: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
+  },
+  {
+    match: "gemini-pro-orchestrator-neon",
+    // Orchestrator Neon — planner rate estimate.
+    rates: { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 3.75 },
+  },
+  {
+    match: "gemini-pro-orchestrator-argon",
+    // Orchestrator Argon — planner rate estimate.
     rates: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 0 },
   },
   {

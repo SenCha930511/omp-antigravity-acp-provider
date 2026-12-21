@@ -1,10 +1,11 @@
-import { describeCredentialStorage } from "./runtime.mjs";
+import { describeCredentialStorage, usableApiKey } from "./runtime.mjs";
 import { saveAdapterPermissionMode, updateAdapterConfig, type AdapterPermissionMode } from "./adapter-config.ts";
 import { antigravityAccountEmail, authReady, formatLogoutSummary, inspectAcpAuth, keychain, ompCredentialSummary, type CommandAuthCoordinator, type OmpCommandContext } from "./auth-sync.ts";
 import { AccountStore, isSafeAccountId, normalizeAccountId } from "./account-store.ts";
 import fs from "node:fs";
+import path from "node:path";
 import { ensureAccountHome, inspectStoreAccount } from "./account-env.ts";
-import { clearAntigravityCredentials, clearAntigravityLogoutMarker } from "./runtime/acp/antigravity.ts";
+import { clearAntigravityCredentials } from "./runtime/acp/antigravity.ts";
 import { parseNativeToolMode, type NativeToolMode } from "./tool-routing.ts";
 import { saveToolPolicy, type ToolPolicy } from "./tool-policy.ts";
 import { DEFAULT_MAX_COLD_HISTORY_SEED_STEPS, DEFAULT_USAGE_MODE, updateContextSettings, resolveContextOptions, resolveEffectiveMaxColdSeedSteps, saveContextSettings, type ContextSettings } from "./context-settings.ts";
@@ -17,8 +18,22 @@ import type { AssistantMessageEvent, Context, TranscriptContext } from "@earendi
 import type { PermissionMode } from "./runtime/config.ts";
 import type { AntigravityModel } from "./runtime/models.ts";
 import type { OmpStreamOptions } from "./runtime/runtime.ts";
-import type { RuntimeLaunchSource } from "./runtime/launch.ts";
+import type { RuntimeLaunchPlan, RuntimeLaunchSource } from "./runtime/launch.ts";
 import type { SharedDaemonStatus } from "./runtime/acp/shared-daemon-protocol.ts";
+import type { RuntimeSetupStatus } from "./runtime/managed.ts";
+import type { DiagnosticsStatus } from "./diagnostics.ts";
+
+export interface ManagedUpdateCommandResult {
+  mode: "check" | "update";
+  channel: RuntimeLaunchSource | "user-bin" | "path" | "missing";
+  installedVersion?: string;
+  approvedVersion?: string;
+  latestVersion?: string;
+  updateAvailable?: boolean;
+  approvalPending?: boolean;
+  changed?: boolean;
+  message: string;
+}
 
 export interface RuntimeSnapshotProcess {
   mcpHttp: boolean;
@@ -47,6 +62,8 @@ export interface RuntimeBundleView {
     setPermissionMode: (mode: PermissionMode) => Promise<void>;
     logout: (options?: { clearSharedState?: boolean }) => Promise<void>;
     setCurrentAccount?: (accountId: string | undefined) => void;
+    currentAccount?: () => string | undefined;
+    closeAccount?: (accountId: string) => Promise<void>;
     close: () => Promise<void>;
     getPermission: (requestId: string) => { id: string; title: string; options: Array<{ id?: string; label: string }> } | undefined;
   };
@@ -94,18 +111,32 @@ export interface CommandControllerDeps {
   setPermissionModeState: (mode: string) => void;
   getRuntimeForSession: (sessionId?: string) => RuntimeBundleView;
   acquireRuntimeForSession?: (sessionId?: string) => { value: RuntimeBundleView; release: () => void };
+  acquireRuntimeForSessionAsync?: (sessionId?: string) => Promise<{ value: RuntimeBundleView; release: () => void }>;
   peekRuntimeForSession: (sessionId?: string) => RuntimeBundleView | undefined;
   getSavedSessionCount: () => number;
+  resolveSessionId?: (sessionId: string) => string;
   getPermissionMode: () => string;
+  peekPermissionMode?: () => string;
   getPermissionPreference?: () => string;
+  syncFollowedPermissions?: (cwd?: string) => Promise<void> | void;
   getAllRuntimes: () => RuntimeBundleView[];
   closeAllRuntimes: () => Promise<void>;
   isSharedDaemonEnabled?: () => boolean;
+  setSharedDaemon?: (enabled: boolean) => Promise<void> | void;
+  getSharedDaemonConfigured?: () => boolean;
   inspectSharedDaemons?: () => Promise<SharedDaemonStatus[]>;
   accountStore?: AccountStore;
   setCurrentAccount?: (accountId: string | undefined) => void;
   getCurrentAccount?: () => string | undefined;
   loginAccount?: (accountId: string) => Promise<void>;
+  closeAccountProcesses?: (accountId: string) => Promise<void>;
+  updateManagedRuntime?: (options: { checkOnly: boolean; onProgress: (message: string) => void }) => Promise<ManagedUpdateCommandResult>;
+  inspectLaunchPlan?: () => Promise<RuntimeLaunchPlan | undefined>;
+  getRuntimeSetup?: () => RuntimeSetupStatus | undefined;
+  getRuntimeSourcePreference?: () => string;
+  getLastToolAudit?: () => ToolAuditSummary | undefined;
+  getDiagnosticsStatus?: () => DiagnosticsStatus | undefined;
+  isWarmupEnabled?: () => boolean;
   onModelsUpdated: (models: ConfiguredCatalogModel[]) => void;
 }
 
@@ -181,6 +212,12 @@ const SUBCOMMANDS: SubcommandSpec[] = [
     ],
   },
   {
+    name: "shared-daemon",
+    description: "Toggle shared ACP daemon for concurrent OMP sessions",
+    usage: "on|off",
+    values: [["on", "Share the daemon with concurrent OMP sessions"], ["off", "Use local ACP runtimes"]],
+  },
+  {
     name: "permissions",
     description: "Requested ACP permission mode",
     usage: "default|auto-edit|yolo|follow",
@@ -192,7 +229,15 @@ const SUBCOMMANDS: SubcommandSpec[] = [
     ],
   },
   { name: "refresh", description: "Discover and cache advertised models" },
+  {
+    name: "update",
+    description: "Check or update/repair the managed ACP runtime",
+    usage: "[check]",
+    values: [["check", "Check for a newer signed managed runtime without installing"]],
+  },
+  { name: "doctor", description: "Read-only diagnostic check of runtime, auth, tools and config" },
 ];
+const USAGE_ERROR = `Usage: /antigravity-acp [${SUBCOMMANDS.map(spec => spec.name).join("|")}]`;
 
 function completeValues(typed: string, values: Array<[label: string, description: string]>,
   valueOf: (label: string) => string): AntigravityCompletionItem[] | null {
@@ -351,8 +396,27 @@ function formatCleanup(status: CleanupStatusView, removed: number): string {
   return section("ACP session cleanup", fields);
 }
 
+async function resolveOmpApiKey(ctx: OmpCommandContext | undefined, sessionId?: string): Promise<string | undefined> {
+  try {
+    return usableApiKey(await ctx?.modelRegistry?.authStorage?.getApiKey?.("antigravity-acp-provider", sessionId));
+  } catch {
+    return undefined;
+  }
+}
+
 export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
-  const sessionIdOf = (ctx: OmpCommandContext | undefined): string | undefined => ctx?.sessionManager?.getSessionId?.();
+  const sessionIdOf = (ctx: OmpCommandContext | undefined): string | undefined => {
+    const raw = ctx?.sessionManager?.getSessionId?.();
+    return raw && deps.resolveSessionId ? deps.resolveSessionId(raw) : raw;
+  };
+
+  async function closeAccountProcesses(accountId: string): Promise<void> {
+    if (deps.closeAccountProcesses) {
+      await deps.closeAccountProcesses(accountId);
+      return;
+    }
+    for (const bundle of deps.getAllRuntimes()) await bundle.runtime.closeAccount?.(accountId);
+  }
 
   return async function handleCommand(args: string, ctx: OmpCommandContext): Promise<void> {
     deps.auth.watchOmpCredentials(ctx);
@@ -361,7 +425,14 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
     if (command === "cleanup") {
       if (value === "budget") {
         if (parts.length !== 4) throw new Error("Usage: /antigravity-acp cleanup budget MAX_SESSIONS MAX_MIB (0 disables a limit)");
-        deps.cleanup.budget(Number(parts[2]), Number(parts[3]) * 1024 * 1024);
+        const maxSessions = Number(parts[2]);
+        const maxMiB = Number(parts[3]);
+        const maxBytes = Math.round(maxMiB * 1024 * 1024);
+        if (!Number.isSafeInteger(maxSessions) || maxSessions < 0 || !Number.isFinite(maxMiB) || maxMiB < 0 ||
+          !Number.isSafeInteger(maxBytes) || maxBytes < 0) {
+          throw new Error("Usage: /antigravity-acp cleanup budget MAX_SESSIONS MAX_MIB (0 disables a limit)");
+        }
+        deps.cleanup.budget(maxSessions, maxBytes);
       } else
       if (value) {
         if (!["off", "conservative", "timeout", "balanced"].includes(value) || parts.length > 3 || (parts[2] !== undefined && !["timeout", "balanced"].includes(value))) {
@@ -442,9 +513,27 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
       const next = { ...deps.getToolPolicy(), nativeTools: mode };
       saveToolPolicy(deps.toolPolicyPath, next);
       updateAdapterConfig(deps.configPath, { nativeTools: mode });
-      await deps.closeAllRuntimes();
       deps.setToolPolicy(next);
+      await deps.closeAllRuntimes();
       ctx.ui.notify(`Native tools: ${mode}. ACP connections will be recreated on the next request with the new policy.`, "info");
+      return;
+    }
+
+    if (command === "shared-daemon") {
+      if (!value || !["on", "off"].includes(value) || parts.length > 2) {
+        throw new Error("Usage: /antigravity-acp shared-daemon on|off");
+      }
+      const enabled = value === "on";
+      updateAdapterConfig(deps.configPath, { sharedDaemon: enabled });
+      await deps.setSharedDaemon?.(enabled);
+      const effective = deps.isSharedDaemonEnabled?.() ?? enabled;
+      ctx.ui.notify(section("ACP shared daemon", [
+        ["Configured", enabled ? "on" : "off"],
+        ["Effective", effective ? "on" : "off"],
+        ["Override", effective !== enabled ? "OMP_ACP_SHARED_DAEMON overrides the configured setting." : undefined],
+        ["Local runtimes", "Closed so subsequent turns use the effective setting above."],
+        ["Other OMP processes", enabled ? undefined : "Their existing daemons are left running until idle or logout."],
+      ]), "info");
       return;
     }
 
@@ -455,7 +544,12 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
       const previousAccountId = deps.getCurrentAccount?.();
       await deps.prepareRuntime();
       const store = deps.accountStore;
-      const pendingAccountId = requestedId ?? (parts.length === 2 || command === "add" ? "account-" + crypto.randomUUID().slice(0, 8) : undefined);
+      const pendingAccountId = requestedId ?? (parts.length === 2 || command === "add"
+        ? "account-" + crypto.randomUUID().slice(0, 8)
+        : deps.getCurrentAccount?.() ?? store?.selectAccount());
+      const pendingAccountExisted = Boolean(store && pendingAccountId && store.get(pendingAccountId));
+      const pendingHome = store && pendingAccountId ? store.homeOf(pendingAccountId) : undefined;
+      const pendingHomeExisted = pendingHome ? fs.existsSync(pendingHome) : false;
       if (store && pendingAccountId) {
         ensureAccountHome(store, pendingAccountId);
       }
@@ -463,9 +557,14 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
       let loginLease: ReturnType<NonNullable<typeof deps.acquireRuntimeForSession>> | undefined;
       try {
         loginAttempt = await deps.auth.beginFreshGoogleLogin(pendingAccountId, new Set());
+        await deps.syncFollowedPermissions?.();
         // Direct Antigravity Google login through the command UI. OMP's /login
         // runs the same flow and additionally stores the provider marker.
-        const lease = deps.acquireRuntimeForSession ? deps.acquireRuntimeForSession() : { value: deps.getRuntimeForSession(), release: () => {} };
+        const lease = deps.acquireRuntimeForSessionAsync
+          ? await deps.acquireRuntimeForSessionAsync()
+          : deps.acquireRuntimeForSession
+            ? deps.acquireRuntimeForSession()
+            : { value: deps.getRuntimeForSession(), release: () => {} };
         loginLease = lease;
         try {
           await lease.value.provider.auth.oauth.login({
@@ -491,14 +590,23 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
           const home = store.homeOf(pendingAccountId);
           const registered = store.registerFromHome(home, pendingAccountId);
           if (registered) { deps.setCurrentAccount?.(registered.id); lease.value.runtime.setCurrentAccount?.(registered.id); }
+          if (pendingHome && !pendingAccountExisted && !pendingHomeExisted && registered?.id !== pendingAccountId) {
+            try { fs.rmSync(pendingHome, { recursive: true, force: true }); } catch {}
+          }
         }
       } catch (error) {
         if (loginAttempt) deps.auth.cancelFreshGoogleLogin(loginAttempt);
         if (store && pendingAccountId) {
-          try { store.remove(pendingAccountId); } catch {}
-          try { fs.rmSync(store.homeOf(pendingAccountId), { recursive: true, force: true }); } catch {}
+          if (!pendingAccountExisted) {
+            try { store.remove(pendingAccountId); } catch {}
+            if (pendingHome && !pendingHomeExisted) {
+              try { fs.rmSync(pendingHome, { recursive: true, force: true }); } catch {}
+            }
+          }
           if (deps.getCurrentAccount?.() === pendingAccountId) deps.setCurrentAccount?.(previousAccountId);
-          try { if ((loginLease?.value.runtime as any)?.currentAccount?.() === pendingAccountId) loginLease?.value.runtime.setCurrentAccount?.(previousAccountId); } catch {}
+          try {
+            if (loginLease?.value.runtime.currentAccount?.() === pendingAccountId) loginLease.value.runtime.setCurrentAccount?.(previousAccountId);
+          } catch {}
         }
         throw error;
       }
@@ -510,24 +618,22 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
 
     if (command === "logout") {
       const store = deps.accountStore;
-      if (!value && store && store.list().length > 1) throw new Error("Usage: /antigravity-acp logout [account-id] (multiple accounts registered)");
-      const implicitTarget = !value && store && store.list().length === 1 ? store.list()[0] : undefined;
-      if (implicitTarget && store) {
-        clearAntigravityCredentials(store.homeOf(implicitTarget.id) + "/antigravity-acp");
-        try { clearAntigravityLogoutMarker(store.homeOf(implicitTarget.id) + "/antigravity-acp"); } catch {}
-        store.remove(implicitTarget.id);
-        if (deps.getCurrentAccount?.() === implicitTarget.id) deps.setCurrentAccount?.(undefined);
-      }
+      const accounts = store?.list() ?? [];
+      if (!value && store && accounts.length > 1) throw new Error("Usage: /antigravity-acp logout [account-id] (multiple accounts registered)");
       const targetId = value ? normalizeAccountId(value) : undefined;
       if (value && (!targetId || !store?.get(targetId))) throw new Error("Usage: /antigravity-acp logout [account-id] (unknown account: " + (value ?? "") + ")");
-      if (store && targetId) {
-        /* target validated above */
-        clearAntigravityCredentials(store.homeOf(targetId) + "/antigravity-acp");
-        try { clearAntigravityLogoutMarker(store.homeOf(targetId) + "/antigravity-acp"); } catch {}
-        store.remove(targetId);
-        if (deps.getCurrentAccount?.() === targetId) deps.setCurrentAccount?.(store.selectAccount());
-        ctx.ui.notify("Antigravity ACP: removed account " + targetId + ".", "info");
-        return;
+      const implicitTarget = !value && store && accounts.length === 1 ? accounts[0] : undefined;
+      const accountTargetId = targetId ?? implicitTarget?.id;
+      if (store && accountTargetId) {
+        const home = store.homeOf(accountTargetId);
+        await closeAccountProcesses(accountTargetId);
+        clearAntigravityCredentials(path.join(home, "antigravity-acp"));
+        store.remove(accountTargetId);
+        if (deps.getCurrentAccount?.() === accountTargetId) deps.setCurrentAccount?.(store.selectAccount());
+        if (targetId) {
+          ctx.ui.notify("Antigravity ACP: removed account " + targetId + ".", "info");
+          return;
+        }
       }
       const { keychainRemoved, keyringRemoved, ompMarker } = await deps.auth.performCommandLogout(ctx);
       // Keep the confirmation terse; /antigravity-acp account shows the details.
@@ -569,6 +675,7 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
 
     if (command === "account") {
       if (value) throw new Error("Usage: /antigravity-acp account");
+      await deps.syncFollowedPermissions?.();
       const auth = await inspectAcpAuth();
       let ompSource: string | undefined;
       try { ompSource = ctx?.modelRegistry?.authStorage?.keys?.describe?.("antigravity-acp-provider", sessionIdOf(ctx)); } catch { /* host version dependent */ }
@@ -578,11 +685,25 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
       const snapshot = await bundle?.runtime.snapshot();
       const permissionMode = deps.getPermissionMode();
       const omp = ompCredentialSummary(ctx);
-      const accountEmail = await antigravityAccountEmail();
-      const googleAccount = accountEmail
-        ?? (auth.keyring === true ? "signed in · system keyring entry; email unavailable"
-          : (await keychain.present()) === true ? "signed in · keychain token; email unavailable"
-          : "not signed in");
+      const sessionId = sessionIdOf(ctx);
+      const ompApiKey = await resolveOmpApiKey(ctx, sessionId);
+      const accountEmail = ompApiKey || auth.status === "api-key-env" || auth.status === "gcp-adc"
+        ? undefined
+        : await antigravityAccountEmail();
+      const googleAccount = ompApiKey
+        ? "signed in · OMP API key"
+        : auth.status === "api-key-env"
+          ? "signed in · GEMINI_API_KEY"
+          : auth.status === "gcp-adc"
+            ? "signed in · gcloud Application Default Credentials"
+            : accountEmail
+              ?? (auth.keyring === true ? "signed in · system keyring entry; email unavailable"
+                : auth.status === "oauth-refreshable" ? "signed in · token file; email unavailable"
+                : (await keychain.present()) === true
+                  ? (process.platform === "win32"
+                    ? "signed in · Windows Credential Manager; email unavailable"
+                    : "signed in · keychain token; email unavailable")
+                  : "not signed in");
       const marker = omp.present === undefined ? "unknown; host did not expose the credential store"
         : omp.present ? `present · ${omp.record} · authorized ${omp.authorizedAt ?? "unknown time"}${omp.email && omp.email !== accountEmail ? ` · account ${omp.email}` : ""}`
         : "not stored; run /login or /antigravity-acp login";
@@ -643,7 +764,9 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
 
     if (command === "refresh") {
       if (value !== undefined) throw new Error("Usage: /antigravity-acp refresh");
-      const refreshed = await deps.catalog.refresh(deps.getContextSettings());
+      await deps.syncFollowedPermissions?.();
+      const apiKey = await resolveOmpApiKey(ctx, sessionIdOf(ctx));
+      const refreshed = await deps.catalog.refresh(deps.getContextSettings(), apiKey);
       deps.onModelsUpdated(refreshed);
       const fields: DisplayField[] = [["Models", refreshed.length ? refreshed.map(model => model.id).join(", ") : "none advertised"]];
       // Only a successful catalog makes the selector meaningful; a config
@@ -667,6 +790,129 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
       return;
     }
 
+    if (command === "update") {
+      if (parts.length > 2 || (value !== undefined && value !== "check")) {
+        throw new Error("Usage: /antigravity-acp update [check]");
+      }
+      if (!deps.updateManagedRuntime) {
+        throw new Error("Managed runtime updates are not available in this host.");
+      }
+      const checkOnly = value === "check";
+      const result = await deps.updateManagedRuntime({
+        checkOnly,
+        onProgress: (message) => ctx.ui.notify(message, "info"),
+      });
+      ctx.ui.notify(section(
+        checkOnly ? "Antigravity ACP runtime check" : "Antigravity ACP runtime update",
+        [
+          ["Channel", result.channel],
+          ["Installed", result.installedVersion],
+          ["Approved", result.approvedVersion],
+          ["Latest", result.latestVersion],
+          ["Update available", result.updateAvailable === undefined ? undefined : result.updateAvailable ? "yes" : "no"],
+          ["Approval pending", result.approvalPending ? "yes (official registry is ahead of signed manifest)" : undefined],
+          ["Changed", result.changed === undefined ? undefined : result.changed ? "yes" : "no"],
+          ["Result", result.message],
+        ],
+      ), "info");
+      return;
+    }
+
+    if (command === "doctor") {
+      if (value !== undefined) throw new Error("Usage: /antigravity-acp doctor");
+      const sessionId = sessionIdOf(ctx);
+      const auth = await inspectAcpAuth();
+      const ompApiKey = await resolveOmpApiKey(ctx, sessionId);
+      const omp = ompCredentialSummary(ctx);
+      const ready = Boolean(ompApiKey) || await authReady(deps.authRuntimeSource);
+      const launchPlan = deps.inspectLaunchPlan ? await deps.inspectLaunchPlan().catch(() => undefined) : undefined;
+      let setup: RuntimeSetupStatus | undefined;
+      try { setup = deps.getRuntimeSetup?.(); } catch { setup = undefined; }
+      const policy = deps.getToolPolicy();
+      const requestedPermission = deps.peekPermissionMode?.() ?? deps.getPermissionMode();
+      const requestedLabel = requestedPermission === "auto_edit" ? "auto-edit" : requestedPermission;
+      const permissionDisplay = deps.getPermissionPreference?.() === "follow"
+        ? `${requestedLabel} (follow OMP)` : requestedLabel;
+      const sharedEnabled = deps.isSharedDaemonEnabled?.() === true;
+      const sharedDaemons = deps.inspectSharedDaemons ? await deps.inspectSharedDaemons().catch(() => []) : [];
+      const audit = deps.getLastToolAudit?.();
+      const diagnostics = deps.getDiagnosticsStatus?.();
+      const cleanupStatus = deps.cleanup.status?.();
+      const sections: string[] = [];
+
+      const activeChannel = launchPlan?.source ?? setup?.launch?.source ?? "missing";
+      const activeBinary = launchPlan?.cliPath
+        ?? (launchPlan?.target?.kind === "direct" ? launchPlan.target.value.command : launchPlan?.target?.path)
+        ?? (launchPlan ? undefined : setup?.launch?.command);
+
+      sections.push(section("Runtime", [
+        ["Channel", activeChannel],
+        ["Configured source", deps.getRuntimeSourcePreference?.()],
+        ["Binary", activeBinary],
+        ["CLI version", launchPlan?.cliVersion],
+        ["Managed version", setup?.installedVersion ?? launchPlan?.managedVersion],
+        ["Approved version", setup?.approvedVersion],
+        ["Update mode", setup?.updateMode],
+        ["Update available", activeChannel === "managed" && setup?.installedVersion ? (setup.updateAvailable ? "yes" : "no") : undefined],
+        ["Background error", setup?.backgroundError],
+      ]));
+
+      sections.push(section("Authentication", [
+        ["Ready", ready ? "yes" : "no"],
+        ["ACP status", `${auth.status}${auth.authType ? ` · ${auth.authType}` : ""}`],
+        ["Storage", describeCredentialStorage()],
+        ["OMP API key", ompApiKey ? "present" : undefined],
+        ["OMP marker", omp.present === undefined ? "unknown" : omp.present ? "present" : "missing"],
+        ["Force file storage", process.env.AGY_ACP_FORCE_FILE_STORAGE || undefined],
+      ]));
+
+      sections.push(section("Policies & transport", [
+        ["Permission", permissionDisplay],
+        ["Native tools", policy.nativeTools],
+        ["Tool debug", policy.debugToolUpdates ? "on" : "off"],
+        ["Warmup", deps.isWarmupEnabled === undefined ? undefined : deps.isWarmupEnabled() ? "on" : "off"],
+        ["Shared daemon", `${sharedEnabled ? "on" : "off"}${sharedDaemons.length ? ` · ${sharedDaemons.length} active` : ""}`],
+        ["Saved sessions", deps.getSavedSessionCount()],
+      ]));
+
+      if (audit) {
+        sections.push(section("Tool projection (last turn)", [
+          ["Offered", audit.offered.length],
+          ["Bridged", audit.available.length],
+          ["Omitted", audit.omitted.length],
+          ...audit.omitted.slice(0, 12).map((item): DisplayField => [`Omitted ${item.name}`, item.reason]),
+          ...(audit.omitted.length > 12 ? [["Omitted more", `${audit.omitted.length - 12} additional tools`] as DisplayField] : []),
+        ]));
+      }
+
+      if (cleanupStatus) {
+        sections.push(section("Cleanup", [
+          ["Mode", cleanupStatus.mode],
+          ["Owned sessions", cleanupStatus.owned],
+          ["Failures", cleanupStatus.failures || undefined],
+          ["Warning", cleanupStatus.warning],
+        ]));
+      }
+
+      if (diagnostics && (diagnostics.enabled || diagnostics.samples > 0 || diagnostics.rebuilds.count > 0)) {
+        const stageEntries = Object.entries(diagnostics.stages)
+          .slice(0, 8)
+          .map(([stage, stats]): DisplayField => [stage, `${stats.count} calls · median ${stats.medianMs} ms · max ${stats.maxMs} ms`]);
+        const rebuildSummary = Object.entries(diagnostics.rebuilds.byReason)
+          .map(([reason, count]) => `${reason}=${count}`)
+          .join(", ");
+        sections.push(section("Diagnostics", [
+          ["Enabled", diagnostics.enabled ? "yes" : "no"],
+          ["Samples", `${diagnostics.samples} / ${diagnostics.capacity}`],
+          ["Rebuilds", rebuildSummary || diagnostics.rebuilds.count],
+          ...stageEntries,
+        ]));
+      }
+
+      ctx.ui.notify(["Antigravity ACP doctor (read-only)", ...sections].join("\n\n"), "info");
+      return;
+    }
+
     if (command === "permissions") {
       if (!value || !["default", "auto-edit", "yolo", "follow"].includes(value) || parts.length > 2) {
         throw new Error("Usage: /antigravity-acp permissions default|auto-edit|yolo|follow");
@@ -678,17 +924,21 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
         deps.setPermissionModeState(mode);
         await deps.closeAllRuntimes();
       }
+      if (mode === "follow") await deps.syncFollowedPermissions?.();
     }
-    const usageError = "Usage: /antigravity-acp [status|account|login|logout|usage|context|cleanup|native-tools|permissions|refresh]";
     if (command && command !== "status" && command !== "permissions") {
-      throw new Error(usageError);
+      throw new Error(USAGE_ERROR);
     }
-    if (command === "status" && value !== undefined) throw new Error(usageError);
+    if (command === "status" && value !== undefined) throw new Error(USAGE_ERROR);
 
-    // Status inspects a runtime snapshot; the earlier commands stay offline.
-    const lease = deps.acquireRuntimeForSession
-      ? deps.acquireRuntimeForSession(sessionIdOf(ctx))
-      : { value: deps.getRuntimeForSession(sessionIdOf(ctx)), release: () => {} };
+    // Both status and the permissions command report a live runtime snapshot.
+    if (!command || command === "status") await deps.syncFollowedPermissions?.();
+    const sessionId = sessionIdOf(ctx);
+    const lease = deps.acquireRuntimeForSessionAsync
+      ? await deps.acquireRuntimeForSessionAsync(sessionId)
+      : deps.acquireRuntimeForSession
+        ? deps.acquireRuntimeForSession(sessionId)
+        : { value: deps.getRuntimeForSession(sessionId), release: () => {} };
     try {
       const snapshot = await lease.value.runtime.snapshot();
       const policy = deps.getToolPolicy();
@@ -702,7 +952,8 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
       const thinking = [...deps.connections].map(connection => connection.confirmedThinking).filter((value): value is { model: string; effort: string } => Boolean(value));
       const stopped = snapshot.processes.filter(process => process.alive === false).length;
       const ignoredNoise = snapshot.processes.reduce((total, process) => total + (process.ignoredStdoutNoiseLines ?? 0), 0);
-      const ready = await authReady(deps.authRuntimeSource);
+      const ompApiKey = await resolveOmpApiKey(ctx, sessionId);
+      const ready = Boolean(ompApiKey) || await authReady(deps.authRuntimeSource);
       const login = ready ? "ready" : `not ready · ${(await inspectAcpAuth()).status}`;
       const sharedEnabled = deps.isSharedDaemonEnabled?.() === true;
       const sharedDaemons = deps.inspectSharedDaemons ? await deps.inspectSharedDaemons().catch(() => []) : [];

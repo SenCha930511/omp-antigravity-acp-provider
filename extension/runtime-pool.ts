@@ -130,6 +130,17 @@ export class SessionRuntimePool<T> {
     return true;
   }
 
+  async closeIdleMatching(
+    predicate: (entry: T, sessionId: string | undefined) => boolean,
+    reason: RuntimePoolCloseReason = "idle-sweep",
+  ): Promise<void> {
+    const pending: Promise<void>[] = [];
+    for (const [key, entry] of this.entries) {
+      if (this.isIdle(entry) && predicate(entry, key)) pending.push(this.close(key, reason));
+    }
+    await Promise.allSettled(pending);
+  }
+
   async close(sessionId?: string, reason: RuntimePoolCloseReason = "explicit"): Promise<void> {
     const entry = this.entries.get(sessionId);
     // Detach before awaiting teardown so a new turn cannot reuse a closed runtime.

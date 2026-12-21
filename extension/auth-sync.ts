@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import type { Message } from "@earendil-works/pi-ai";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import fs from "node:fs";
@@ -76,11 +77,11 @@ export function createKeychain(
     [command, "-s", KEYCHAIN_SERVICE, "-a", account];
   const macEntryPresent = (account: string) =>
     check(argsFor("find-generic-password", account), "Unable to inspect the Antigravity keychain entry");
-  const present = async (macAccount?: typeof KEYCHAIN_ACCOUNTS[number]): Promise<boolean | undefined> => {
-    if (macAccount !== undefined) return macEntryPresent(macAccount);
+  const present = async (account?: typeof KEYCHAIN_ACCOUNTS[number]): Promise<boolean | undefined> => {
     if (platform === "win32") {
-      for (const account of KEYCHAIN_ACCOUNTS) {
-        const target = `target=${KEYCHAIN_SERVICE}:${account}`;
+      const accounts = account !== undefined ? [account] : KEYCHAIN_ACCOUNTS;
+      for (const candidate of accounts) {
+        const target = `target=${KEYCHAIN_SERVICE}:${candidate}`;
         try {
           const stdout = await runWindows([`/list:LegacyGeneric:${target}`]);
           // `cmdkey /list` echoes the queried target in its header even when
@@ -97,8 +98,9 @@ export function createKeychain(
       return false;
     }
     if (platform !== "darwin") return undefined;
-    for (const account of KEYCHAIN_ACCOUNTS) {
-      if (await macEntryPresent(account)) return true;
+    if (account !== undefined) return macEntryPresent(account);
+    for (const candidate of KEYCHAIN_ACCOUNTS) {
+      if (await macEntryPresent(candidate)) return true;
     }
     return false;
   };
@@ -162,20 +164,23 @@ function emailFromCliTokenJson(raw: string): string | undefined {
   } catch { return undefined; }
 }
 
-// The signed-in Google account from the ACP token file, then the agy CLI file
-// token, then the Linux Secret Service metadata when no file is present. The
-// keyring payload is parsed only for the non-secret email claim.
-export async function antigravityAccountEmail(): Promise<string | undefined> {
+// Account/login callers may inspect both stores. Quota must use the store
+// belonging to the selected runtime, even if the other one has a valid login.
+export async function antigravityAccountEmail(source?: "cli" | "managed"): Promise<string | undefined> {
   const directory = resolveAntigravityAcpDirectory();
-  try {
-    const fileEmail = emailFromTokenJson(fs.readFileSync(path.join(directory, "acp_token.json"), "utf8"));
-    if (fileEmail) return fileEmail;
-  } catch { /* no token file */ }
-  try {
-    const cliEmail = emailFromCliTokenJson(fs.readFileSync(path.join(directory, "antigravity-oauth-token"), "utf8"));
-    if (cliEmail) return cliEmail;
-  } catch { /* no token file */ }
-  return await secretService.accountEmail?.();
+  if (source !== "cli") {
+    try {
+      const fileEmail = emailFromTokenJson(fs.readFileSync(path.join(directory, "acp_token.json"), "utf8"));
+      if (fileEmail) return fileEmail;
+    } catch { /* no token file */ }
+  }
+  if (source !== "managed") {
+    try {
+      const cliEmail = emailFromCliTokenJson(fs.readFileSync(path.join(directory, "antigravity-oauth-token"), "utf8"));
+      if (cliEmail) return cliEmail;
+    } catch { /* no token file */ }
+  }
+  return source === "cli" ? undefined : await secretService.accountEmail?.();
 }
 
 // Timing knobs for following OMP-side logouts; mutable so offline tests can
@@ -224,6 +229,7 @@ function authStatusOf(value: unknown): AntigravityAuthHealth["status"] | undefin
   switch (value) {
     case "api-key-env":
     case "oauth-refreshable":
+    case "gcp-adc":
     case "configured-not-authenticated":
     case "corrupt":
     case "missing":
@@ -248,14 +254,14 @@ export async function inspectAcpAuth(directory?: string, env: NodeJS.ProcessEnv 
   // An API key or a refreshable token file is a complete login on its own. A
   // corrupt or unauthenticated file store must still fall through: the ACP
   // server reads the keyring first, so a valid keyring login remains usable.
-  if (status === "api-key-env" || status === "oauth-refreshable") return health;
+  if (status === "api-key-env" || status === "oauth-refreshable" || status === "gcp-adc") return health;
   if ((await secretService.present()) !== true) return health;
   return { ...health, status: "oauth-refreshable", authType: health.authType ?? "oauth-personal", keyring: true };
 }
 
 export async function authReady(getSource?: () => RuntimeLaunchSource | Promise<RuntimeLaunchSource>): Promise<boolean> {
   const health = await inspectAcpAuth();
-  if (health.status === "api-key-env" || health.status === "oauth-refreshable") return true;
+  if (health.status === "api-key-env" || health.status === "oauth-refreshable" || health.status === "gcp-adc") return true;
   if (await getSource?.() !== "managed") return (await keychain.present()) === true;
   if (health.authType !== "oauth-personal" || isAntigravityLoggedOut()) return false;
   // The registry server accepts these values case-insensitively for its file backend.
@@ -269,6 +275,13 @@ interface OmpCredentialStore {
   onGeneration?: (listener: () => void) => () => void;
 }
 
+export interface OmpTreeEntry {
+  readonly type: string;
+  readonly id: string;
+  readonly parentId: string | null;
+  readonly message?: Message;
+}
+
 export interface OmpCommandContext {
   ui: {
     notify: (text: string, level?: string) => void;
@@ -278,11 +291,15 @@ export interface OmpCommandContext {
   sessionManager?: {
     getSessionId?: () => string | undefined;
     getSessionFile?: () => string | undefined;
+    getLeafId?: () => string | null;
+    getEntry?: (id: string) => OmpTreeEntry | undefined;
+    getBranch?: (fromId?: string) => readonly OmpTreeEntry[];
   };
   modelRegistry?: {
     refreshProvider?: (provider: string, mode?: string) => Promise<void>;
     authStorage?: {
       credentials?: OmpCredentialStore;
+      getApiKey?: (provider: string, sessionId?: string) => Promise<string | undefined> | string | undefined;
       keys?: {
         describe?: (provider: string, sessionId?: string) => string | undefined;
       };
@@ -316,12 +333,24 @@ export async function removeOmpCredentialRecord(ctx: OmpCommandContext | undefin
   try {
     const credentials = ompCredentialStore(ctx);
     if (!credentials?.remove || !credentials.getOAuth) return "unavailable";
-    if (!credentials.getOAuth("antigravity-acp-provider")) return "absent";
+    let hasApiKey = false;
+    try {
+      const sessionId = ctx?.sessionManager?.getSessionId?.();
+      const apiKey = await ctx?.modelRegistry?.authStorage?.getApiKey?.("antigravity-acp-provider", sessionId);
+      hasApiKey = typeof apiKey === "string" && apiKey.trim().length > 0;
+    } catch {}
+    if (!credentials.getOAuth("antigravity-acp-provider") && !hasApiKey) return "absent";
     await credentials.remove("antigravity-acp-provider");
     try { await ctx?.modelRegistry?.refreshProvider?.("antigravity-acp-provider", "online"); } catch { /* advisory only */ }
     return "removed";
   } catch { return "unavailable"; }
 }
+
+/** Login cleanup is scoped to the profile being signed in; only a logout
+ * clears every registered account and the legacy profile. */
+export type CredentialClearRequest =
+  | { readonly kind: "login"; readonly accountId?: string }
+  | { readonly kind: "logout" };
 
 export interface AuthCoordinatorDeps {
   pi?: {
@@ -335,7 +364,7 @@ export interface AuthCoordinatorDeps {
    * before and after this await before touching credentials. */
   clearSessions: () => Promise<void>;
   /** Remove local token files after the coordinator's marker guard. */
-  clearCredentials: () => void;
+  clearCredentials: (request?: CredentialClearRequest) => void;
   closeAllRuntimes: () => Promise<void>;
   /** Stop any shared ACP daemon for this stateDir before deleting credentials. */
   stopSharedDaemons?: () => Promise<void>;
@@ -574,6 +603,9 @@ export class OmpAuthCoordinator implements CommandAuthCoordinator {
   async removeCredentialsDurably(options: {
     beforeRemove?: () => void | Promise<void>;
     shouldContinue?: () => boolean;
+    /** Account profiles store credentials in files under GEMINI_HOME; the
+     * platform keychain/keyring belongs to the legacy profile. */
+    removePlatformStores?: boolean;
   } = {}): Promise<{ keychainRemoved: boolean | undefined; keyringRemoved: boolean | undefined }> {
     const shouldContinue = options.shouldContinue ?? (() => true);
     if (!shouldContinue()) return { keychainRemoved: undefined, keyringRemoved: undefined };
@@ -607,6 +639,7 @@ export class OmpAuthCoordinator implements CommandAuthCoordinator {
     // platform-store delete.
     await options.beforeRemove?.();
     if (!shouldContinue()) return { keychainRemoved: undefined, keyringRemoved: undefined };
+    if (options.removePlatformStores === false) return { keychainRemoved: undefined, keyringRemoved: undefined };
     const keychainRemoved = await removeStoreDurably(keychain, shouldContinue);
     if (!shouldContinue()) return { keychainRemoved, keyringRemoved: undefined };
     const keyringRemoved = await removeStoreDurably(secretService, shouldContinue);
@@ -694,10 +727,12 @@ try {
       // unconfirmed removal refuses the login instead of silently reusing it.
       // removeCredentialsDurably first proves every owned process has exited,
       // so a surviving server cannot flush its token back after the delete.
+      const scopedAccount = accountId !== undefined;
       const { keychainRemoved, keyringRemoved } = await this.removeCredentialsDurably({
-        beforeRemove: () => this.deps.clearCredentials(),
+        beforeRemove: () => this.deps.clearCredentials({ kind: "login", accountId }),
+        removePlatformStores: !scopedAccount,
       });
-      this.requirePlatformCredentialsRemoved({ keychainRemoved, keyringRemoved });
+      if (!scopedAccount) this.requirePlatformCredentialsRemoved({ keychainRemoved, keyringRemoved });
       return attempt;
     } catch (error) {
       // A refused or aborted login cleans up its own identity. The caller has
@@ -723,7 +758,7 @@ try {
     await this.deps.logoutAllRuntimes();
     await this.deps.closeAllRuntimes();
     const { keychainRemoved, keyringRemoved } = await this.removeCredentialsDurably({
-      beforeRemove: () => this.deps.clearCredentials(),
+      beforeRemove: () => this.deps.clearCredentials({ kind: "logout" }),
     });
     this.requirePlatformCredentialsRemoved({ keychainRemoved, keyringRemoved });
     this.deps.onCatalogInvalidate?.();
@@ -774,7 +809,7 @@ try {
     const { keychainRemoved, keyringRemoved } = await this.removeCredentialsDurably({ shouldContinue });
     if (!shouldContinue()) return;
     this.requirePlatformCredentialsRemoved({ keychainRemoved, keyringRemoved });
-    this.deps.clearCredentials();
+    this.deps.clearCredentials({ kind: "logout" });
     this.deps.onCatalogInvalidate?.();
     // Keep the confirmation terse; /antigravity-acp account shows the details.
     try {
