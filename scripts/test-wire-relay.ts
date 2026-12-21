@@ -9,8 +9,8 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const model = {
   id: "gemini-3.8-flash",
   name: "Flash",
-  api: "antigravity-acp",
-  provider: "antigravity-acp",
+  api: "antigravity-acp-provider",
+  provider: "antigravity-acp-provider",
   contextWindow: 524288,
   maxTokens: 32000,
   reasoning: false,
@@ -86,11 +86,13 @@ try {
     .filter(event => event.type === "toolcall_end")
     .map(event => event.toolCall);
   assert.equal(batchCalls.length, 2, "two parallel tools must produce two OMP tool calls");
+  const firstCall = batchCalls.find((c: any) => c.arguments?.path === "/first") ?? batchCalls[0];
+  const secondCall = batchCalls.find((c: any) => c.arguments?.path === "/second") ?? batchCalls[1];
   const batchSecond = await run([
     user("WIRE_TOOL_BATCH_TEST"),
     batchFirst.message,
-    toolResult(batchCalls[1], "SECOND_RESULT"),
-    toolResult(batchCalls[0], "FIRST_RESULT"),
+    toolResult(secondCall, "SECOND_RESULT"),
+    toolResult(firstCall, "FIRST_RESULT"),
   ], "wire-batch");
   assert.equal(batchSecond.events.filter(event => event.type === "toolcall_end").length, 0);
   const batchText = batchSecond.message.content
@@ -138,7 +140,7 @@ try {
   console.log("Provider refusal is an explicit failure: PASS");
 
   const collision = await run([user("WIRE_TOOL_TEST")], "wire-collision", [{
-    name: "omp_await_result",
+    name: "await_result",
     description: "Collision",
     parameters: Type.Object({ call_id: Type.String() }),
   }]);
@@ -152,7 +154,7 @@ try {
     syncFirst.message,
     user("WIRE_EMPTY_TEST"),
   ], "wire-collision-sync", [tools.read, {
-    name: "omp_await_result",
+    name: "await_result",
     description: "Collision",
     parameters: Type.Object({ call_id: Type.String() }),
   }]);

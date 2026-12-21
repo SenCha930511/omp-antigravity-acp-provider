@@ -1,5 +1,6 @@
 // Public OMP models are derived only from server-advertised IDs and choices.
 import { EFFORTS, splitLegacyEffort } from "./efforts.ts";
+import { KNOWN_MODEL_LIMITS, UNKNOWN_MODEL_LIMITS } from "./runtime/models.ts";
 export { EFFORTS, splitLegacyEffort };
 export interface AdvertisedModel {
   modelId: string;
@@ -11,15 +12,15 @@ export interface AdvertisedModel {
 export interface PublicCatalogModel {
   id: string;
   name: string;
-  api: "antigravity-acp";
-  provider: "antigravity-acp";
+  api: "antigravity-acp-provider";
+  provider: "antigravity-acp-provider";
   baseUrl?: string;
   reasoning: boolean;
   input: string[];
   contextWindow: number;
   maxTokens: number;
   cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
-  thinkingLevelMap?: Record<string, string | null>;
+  thinkingLevelMap?: Partial<Record<string, string | null>>;
   thinking?: { mode: "effort"; efforts: string[]; defaultLevel?: string };
 }
 const ROUTE_PREFIX = "__omp_acp_thought__:";
@@ -53,20 +54,56 @@ export function parseThoughtRoute(value: string): { modelId: string; effort: str
 }
 
 export function isKnownGemini1MModel(id: string): boolean {
-  return /^(?:models\/)?gemini-(?:2\.5(?:$|[-/])|3(?:\.\d+)?(?:$|[-/])|4(?:\.\d+)?(?:$|[-/])|pro-agent(?:$|[-/]))/i.test(id);
+  const base = (splitLegacyEffort(id)?.base ?? id).replace(/^models\//i, "").toLowerCase();
+  if (!base.startsWith("gemini-")) return false;
+  const known = KNOWN_MODEL_LIMITS[base];
+  if (known) return known.contextWindow >= 1_000_000;
+  return /^gemini-pro-agent(?:$|[-/])/.test(base);
 }
+
+// Client-side metadata for the partner models Antigravity advertises besides
+// Gemini. Partner limits come from the same CloudCode-observed table the
+// runtime uses (KNOWN_MODEL_LIMITS, adapted from a community Antigravity bridge plugin;
+// see THIRD_PARTY_NOTICES.md), so the catalog and the runtime can never
+// disagree. An unknown ID keeps the generic floor, and CatalogStore still
+// lets user context settings override these values.
+export function knownModelMetadata(id: string): { contextWindow: number; maxTokens: number } | undefined {
+  // Pricing normalizes the optional "models/" alias prefix too; keep the
+  // known partner limits consistent with the ID the server may advertise.
+  const base = (splitLegacyEffort(id)?.base ?? id).replace(/^models\//i, "");
+  const known = KNOWN_MODEL_LIMITS[base.toLowerCase()];
+  if (known) return known;
+  if (isKnownGemini1MModel(id)) return { contextWindow: 1_000_000, maxTokens: 65_536 };
+  return undefined;
+}
+
+// Adapter-owned offline fallback so the partner models appear in /model before
+// the first successful ACP discovery. IDs mirror the advertised catalog.
+export const PARTNER_FALLBACK_MODELS: readonly PublicCatalogModel[] = [
+  publicModel("claude-sonnet-5-5", "Claude Sonnet 5.5", {
+    low: "claude-sonnet-5-5-low",
+    medium: "claude-sonnet-5-5-medium",
+    high: "claude-sonnet-5-5-high",
+  }),
+  publicModel("claude-opus-5-5", "Claude Opus 5.5", {
+    low: "claude-opus-5-5-low",
+    medium: "claude-opus-5-5-medium",
+    high: "claude-opus-5-5-high",
+  }),
+  publicModel("gpt-oss-120b", "GPT-OSS-120b"),
+];
 
 function publicModel(id: string, name: string, map: Record<string, string> = {}, current?: string): PublicCatalogModel {
   const efforts = EFFORTS.filter(effort => map[effort]);
-  const knownGemini = isKnownGemini1MModel(id);
+  const known = knownModelMetadata(id);
   const defaultLevel = current && (efforts as readonly string[]).includes(current) ? current
     : efforts.includes("high") ? "high" : efforts.includes("medium") ? "medium" : efforts[0];
   return {
-    id, name, api: "antigravity-acp", provider: "antigravity-acp", baseUrl: "",
+    id, name, api: "antigravity-acp-provider", provider: "antigravity-acp-provider", baseUrl: "",
     reasoning: efforts.length > 0, input: ["text", "image"],
     // These are conservative client metadata defaults, not inferred server limits.
-    contextWindow: knownGemini ? 1_000_000 : 32_768,
-    maxTokens: knownGemini ? 65_536 : 8_192,
+    contextWindow: known?.contextWindow ?? UNKNOWN_MODEL_LIMITS.contextWindow,
+    maxTokens: known?.maxTokens ?? UNKNOWN_MODEL_LIMITS.maxTokens,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     ...(efforts.length ? {
       thinkingLevelMap: Object.fromEntries(EFFORTS.map(effort => [effort, map[effort] ?? null])),

@@ -1,14 +1,20 @@
-import { describeCredentialStorage, inspectAntigravityAuth } from "./runtime.mjs";
+import { describeCredentialStorage } from "./runtime.mjs";
 import { saveAdapterPermissionMode, updateAdapterConfig, type AdapterPermissionMode } from "./adapter-config.ts";
-import { antigravityAccountEmail, authReady, formatLogoutSummary, keychain, ompCredentialSummary, type OmpAuthCoordinator, type OmpCommandContext } from "./auth-sync.ts";
+import { antigravityAccountEmail, authReady, formatLogoutSummary, inspectAcpAuth, keychain, ompCredentialSummary, type CommandAuthCoordinator, type OmpCommandContext } from "./auth-sync.ts";
 import { parseNativeToolMode, type NativeToolMode } from "./tool-routing.ts";
 import { saveToolPolicy, type ToolPolicy } from "./tool-policy.ts";
-import { DEFAULT_USAGE_MODE, updateContextSettings, resolveContextOptions, saveContextSettings, type ContextSettings } from "./context-settings.ts";
+import { DEFAULT_MAX_COLD_HISTORY_SEED_STEPS, DEFAULT_USAGE_MODE, updateContextSettings, resolveContextOptions, resolveEffectiveMaxColdSeedSteps, saveContextSettings, type ContextSettings } from "./context-settings.ts";
+import { ensureProviderModelsEnabled, PROVIDER_MODEL_SELECTOR, resolveOmpConfigPath } from "./omp-model-whitelist.ts";
+import { errorMessageOf } from "./fs-atomic.ts";
 import type { CatalogStore, ConfiguredCatalogModel } from "./catalog-store.ts";
 import type { SessionCleanup, CleanupMode } from "./session-cleanup.ts";
-import type { Diagnostics } from "./diagnostics.ts";
 import type { TierConnection } from "./tier-connection.ts";
-import type { AntigravityQuotaSnapshot } from "./usage-accounting.ts";
+import type { AssistantMessageEvent, Context, TranscriptContext } from "@earendil-works/pi-ai";
+import type { PermissionMode } from "./runtime/config.ts";
+import type { AntigravityModel } from "./runtime/models.ts";
+import type { OmpStreamOptions } from "./runtime/runtime.ts";
+import type { RuntimeLaunchSource } from "./runtime/launch.ts";
+import type { SharedDaemonStatus } from "./runtime/acp/shared-daemon-protocol.ts";
 
 export interface RuntimeSnapshotProcess {
   mcpHttp: boolean;
@@ -31,21 +37,13 @@ export interface RuntimeSnapshotView {
   processes: RuntimeSnapshotProcess[];
 }
 
-export interface StreamUsageLike { input?: unknown; output?: unknown; cacheRead?: unknown; cost?: unknown }
-export interface StreamEventLike {
-  message?: { usage?: StreamUsageLike; timestamp?: number };
-  partial?: { usage?: StreamUsageLike; timestamp?: number };
-}
-
 export interface RuntimeBundleView {
   runtime: {
     snapshot: () => Promise<RuntimeSnapshotView>;
-    quota: (apiKey: string | undefined, signal?: AbortSignal) => Promise<AntigravityQuotaSnapshot>;
-    setPermissionMode: (mode: string) => Promise<void>;
-    logout: () => Promise<void>;
+    setPermissionMode: (mode: PermissionMode) => Promise<void>;
+    logout: (options?: { clearSharedState?: boolean }) => Promise<void>;
     close: () => Promise<void>;
     getPermission: (requestId: string) => { id: string; title: string; options: Array<{ id?: string; label: string }> } | undefined;
-    sessionStore?: { read: () => unknown[]; clear: () => void };
   };
   provider: {
     auth: {
@@ -54,11 +52,11 @@ export interface RuntimeBundleView {
           signal?: AbortSignal;
           notify: (event: { message?: string; links?: Array<{ url: string }> }) => void;
           prompt: (request: { message: string; placeholder?: string }) => Promise<string>;
-        }) => Promise<unknown>;
+        }) => Promise<Record<string, unknown>>;
         refresh: (credentials: unknown) => Promise<unknown>;
       };
     };
-    streamSimple: (model: { id: string }, context: unknown, options?: unknown) => AsyncIterable<StreamEventLike>;
+    streamSimple(model: AntigravityModel, context: Context | TranscriptContext, options?: OmpStreamOptions): AsyncIterable<AssistantMessageEvent>;
   };
   isBusy: () => boolean;
 }
@@ -73,25 +71,34 @@ export interface CommandControllerDeps {
   configPath: string;
   contextPath: string;
   toolPolicyPath: string;
+  // OMP's agent directory. Refresh resolves the config file at use time so a
+  // config created after startup is still found.
+  ompAgentDir?: string;
   cleanup: SessionCleanup;
-  diagnostics?: Diagnostics;
   connections: Set<TierConnection>;
-  auth: OmpAuthCoordinator;
+  auth: CommandAuthCoordinator;
   catalog: CatalogStore;
   prepareRuntime: () => Promise<void>;
+  authRuntimeSource?: () => Promise<RuntimeLaunchSource>;
   getContextSettings: () => ContextSettings;
   setContextSettings: (next: ContextSettings) => void;
   getToolPolicy: () => ToolPolicy;
   setToolPolicy: (next: ToolPolicy) => void;
   setPermissionModeState: (mode: string) => void;
-  getLastToolAudit: () => ToolAuditSummary | undefined;
   getRuntimeForSession: (sessionId?: string) => RuntimeBundleView;
   acquireRuntimeForSession?: (sessionId?: string) => { value: RuntimeBundleView; release: () => void };
+  acquireRuntimeForSessionAsync?: (sessionId?: string) => Promise<{ value: RuntimeBundleView; release: () => void }>;
   peekRuntimeForSession: (sessionId?: string) => RuntimeBundleView | undefined;
   getSavedSessionCount: () => number;
   getPermissionMode: () => string;
+  getPermissionPreference?: () => string;
+  syncFollowedPermissions?: (cwd?: string) => Promise<void> | void;
   getAllRuntimes: () => RuntimeBundleView[];
   closeAllRuntimes: () => Promise<void>;
+  isSharedDaemonEnabled?: () => boolean;
+  setSharedDaemon?: (enabled: boolean) => Promise<void> | void;
+  getSharedDaemonConfigured?: () => boolean;
+  inspectSharedDaemons?: () => Promise<SharedDaemonStatus[]>;
   onModelsUpdated: (models: ConfiguredCatalogModel[]) => void;
 }
 
@@ -124,6 +131,7 @@ const CONTEXT_SETTING_KEYS: Array<[label: string, description: string]> = [
   ["reserveTokens", "Tokens reserved for replies"],
   ["maxTransferBytes", "Context transfer byte budget"],
   ["maxImageBytes", "Per-image byte budget"],
+  ["maxColdSeedSteps", "Maximum hidden history seed steps when rebuilding a cold ACP session"],
 ];
 
 const SUBCOMMANDS: SubcommandSpec[] = [
@@ -131,14 +139,12 @@ const SUBCOMMANDS: SubcommandSpec[] = [
   { name: "account", description: "Signed-in Google account and credential state" },
   { name: "login", description: "Start a fresh Antigravity Google authorization" },
   { name: "logout", description: "Clear Antigravity credentials, saved sessions and the OMP marker" },
-  { name: "tools", description: "Inspect the OMP↔ACP tool bridge" },
   {
     name: "usage",
     description: "Usage accounting and connection state",
     usage: "[auto|off]",
     values: [["auto", "Query usage after each reply"], ["off", "Skip supplemental usage queries"]],
   },
-  { name: "quota", description: "Live model quota groups and reset times" },
   {
     name: "context",
     description: "Context window and transfer settings",
@@ -158,32 +164,27 @@ const SUBCOMMANDS: SubcommandSpec[] = [
     ],
   },
   {
-    name: "diagnostics",
-    description: "Diagnostics collection status",
-    usage: "[on|off|reset]",
+    name: "native-tools",
+    description: "Native ACP tool exposure",
+    usage: "disabled|prefer|search",
     values: [
-      ["on", "Enable diagnostics collection"],
-      ["off", "Disable diagnostics collection"],
-      ["reset", "Clear collected diagnostics"],
+      ["disabled", "Disable ACP-native tools for strict OMP-tool sessions (default)"],
+      ["prefer", "Let OMP tools shadow ACP natives"],
+      ["search", "Keep only ACP-native web search; other tools stay on OMP"],
     ],
   },
   {
-    name: "debug",
-    description: "Raw ACP tool-status display",
+    name: "shared-daemon",
+    description: "Toggle shared ACP daemon for concurrent OMP sessions",
     usage: "on|off",
-    values: [["on", "Show raw tool-status updates"], ["off", "Hide raw tool-status updates"]],
-  },
-  {
-    name: "native-tools",
-    description: "Native ACP tool exposure",
-    usage: "prefer|disabled",
-    values: [["prefer", "Let OMP tools shadow ACP natives (default)"], ["disabled", "Disable ACP-native tools for strict OMP-tool sessions"]],
+    values: [["on", "Share the daemon with concurrent OMP sessions"], ["off", "Use local ACP runtimes"]],
   },
   {
     name: "permissions",
     description: "Requested ACP permission mode",
-    usage: "default|auto-edit|yolo",
+    usage: "default|auto-edit|yolo|follow",
     values: [
+      ["follow", "Follow OMP tools.approvalMode"],
       ["default", "Confirm edits and commands"],
       ["auto-edit", "Auto-accept edits"],
       ["yolo", "Auto-accept everything"],
@@ -191,6 +192,7 @@ const SUBCOMMANDS: SubcommandSpec[] = [
   },
   { name: "refresh", description: "Discover and cache advertised models" },
 ];
+const USAGE_ERROR = `Usage: /antigravity-acp [${SUBCOMMANDS.map(spec => spec.name).join("|")}]`;
 
 function completeValues(typed: string, values: Array<[label: string, description: string]>,
   valueOf: (label: string) => string): AntigravityCompletionItem[] | null {
@@ -264,10 +266,21 @@ function formatDays(value: number): string {
   return `${formatNumber(value)} ${value === 1 ? "day" : "days"}`;
 }
 
+function formatSteps(value: number): string {
+  return `${formatNumber(value)} ${value === 1 ? "step" : "steps"}`;
+}
+
 function formatContextValue(key: string, value: number | string | undefined): string | undefined {
   if (value === undefined) return undefined;
   if (typeof value === "string") return value;
+  if (key === "maxColdSeedSteps") return formatSteps(value);
   return key.endsWith("Bytes") ? formatBytes(value) : `${formatNumber(value)} tokens`;
+}
+
+function formatEffectiveColdSeedSteps(configured = DEFAULT_MAX_COLD_HISTORY_SEED_STEPS): string {
+  const effective = formatSteps(resolveEffectiveMaxColdSeedSteps(configured));
+  return process.env.OMP_ACP_MAX_COLD_SEED_STEPS === undefined ? effective
+    : `${effective} (env OMP_ACP_MAX_COLD_SEED_STEPS; configured: ${formatSteps(configured)})`;
 }
 
 function formatUsageRecord(metrics: RuntimeSnapshotView["metrics"]): string | undefined {
@@ -289,22 +302,6 @@ function formatLatestQuota(quota: NonNullable<RuntimeSnapshotView["metrics"]["la
     quota.resetAt ? `reset ${quota.resetAt}` : undefined,
   ].filter((part): part is string => Boolean(part));
   return parts.length ? parts.join(" · ") : undefined;
-}
-
-interface DiagnosticsStatusView {
-  enabled: boolean;
-  samples: number;
-  capacity: number;
-  stages: Record<string, { count: number; medianMs: number; maxMs: number }>;
-}
-
-function formatDiagnostics(status: DiagnosticsStatusView | undefined): string {
-  const fields: DisplayField[] = [["Collection", status?.enabled ? "on" : "off"]];
-  if (status?.samples) fields.push(["Samples", `${formatNumber(status.samples)} / ${formatNumber(status.capacity)}`]);
-  for (const [stage, sample] of Object.entries(status?.stages ?? {})) {
-    fields.push([stage, `count ${formatNumber(sample.count)} · median ${formatNumber(sample.medianMs)} ms · max ${formatNumber(sample.maxMs)} ms`]);
-  }
-  return section("ACP diagnostics", fields);
 }
 
 interface CleanupStatusView {
@@ -354,19 +351,6 @@ function formatCleanup(status: CleanupStatusView, removed: number): string {
   return section("ACP session cleanup", fields);
 }
 
-function formatQuota(snapshot: AntigravityQuotaSnapshot): string {
-  const groups = snapshot.groups.map(group => {
-    const width = Math.max(0, ...group.buckets.map(bucket => bucket.window.length));
-    return [
-      `  ${group.displayName}`,
-      ...(group.buckets.length ? group.buckets.map(bucket =>
-        `    ${bucket.window.padEnd(width)}  ${Math.round(bucket.remainingFraction * 100)}% remaining${bucket.resetTime ? ` · reset ${bucket.resetTime}` : ""}`)
-        : ["    no percentage limits reported"]),
-    ].join("\n");
-  });
-  return ["Antigravity quota", ...groups].join("\n");
-}
-
 export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
   const sessionIdOf = (ctx: OmpCommandContext | undefined): string | undefined => ctx?.sessionManager?.getSessionId?.();
 
@@ -374,17 +358,6 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
     deps.auth.watchOmpCredentials(ctx);
     const parts = args.trim().split(/\s+/);
     const [command, value] = parts;
-    if (command === "diagnostics") {
-      if (parts.length > 2 || (value !== undefined && !["on", "off", "reset"].includes(value))) throw new Error("Usage: /antigravity-acp diagnostics [on|off|reset]");
-      if (value === "reset") deps.diagnostics?.reset();
-      else if (value) {
-        updateAdapterConfig(deps.configPath, { diagnostics: value === "on" });
-        deps.diagnostics?.configure(value === "on");
-      }
-      ctx.ui.notify(formatDiagnostics(deps.diagnostics?.status()), "info");
-      return;
-    }
-
     if (command === "cleanup") {
       if (value === "budget") {
         if (parts.length !== 4) throw new Error("Usage: /antigravity-acp cleanup budget MAX_SESSIONS MAX_MIB (0 disables a limit)");
@@ -438,10 +411,15 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
             ["Input budget", formatContextValue("inputTokenBudget", effective.inputTokenBudget)],
             ["Transfer limit", formatContextValue("maxTransferBytes", effective.maxTransferBytes)],
             ["Image limit", formatContextValue("maxImageBytes", effective.maxImageBytes)],
+            ["Cold rebuild seed limit", formatEffectiveColdSeedSteps(effective.maxColdSeedSteps)],
             ["Overrides", overrides || undefined],
           ]));
         }
-        if (!deps.catalog.currentModels.length) sections.push("Models\n  None cached; run /antigravity-acp refresh.");
+        if (!deps.catalog.currentModels.length) {
+          sections.push(section("Effective shared limits", [
+            ["Cold rebuild seed limit", formatEffectiveColdSeedSteps(currentSettings.defaults.maxColdSeedSteps)],
+          ]), "Models\n  None cached; run /antigravity-acp refresh.");
+        }
         ctx.ui.notify(["ACP context settings", ...sections].join("\n\n"), "info");
       }
       return;
@@ -458,20 +436,8 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
       return;
     }
 
-    if (command === "debug") {
-      if (parts.length !== 2 || (value !== "on" && value !== "off")) throw new Error("Usage: /antigravity-acp debug on|off");
-      const enabled = value === "on";
-      const next = { ...deps.getToolPolicy(), debugToolUpdates: enabled };
-      saveToolPolicy(deps.toolPolicyPath, next);
-      updateAdapterConfig(deps.configPath, { debugToolUpdates: enabled });
-      deps.setToolPolicy(next);
-      for (const connection of deps.connections) connection.debugToolUpdates = enabled;
-      ctx.ui.notify(`ACP tool-status debug display: ${value}. Normal OMP tool results and thought summaries are preserved.`, "info");
-      return;
-    }
-
     if (command === "native-tools") {
-      if (parts.length !== 2) throw new Error("Usage: /antigravity-acp native-tools prefer|disabled");
+      if (parts.length !== 2) throw new Error("Usage: /antigravity-acp native-tools disabled|prefer|search");
       const mode: NativeToolMode = parseNativeToolMode(value);
       const next = { ...deps.getToolPolicy(), nativeTools: mode };
       saveToolPolicy(deps.toolPolicyPath, next);
@@ -482,68 +448,104 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
       return;
     }
 
+    if (command === "shared-daemon") {
+      if (!value || !["on", "off"].includes(value) || parts.length > 2) {
+        throw new Error("Usage: /antigravity-acp shared-daemon on|off");
+      }
+      const enabled = value === "on";
+      updateAdapterConfig(deps.configPath, { sharedDaemon: enabled });
+      await deps.setSharedDaemon?.(enabled);
+      const effective = deps.isSharedDaemonEnabled?.() ?? enabled;
+      ctx.ui.notify(section("ACP shared daemon", [
+        ["Configured", enabled ? "on" : "off"],
+        ["Effective", effective ? "on" : "off"],
+        ["Override", effective !== enabled ? "OMP_ACP_SHARED_DAEMON overrides the configured setting." : undefined],
+        ["Local runtimes", "Closed so subsequent turns use the effective setting above."],
+        ["Other OMP processes", enabled ? undefined : "Their existing daemons are left running until idle or logout."],
+      ]), "info");
+      return;
+    }
+
     if (command === "login") {
       if (value) throw new Error("Usage: /antigravity-acp login");
       await deps.prepareRuntime();
-      await deps.auth.beginFreshGoogleLogin();
+      const loginAttempt = await deps.auth.beginFreshGoogleLogin();
       // Direct Antigravity Google login through the command UI. OMP's /login
       // runs the same flow and additionally stores the provider marker.
-      const lease = deps.acquireRuntimeForSession ? deps.acquireRuntimeForSession() : { value: deps.getRuntimeForSession(), release: () => {} };
       try {
-        await lease.value.provider.auth.oauth.login({
-          signal: undefined,
-          notify(event) {
-            const link = event.links?.[0];
-            if (link) ctx.ui.notify(`${event.message ?? "Open this URL to authorize:"}\n${link.url}`, "info");
-            else if (event.message) ctx.ui.notify(event.message, "info");
-          },
-          prompt: async (request) => {
-            const answer = await ctx.ui.input?.(request.message, request.placeholder);
-            if (!answer?.trim()) throw new Error("Antigravity OAuth login cancelled");
-            return answer;
-          },
-        });
-      } finally {
-        lease.release();
+        await deps.syncFollowedPermissions?.();
+        const lease = deps.acquireRuntimeForSessionAsync
+          ? await deps.acquireRuntimeForSessionAsync()
+          : deps.acquireRuntimeForSession
+            ? deps.acquireRuntimeForSession()
+            : { value: deps.getRuntimeForSession(), release: () => {} };
+        try {
+          await lease.value.provider.auth.oauth.login({
+            signal: undefined,
+            notify(event) {
+              const link = event.links?.[0];
+              if (link) ctx.ui.notify(`${event.message ?? "Open this URL to authorize:"}\n${link.url}`, "info");
+              else if (event.message) ctx.ui.notify(event.message, "info");
+            },
+            prompt: async (request) => {
+              const answer = await ctx.ui.input?.(request.message, request.placeholder);
+              if (!answer?.trim()) throw new Error("Antigravity OAuth login cancelled");
+              return answer;
+            },
+          });
+        } finally {
+          lease.release();
+        }
+        deps.auth.noteLoginSucceeded(loginAttempt);
+      } catch (error) {
+        deps.auth.cancelFreshGoogleLogin(loginAttempt);
+        throw error;
       }
-      deps.auth.noteLoginSucceeded?.();
-      const auth = inspectAntigravityAuth();
-      const email = antigravityAccountEmail();
+      const auth = await inspectAcpAuth();
+      const email = await antigravityAccountEmail();
       ctx.ui.notify(`Antigravity Google login finished${email ? ` as ${email}` : ""} — fresh sign-in; ACP auth: ${auth.status}${auth.authType ? ` (${auth.authType})` : ""}.`, "info");
       return;
     }
 
     if (command === "logout") {
       if (value) throw new Error("Usage: /antigravity-acp logout");
-      const { keychainRemoved, ompMarker } = await deps.auth.performCommandLogout(ctx);
+      const { keychainRemoved, keyringRemoved, ompMarker } = await deps.auth.performCommandLogout(ctx);
       // Keep the confirmation terse; /antigravity-acp account shows the details.
-      ctx.ui.notify(formatLogoutSummary({ keychainRemoved, ompMarker }), "info");
+      ctx.ui.notify(formatLogoutSummary({ keychainRemoved, keyringRemoved, ompMarker }), "info");
       return;
     }
 
     if (command === "account") {
       if (value) throw new Error("Usage: /antigravity-acp account");
-      const auth = inspectAntigravityAuth();
+      await deps.syncFollowedPermissions?.();
+      const auth = await inspectAcpAuth();
       let ompSource: string | undefined;
-      try { ompSource = ctx?.modelRegistry?.authStorage?.keys?.describe?.("antigravity-acp", sessionIdOf(ctx)); } catch { /* host version dependent */ }
+      try { ompSource = ctx?.modelRegistry?.authStorage?.keys?.describe?.("antigravity-acp-provider", sessionIdOf(ctx)); } catch { /* host version dependent */ }
       // Reading saved state needs no live runtime; show live numbers only
       // when a runtime for this session already exists.
       const bundle = deps.peekRuntimeForSession(sessionIdOf(ctx));
       const snapshot = await bundle?.runtime.snapshot();
       const permissionMode = deps.getPermissionMode();
       const omp = ompCredentialSummary(ctx);
-      const accountEmail = antigravityAccountEmail();
+      const accountEmail = await antigravityAccountEmail();
+      const googleAccount = accountEmail
+        ?? (auth.keyring === true ? "signed in · system keyring entry; email unavailable"
+          : (await keychain.present()) === true ? "signed in · keychain token; email unavailable"
+          : "not signed in");
       const marker = omp.present === undefined ? "unknown; host did not expose the credential store"
         : omp.present ? `present · ${omp.record} · authorized ${omp.authorizedAt ?? "unknown time"}${omp.email && omp.email !== accountEmail ? ` · account ${omp.email}` : ""}`
         : "not stored; run /login or /antigravity-acp login";
       const fields: DisplayField[] = [
-        ["Google account", accountEmail ?? ((await keychain.present()) === true ? "signed in · keychain token; email unavailable" : "not signed in")],
+        ["Google account", googleAccount],
         ["ACP authentication", `${auth.status}${auth.authType ? ` · ${auth.authType}` : ""}`],
         ["Credential storage", describeCredentialStorage()],
         ["OMP login marker", marker],
         ["OMP auth source", ompSource],
         ["Saved ACP sessions", deps.getSavedSessionCount()],
-        ["Permission", permissionMode === "auto_edit" ? "auto-edit" : permissionMode],
+        ["Permission", (() => {
+          const label = permissionMode === "auto_edit" ? "auto-edit" : permissionMode;
+          return deps.getPermissionPreference?.() === "follow" ? `${label} (follow OMP)` : label;
+        })()],
         ["Active sessions", snapshot?.bindings ?? 0],
         ["Token ownership", "Google OAuth tokens stay in Antigravity-owned storage; OMP stores only a non-secret marker."],
         ["Logout", "/antigravity-acp logout clears both sides; OMP /logout also finishes Antigravity-side cleanup."],
@@ -555,25 +557,6 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
         fields.push(["Account warning", "The OMP marker and Antigravity token identify different accounts."]);
       }
       ctx.ui.notify(section("Antigravity ACP account", fields), "info");
-      return;
-    }
-
-    if (command === "quota") {
-      if (value !== undefined) throw new Error("Usage: /antigravity-acp quota");
-      await deps.prepareRuntime();
-      const lease = deps.acquireRuntimeForSession
-        ? deps.acquireRuntimeForSession(sessionIdOf(ctx))
-        : { value: deps.getRuntimeForSession(sessionIdOf(ctx)), release: () => {} };
-      try {
-        const quota = await lease.value.runtime.quota(undefined).then(formatQuota,
-          (error: unknown) => section("Antigravity quota", [
-            ["Status", "unavailable"],
-            ["Reason", error instanceof Error ? error.message : String(error)],
-          ]));
-        ctx.ui.notify(quota, "info");
-      } finally {
-        lease.release();
-      }
       return;
     }
 
@@ -609,76 +592,84 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
 
     if (command === "refresh") {
       if (value !== undefined) throw new Error("Usage: /antigravity-acp refresh");
+      await deps.syncFollowedPermissions?.();
       const refreshed = await deps.catalog.refresh(deps.getContextSettings());
       deps.onModelsUpdated(refreshed);
-      ctx.ui.notify(section("ACP model cache refreshed", [["Models", refreshed.length ? refreshed.map(model => model.id).join(", ") : "none advertised"]]), "info");
+      const fields: DisplayField[] = [["Models", refreshed.length ? refreshed.map(model => model.id).join(", ") : "none advertised"]];
+      // Only a successful catalog makes the selector meaningful; a config
+      // write must never turn a refresh into a failure.
+      if (refreshed.length > 0 && deps.ompAgentDir) {
+        try {
+          const ompConfigPath = resolveOmpConfigPath(deps.ompAgentDir);
+          if (ompConfigPath) {
+            const whitelist = await ensureProviderModelsEnabled(ompConfigPath);
+            if (whitelist.changed) {
+              fields.push(["OMP whitelist", `${PROVIDER_MODEL_SELECTOR} added to ${whitelist.path}. Restart OMP or reopen /model to list the models.`]);
+            } else if (whitelist.reason === "unsupported") {
+              fields.push(["OMP whitelist warning", `${whitelist.path}: enabledModels is not a supported YAML shape; add ${PROVIDER_MODEL_SELECTOR} manually.`]);
+            }
+          }
+        } catch (error) {
+          fields.push(["OMP whitelist warning", `OMP config in ${deps.ompAgentDir}: ${errorMessageOf(error)}`]);
+        }
+      }
+      ctx.ui.notify(section("ACP model cache refreshed", fields), "info");
       return;
     }
 
     if (command === "permissions") {
-      if (!value || !["default", "auto-edit", "yolo"].includes(value) || parts.length > 2) {
-        throw new Error("Usage: /antigravity-acp permissions default|auto-edit|yolo");
+      if (!value || !["default", "auto-edit", "yolo", "follow"].includes(value) || parts.length > 2) {
+        throw new Error("Usage: /antigravity-acp permissions default|auto-edit|yolo|follow");
       }
       const mode = value.replace("-", "_");
-      if (mode !== deps.getPermissionMode()) {
+      const current = deps.getPermissionPreference?.() ?? deps.getPermissionMode();
+      if (mode !== current) {
         saveAdapterPermissionMode(mode as AdapterPermissionMode, deps.configPath);
         deps.setPermissionModeState(mode);
         await deps.closeAllRuntimes();
       }
+      if (mode === "follow") await deps.syncFollowedPermissions?.();
     }
-    const usageError = "Usage: /antigravity-acp [status|account|login|logout|tools|usage|quota|context|cleanup|diagnostics|debug|native-tools|permissions|refresh]";
-    if (command && command !== "status" && command !== "tools" && command !== "permissions") {
-      throw new Error(usageError);
+    if (command && command !== "status" && command !== "permissions") {
+      throw new Error(USAGE_ERROR);
     }
-    if (command === "status" && value !== undefined) throw new Error(usageError);
-    if (command === "tools" && value !== undefined) throw new Error("Usage: /antigravity-acp tools");
+    if (command === "status" && value !== undefined) throw new Error(USAGE_ERROR);
 
-    // Tools and status inspect a runtime snapshot. Quota owns a separate
-    // query lifecycle above; the other earlier commands stay offline.
-    const lease = deps.acquireRuntimeForSession
-      ? deps.acquireRuntimeForSession(sessionIdOf(ctx))
-      : { value: deps.getRuntimeForSession(sessionIdOf(ctx)), release: () => {} };
+    // Both status and the permissions command report a live runtime snapshot.
+    if (!command || command === "status") await deps.syncFollowedPermissions?.();
+    const sessionId = sessionIdOf(ctx);
+    const lease = deps.acquireRuntimeForSessionAsync
+      ? await deps.acquireRuntimeForSessionAsync(sessionId)
+      : deps.acquireRuntimeForSession
+        ? deps.acquireRuntimeForSession(sessionId)
+        : { value: deps.getRuntimeForSession(sessionId), release: () => {} };
     try {
       const snapshot = await lease.value.runtime.snapshot();
-      if (command === "tools") {
-        const lastToolAudit = deps.getLastToolAudit();
-        if (!lastToolAudit) {
-          ctx.ui.notify("No model request yet. Send a message with this ACP model to inspect its offered OMP tools.", "info");
-          return;
-        }
-        const sections = [section("OMP ACP tool bridge", [
-          ["Offered", lastToolAudit.offered.length],
-          ["Available", lastToolAudit.available.join(", ") || "none"],
-          ["Omitted", lastToolAudit.omitted.length || undefined],
-        ])];
-        if (lastToolAudit.omitted.length) {
-          sections.push(section("Omitted OMP tools", lastToolAudit.omitted.map((tool): DisplayField => [tool.name, tool.reason])));
-        }
-        snapshot.processes.forEach((process, index) => {
-          const name = process.modelId ?? process.key ?? `Runtime ${index + 1}`;
-          sections.push(section(name, [
-            ["MCP over HTTP", process.mcpHttp ? "yes" : "no"],
-            ...process.omittedTools.map(tool => [`Omitted ${tool.name}`, tool.reason] as DisplayField),
-          ]));
-        });
-        ctx.ui.notify(sections.join("\n\n"), "info");
-        return;
-      }
-
       const policy = deps.getToolPolicy();
       const requestedPermission = deps.getPermissionMode();
       const requestedLabel = requestedPermission === "auto_edit" ? "auto-edit" : requestedPermission;
+      const requestedDisplay = deps.getPermissionPreference?.() === "follow"
+        ? `${requestedLabel} (follow OMP)` : requestedLabel;
       const wireLabel = snapshot.permissionMode === "auto_edit" ? "auto-edit" : snapshot.permissionMode;
       const versions = [...new Set(snapshot.processes.map(process => process.agentVersion).filter((version): version is string => Boolean(version)))];
       const channels = [...new Set([...deps.connections].map(connection => connection.toolRouting?.channel).filter((channel): channel is "pending" | "system-append" | "legacy-prompt" => Boolean(channel)))];
       const thinking = [...deps.connections].map(connection => connection.confirmedThinking).filter((value): value is { model: string; effort: string } => Boolean(value));
       const stopped = snapshot.processes.filter(process => process.alive === false).length;
       const ignoredNoise = snapshot.processes.reduce((total, process) => total + (process.ignoredStdoutNoiseLines ?? 0), 0);
+      const ready = await authReady(deps.authRuntimeSource);
+      const login = ready ? "ready" : `not ready · ${(await inspectAcpAuth()).status}`;
+      const sharedEnabled = deps.isSharedDaemonEnabled?.() === true;
+      const sharedDaemons = deps.inspectSharedDaemons ? await deps.inspectSharedDaemons().catch(() => []) : [];
+      const sharedSummary = sharedDaemons.length > 0
+        ? `${sharedEnabled ? "on" : "active"} · ${sharedDaemons.map(daemon =>
+          `pid ${daemon.pid} (${daemon.clients} client${daemon.clients === 1 ? "" : "s"}, ${daemon.sessions} session${daemon.sessions === 1 ? "" : "s"})`).join(", ")}`
+        : sharedEnabled ? "on · idle (no daemon running)" : undefined;
       ctx.ui.notify(section("Antigravity ACP (OMP adapter)", [
-        ["Login", (await authReady()) ? "ready" : `not ready · ${inspectAntigravityAuth().status}`],
+        ["Login", login],
         ["Runtime", versions.join(", ") || undefined],
+        ["Shared daemon", sharedSummary],
         ["Native channel", channels.join(", ") || undefined],
-        ["Permission", requestedLabel === wireLabel ? requestedLabel : `requested ${requestedLabel} → wire ${wireLabel}`],
+        ["Permission", requestedDisplay === wireLabel ? requestedDisplay : `requested ${requestedDisplay} → wire ${wireLabel}`],
         ["Native tools", policy.nativeTools],
         ["Tool debug", policy.debugToolUpdates ? "on" : undefined],
         ["Thinking", thinking.map(value => `${value.model}=${value.effort}`).join(", ") || undefined],

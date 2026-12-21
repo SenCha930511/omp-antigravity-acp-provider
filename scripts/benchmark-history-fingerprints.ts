@@ -1,18 +1,7 @@
 // Read-only local CPU benchmark. Synthetic history only; no models or files of user data.
-import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
-import { transformSync } from "esbuild";
-
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const source = fs.readFileSync(path.join(root, "extension/vendor/pi-antigravity-acp-provider/src/runtime.ts"), "utf8");
-const start = source.indexOf("function messagesFingerprint(");
-const end = source.indexOf("function findToolResult(", start);
-assert.ok(start > 0 && end > start);
-const code = transformSync(source.slice(start, end), { loader: "ts", target: "node22" }).code;
-const baseline = Function("createHash", code + ";return { messagesFingerprint, messageFingerprint };")(createHash);
+import * as baseline from "../extension/runtime/history-boundary.ts";
 
 function payload(m: any) {
   if (m.role === "user") return { role: m.role, content: m.content };
@@ -93,7 +82,7 @@ function fixture(bytes: number, structured = false) {
   const messages: any[] = [{ role: "system", content: "STATIC RULES", toolsAdded: [{ name: "read", parameters: { type: "object" } }] }];
   const count = structured ? 400 : 100;
   for (let i = 0; i < count; i++) messages.push(i % 2
-    ? { role: "assistant", model: "gemini-3.8-flash", provider: "antigravity-acp", content: [{ type: "toolCall", id: `call-${i}`, name: "read", arguments: structured
+    ? { role: "assistant", model: "gemini-3.8-flash", provider: "antigravity-acp-provider", content: [{ type: "toolCall", id: `call-${i}`, name: "read", arguments: structured
       ? Object.fromEntries(Array.from({ length: 30 }, (_, j) => [`field-${j}`, { text: "中英文\n\"\\𠮷".repeat(8), values: [null, true, 42, undefined] }])) : { path: "fixture.txt" } }] }
     : { role: "toolResult", toolCallId: `call-${i-1}`, toolName: "read", content: [{ type: "text", text: "參考 text line\n".repeat(Math.ceil(bytes / (count / 2) / 20)) }], isError: false });
   messages.push({ role: "user", content: "CURRENT" }); return messages;
@@ -138,7 +127,7 @@ for (const messages of [fixture(128_000), fixture(1_048_576), fixture(8_388_608)
   }));
   console.log(JSON.stringify({ node: process.version, bun: process.versions.bun ?? null,
     jsonBytes: Buffer.byteLength(JSON.stringify(messages)), messages: count, samples: 9, results }));
-  const cold: Record<string, number[]> = { baseline: [], verifiedMemo: [] };
+  const cold: Record<"baseline" | "verifiedMemo", number[]> = { baseline: [], verifiedMemo: [] };
   for (let sample = 0; sample < 9; sample++) for (const name of (sample % 2 ? ["verifiedMemo", "baseline"] : ["baseline", "verifiedMemo"]) as Array<keyof typeof cold>) {
     const cloned = structuredClone(messages); // Outside timing; simulate a host rebuilding objects.
     const begin = performance.now(); candidates[name](cloned, count); cold[name].push(performance.now() - begin);

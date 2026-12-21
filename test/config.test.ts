@@ -4,10 +4,24 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { loadAdapterConfig, loadRuntimeSourcePreference, saveAdapterPermissionMode, updateAdapterConfig } from "../extension/adapter-config.ts";
+import { loadAdapterConfig, loadRuntimeSourcePreference, parseSharedDaemonIdleMs, readOmpApprovalMode, resolveAdapterPermissionMode, resolveSharedDaemonEnabled, saveAdapterPermissionMode, updateAdapterConfig } from "../extension/adapter-config.ts";
 import { registerOmpAdapter } from "../extension/index.ts";
-import { keychain, type OmpCommandContext } from "../extension/auth-sync.ts";
-import { resolveDefaultPiConfigPath, resolveLegacyGeminiConfigPath } from "../extension/vendor/pi-antigravity-acp-provider/src/config.ts";
+import { keychain, secretService, type OmpCommandContext } from "../extension/auth-sync.ts";
+import { createAntigravityArgumentCompletions, createAntigravityCommandHandler, type CommandControllerDeps, type RuntimeBundleView } from "../extension/commands.ts";
+import { loadConfig, resolveDefaultPiConfigPath, resolveLegacyGeminiConfigPath, savePermissionMode } from "../extension/runtime/config.ts";
+
+test("runtime permission config round-trips every supported mode", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "omp-runtime-config-"));
+  const file = path.join(directory, "config.json");
+  try {
+    for (const mode of ["default", "auto_edit", "accept-edits", "yolo"] as const) {
+      savePermissionMode(mode, file);
+      assert.equal(loadConfig(file).permissions, mode);
+    }
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
 
 test("runtimeSource defaults to auto and survives permission updates", () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "omp-config-"));
@@ -15,12 +29,19 @@ test("runtimeSource defaults to auto and survives permission updates", () => {
   try {
     assert.equal(loadRuntimeSourcePreference(directory), "auto");
     assert.equal(loadAdapterConfig(file).runtimeSource, "auto");
+    assert.equal(loadAdapterConfig(file).permissions, "follow");
     fs.writeFileSync(file, JSON.stringify({ runtimeSource: "cli" }));
     assert.equal(loadRuntimeSourcePreference(directory), "cli");
     assert.equal(loadAdapterConfig(file).runtimeSource, "cli");
     saveAdapterPermissionMode("default", file);
     assert.equal(loadAdapterConfig(file).permissions, "default");
     assert.equal(loadAdapterConfig(file).runtimeSource, "cli");
+    assert.throws(() => updateAdapterConfig(file, { runtimeSource: "invalid" } as never), /runtimeSource must be "auto", "cli", or "managed"/);
+    assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).runtimeSource, "cli", "an invalid update must not be written");
+    fs.writeFileSync(file, JSON.stringify({ permissions: "invalid", runtimeSource: "cli" }));
+    assert.equal(loadAdapterConfig(file).permissions, "follow");
+    updateAdapterConfig(file, { runtimeSource: "auto" });
+    assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).permissions, "follow", "an invalid permission value is normalized before write");
     fs.writeFileSync(file, JSON.stringify({ runtimeSource: "invalid" }));
     assert.throws(() => loadAdapterConfig(file), /runtimeSource must be "auto", "cli", or "managed"/);
     assert.throws(() => loadRuntimeSourcePreference(directory), /runtimeSource must be "auto", "cli", or "managed"/);
@@ -29,12 +50,98 @@ test("runtimeSource defaults to auto and survives permission updates", () => {
   }
 });
 
+test("follow mode reads OMP tools.approvalMode with project overrides", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "omp-follow-permission-"));
+  const agent = path.join(root, "agent");
+  const project = path.join(root, "project");
+  try {
+    fs.mkdirSync(agent, { recursive: true });
+    fs.mkdirSync(path.join(project, ".omp"), { recursive: true });
+    fs.writeFileSync(path.join(agent, "config.yml"), "tools:\n  approvalMode: yolo\n");
+    assert.equal(readOmpApprovalMode(agent, project), "yolo");
+    assert.equal(resolveAdapterPermissionMode("follow", agent, project), "yolo");
+    assert.equal(readOmpApprovalMode(agent, project, ["omp", "--approval-mode", "write"]), "write");
+    assert.equal(readOmpApprovalMode(agent, project, ["omp", "--auto-approve"]), "yolo");
+
+    fs.writeFileSync(path.join(project, ".omp", "config.yml"), "tools:\n  approvalMode: write\n");
+    assert.equal(resolveAdapterPermissionMode("follow", agent, project), "auto_edit");
+
+    fs.writeFileSync(path.join(agent, "config.yml"), "tools: { approvalMode: 'always-ask' }\n");
+    fs.rmSync(path.join(project, ".omp", "config.yml"));
+    assert.equal(resolveAdapterPermissionMode("follow", agent, project), "default");
+
+    assert.equal(resolveAdapterPermissionMode("default", agent, project), "default");
+    assert.equal(resolveAdapterPermissionMode("yolo", agent, project), "yolo");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("OMP approval mode loads CLI config overlays in order", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "omp-follow-overlay-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const agent = path.join(root, "agent");
+  const project = path.join(root, "project");
+  fs.mkdirSync(agent);
+  fs.mkdirSync(path.join(project, ".omp"), { recursive: true });
+  fs.writeFileSync(path.join(agent, "config.yml"), "tools:\n  approvalMode: yolo\n");
+  fs.writeFileSync(path.join(project, ".omp", "config.yml"), "tools:\n  approvalMode: write\n");
+  fs.writeFileSync(path.join(project, "a.yml"), "tools:\n  approvalMode: always-ask\n");
+  fs.writeFileSync(path.join(project, "b.yml"), "tools:\n  approvalMode: always-ask-cached\n");
+
+  await t.test("relative overlays override agent and project config; the last overlay wins", () => {
+    assert.equal(readOmpApprovalMode(agent, project, ["omp", "--config", "a.yml"]), "always-ask");
+    assert.equal(readOmpApprovalMode(agent, project, ["omp", "--config", "a.yml", "--config=b.yml"]), "always-ask-cached");
+  });
+
+  await t.test("explicit approval flags override overlays", () => {
+    assert.equal(readOmpApprovalMode(agent, project, ["omp", "--approval-mode", "write", "--config=a.yml"]), "write");
+    assert.equal(readOmpApprovalMode(agent, project, ["omp", "--config=a.yml", "--auto-approve"]), "yolo");
+  });
+
+  await t.test("missing and unreadable overlays leave earlier settings intact", () => {
+    assert.equal(readOmpApprovalMode(agent, project, ["omp", "--config", "missing.yml"]), "write");
+    assert.equal(readOmpApprovalMode(agent, project, ["omp", "--config=a.yml", "--config", ".omp"]), "always-ask");
+  });
+
+  await t.test("overlays expand a home prefix and stop at the CLI terminator", t => {
+    t.mock.method(os, "homedir", () => project);
+    assert.equal(readOmpApprovalMode(agent, project, ["omp", "--config=~/a.yml"]), "always-ask");
+    assert.equal(readOmpApprovalMode(agent, project, ["omp", "--config", "~\\b.yml"]), "always-ask-cached");
+    assert.equal(readOmpApprovalMode(agent, project, ["omp", "--config=a.yml", "--", "--config=b.yml", "--auto-approve"]), "always-ask");
+  });
+
+  await t.test("each config layer overrides the previous layer", () => {
+    fs.writeFileSync(path.join(agent, "config.yaml"), "tools:\n  approvalMode: always-ask\n");
+    assert.equal(readOmpApprovalMode(agent, root, []), "always-ask");
+    assert.equal(readOmpApprovalMode(agent, project, []), "write");
+    fs.writeFileSync(path.join(project, ".omp", "config.yaml"), "tools:\n  approvalMode: yolo\n");
+    assert.equal(readOmpApprovalMode(agent, project, []), "yolo");
+    assert.equal(readOmpApprovalMode(agent, project, ["omp", "--config=a.yml"]), "always-ask");
+  });
+
+  await t.test("quoted YAML keys and JSON overlays override global yolo", () => {
+    const quotedRoot = path.join(project, "quoted-root.yml");
+    const quotedChild = path.join(project, "quoted-child.yml");
+    const singleQuoted = path.join(project, "single-quoted.yml");
+    const jsonOverlay = path.join(project, "json-overlay.yml");
+    fs.writeFileSync(quotedRoot, "\"tools\":\n  approvalMode: always-ask\n");
+    fs.writeFileSync(quotedChild, "tools:\n  \"approvalMode\": always-ask\n");
+    fs.writeFileSync(singleQuoted, "'tools':\n  'approvalMode': write\n");
+    fs.writeFileSync(jsonOverlay, JSON.stringify({ tools: { approvalMode: "always-ask-cached" } }));
+    assert.equal(readOmpApprovalMode(agent, root, ["omp", "--config", quotedRoot]), "always-ask");
+    assert.equal(readOmpApprovalMode(agent, root, ["omp", "--config", quotedChild]), "always-ask");
+    assert.equal(readOmpApprovalMode(agent, root, ["omp", "--config", singleQuoted]), "write");
+    assert.equal(readOmpApprovalMode(agent, root, ["omp", "--config", jsonOverlay]), "always-ask-cached");
+  });
+});
+
 test("command settings default and update without dropping unset fields", () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "omp-config-"));
   const file = path.join(directory, "config.json");
   try {
     const defaults = loadAdapterConfig(file);
-    assert.equal(defaults.nativeTools, "prefer");
+    assert.equal(defaults.nativeTools, "disabled");
     assert.equal(defaults.debugToolUpdates, false);
     assert.equal(defaults.usageMode, "off");
     assert.equal(defaults.diagnostics, false);
@@ -55,8 +162,10 @@ test("command settings default and update without dropping unset fields", () => 
     assert.equal(updated.debugToolUpdates, true);
     assert.equal(updated.usageMode, "off");
     assert.equal(updated.diagnostics, true);
+    fs.writeFileSync(file, JSON.stringify({ nativeTools: "search" }));
+    assert.equal(loadAdapterConfig(file).nativeTools, "search");
     fs.writeFileSync(file, JSON.stringify({ nativeTools: "invalid" }));
-    assert.throws(() => loadAdapterConfig(file), /nativeTools must be prefer or disabled/);
+    assert.throws(() => loadAdapterConfig(file), /nativeTools must be prefer, disabled, or search/);
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }
@@ -67,6 +176,10 @@ test("adapter startup preserves permissions from either legacy config location",
   const keys = ["HOME", "PI_CODING_AGENT_DIR", "PI_CONFIG_DIR", "GEMINI_HOME"] as const;
   const previousEnv = new Map(keys.map(key => [key, process.env[key]]));
   const previousKeychain = keychain.present;
+  const previousSecretPresent = secretService.present;
+  const previousSecretRemove = secretService.remove;
+  secretService.present = async () => false;
+  secretService.remove = async () => undefined;
   for (const pathOfLegacy of [resolveDefaultPiConfigPath, resolveLegacyGeminiConfigPath]) {
     const state = path.join(root, String(pathOfLegacy.name), "agent", "antigravity-acp-provider");
     const hooks = new Map<string, (event: unknown, ctx: OmpCommandContext) => unknown>();
@@ -100,7 +213,211 @@ test("adapter startup preserves permissions from either legacy config location",
         if (value === undefined) delete process.env[key]; else process.env[key] = value;
       }
       keychain.present = previousKeychain;
+      secretService.present = previousSecretPresent;
+      secretService.remove = previousSecretRemove;
     }
   }
   fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("sharedDaemon defaults to false, validates booleans, and honors env overrides", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "omp-shared-daemon-config-"));
+  const file = path.join(directory, "config.json");
+  try {
+    assert.equal(loadAdapterConfig(file).sharedDaemon, false);
+    updateAdapterConfig(file, { sharedDaemon: true });
+    assert.equal(loadAdapterConfig(file).sharedDaemon, true);
+    // Preserved across unrelated updates.
+    saveAdapterPermissionMode("yolo", file);
+    assert.equal(loadAdapterConfig(file).sharedDaemon, true);
+    // Rejects invalid types without overwriting disk state.
+    assert.throws(() => updateAdapterConfig(file, { sharedDaemon: "yes" } as never), /sharedDaemon must be boolean/);
+    assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).sharedDaemon, true);
+
+    // Env precedence and fail-closed typo handling.
+    assert.equal(resolveSharedDaemonEnabled(false, {}), false);
+    assert.equal(resolveSharedDaemonEnabled(true, {}), true);
+    assert.equal(resolveSharedDaemonEnabled(false, { OMP_ACP_SHARED_DAEMON: "1" }), true);
+    assert.equal(resolveSharedDaemonEnabled(false, { OMP_ACP_SHARED_DAEMON: "true" }), true);
+    assert.equal(resolveSharedDaemonEnabled(true, { OMP_ACP_SHARED_DAEMON: "off" }), false);
+    assert.equal(resolveSharedDaemonEnabled(true, { OMP_ACP_SHARED_DAEMON: "0" }), false);
+    assert.equal(resolveSharedDaemonEnabled(true, { OMP_ACP_SHARED_DAEMON: "bogus" }), false);
+    assert.equal(resolveSharedDaemonEnabled(true, { OMP_ACP_SHARED_DAEMON: "" }), true);
+
+    assert.equal(parseSharedDaemonIdleMs({}), 900_000);
+    assert.equal(parseSharedDaemonIdleMs({ OMP_ACP_SHARED_DAEMON_IDLE_MS: "" }), 900_000);
+    assert.equal(parseSharedDaemonIdleMs({ OMP_ACP_SHARED_DAEMON_IDLE_MS: "0" }), 0);
+    assert.equal(parseSharedDaemonIdleMs({ OMP_ACP_SHARED_DAEMON_IDLE_MS: "1500" }), 1500);
+    assert.throws(() => parseSharedDaemonIdleMs({ OMP_ACP_SHARED_DAEMON_IDLE_MS: "500" }), /OMP_ACP_SHARED_DAEMON_IDLE_MS/);
+    assert.throws(() => parseSharedDaemonIdleMs({ OMP_ACP_SHARED_DAEMON_IDLE_MS: "-1" }), /OMP_ACP_SHARED_DAEMON_IDLE_MS/);
+    assert.throws(() => parseSharedDaemonIdleMs({ OMP_ACP_SHARED_DAEMON_IDLE_MS: "nope" }), /OMP_ACP_SHARED_DAEMON_IDLE_MS/);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("updating sparse adapter config preserves unknown keys and legacy defaults", t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "omp-sparse-config-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const file = path.join(directory, "config.json");
+  const existing = { runtimeSource: "cli", futureOption: { enabled: true } };
+  const legacy = { nativeTools: "search", usageMode: "auto" } as const;
+  fs.writeFileSync(file, JSON.stringify(existing));
+
+  const updated = updateAdapterConfig(file, { sharedDaemon: true }, legacy);
+  assert.equal(updated.sharedDaemon, true);
+  assert.equal(updated.nativeTools, "search");
+  assert.equal(updated.usageMode, "auto");
+  const saved = fs.readFileSync(file, "utf8");
+  assert.deepEqual(JSON.parse(saved), { ...existing, sharedDaemon: true });
+  assert.deepEqual(loadAdapterConfig(file, legacy), updated);
+
+  assert.throws(() => updateAdapterConfig(file, { sharedDaemon: "yes" } as never, legacy), {
+    message: "sharedDaemon must be boolean",
+  });
+  assert.equal(fs.readFileSync(file, "utf8"), saved);
+});
+
+test("updating adapter config refuses to overwrite malformed or non-object JSON", t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "omp-invalid-config-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const file = path.join(directory, "config.json");
+
+  fs.writeFileSync(file, "{");
+  assert.throws(() => updateAdapterConfig(file, { sharedDaemon: true }), SyntaxError);
+  assert.equal(fs.readFileSync(file, "utf8"), "{");
+  for (const contents of ["null", "[]", "true"]) {
+    fs.writeFileSync(file, contents);
+    assert.throws(() => updateAdapterConfig(file, { sharedDaemon: true }), /must be a JSON object/);
+    assert.equal(fs.readFileSync(file, "utf8"), contents);
+  }
+});
+
+function commandDeps(directory: string): CommandControllerDeps {
+  const unexpected = () => assert.fail("Unexpected command dependency");
+  return {
+    configPath: path.join(directory, "config.json"),
+    contextPath: path.join(directory, "context.json"),
+    toolPolicyPath: path.join(directory, "omp-tools.json"),
+    cleanup: {} as CommandControllerDeps["cleanup"],
+    connections: new Set(),
+    auth: { watchOmpCredentials() {} } as CommandControllerDeps["auth"],
+    catalog: { currentModels: [] } as unknown as CommandControllerDeps["catalog"],
+    prepareRuntime: unexpected,
+    getContextSettings: unexpected,
+    setContextSettings: unexpected,
+    getToolPolicy: () => ({ nativeTools: "disabled", debugToolUpdates: false }),
+    setToolPolicy: unexpected,
+    setPermissionModeState: unexpected,
+    getRuntimeForSession: unexpected,
+    acquireRuntimeForSession: unexpected,
+    peekRuntimeForSession: unexpected,
+    getSavedSessionCount: unexpected,
+    getPermissionMode: unexpected,
+    getAllRuntimes: unexpected,
+    closeAllRuntimes: unexpected,
+    onModelsUpdated: unexpected,
+  };
+}
+
+test("shared-daemon toggles the saved setting without acquiring a runtime", async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "omp-shared-daemon-command-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const deps = commandDeps(directory);
+  const notices: string[] = [];
+  const ctx: OmpCommandContext = { ui: { notify: (message, level) => {
+    assert.equal(level, "info");
+    notices.push(message);
+  } } };
+  const applied: boolean[] = [];
+  let configured = false;
+  let env: NodeJS.ProcessEnv = {};
+  deps.setSharedDaemon = async enabled => {
+    assert.deepEqual(JSON.parse(fs.readFileSync(deps.configPath, "utf8")), { sharedDaemon: enabled });
+    await Promise.resolve();
+    configured = enabled;
+    applied.push(enabled);
+  };
+  deps.isSharedDaemonEnabled = () => resolveSharedDaemonEnabled(configured, env);
+  const handler = createAntigravityCommandHandler(deps);
+  const complete = createAntigravityArgumentCompletions({ catalog: deps.catalog });
+  const topLevel = complete("")?.find(item => item.label === "shared-daemon");
+  assert.ok(topLevel);
+  assert.equal(topLevel.value, "shared-daemon ");
+  assert.equal(topLevel.description, "Toggle shared ACP daemon for concurrent OMP sessions");
+  assert.deepEqual(complete("shared-daemon ")?.map(item => item.value), ["shared-daemon on ", "shared-daemon off "]);
+
+  await handler("shared-daemon on", ctx);
+  assert.match(notices.at(-1)!, /^ACP shared daemon\n/);
+  assert.match(notices.at(-1)!, /Configured:\s+on/);
+  assert.match(notices.at(-1)!, /Effective:\s+on/);
+  assert.match(notices.at(-1)!, /Local runtimes:\s+Closed/);
+  assert.doesNotMatch(notices.at(-1)!, /OMP_ACP_SHARED_DAEMON/);
+
+  env = { OMP_ACP_SHARED_DAEMON: "on" };
+  await handler("shared-daemon off", ctx);
+  assert.match(notices.at(-1)!, /Configured:\s+off/);
+  assert.match(notices.at(-1)!, /Effective:\s+on/);
+  assert.match(notices.at(-1)!, /OMP_ACP_SHARED_DAEMON/);
+  assert.match(notices.at(-1)!, /Other OMP processes:.*until idle or logout/);
+
+  const saved = fs.readFileSync(deps.configPath, "utf8");
+  for (const args of ["shared-daemon", "shared-daemon yes", "shared-daemon on extra"]) {
+    await assert.rejects(handler(args, ctx), { message: "Usage: /antigravity-acp shared-daemon on|off" });
+    assert.equal(fs.readFileSync(deps.configPath, "utf8"), saved);
+  }
+  assert.deepEqual(applied, [true, false]);
+  assert.equal(notices.length, 2);
+});
+
+test("the bare command and explicit status await followed permissions before leasing a runtime", async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "omp-follow-status-"));
+  const previousGeminiHome = process.env.GEMINI_HOME;
+  process.env.GEMINI_HOME = directory;
+  t.after(() => {
+    if (previousGeminiHome === undefined) delete process.env.GEMINI_HOME;
+    else process.env.GEMINI_HOME = previousGeminiHome;
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+  t.mock.method(keychain, "present", async () => false);
+  t.mock.method(secretService, "present", async () => false);
+
+  const deps = commandDeps(directory);
+  const events: string[] = [];
+  const notices: string[] = [];
+  const ctx: OmpCommandContext = {
+    sessionManager: { getSessionId: () => "status-session" },
+    ui: { notify: message => { notices.push(message); } },
+  };
+  let permissionMode = "yolo";
+  deps.getPermissionMode = () => permissionMode;
+  deps.getPermissionPreference = () => "follow";
+  deps.syncFollowedPermissions = async () => {
+    events.push("sync started");
+    await Promise.resolve();
+    permissionMode = "default";
+    events.push("sync finished");
+  };
+  deps.acquireRuntimeForSessionAsync = async sessionId => {
+    assert.equal(sessionId, "status-session");
+    events.push(`lease (${permissionMode})`);
+    const wireMode = permissionMode;
+    const value = {
+      runtime: { snapshot: async () => ({ bindings: 0, permissionMode: wireMode, metrics: {}, processes: [] }) },
+    } as RuntimeBundleView;
+    return { value, release: () => { events.push("released"); } };
+  };
+  const handler = createAntigravityCommandHandler(deps);
+  for (const args of ["", "status"]) {
+    permissionMode = "yolo";
+    events.length = 0;
+    await handler(args, ctx);
+    assert.deepEqual(events, ["sync started", "sync finished", "lease (default)", "released"]);
+    assert.match(notices.at(-1)!, /Permission:\s+requested default \(follow OMP\) → wire default/);
+  }
+
+  events.length = 0;
+  deps.syncFollowedPermissions = async () => { throw new Error("Unable to sync followed permissions"); };
+  await assert.rejects(handler("status", ctx), /Unable to sync followed permissions/);
+  assert.deepEqual(events, []);
 });

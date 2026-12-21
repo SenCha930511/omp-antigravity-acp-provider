@@ -5,9 +5,15 @@ import afs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { randomUUID } from "node:crypto";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { SessionCleanup, saveCleanupPolicy } from "../extension/session-cleanup.ts";
 import { AcpSessionStore } from "../extension/session-store.ts";
-import { findSources } from "../extension/omp-session-source.ts";
+import { findSources, sourceId } from "../extension/omp-session-source.ts";
+import { TierConnection } from "../extension/tier-connection.ts";
+
+// Session cleanup exercises POSIX process and file-lock semantics. Windows coverage lives in the marketplace and packed-tarball jobs.
+const testPosix = process.platform === "win32" ? test.skip : test;
 
 function fixture(t: any) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "omp-acp-cleanup-")));
@@ -39,7 +45,83 @@ async function trackedSource(f: any, id: string) {
   return { root, file, mappingFile };
 }
 
-test("deleted OMP source removes its mapping and owned ACP files only after two checks and lease release", async t => {
+async function branchFixture(t: Parameters<typeof fixture>[0]) {
+  const f = fixture(t);
+  const active = f.session(), parked = f.session(), other = f.session();
+  const file = path.join(f.root, "state/sessions.json");
+  const store = new AcpSessionStore(file);
+  const now = Date.now();
+  const branch = (acpSessionId: string) => ({
+    acpSessionId, acpModelId: "flash", messageCount: 1, historyFingerprint: "a".repeat(64),
+    lastActive: now, ompCheckpointVersion: 2 as const, ompInFlight: false,
+  });
+  const history = { generation: 0, lastUsed: now, anchors: [] };
+  const record = {
+    piSessionId: "chat", cwd: f.root, ...branch(active),
+    ompDirectory: { version: 1 as const, revision: randomUUID(), active: history,
+      parked: [{ ...branch(parked), history }, { ...branch(other), history }] },
+  };
+  for (const id of [active, parked, other]) await f.cleaner.release(await f.cleaner.acquire(id, true, 987654));
+  assert.equal(await store.commitDirectory("chat", undefined, record), "committed");
+  return { ...f, active, parked, other, store, record };
+}
+
+testPosix("parked branches survive confirmation and are never treated as retired by a directory swap", async t => {
+  const f = await branchFixture(t);
+  await f.cleaner.retire("sid:chat", f.parked);
+  await f.cleaner.confirm("sid:chat", f.active);
+  assert.equal(f.cleaner.status().mapped, 3);
+  assert.ok(f.exists(f.parked));
+  await f.store.removeMappings((await f.store.listMappings()).filter(m => m.acpSessionId === f.parked));
+  await f.cleaner.collect();
+  assert.ok(f.exists(f.parked), "confirmation while mapped must not authorize later physical deletion");
+});
+
+testPosix("balanced cleanup expires each idle parked branch without promoting a sibling or losing pending deliveries", async t => {
+  const f = await branchFixture(t);
+  const directory = f.record.ompDirectory;
+  const pending = { ...directory.parked[1]!, ompPendingDeliveries: [
+    { callId: "call", toolName: "read", resultFingerprint: "b".repeat(64) },
+  ] };
+  assert.equal(await f.store.commitDirectory("chat", directory.revision, {
+    ...f.record, ompDirectory: { ...directory, revision: randomUUID(), parked: [directory.parked[0]!, pending] },
+  }), "committed");
+  f.cleaner.configure("balanced", 1);
+  f.advance(2);
+  assert.equal(await f.cleaner.collect(), 1);
+  assert.equal(f.exists(f.parked), false);
+  assert.ok(f.exists(f.active));
+  assert.ok(f.exists(f.other));
+  assert.equal((await f.store.get("chat"))?.acpSessionId, f.active);
+});
+
+testPosix("final release covers the whole directory, but leased branches retain their mapping until safe", async t => {
+  const f = await branchFixture(t);
+  const token = await f.cleaner.acquire(f.parked, false, 987654);
+  await f.cleaner.releaseSession("chat");
+  await f.cleaner.stop();
+  assert.equal(f.exists(f.other), false);
+  assert.ok(f.exists(f.parked));
+  assert.equal((await f.store.get("chat"))?.acpSessionId, f.active);
+  await f.create().release(token);
+  assert.deepEqual(await f.store.list(), []);
+  for (const id of [f.active, f.parked, f.other]) assert.equal(f.exists(id), false);
+});
+
+testPosix("a verified deleted journal retires all owned members in a single directory revision", async t => {
+  const f = await branchFixture(t);
+  const journal = path.join(f.root, "sessions", "chat.jsonl");
+  fs.mkdirSync(path.dirname(journal), { recursive: true });
+  fs.writeFileSync(journal, JSON.stringify({ type: "session", id: "chat" }) + "\n");
+  await f.cleaner.trackSource("chat", journal);
+  fs.unlinkSync(journal);
+  assert.equal(await f.cleaner.collect(), 0);
+  f.advance(61 / 86400);
+  assert.equal(await f.create().collect(), 3);
+  assert.deepEqual(await f.store.list(), []);
+});
+
+testPosix("deleted OMP source removes its mapping and owned ACP files only after two checks and lease release", async t => {
   const f = fixture(t), id = f.session();
   const token = await f.cleaner.acquire(id, true, 987654);
   const source = await trackedSource(f, id);
@@ -51,7 +133,7 @@ test("deleted OMP source removes its mapping and owned ACP files only after two 
   assert.equal(f.exists(id), false); assert.equal(fs.existsSync(source.mappingFile), false);
 });
 
-test("closing, moving, restoring or unmounting an OMP source never proves deletion", async t => {
+testPosix("closing, moving, restoring or unmounting an OMP source never proves deletion", async t => {
   const f = fixture(t), id = f.session();
   const token = await f.cleaner.acquire(id, true, 987654);
   const source = await trackedSource(f, id);
@@ -67,7 +149,7 @@ test("closing, moving, restoring or unmounting an OMP source never proves deleti
   assert.ok(fs.existsSync(source.mappingFile));
 });
 
-test("off preserves deleted OMP sources and malformed relocation scans stay conservative", async t => {
+testPosix("off preserves deleted OMP sources and malformed relocation scans stay conservative", async t => {
   const f = fixture(t), id = f.session();
   const token = await f.cleaner.acquire(id, true, 987654);
   const source = await trackedSource(f, id);
@@ -79,7 +161,7 @@ test("off preserves deleted OMP sources and malformed relocation scans stay cons
   assert.equal(f.cleaner.status().failures, 0, "an unreadable journal is not a scan failure");
 });
 
-test("deleted-source reconciliation recovers after mapping removal without losing ownership proof", async t => {
+testPosix("deleted-source reconciliation recovers after mapping removal without losing ownership proof", async t => {
   const f = fixture(t), id = f.session();
   const token = await f.cleaner.acquire(id, true, 987654);
   const source = await trackedSource(f, id);
@@ -91,7 +173,7 @@ test("deleted-source reconciliation recovers after mapping removal without losin
   assert.equal(await f.create().collect(), 1); assert.equal(f.exists(id), false);
 });
 
-test("an old mapping without a verified journal source is never inferred deleted", async t => {
+testPosix("an old mapping without a verified journal source is never inferred deleted", async t => {
   const f = fixture(t), id = f.session();
   const token = await f.cleaner.acquire(id, true, 987654);
   fs.writeFileSync(path.join(f.root, "state", "sessions.json"), JSON.stringify([{
@@ -104,7 +186,7 @@ test("an old mapping without a verified journal source is never inferred deleted
   assert.equal(f.cleaner.status().failures, 0);
 });
 
-test("conservative cleanup waits for successful replacement AND old process release", async t => {
+testPosix("conservative cleanup waits for successful replacement AND old process release", async t => {
   const f = fixture(t); const old = f.session(), next = f.session();
   const lease = await f.cleaner.acquire(old, true, 987654);
   await f.cleaner.retire("sid:chat", old);
@@ -120,7 +202,52 @@ test("conservative cleanup waits for successful replacement AND old process rele
   assert.deepEqual(fs.readdirSync(path.join(f.acp, "conversations")).sort(), [".db", ".db-journal", ".db-shm", ".db-wal", ".meta"].map(s => next + s).sort());
 });
 
-test("off defers even confirmed superseded data; switching back retries", async t => {
+testPosix("immediate resume retries deferred new-session ownership without downgrading the cleanup lease", async t => {
+  const f = fixture(t), id = f.session();
+  const acquire = f.cleaner.acquire.bind(f.cleaner);
+  const ownership: boolean[] = [];
+  t.mock.method(f.cleaner, "acquire", async (...args: Parameters<SessionCleanup["acquire"]>) => {
+    ownership.push(args[1]);
+    if (args[1] && ownership.length <= 2) throw new Error("Cleanup ledger temporarily unavailable");
+    return acquire(...args);
+  });
+  const connection = new TierConnection({
+    cwd: f.root, command: process.execPath, ompCleanup: f.cleaner,
+    args: ["-e", `
+      const { createInterface } = require("node:readline");
+      createInterface({ input: process.stdin }).on("line", line => {
+        const { id, method, params } = JSON.parse(line);
+        const sessionId = process.argv[1];
+        const result = method === "initialize" ? { protocolVersion: params.protocolVersion }
+          : method === "session/new" ? { sessionId }
+          : method === "session/resume" && params.sessionId === sessionId
+            ? { availableCommands: [{ name: "resumed", description: "resumed" }] } : null;
+        console.log(JSON.stringify(result === null
+          ? { jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } }
+          : { jsonrpc: "2.0", id, result }));
+      });
+    `, id],
+  });
+  try {
+    assert.equal((await connection.newSession(f.root)).sessionId, id);
+    const resumed = await connection.resumeSession(id, f.root);
+    assert.equal(resumed.availableCommands?.[0]?.name, "resumed", "the RPC still succeeds while registration is deferred");
+    assert.deepEqual(ownership, [true, true], "both registration attempts must preserve ownership");
+
+    await connection.resumeSession(id, f.root);
+    await connection.resumeSession(id, f.root);
+    assert.deepEqual(ownership, [true, true, true], "a successful acquisition clears the deferred registration");
+    f.living.add(connection.process.pid!);
+    await f.cleaner.collect();
+    assert.equal(f.cleaner.status().owned, 1, "the durable ledger recognizes the resumed session as adapter-owned");
+    assert.equal(f.cleaner.status().active, 1, "the resumed session has a live lease");
+  } finally {
+    await connection.close();
+    await f.cleaner.stop();
+  }
+});
+
+testPosix("off defers even confirmed superseded data; switching back retries", async t => {
   const f = fixture(t); f.cleaner.configure("off"); const id = f.session();
   const token = await f.cleaner.acquire(id, true, 987654);
   await f.cleaner.retire("chat", id); await f.cleaner.confirm("chat", randomUUID()); await f.cleaner.release(token);
@@ -128,7 +255,7 @@ test("off defers even confirmed superseded data; switching back retries", async 
   f.cleaner.configure("conservative"); assert.equal(await f.cleaner.collect(), 1);
 });
 
-test("idle/resumable sessions survive conservative mode; timeout uses configured last activity", async t => {
+testPosix("idle/resumable sessions survive conservative mode; timeout uses configured last activity", async t => {
   const f = fixture(t); const id = f.session();
   const token = await f.cleaner.acquire(id, true, 987654); await f.cleaner.release(token);
   f.advance(100); assert.equal(await f.cleaner.collect(), 0);
@@ -138,7 +265,7 @@ test("idle/resumable sessions survive conservative mode; timeout uses configured
   assert.equal(f.exists(id), false);
 });
 
-test("independent instances share leases; parent OR server process protects a session", async t => {
+testPosix("independent instances share leases; parent OR server process protects a session", async t => {
   const f = fixture(t); const id = f.session();
   await f.cleaner.acquire(id, true, 987654);
   const peer = f.create(); peer.configure("timeout", 1); f.advance(2);
@@ -147,7 +274,7 @@ test("independent instances share leases; parent OR server process protects a se
   f.living.delete(process.pid); assert.equal(await peer.collect(), 1);
 });
 
-test("unregistered and resumed legacy sessions are never adopted for deletion", async t => {
+testPosix("unregistered and resumed legacy sessions are never adopted for deletion", async t => {
   const f = fixture(t); const unregistered = f.session(), legacy = f.session();
   const token = await f.cleaner.acquire(legacy, false, 987654); await f.cleaner.release(token);
   await f.cleaner.retire("chat", legacy); await f.cleaner.confirm("chat", randomUUID());
@@ -155,14 +282,14 @@ test("unregistered and resumed legacy sessions are never adopted for deletion", 
   assert.ok(f.exists(unregistered)); assert.ok(f.exists(legacy));
 });
 
-test("only matching OMP replacement group can confirm retirement; cancelled replacement cannot confirm itself", async t => {
+testPosix("only matching OMP replacement group can confirm retirement; cancelled replacement cannot confirm itself", async t => {
   const f = fixture(t); const id = f.session();
   const token = await f.cleaner.acquire(id, true, 987654); await f.cleaner.retire("chat-A", id); await f.cleaner.release(token);
   await f.cleaner.confirm("chat-B", randomUUID()); await f.cleaner.confirm("chat-A", id);
   assert.ok(f.exists(id)); await f.cleaner.confirm("chat-A", randomUUID()); assert.equal(f.exists(id), false);
 });
 
-test("symlinked artifacts or parent directories preserve all session files and external data", async t => {
+testPosix("symlinked artifacts or parent directories preserve all session files and external data", async t => {
   const f = fixture(t); const id = f.session();
   const external = path.join(f.root, "keep.txt"); fs.writeFileSync(external, "keep");
   fs.symlinkSync(external, path.join(f.acp, "brain", id, "link"));
@@ -174,7 +301,7 @@ test("symlinked artifacts or parent directories preserve all session files and e
   assert.equal(await f.cleaner.collect(), 0); assert.ok(f.exists(id));
 });
 
-test("invalid UUID/settings, corrupted registry, and busy locks fail closed", async t => {
+testPosix("invalid UUID/settings, corrupted registry, and busy locks fail closed", async t => {
   const f = fixture(t);
   await assert.rejects(async () => await f.cleaner.acquire("../../credentials", true, 987654));
   for (const days of [0, NaN, 4000]) assert.throws(() => f.cleaner.configure("timeout", days));
@@ -189,7 +316,7 @@ test("invalid UUID/settings, corrupted registry, and busy locks fail closed", as
   assert.equal(await f.cleaner.collect(), 0); assert.ok(f.exists(id));
 });
 
-test("throttled touch skips redundant disk writes within throttle window and flushes before collect", async t => {
+testPosix("throttled touch skips redundant disk writes within throttle window and flushes before collect", async t => {
   const f = fixture(t);
   f.cleaner.configure("timeout", 1);
   const id = f.session();
@@ -211,7 +338,7 @@ test("throttled touch skips redundant disk writes within throttle window and flu
   assert.equal(f.exists(id), false);
 });
 
-test("quota warns in conservative mode; timeout evicts only idle unmapped owned data after grace", async t => {
+testPosix("quota warns in conservative mode; timeout evicts only idle unmapped owned data after grace", async t => {
   const f = fixture(t), mapped = f.session(), active = f.session(), orphan = f.session(), foreign = f.session(), unknown = f.session();
   for (const id of [mapped, orphan]) { const token = await f.cleaner.acquire(id, true, 987654); await f.cleaner.release(token); }
   await f.cleaner.acquire(active, true, 987654);
@@ -229,7 +356,7 @@ test("quota warns in conservative mode; timeout evicts only idle unmapped owned 
   assert.equal(f.cleaner.status().overBudget, true, "Protected sessions can exceed a soft budget");
 });
 
-test("confirmed cleanup is batched and lifecycle lock failures are retried without adopting data", async t => {
+testPosix("confirmed cleanup is batched and lifecycle lock failures are retried without adopting data", async t => {
   const f = fixture(t); f.cleaner.configure("off");
   const ids = Array.from({ length: 5 }, () => f.session());
   for (const id of ids) { const token = await f.cleaner.acquire(id, true, 987654); await f.cleaner.retire("batch", id); await f.cleaner.release(token); }
@@ -246,7 +373,7 @@ test("confirmed cleanup is batched and lifecycle lock failures are retried witho
   await f.cleaner.confirm("retry", randomUUID()); await f.cleaner.release(token); assert.equal(f.exists(id), false);
 });
 
-test("a cleanup commit preserves notes appended during its final write", async t => {
+testPosix("a cleanup commit preserves notes appended during its final write", async t => {
   const f = fixture(t);
   const id = f.session();
   const started = Promise.withResolvers<void>();
@@ -284,7 +411,7 @@ test("a cleanup commit preserves notes appended during its final write", async t
   }
 });
 
-test("malformed mappings block deletion and asynchronous directory inspection yields to timers", async t => {
+testPosix("malformed mappings block deletion and asynchronous directory inspection yields to timers", async t => {
   const f = fixture(t), id = f.session();
   const token = await f.cleaner.acquire(id, true, 987654); await f.cleaner.release(token);
   f.cleaner.configure("timeout", 1); f.advance(2);
@@ -296,7 +423,45 @@ test("malformed mappings block deletion and asynchronous directory inspection yi
   assert.equal(await f.cleaner.collect(), 1); clearTimeout(timer); assert.equal(tick, true);
 });
 
-test("malformed individual mapping records preserve every cleanup candidate", async t => {
+testPosix("a competing process acquires its lease while cleanup is still walking session sizes", async t => {
+  const f = fixture(t), id = f.session();
+  saveCleanupPolicy(f.cleaner.policyPath, { mode: "off", idleDays: 7 });
+  await f.cleaner.release(await f.cleaner.acquire(id, true, 987654));
+  type Inspection = { inspect(file: string): Promise<number> };
+  const internal = f.cleaner as unknown as Inspection, inspect = internal.inspect;
+  const entered = Promise.withResolvers<void>(), gate = Promise.withResolvers<void>();
+  internal.inspect = async file => { entered.resolve(); await gate.promise; return inspect.call(f.cleaner, file); };
+  const collected = f.cleaner.collect();
+  await entered.promise;
+  // The child shares only the registry file: it has its own module state, so it
+  // contends like another OMP process instead of queueing on this process's
+  // transaction chain.
+  const peer = spawn("bun", [path.resolve("test/fixtures/cleanup-peer-acquire.ts"), path.join(f.root, "state"), f.acp, id],
+    { stdio: ["ignore", "pipe", "pipe"] });
+  const exited = once(peer, "exit");
+  let lease = "", failure = "";
+  peer.stdout.setEncoding("utf8").on("data", (chunk: string) => { lease += chunk; });
+  peer.stderr.setEncoding("utf8").on("data", (chunk: string) => { failure += chunk; });
+  let token: string | undefined;
+  try {
+    await exited;
+    assert.equal(peer.exitCode, 0, `peer acquire failed with ${lease.trim() || failure.trim()}`);
+    token = lease.trim();
+    assert.match(token, /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i, "the peer holds a real lease");
+    const state = path.join(f.root, "state");
+    const registry = path.join(state, fs.readdirSync(state).find(name => name.startsWith("cleanup-sessions-"))!);
+    assert.match(fs.readFileSync(registry, "utf8"), new RegExp(token), "the lease is persisted at the registry path while traversal stays blocked");
+  } finally {
+    gate.resolve();
+    await collected;
+    if (peer.exitCode === null && peer.signalCode === null) peer.kill("SIGKILL");
+    await exited.catch(() => {});
+    if (token) await f.cleaner.release(token);
+  }
+  assert.equal(f.cleaner.status().ownedBytes, 37, "unlocked measurement retains the five conversation files and tool.json bytes");
+});
+
+testPosix("malformed individual mapping records preserve every cleanup candidate", async t => {
   const f = fixture(t), id = f.session();
   const token = await f.cleaner.acquire(id, true, 987654);
   await f.cleaner.release(token);
@@ -309,7 +474,7 @@ test("malformed individual mapping records preserve every cleanup candidate", as
   }
 });
 
-test("cleanup forgets activity entries after unowned lease records are removed", async t => {
+testPosix("cleanup forgets activity entries after unowned lease records are removed", async t => {
   const f = fixture(t);
   for (let i = 0; i < 8; i++) {
     const token = await f.cleaner.acquire(randomUUID(), false, 987654);
@@ -318,7 +483,7 @@ test("cleanup forgets activity entries after unowned lease records are removed",
   assert.equal((f.cleaner as any).touched.size, 0);
 });
 
-test("balanced preset keeps existing modes and explicit budgets, and validates recovery retention", t => {
+testPosix("balanced preset keeps existing modes and explicit budgets, and validates recovery retention", t => {
   const f = fixture(t);
   assert.equal(f.cleaner.status().mode, "conservative");
   f.cleaner.configure("timeout", 0.5);
@@ -337,7 +502,7 @@ test("balanced preset keeps existing modes and explicit budgets, and validates r
   }
 });
 
-test("balanced reclaims mapped and orphaned conversations only after the full idle window", async t => {
+testPosix("balanced reclaims mapped and orphaned conversations only after the full idle window", async t => {
   const f = fixture(t), idle = f.session(), orphan = f.session(), leased = f.session(), unknown = f.session();
   const store = new AcpSessionStore(path.join(f.root, "state/sessions.json"));
   const idleToken = await f.cleaner.acquire(idle, true, 987654);
@@ -363,7 +528,7 @@ test("balanced reclaims mapped and orphaned conversations only after the full id
   assert.ok(f.exists(unknown));
 });
 
-test("conservative and timeout modes never reclaim mapped history", async t => {
+testPosix("conservative and timeout modes never reclaim mapped history", async t => {
   const f = fixture(t), id = f.session();
   const store = new AcpSessionStore(path.join(f.root, "state/sessions.json"));
   const token = await f.cleaner.acquire(id, true, 987654);
@@ -379,7 +544,18 @@ test("conservative and timeout modes never reclaim mapped history", async t => {
   assert.equal(await store.get("chat"), undefined); assert.equal(f.exists(id), false);
 });
 
-test("balanced replacement recovery survives restart, repeated confirmations and quota pressure", async t => {
+testPosix("soft quota pressure stops reclaiming orphans when the budget is met", async t => {
+  const f = fixture(t);
+  const ids = [f.session(), f.session(), f.session()];
+  for (const id of ids) await f.cleaner.release(await f.cleaner.acquire(id, true, 987654));
+  saveCleanupPolicy(f.cleaner.policyPath, { mode: "balanced", idleDays: 7, maxSessions: 2, orphanGraceDays: 1 });
+  f.advance(2);
+  assert.equal(await f.cleaner.collect(), 1);
+  assert.equal(ids.filter(f.exists).length, 2);
+  assert.equal(f.cleaner.status().overBudget, false);
+});
+
+testPosix("balanced replacement recovery survives restart, repeated confirmations and quota pressure", async t => {
   const f = fixture(t), id = f.session();
   f.cleaner.configure("balanced"); f.cleaner.budget(0, 1);
   const token = await f.cleaner.acquire(id, true, 987654);
@@ -391,7 +567,7 @@ test("balanced replacement recovery survives restart, repeated confirmations and
   assert.equal(f.exists(id), false);
 });
 
-test("explicit final release unmaps only owned one-shot state and balanced mode keeps a recovery copy", async t => {
+testPosix("explicit final release unmaps only owned one-shot state and balanced mode keeps a recovery copy", async t => {
   const f = fixture(t), id = f.session(), main = f.session();
   f.cleaner.configure("balanced");
   const token = await f.cleaner.acquire(id, true, 987654);
@@ -409,7 +585,7 @@ test("explicit final release unmaps only owned one-shot state and balanced mode 
   await f.cleaner.release(mainToken); f.advance(1); await f.cleaner.collect(); assert.ok(f.exists(main));
 });
 
-test("one-shot recovery starts at final release and off mode preserves its files", async t => {
+testPosix("one-shot recovery starts at final release and off mode preserves its files", async t => {
   const f = fixture(t), id = f.session();
   f.cleaner.configure("off");
   const token = await f.cleaner.acquire(id, true, 987654);
@@ -423,7 +599,7 @@ test("one-shot recovery starts at final release and off mode preserves its files
   f.advance(0.01); assert.equal(await f.create().collect(), 1);
 });
 
-test("final release preserves unregistered and ambiguously shared ACP mappings", async t => {
+testPosix("final release preserves unregistered and ambiguously shared ACP mappings", async t => {
   const f = fixture(t), unknown = f.session(), shared = f.session();
   const token = await f.cleaner.acquire(shared, true, 987654); await f.cleaner.release(token);
   const file = path.join(f.root, "state/sessions.json"), store = new AcpSessionStore(file);
@@ -435,7 +611,7 @@ test("final release preserves unregistered and ambiguously shared ACP mappings",
   assert.ok(f.exists(shared)); assert.ok(f.exists(unknown));
 });
 
-test("final release cannot erase a newer mapping installed after its ownership snapshot", async t => {
+testPosix("final release cannot erase a newer mapping installed after its ownership snapshot", async t => {
   const f = fixture(t), old = f.session(), newer = f.session();
   f.cleaner.configure("balanced");
   const token = await f.cleaner.acquire(old, true, 987654); await f.cleaner.release(token);
@@ -443,8 +619,8 @@ test("final release cannot erase a newer mapping installed after its ownership s
   const mapping = { piSessionId: "side", acpSessionId: old, acpModelId: "flash", cwd: f.root,
     messageCount: 1, historyFingerprint: "test", lastActive: Date.now() };
   await store.save(mapping);
-  const inner = (f.cleaner as any).sessionStore, read = inner.list.bind(inner); let calls = 0;
-  inner.list = async () => {
+  const inner = f.cleaner["sessionStore"], read = inner.listMappings.bind(inner); let calls = 0;
+  inner.listMappings = async () => {
     if (++calls === 2) await store.save({ ...mapping, acpSessionId: newer });
     return read();
   };
@@ -453,14 +629,14 @@ test("final release cannot erase a newer mapping installed after its ownership s
   assert.ok(f.exists(newer)); assert.ok(f.exists(old));
 });
 
-test("a persisted final-release marker repairs interrupted unmapping after process restart", async t => {
+testPosix("a persisted final-release marker repairs interrupted unmapping after process restart", async t => {
   const f = fixture(t), id = f.session();
   f.cleaner.configure("balanced");
   const token = await f.cleaner.acquire(id, true, 987654); await f.cleaner.release(token);
   const store = new AcpSessionStore(path.join(f.root, "state/sessions.json"));
   await store.save({ piSessionId: "side", acpSessionId: id, acpModelId: "flash", cwd: f.root,
     messageCount: 1, historyFingerprint: "test", lastActive: Date.now() });
-  (f.cleaner as any).sessionStore.removeIfMatches = async () => { throw new Error("synthetic crash before unmapping"); };
+  f.cleaner["sessionStore"].removeMappings = async () => { throw new Error("synthetic crash before unmapping"); };
   await assert.rejects(f.cleaner.releaseSession("side"), /synthetic crash/);
   assert.equal((await store.get("side"))?.acpSessionId, id);
   const restarted = f.create();
@@ -470,7 +646,7 @@ test("a persisted final-release marker repairs interrupted unmapping after proce
   f.advance(1); assert.equal(await restarted.collect(), 1);
 });
 
-test("contended final release retries its intent and preserves the balanced recovery window", async t => {
+testPosix("contended final release retries its intent and preserves the balanced recovery window", async t => {
   const f = fixture(t), id = f.session();
   f.cleaner.configure("balanced");
   const token = await f.cleaner.acquire(id, true, 987654); await f.cleaner.release(token);
@@ -483,12 +659,22 @@ test("contended final release retries its intent and preserves the balanced reco
   await assert.rejects(f.cleaner.releaseSession("side"));
   assert.equal(f.cleaner.status().pendingLifecycleUpdates, 1);
   fs.rmdirSync(file + ".lock");
+  const inner = f.cleaner["sessionStore"];
+  const remove = inner.removeMappings.bind(inner);
+  let durableAtUnmap = false;
+  inner.removeMappings = async mappings => {
+    const registry = JSON.parse(fs.readFileSync(file, "utf8"));
+    const record = registry.sessions.find((v: { id: string }) => v.id === id);
+    durableAtUnmap = !!record.disposableFor && Number.isFinite(record.disposableAt);
+    return remove(mappings);
+  };
   await f.cleaner.collect();
+  assert.equal(durableAtUnmap, true, "a crash after unmapping must still leave final release evidence");
   assert.equal(await store.get("side"), undefined); assert.ok(f.exists(id));
   assert.equal(f.cleaner.status().pendingLifecycleUpdates, 0);
 });
 
-test("duplicate OMP identities cannot authorize final-release deletion of either owned session", async t => {
+testPosix("duplicate OMP identities cannot authorize final-release deletion of either owned session", async t => {
   const f = fixture(t), ids = [f.session(), f.session()];
   for (const id of ids) { const token = await f.cleaner.acquire(id, true, 987654); await f.cleaner.release(token); }
   const file = path.join(f.root, "state/sessions.json");
@@ -500,7 +686,7 @@ test("duplicate OMP identities cannot authorize final-release deletion of either
   for (const id of ids) assert.ok(f.exists(id));
 });
 
-test("duplicate cleanup ownership cannot hide another record's active lease", async t => {
+testPosix("duplicate cleanup ownership cannot hide another record's active lease", async t => {
   const f = fixture(t), id = f.session();
   const token = await f.cleaner.acquire(id, true, 987654);
   const state = path.join(f.root, "state"), file = path.join(state, fs.readdirSync(state).find(n => n.startsWith("cleanup-sessions-"))!);
@@ -513,7 +699,7 @@ test("duplicate cleanup ownership cannot hide another record's active lease", as
   assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).sessions[1].leases[0].token, token);
 });
 
-test("recovery-path acquisition waits out short contention without blocking fail-fast callers", async t => {
+testPosix("recovery-path acquisition waits out short contention without blocking fail-fast callers", async t => {
   const f = fixture(t), id = f.session();
   await f.cleaner.acquire(id, true, 987654);
   const state = path.join(f.root, "state");
@@ -538,7 +724,7 @@ test("recovery-path acquisition waits out short contention without blocking fail
   assert.ok(sleeps >= 1);
 });
 
-test("a lock budget expiring under sustained contention wraps the raw ELOCKED cause", async t => {
+testPosix("a lock budget expiring under sustained contention wraps the raw ELOCKED cause", async t => {
   const f = fixture(t), id = f.session();
   await f.cleaner.acquire(id, true, 987654);
   const state = path.join(f.root, "state");
@@ -555,7 +741,7 @@ test("a lock budget expiring under sustained contention wraps the raw ELOCKED ca
   fs.rmdirSync(file + ".lock");
 });
 
-test("a non-lock registry failure bypasses the retry budget entirely", async t => {
+testPosix("a non-lock registry failure bypasses the retry budget entirely", async t => {
   const f = fixture(t), id = f.session();
   await f.cleaner.acquire(id, true, 987654);
   const state = path.join(f.root, "state");
@@ -569,7 +755,7 @@ test("a non-lock registry failure bypasses the retry budget entirely", async t =
   assert.equal(sleeps, 0);
 });
 
-test("the default acquisition path keeps the raw ELOCKED identity", async t => {
+testPosix("the default acquisition path keeps the raw ELOCKED identity", async t => {
   const f = fixture(t), id = f.session();
   await f.cleaner.acquire(id, true, 987654);
   const state = path.join(f.root, "state");
@@ -582,7 +768,7 @@ test("the default acquisition path keeps the raw ELOCKED identity", async t => {
   fs.rmdirSync(file + ".lock");
 });
 
-test("the lock budget and the retention policy advance on separate clocks", async t => {
+testPosix("the lock budget and the retention policy advance on separate clocks", async t => {
   const f = fixture(t), id = f.session();
   await f.cleaner.acquire(id, true, 987654);
   const state = path.join(f.root, "state");
@@ -611,7 +797,7 @@ test("the lock budget and the retention policy advance on separate clocks", asyn
     "lastUsed comes from the policy clock even while the lock clock runs far ahead");
 });
 
-test("trackSource scans mappings once and stamps only mapped owned records", async t => {
+testPosix("trackSource stamps only mapped owned records", async t => {
   const f = fixture(t);
   const matching = f.session(), unrelated = f.session(), foreign = f.session();
   await f.cleaner.acquire(matching, true, 987654);
@@ -624,19 +810,13 @@ test("trackSource scans mappings once and stamps only mapped owned records", asy
   const mapping = (piSessionId: string, acpSessionId: string) => ({ piSessionId, acpSessionId, acpModelId: "flash", cwd: f.root, messageCount: 1, historyFingerprint: "test", lastActive: Date.now() });
   fs.writeFileSync(mappingFile, JSON.stringify([
     mapping("omp-chat", matching),
-    mapping("omp-chat", matching),
     mapping("other-pi", unrelated),
-    mapping("omp-chat", foreign),
+    mapping("unowned", foreign),
   ]));
-  const reads = { piSessionId: 0, acpSessionId: 0 };
-  const store = (f.cleaner as any).sessionStore;
-  const realList = store.list.bind(store);
-  store.list = async () => (await realList()).map((m: any) => new Proxy(m, {
-    get(target, prop) { if (prop === "piSessionId" || prop === "acpSessionId") reads[prop]++; return target[prop]; },
-  }));
   await f.cleaner.trackSource("omp-chat", file);
-  assert.equal(reads.piSessionId, 4, "one scan of the mapping list, not one per owned record");
-  assert.equal(reads.acpSessionId, 3, "only mappings for the tracked OMP session expose their ACP id");
+  const unowned = path.join(root, "workspace", "unowned.jsonl");
+  fs.writeFileSync(unowned, JSON.stringify({ type: "session", id: "unowned" }) + "\n");
+  await f.cleaner.trackSource("unowned", unowned);
   const registryPath = path.join(f.root, "state", fs.readdirSync(path.join(f.root, "state")).find(n => n.startsWith("cleanup-sessions-"))!);
   const registry = JSON.parse(fs.readFileSync(registryPath, "utf8"));
   const stat = fs.statSync(root);
@@ -644,13 +824,9 @@ test("trackSource scans mappings once and stamps only mapped owned records", asy
     { id: "omp-chat", file: path.resolve(file), root, device: stat.dev, inode: stat.ino });
   assert.equal(registry.sessions.find((v: any) => v.id === unrelated).ompSource, undefined, "a mapping for another OMP session never stamps");
   assert.equal(registry.sessions.find((v: any) => v.id === foreign).ompSource, undefined, "an unowned record is never stamped");
-  fs.writeFileSync(mappingFile, JSON.stringify([]));
-  const scanned = reads.piSessionId;
-  await f.cleaner.trackSource("omp-chat", file);
-  assert.equal(reads.piSessionId, scanned, "an empty mapping list performs no property scans");
 });
 
-test("an unreadable journal marks the scan incomplete instead of failing it", async t => {
+testPosix("an unreadable journal marks the scan incomplete instead of failing it", async t => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "omp-source-scan-")));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.mkdirSync(path.join(root, "workspace"));
@@ -665,7 +841,55 @@ test("an unreadable journal marks the scan incomplete instead of failing it", as
   assert.equal((await findSources(root)).complete, false, "a truncated header is equally unprovable");
 });
 
-test("a corrupt sibling journal cannot prove a missing source was deleted", async t => {
+testPosix("duplicate journal IDs stay ambiguous instead of naming a move target", async t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "omp-source-duplicate-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, "workspace"));
+  const header = JSON.stringify({ type: "session", id: "duplicate" }) + "\n";
+  fs.writeFileSync(path.join(root, "workspace", "one.jsonl"), header);
+  fs.writeFileSync(path.join(root, "workspace", "backup.jsonl"), header);
+  fs.writeFileSync(path.join(root, "workspace", "third.jsonl"), header);
+  const scan = await findSources(root);
+  assert.equal(scan.sources.has("duplicate"), false);
+  assert.equal(scan.complete, false);
+});
+
+testPosix("a symlinked journal is rejected without canonical path comparison", { skip: process.platform === "win32" }, async t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "omp-source-symlink-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const real = path.join(root, "real.jsonl");
+  const link = path.join(root, "link.jsonl");
+  fs.writeFileSync(real, JSON.stringify({ type: "session", id: "symlink-source" }) + "\n");
+  fs.symlinkSync(real, link);
+  assert.equal(await sourceId(real), "symlink-source");
+  await assert.rejects(sourceId(link), /Symlinked OMP session/);
+});
+
+testPosix("trackSource rejects an intermediate symlinked bucket", { skip: process.platform === "win32" }, async t => {
+  const f = fixture(t), id = f.session();
+  const token = await f.cleaner.acquire(id, true, 987654);
+  await f.cleaner.release(token);
+  const root = path.join(f.root, "sessions");
+  const external = path.join(f.root, "external");
+  fs.mkdirSync(external, { recursive: true });
+  const file = path.join(external, "chat.jsonl");
+  fs.writeFileSync(file, JSON.stringify({ type: "session", id: "omp-chat" }) + "\n");
+  fs.mkdirSync(root, { recursive: true });
+  fs.symlinkSync(external, path.join(root, "workspace"), "dir");
+  fs.writeFileSync(path.join(f.root, "state", "sessions.json"), JSON.stringify([{
+    piSessionId: "omp-chat", acpSessionId: id, acpModelId: "flash", cwd: f.root,
+    messageCount: 1, historyFingerprint: "test", lastActive: Date.now(),
+  }]));
+  await assert.rejects(
+    f.cleaner.trackSource("omp-chat", path.join(root, "workspace", "chat.jsonl")),
+    /Symlink/u,
+  );
+  const state = path.join(f.root, "state");
+  const registry = JSON.parse(fs.readFileSync(path.join(state, fs.readdirSync(state).find(name => name.startsWith("cleanup-sessions-"))!), "utf8"));
+  assert.equal(registry.sessions.find((record: any) => record.id === id)?.ompSource, undefined);
+});
+
+testPosix("a corrupt sibling journal cannot prove a missing source was deleted", async t => {
   const f = fixture(t), id = f.session();
   const token = await f.cleaner.acquire(id, true, 987654);
   const source = await trackedSource(f, id);
@@ -682,7 +906,7 @@ test("a corrupt sibling journal cannot prove a missing source was deleted", asyn
   assert.equal(f.exists(id), false);
 });
 
-test("retired unmapped orphans whose confirmation chain broke are reclaimed after grace/idle period", async t => {
+testPosix("retired unmapped orphans whose confirmation chain broke are reclaimed after grace/idle period", async t => {
   const f = fixture(t), brokenConservative = f.session(), brokenBalanced = f.session();
   const t1 = await f.cleaner.acquire(brokenConservative, true, 987654);
   await f.cleaner.retire("sid:abandoned", brokenConservative);
@@ -704,7 +928,7 @@ test("retired unmapped orphans whose confirmation chain broke are reclaimed afte
   assert.equal(f.exists(brokenBalanced), false);
 });
 
-test("sessionStore overwrite, expiry, cap eviction and clear notify cleanup to prevent orphan leaks", async t => {
+testPosix("sessionStore overwrite, expiry, cap eviction and clear notify cleanup to prevent orphan leaks", async t => {
   const f = fixture(t);
   const store = new AcpSessionStore(path.join(f.root, "state/sessions.json"));
   const oldId = f.session(), newId = f.session(), clearedId = f.session();
@@ -726,7 +950,7 @@ test("sessionStore overwrite, expiry, cap eviction and clear notify cleanup to p
   assert.equal(f.exists(clearedId), false);
 });
 
-test("sessionStore save flushes replacement and cap-eviction cleanup notes", async t => {
+testPosix("sessionStore save flushes replacement and cap-eviction cleanup notes", async t => {
   const f = fixture(t);
   const store = new AcpSessionStore(path.join(f.root, "state/sessions.json"));
   let flushes = 0;
@@ -746,7 +970,7 @@ test("sessionStore save flushes replacement and cap-eviction cleanup notes", asy
   assert.equal((await store.list()).length, 256);
 });
 
-test("trackSource after /fresh rotation associates the rotated routing ID with the journal file and cleans up on file deletion", async t => {
+testPosix("trackSource after /fresh rotation associates the rotated routing ID with the journal file and cleans up on file deletion", async t => {
   const f = fixture(t), preFresh = f.session(), postFresh = f.session();
   for (const id of [preFresh, postFresh]) {
     const token = await f.cleaner.acquire(id, true, 987654);

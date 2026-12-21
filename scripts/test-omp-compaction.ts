@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { mock } from "bun:test";
-import { buildPromptParts } from "../extension/context-transfer.ts";
+import { buildPromptParts } from "../extension/runtime/prompt.ts";
 
 const source = process.env.OMP_ACP_TEST_OMP_SOURCE;
 if (!source) throw new Error("Set OMP_ACP_TEST_OMP_SOURCE to an OMP source checkout");
@@ -19,7 +19,7 @@ if (nativeAddon) {
 }
 const { generateSummary } = await import(pathToFileURL(path.join(source, "packages/agent/src/compaction/compaction.ts")).href);
 const AIError = await import(pathToFileURL(path.join(source, "packages/ai/src/error/index.ts")).href);
-const model = { id: "gemini-3.8-flash", name: "Offline ACP compaction", api: "antigravity-acp", provider: "antigravity-acp",
+const model = { id: "gemini-3.8-flash", name: "Offline ACP compaction", api: "antigravity-acp-provider", provider: "antigravity-acp-provider",
   contextWindow: 524288, maxTokens: 32000, reasoning: false, input: ["text"],
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
 const history = Array.from({ length: 60 }, (_, index) => ({ role: "user" as const,
@@ -34,7 +34,11 @@ const summary = await generateSummary(history, model, 4096, "offline-fixture", u
     // Match the adapter wrapper's string system-prompt boundary.
     const routed = { ...context,
       systemPrompt: Array.isArray(context.systemPrompt) ? context.systemPrompt.join("\n\n") : context.systemPrompt };
-    try { buildPromptParts(routed, true, undefined, { contextWindow: model.contextWindow }); }
+    // The adapter may have a tighter input budget than the OMP model advertises.
+    // Hold it below the large summary window so this exercises overflow recovery.
+    try { buildPromptParts(routed, true, undefined, {
+      contextWindow: model.contextWindow, policy: { inputTokenBudget: 80_000 },
+    }); }
     catch (error) {
       rejected++;
       const message = (error as Error).message;

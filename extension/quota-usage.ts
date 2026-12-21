@@ -1,4 +1,5 @@
 import type { AntigravityQuotaSnapshot } from "./usage-accounting.ts";
+import { redactSensitiveText } from "./redact.ts";
 
 export interface QuotaUsageAmount {
   unit: "percent";
@@ -21,6 +22,8 @@ export interface QuotaUsageScope {
   modelId?: string;
   tier?: string;
   windowId?: string;
+  shared?: boolean;
+  sharedGroup?: string;
 }
 
 export interface QuotaUsageLimit {
@@ -44,6 +47,7 @@ export interface QuotaUsageOptions {
   modelIds?: readonly string[];
   cacheVersion?: number;
   failureBackoffMs?: number;
+  email?: string;
 }
 
 export interface QuotaUsageProviderParams {
@@ -65,9 +69,10 @@ export interface QuotaUsageProvider {
   retainLastGoodOnFailure?: boolean;
   failureBackoffMs?: number;
   fetchUsage(params: QuotaUsageProviderParams, ctx: QuotaUsageProviderContext): Promise<QuotaUsageReport | null>;
+  invalidate?: () => void;
 }
 
-const DEFAULT_PROVIDER = "antigravity-acp";
+const DEFAULT_PROVIDER = "antigravity-acp-provider";
 const WEEK_MS = 604_800_000;
 const FIVE_HOURS_MS = 18_000_000;
 const DAY_MS = 86_400_000;
@@ -137,14 +142,21 @@ export function quotaSnapshotToUsageReport(
         ? Math.min(1, Math.max(0, bucket.remainingFraction)) : 0;
       const usedFraction = 1 - remainingFraction;
       for (const modelId of matches.length ? matches : [undefined]) {
-        const scope: QuotaUsageScope = { provider, tier: group.displayName, windowId: window.id };
+        const isShared = matches.length > 1 || group.displayName.toLowerCase().includes("models");
+        const sharedGroup = isShared ? `${provider}:${groupSlug}:${window.id}` : undefined;
+        const scope: QuotaUsageScope = {
+          provider,
+          tier: group.displayName,
+          windowId: window.id,
+          ...(isShared ? { shared: true, sharedGroup } : {}),
+        };
         if (modelId) scope.modelId = modelId;
         const baseId = `${provider}:${groupSlug}${modelId ? `:${slug(modelId)}` : ""}:${window.id}`;
         const seen = usedIds.get(baseId) ?? 0;
         usedIds.set(baseId, seen + 1);
         limits.push({
           id: seen === 0 ? baseId : `${baseId}-${seen + 1}`,
-          label: `${group.displayName}${matches.length > 1 ? ` (${modelId})` : ""} ${window.label}`,
+          label: `${group.displayName} ${window.label}`,
           scope,
           window: { ...window, ...(Number.isFinite(resetsAt) ? { resetsAt } : {}) },
           amount: {
@@ -160,17 +172,29 @@ export function quotaSnapshotToUsageReport(
       }
     }
   }
+  const email = typeof options.email === "string" ? options.email.trim() : "";
   return {
     provider,
     fetchedAt: snapshot.at,
     limits,
-    metadata: { source: "antigravity-acp-quota", groups: snapshot.groups.length },
+    metadata: {
+      source: "antigravity-acp-quota",
+      groups: snapshot.groups.length,
+      ...(email ? { email } : {}),
+    },
   };
 }
 
+export interface QuotaSnapshotWithIdentity {
+  snapshot: AntigravityQuotaSnapshot;
+  email?: string;
+}
+
 export function createQuotaUsageProvider(options: {
-  loadSnapshot: (signal?: AbortSignal) => Promise<AntigravityQuotaSnapshot | undefined>;
+  loadSnapshot: (signal?: AbortSignal) => Promise<AntigravityQuotaSnapshot | QuotaSnapshotWithIdentity | undefined>;
+  cacheKey?: () => string;
   modelIds?: () => readonly string[];
+  accountEmail?: () => string | undefined | Promise<string | undefined>;
   provider?: string;
   cacheVersion?: number;
   failureBackoffMs?: number;
@@ -180,41 +204,73 @@ export function createQuotaUsageProvider(options: {
   const provider = options.provider ?? DEFAULT_PROVIDER;
   const ttlMs = options.ttlMs ?? 60_000;
   const now = options.now ?? Date.now;
-  let cached: { at: number; report: QuotaUsageReport } | undefined;
+  let generation = 0;
+  let cached: { at: number; cacheKey: string; report: QuotaUsageReport } | undefined;
   let inFlight: {
+    cacheKey: string;
     controller: AbortController;
     subscribers: number;
     promise: Promise<QuotaUsageReport | null>;
   } | undefined;
   return {
     id: provider,
-    cacheVersion: options.cacheVersion ?? 2,
+    get cacheVersion() { return options.cacheVersion ?? 2; },
     validatesCredentials: false,
     retainLastGoodOnFailure: true,
     failureBackoffMs: options.failureBackoffMs ?? 60_000,
+    invalidate() {
+      generation += 1;
+      cached = undefined;
+      const pending = inFlight;
+      inFlight = undefined;
+      pending?.controller.abort();
+    },
     async fetchUsage(params, ctx) {
       params.signal?.throwIfAborted();
       const at: number = now();
-      if (ttlMs > 0 && cached && at - cached.at < ttlMs) return cached.report;
+      const currentCacheKey = options.cacheKey?.() ?? "";
+      if (inFlight && inFlight.cacheKey !== currentCacheKey) {
+        const stale = inFlight;
+        inFlight = undefined;
+        stale.controller.abort();
+      }
+      if (ttlMs > 0 && cached?.cacheKey === currentCacheKey && at - cached.at < ttlMs) return cached.report;
       let shared = inFlight;
       if (!shared) {
         const controller = new AbortController();
-        const load = (async () => {
+        const loadGeneration = generation;
+        let load: Promise<QuotaUsageReport | null> | undefined;
+        load = (async () => {
           try {
-            const snapshot = await options.loadSnapshot(controller.signal);
-            if (!snapshot || controller.signal.aborted) return null;
+            const loaded = await options.loadSnapshot(controller.signal);
+            if (!loaded || controller.signal.aborted || loadGeneration !== generation) return null;
+            const bound = "snapshot" in loaded;
+            const snapshot = bound ? loaded.snapshot : loaded;
+            let email: string | undefined;
+            if (bound) {
+              // An absent email on an identity-bound result is intentional (e.g. an API key).
+              email = loaded.email;
+            } else if (options.accountEmail) {
+              try {
+                email = await options.accountEmail();
+              } catch {
+                email = undefined;
+              }
+            }
+            if (controller.signal.aborted || loadGeneration !== generation) return null;
             const report = quotaSnapshotToUsageReport(snapshot, {
               provider,
               ...(options.modelIds ? { modelIds: options.modelIds() } : {}),
+              ...(email ? { email } : {}),
             });
-            if (!report.limits.length || controller.signal.aborted) return null;
-            cached = { at: now(), report };
+            if (!report.limits.length || controller.signal.aborted || loadGeneration !== generation) return null;
+            cached = { at: now(), cacheKey: currentCacheKey, report };
             return report;
           } finally {
             if (inFlight?.promise === load) inFlight = undefined;
           }
         })();
-        shared = { controller, subscribers: 0, promise: load };
+        shared = { cacheKey: currentCacheKey, controller, subscribers: 0, promise: load };
         inFlight = shared;
       }
       shared.subscribers++;
@@ -241,7 +297,7 @@ export function createQuotaUsageProvider(options: {
         detach();
         if (shouldLog) {
           ctx.logger?.debug?.("Antigravity quota unavailable", {
-            error: error instanceof Error ? error.message : String(error),
+            error: redactSensitiveText(error instanceof Error ? error.message : String(error)),
           });
         }
         outcome.resolve(null);

@@ -27,7 +27,7 @@ test("debug defaults off, persists independently, and survives native-tool mode 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "omp-debug-policy-"));
   const file = path.join(root, "omp-tools.json");
   try {
-    assert.deepEqual(loadToolPolicy(file), { nativeTools: "prefer", debugToolUpdates: false });
+    assert.deepEqual(loadToolPolicy(file), { nativeTools: "disabled", debugToolUpdates: false });
     fs.writeFileSync(file, '{"nativeTools":"disabled"}');
     assert.equal(loadToolPolicy(file).debugToolUpdates, false);
     saveDebugToolUpdates(file, true);
@@ -36,6 +36,8 @@ test("debug defaults off, persists independently, and survives native-tool mode 
     assert.equal(loadToolPolicy(file).debugToolUpdates, true);
     saveDebugToolUpdates(file, false);
     assert.deepEqual(loadToolPolicy(file), { nativeTools: "prefer", debugToolUpdates: false });
+    saveNativeToolMode(file, "search");
+    assert.deepEqual(loadToolPolicy(file), { nativeTools: "search", debugToolUpdates: false });
     for (const text of ['{"nativeTools":null}', '{"debugToolUpdates":"false"}', 'null', '[]']) {
       fs.writeFileSync(file, text);
       assert.throws(() => loadToolPolicy(file), /Invalid OMP ACP tool policy/);

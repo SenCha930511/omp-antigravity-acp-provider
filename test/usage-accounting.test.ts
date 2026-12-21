@@ -49,6 +49,21 @@ test("quota groups preserve percentages and turn UTC reset labels into ISO times
   });
 });
 
+test("CRLF quota reports and exhaustion notices parse like LF", () => {
+  const now = Date.UTC(2026, 10, 10, 12);
+  const report = [
+    "### Quota Limits",
+    "- **Gemini 4 Argon**",
+    "  - **Five hour limit:** 42% remaining (resets Nov 10, 2026, 18:30 UTC)",
+  ].join("\r\n");
+  const parsed = parseUsageQuota(report, now);
+  assert.equal(parsed.groups[0]!.buckets[0]!.remainingFraction, 0.42);
+  assert.equal(parsed.groups[0]!.buckets[0]!.resetTime, "2026-11-10T18:30:00.000Z");
+  assert.deepEqual(quotaExhaustion("Usage Limit Reached\r\n\r\nYou have reached your current quota for this period. Your limit will reset in 2 hours.", now), {
+    resetAt: new Date(now + 2 * 3_600_000).toISOString(),
+  });
+});
+
 test("quota reset timestamps reject impossible dates and times while retaining legitimate leap days", () => {
   const report = (reset: string) => [
     "### Quota Limits", "- **Gemini 4 Argon**",
@@ -142,4 +157,36 @@ test("quota exhaustion accepts relative and absolute reset times only on the off
     "an unrepresentable reset period remains a quota error without a fabricated timestamp");
   assert.equal(quotaExhaustion("Usage Limit Reached\n\nUnrelated text"), undefined);
   assert.equal(quotaExhaustion("A quoted notice follows\nUsage Limit Reached\n\nYou have reached your current quota for this period."), undefined);
+});
+
+test("quota exhaustion parses agy 1.5.27 warning quota banners with compact Go durations", () => {
+  const now = Date.UTC(2026, 11, 9, 10, 46, 28);
+  const expectedReset = new Date(now + ((83 * 3600) + (59 * 60) + 20) * 1000).toISOString();
+  assert.deepEqual(
+    quotaExhaustion("\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 83h59m20s.\n", now),
+    { resetAt: expectedReset },
+  );
+  assert.deepEqual(
+    quotaExhaustion("⚠ RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 83h59m20s.", now),
+    { resetAt: expectedReset },
+  );
+  assert.deepEqual(
+    quotaExhaustion("⚠ agent executor error: generating and executing: transport error (ResourceExhausted, HTTP 429): Individual quota reached. Resets in 4h5m0s.: RESOURCE_EXHAUSTED (code 429): Individual quota reached.", now),
+    { resetAt: new Date(now + ((4 * 3600) + (5 * 60)) * 1000).toISOString() },
+  );
+  assert.deepEqual(
+    quotaExhaustion("⚠ You have exhausted your capacity on this model. Your quota will reset after 15m30s.", now),
+    { resetAt: new Date(now + (15 * 60 + 30) * 1000).toISOString() },
+  );
+  assert.deepEqual(quotaExhaustion("⚠ Individual quota reached.", now), {});
+  assert.equal(
+    quotaExhaustion("Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 83h59m20s.", now),
+    undefined,
+    "unprefixed prose must not be misclassified as an agy banner",
+  );
+  assert.equal(
+    quotaExhaustion("⚠ Individual quota reached.\nSecond line of model prose", now),
+    undefined,
+    "multiline prose must not match a single-line agy warning banner",
+  );
 });

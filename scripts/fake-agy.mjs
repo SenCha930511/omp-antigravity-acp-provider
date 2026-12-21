@@ -250,6 +250,23 @@ async function prompt(state, id, params) {
   const text = (params.prompt ?? []).map(part => part.text ?? part.resource?.text ?? "").join("");
   log({ event: "prompt", id, text: text.slice(0, 3000) });
   try {
+    if (text.endsWith("Reply only with: OK")) {
+      if (text.includes("WIRE_SEED_REFUSED")) {
+        notify(state, message("⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted. PRIVATE_ECHO\n"));
+        notify(state, message("Not an acknowledgement."));
+        return; // Guard cancellation, not end_turn, must settle the request.
+      }
+      if (text.includes("WIRE_SEED_NETWORK")) {
+        notify(state, message("⚠ There was a network issue connecting to the server, please try again."));
+        return; // No trailing newline or response before the idle deadline.
+      }
+      if (text.includes("WIRE_SEED_TOOL")) {
+        notify(state, toolCall("historical", "Read a file", "pending"));
+        notify(state, message("OK"));
+        finishPrompt(state, id, { stopReason: "end_turn" });
+        return;
+      }
+    }
     if (text.includes("EARLY_RESULT")) {
       notify(state, message("EARLY_END_CONTINUED"));
       finishPrompt(state, id, { stopReason: "end_turn" });
@@ -347,12 +364,12 @@ async function prompt(state, id, params) {
       return;
     }
     if (text.includes("WIRE_EARLY_END_TEST")) {
-      await callTool(state, "pi_read", { path: "/early" });
+      await callTool(state, "omp_read", { path: "/early" });
       finishPrompt(state, id, { stopReason: "end_turn" });
       return;
     }
     if (text.includes("WIRE_COMPACTION_TEST")) {
-      const pending = callTool(state, "pi_read", { path: "/compaction" });
+      const pending = callTool(state, "omp_read", { path: "/compaction" });
       notify(state, {
         sessionUpdate: "compaction_update",
         compactionId: "compact-1",
@@ -365,8 +382,8 @@ async function prompt(state, id, params) {
     }
     if (text.includes("WIRE_TOOL_BATCH_TEST")) {
       const [first, second] = await Promise.all([
-        callToolWithRelay(state, "pi_read", { path: "/first" }),
-        callToolWithRelay(state, "pi_read", { path: "/second" }),
+        callToolWithRelay(state, "omp_read", { path: "/first" }),
+        callToolWithRelay(state, "omp_read", { path: "/second" }),
       ]);
       notify(state, message(`FIRST:${textOf(first)}`));
       notify(state, message(`SECOND:${textOf(second)}`));
@@ -374,7 +391,7 @@ async function prompt(state, id, params) {
       return;
     }
     if (text.includes("WIRE_TOOL_ONLY_TEST")) {
-      const result = await callTool(state, "pi_read", { path: "/tool-only" });
+      const result = await callTool(state, "omp_read", { path: "/tool-only" });
       notify(state, message(textOf(result)));
       finishPrompt(state, id, { stopReason: "end_turn" });
       return;
@@ -388,19 +405,19 @@ async function prompt(state, id, params) {
       return;
     }
     if (text.includes("WIRE_TOOL_TEST")) {
-      const result = await callToolWithRelay(state, "pi_read", { path: "/wire" });
+      const result = await callToolWithRelay(state, "omp_read", { path: "/wire" });
       notify(state, message(`TOOL:${textOf(result)}`));
       finishPrompt(state, id, { stopReason: "end_turn" });
       return;
     }
     if (text.includes("WIRE_TOOL_ALIAS_TEST")) {
-      const result = await callToolWithRelay(state, "pi_read", { file_path: "/wire-alias" });
+      const result = await callToolWithRelay(state, "omp_read", { file_path: "/wire-alias" });
       notify(state, message(`TOOL:${textOf(result)}`));
       finishPrompt(state, id, { stopReason: "end_turn" });
       return;
     }
     if (text.includes("WIRE_TOOL_MISSING_TEST")) {
-      const result = await callTool(state, "pi_read", {});
+      const result = await callTool(state, "omp_read", {});
       notify(state, message(`TOOL:${textOf(result)}`));
       finishPrompt(state, id, { stopReason: "end_turn" });
       return;
@@ -426,6 +443,7 @@ async function prompt(state, id, params) {
 }
 
 async function handleMessage(incoming) {
+  if (incoming.id !== undefined && incoming.method !== undefined) log({ event: "method", name: incoming.method });
   if (incoming.id !== undefined && incoming.method === undefined) {
     for (const state of sessions.values()) {
       const resolve = state.pending.get(incoming.id);
@@ -440,12 +458,18 @@ async function handleMessage(incoming) {
   if (incoming.method === "initialize") {
     respond(incoming.id, {
       protocolVersion: 1,
+      ...(process.env.FAKE_AGY_API_KEY_AUTH === "1" ? {
+        authMethods: [{ id: "api-key", name: "Gemini API key", _meta: { "api-key": {} } }],
+      } : {}),
       ...(modern ? { agentInfo: { name: agentName, title: agentName, version: "1.5.3" } } : {}),
       agentCapabilities: {
         promptCapabilities: { embeddedContext: true },
         ...(modern
           ? mcpHttpOverride === undefined ? {} : { mcpCapabilities: { http: mcpHttpOverride === "true" } }
           : { mcpCapabilities: { http: true } }),
+        sessionCapabilities: {
+          ...(process.env.FAKE_AGY_SESSION_LIST === "1" ? { list: {} } : {}),
+        },
       },
     });
     return;
@@ -457,6 +481,20 @@ async function handleMessage(incoming) {
     } catch (error) {
       respondError(incoming.id, -32603, error instanceof Error ? error.message : String(error));
     }
+    return;
+  }
+  if (incoming.method === "session/list") {
+    if (process.env.FAKE_AGY_SESSION_LIST !== "1") {
+      respondError(incoming.id, -32601, "Method not found");
+      return;
+    }
+    respond(incoming.id, {
+      sessions: [...sessions.values()].map(state => ({ sessionId: state.id, cwd: incoming.params?.cwd ?? process.cwd() })),
+    });
+    return;
+  }
+  if (incoming.method === "authenticate") {
+    respond(incoming.id, {});
     return;
   }
   if (incoming.method === "session/set_mode" || incoming.method === "session/set_config_option") {
@@ -500,7 +538,7 @@ async function handleMessage(incoming) {
     void prompt(state, incoming.id, incoming.params ?? {});
     return;
   }
-  if (incoming.id !== undefined) respondError(incoming.id, -32601, "Method not found");
+  if (incoming.id !== undefined) respondError(incoming.id, -32601, `Method not found: ${incoming.method}`);
 }
 
 async function shutdown() {

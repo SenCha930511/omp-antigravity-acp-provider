@@ -10,14 +10,18 @@ import { promisify } from "node:util";
 import { createInterface } from "node:readline";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
-import { sourceId } from "../extension/omp-session-source.ts";
+import { exerciseRewind } from "../test/fixtures/omp-rewind.ts";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const omp = process.env.OMP_ACP_TEST_OMP_BIN ?? "omp";
 const version = execFileSync(omp, ["--version"], { encoding: "utf8" }).trim();
+await exerciseRewind(undefined, "tree");
+console.log(`Actual ${version} RPC: Edit, same-text Retry, interrupted turns, completed tools and A → B → A → B: PASS`);
 const temporary = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "omp-session-rpc-")));
 const state = path.join(temporary, "agent/antigravity-acp-provider");
+const workspace = path.join(temporary, "work");
 await fs.mkdir(state, { recursive: true });
+await fs.mkdir(workspace);
 await fs.writeFile(path.join(state, "context.json"), JSON.stringify({ defaults: { contextWindow: 524288, maxTokens: 32000, usageMode: "off" }, models: {} }));
 await fs.writeFile(path.join(state, "models-cache.json"), JSON.stringify({ schemaVersion: 2,
   models: ["gemini-3.8-flash", "fixture-other"].map(modelId => ({ modelId, name: modelId })) }));
@@ -26,13 +30,13 @@ await fs.writeFile(config, JSON.stringify({ compaction: { enabled: false, keepRe
   reserveTokens: 2048, thresholdTokens: 25000, thresholdPercent: -1, methodOrder: ["soft"],
   asyncEnabled: false, autoContinue: false }, memory: { enabled: false } }));
 const args = ["--no-extensions", "-e", path.join(root, "test/fixtures/session-switch-extension.ts"),
-  "--model", "antigravity-acp/gemini-3.8-flash", "--smol", "antigravity-acp/gemini-3.8-flash", "--thinking", "off", "--no-tools", "--no-skills",
+  "--model", "antigravity-acp-provider/gemini-3.8-flash", "--smol", "antigravity-acp-provider/gemini-3.8-flash", "--thinking", "off", "--tools", "", "--no-skills",
   "--no-rules", "--no-context-files", "--no-title", "--no-lsp", "--config", config, "--system-prompt", "OFFLINE_FIXTURE"];
-const env = { ...process.env, HOME: temporary, GEMINI_API_KEY: "offline-fixture", XDG_STATE_HOME: path.join(temporary, "state"), PI_CODING_AGENT_DIR: path.join(temporary, "agent"), GEMINI_HOME: path.join(temporary, "gemini"),
+const env = { PATH: process.env.PATH, HOME: temporary, GEMINI_API_KEY: "offline-fixture", XDG_STATE_HOME: path.join(temporary, "state"), PI_CODING_AGENT_DIR: path.join(temporary, "agent"), GEMINI_HOME: path.join(temporary, "gemini"),
     AGY_ACP_BIN: process.execPath, OMP_ACP_SESSION_TEST_STATE: state,
     OMP_ACP_IDLE_TIMEOUT_MS: "0", OMP_ACP_MAX_IDLE_RUNTIMES: "2", OMP_ACP_USAGE: "off" };
 const child = spawn(omp, ["--mode", "rpc", ...args], {
-  cwd: temporary, stdio: ["pipe", "pipe", "pipe"], env,
+  cwd: workspace, stdio: ["pipe", "pipe", "pipe"], env,
 });
 const exited = once(child, "exit");
 const responses = new Map<string, any>(), results = new Map<string, any>();
@@ -111,7 +115,7 @@ try {
   assert.match(current(prompts(await trace()).at(-1)), /REQ_FORK_NEXT/);
   console.log("Actual OMP RPC: fork uses a separate ACP conversation: PASS");
 
-  await command("set_model", { provider: "antigravity-acp", modelId: "fixture-other" });
+  await command("set_model", { provider: "antigravity-acp-provider", modelId: "fixture-other" });
   await prompt("REQ_AFTER_MODEL_CHANGE");
   assert.equal(prompts(await trace()).at(-1).model, "fixture-other");
   console.log("Actual OMP RPC: model switch dispatches with the selected model: PASS");
@@ -131,34 +135,57 @@ try {
   await fs.mkdir(path.join(state, "cleanup-sessions-0.json.lock"), { recursive: true });
   async function assertFreshSourceTransition(request: string): Promise<void> {
     const beforeFresh = (await command("get_state")).data;
-    const previousAcp = prompts(await trace()).at(-1).id;
+    const beforeTrace = await trace();
+    const previousAcp = prompts(beforeTrace).at(-1).id;
+    const previousProviderSessionId = beforeTrace.filter(entry => entry.kind === "stream").at(-1)?.sessionId;
+    assert.equal(typeof previousProviderSessionId, "string");
+    assert.ok(previousProviderSessionId.length > 0, "pre-/fresh stream must carry a provider routing sessionId");
     await prompt("/fresh");
     const fresh = (await command("get_state")).data;
     assert.equal(fresh.sessionFile, beforeFresh.sessionFile);
-    assert.notEqual(fresh.sessionId, beforeFresh.sessionId);
-    assert.ok((await trace()).some(entry => entry.kind === "close" && entry.id === previousAcp),
-      "OMP /fresh must close the adapter's previous provider session too");
+    let closedPreviousAcp = false;
+    for (let i = 0; i < 200; i++) {
+      if ((await trace()).slice(beforeTrace.length).some(entry => entry.kind === "close" && entry.id === previousAcp)) {
+        closedPreviousAcp = true;
+        break;
+      }
+      await delay(10);
+    }
+    assert.ok(closedPreviousAcp, "OMP /fresh must close the adapter's previous provider session too");
     await prompt(request);
-    const postFreshAcp = prompts(await trace()).at(-1).id;
+    const afterFreshTrace = (await trace()).slice(beforeTrace.length);
+    const postFreshStream = afterFreshTrace.findLast(
+      entry => entry.kind === "stream" && JSON.stringify(entry.messages).includes(request),
+    );
+    const postFreshProviderSessionId = postFreshStream?.sessionId;
+    assert.equal(typeof postFreshProviderSessionId, "string");
+    assert.ok(postFreshProviderSessionId.length > 0, "post-/fresh stream must carry a provider routing sessionId");
+    assert.notEqual(postFreshProviderSessionId, previousProviderSessionId,
+      "OMP /fresh must rotate the provider routing sessionId");
+    const postFreshPrompt = prompts(afterFreshTrace).at(-1);
+    const postFreshAcp = postFreshPrompt.id;
     assert.notEqual(postFreshAcp, previousAcp);
-    assert.match(current(prompts(await trace()).at(-1)), new RegExp(request));
+    assert.match(current(postFreshPrompt), new RegExp(request));
     let postFreshSourceTracked = false;
-    let postRecord: unknown, prevRecord: unknown;
+    type LedgerRecord = { id: string; ompSource?: { file: string }; sourceOwner?: string; disposableFor?: string; disposableAt?: number };
+    let postRecord: LedgerRecord | undefined, prevRecord: LedgerRecord | undefined;
     for (let i = 0; i < 200; i++) {
       const filename = (await fs.readdir(state)).find(file => file.startsWith("cleanup-sessions-") && file.endsWith(".json"));
       if (filename === undefined) { await delay(10); continue; }
-      const reg = JSON.parse(await fs.readFile(path.join(state, filename), "utf8"));
-      postRecord = reg.sessions.find((s: any) => s.id === postFreshAcp);
-      prevRecord = reg.sessions.find((s: any) => s.id === previousAcp);
-      if (postRecord?.ompSource?.file === path.resolve(fresh.sessionFile) && prevRecord?.replaced === true) {
+      const reg: { sessions: LedgerRecord[] } = JSON.parse(await fs.readFile(path.join(state, filename), "utf8"));
+      postRecord = reg.sessions.find(s => s.id === postFreshAcp);
+      prevRecord = reg.sessions.find(s => s.id === previousAcp);
+      // /fresh releases the old owner, unlike a recoverable in-route branch switch.
+      if (postRecord?.ompSource?.file === path.resolve(fresh.sessionFile) && prevRecord?.disposableAt &&
+          prevRecord.disposableFor && prevRecord.disposableFor === prevRecord.sourceOwner && prevRecord.sourceOwner !== postRecord.sourceOwner) {
+        const saved: Array<{ piSessionId: string }> = JSON.parse(await fs.readFile(path.join(state, "sessions.json"), "utf8"));
+        if (saved.some(row => row.piSessionId === previousProviderSessionId)) { await delay(10); continue; }
         postFreshSourceTracked = true;
         break;
       }
       await delay(10);
     }
     assert.ok(postFreshSourceTracked, `Post-/fresh ACP session must track the OMP source and supersede its predecessor after ${request}: ${JSON.stringify({ postFreshAcp, previousAcp, postRecord, prevRecord })}`);
-    const savedAfterFresh = JSON.parse(await fs.readFile(path.join(state, "sessions.json"), "utf8"));
-    assert.ok(!savedAfterFresh.some((record: any) => record.acpSessionId === previousAcp), "Superseded pre-/fresh mapping must be removed from sessions.json");
     console.log(`Actual OMP RPC: ${request} rotates provider identity and closes old runtime: PASS`);
   }
   await assertFreshSourceTransition("REQ_AFTER_FRESH");
@@ -230,28 +257,47 @@ try {
   console.log("Actual OMP command: permission-mode change applies to the next dispatch exactly once: PASS");
 
   const mainBeforeSide = prompts(await trace()).at(-1).id;
+  const mainRoutingId = (await trace()).filter(e => e.kind === "stream").at(-1).sessionId;
+  const sidePromptStart = prompts(await trace()).length;
+  const sideNewStart = (await trace()).filter(e => e.kind === "new").length;
   await prompt("/fixture-one-shot");
   const sideLog = await trace();
-  const sideStream = sideLog.filter(e => e.kind === "stream").at(-1);
-  const sideAcp = prompts(sideLog).at(-1).id;
-  assert.ok(sideStream.sessionId.includes(":side:"));
-  assert.notEqual(sideAcp, mainBeforeSide);
-  assert.ok(sideLog.some(e => e.kind === "one-shot-complete"));
+  const sideStreams = sideLog.filter(e => e.kind === "stream" && String(e.sessionId).includes(":side:")).slice(-2);
+  assert.equal(sideStreams.length, 2, "both ephemeral turns must reach the provider");
+  const sideParent = (stream: any) => stream.parentSessionId ?? String(stream.sessionId).split(":side:")[0];
+  for (const stream of sideStreams) assert.equal(sideParent(stream), mainRoutingId, "each side request names its main owner");
+  assert.notEqual(sideStreams[0].sessionId, sideStreams[1].sessionId, "OMP gives each /btw its own routing id");
+  const sidePrompts = prompts(sideLog).slice(sidePromptStart);
+  assert.equal(sidePrompts.length, 2, "two side questions reach ACP");
+  const shadowAcps = new Set(sidePrompts.map(entry => entry.id));
+  assert.equal(shadowAcps.size, 1, "the second question reuses the first shadow ACP session");
+  const shadowAcp = [...shadowAcps][0];
+  assert.notEqual(shadowAcp, mainBeforeSide);
+  assert.equal(sideLog.filter(e => e.kind === "new").length, sideNewStart + 1, "the second question creates no new ACP session");
+  assert.equal(sideLog.filter(e => e.kind === "one-shot-complete").length, 2);
+  assert.match(current(sidePrompts[0]), /REQ_ONE_SHOT_RELEASE/);
+  assert.match(current(sidePrompts[1]), /REQ_ONE_SHOT_SECOND/);
+  assert.doesNotMatch(current(sidePrompts[1]), /REQ_ONE_SHOT_RELEASE/);
+  assert.ok(JSON.stringify(sidePrompts[1].prompt).length < JSON.stringify(sidePrompts[0].prompt).length,
+    "the second question sends only the new question, not the main history");
   let saved: any[] = [];
   for (let i = 0; i < 200; i++) {
     saved = JSON.parse(await fs.readFile(path.join(state, "sessions.json"), "utf8"));
-    if (!saved.some(record => record.piSessionId === sideStream.sessionId)) break;
+    if (!saved.some(record => record.acpSessionId === shadowAcp)) break;
     await delay(10);
   }
-  assert.ok(!saved.some(record => record.piSessionId === sideStream.sessionId), "Final one-shot release must remove its saved mapping");
+  assert.ok(!saved.some(record => record.acpSessionId === shadowAcp), "a shadow never persists a sessions.json row");
+  for (const stream of sideStreams) {
+    assert.ok(!saved.some(record => record.piSessionId === stream.sessionId), "a side routing id never owns a saved mapping");
+  }
   assert.ok(saved.some(record => record.acpSessionId === mainBeforeSide), "One-shot cleanup must preserve the main conversation");
-  await fs.access(path.join(temporary, "gemini/antigravity-acp/conversations", sideAcp + ".db"));
+  await fs.access(path.join(temporary, "gemini/antigravity-acp/conversations", shadowAcp + ".db"));
   await prompt("REQ_AFTER_ONE_SHOT_RELEASE");
   const afterSide = prompts(await trace()).at(-1);
   assert.equal(afterSide.id, mainBeforeSide);
-  assert.doesNotMatch(JSON.stringify(afterSide.prompt), /REQ_ONE_SHOT_RELEASE/);
+  assert.doesNotMatch(JSON.stringify(afterSide.prompt), /REQ_ONE_SHOT_RELEASE|REQ_ONE_SHOT_SECOND/);
   assert.equal((current(afterSide).match(/REQ_AFTER_ONE_SHOT_RELEASE/g) ?? []).length, 1);
-  console.log("Actual OMP ephemeral turn: final release unmaps only the side request, retains its recovery copy and preserves the main session: PASS");
+  console.log("Actual OMP ephemeral turns: two /btw ids reuse one parent-owned shadow ACP session, persist no row and never replay main history: PASS");
 
   log = await trace();
   const firstInstructions = prompts(log)[0].prompt.find((block: any) => block.resource?.uri.endsWith(":instructions"))?.resource.text;
@@ -276,7 +322,7 @@ try {
     if (resumeFile) {
       const beforeRestart = prompts(await trace()).length;
       const run = promisify(execFile)(omp, ["--mode", "json", ...args, "--resume", resumeFile, "-p", "REQ_AFTER_PROCESS_RESTART"],
-        { cwd: temporary, env, timeout: 20000, maxBuffer: 2 * 1024 * 1024 });
+        { cwd: workspace, env, timeout: 20000, maxBuffer: 2 * 1024 * 1024 });
       run.child.stdin?.end();
       const result = await run;
       const output = result.stdout.split("\n").flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } });

@@ -6,6 +6,7 @@ import { redactSensitiveText } from "./redact.ts";
 export type AcpFailureCode =
   | "auth"
   | "quota"
+  | "prompt_rejected"
   | "rate_limit"
   | "context"
   | "timeout"
@@ -16,10 +17,26 @@ export type AcpFailureCode =
   | "refusal"
   | "aborted";
 
+export interface AcpFailureContext {
+  /** The session's instructions contained a phrase agy refuses regardless of quota. */
+  promptFingerprinted?: boolean;
+}
+
+export interface AcpFailureOptions extends ErrorOptions {
+  readonly requiresCompaction?: boolean;
+}
+
 export class AcpFailure extends Error {
-  constructor(readonly code: AcpFailureCode, message: string, options?: ErrorOptions) {
-    super(message, options);
+  readonly code: AcpFailureCode;
+  readonly requiresCompaction?: boolean;
+
+  constructor(code: AcpFailureCode, message: string, options?: AcpFailureOptions) {
+    const cause = options?.cause;
+    super(redactSensitiveText(message), cause === undefined ? undefined : { cause: sanitizedCause(cause) });
     this.name = "AcpFailure";
+    this.code = code;
+    this.requiresCompaction = options?.requiresCompaction;
+    if (this.stack !== undefined) this.stack = redactSensitiveText(this.stack);
   }
 }
 
@@ -34,13 +51,27 @@ const AUTH_RULE: FailureRule = {
   code: "auth",
   match: /authentication required|not logged in|not signed in|unauthenticated|sign in|invalid_grant|401 unauthorized/i,
   ensure: /run `agy`|terminal/i,
-  append: "run `agy` once in a terminal to sign in",
+  append: "run `agy` once in a terminal to sign in, or verify HTTP_PROXY/HTTPS_PROXY if token refresh timed out",
 };
 const QUOTA_RULE: FailureRule = {
   code: "quota",
-  match: /quota|resource.?exhausted|limit reached|exceeded your|insufficient_quota|out of budget|billing/i,
+  match: /quota|resource.?exhausted|limit reached|exceeded your|insufficient_quota|out of budget|billing|ai credits balance/i,
   ensure: /quota exceeded|insufficient_quota|billing/i,
   append: "quota exceeded",
+};
+// Explicit metered-quota wording always means account/model quota, even when
+// a session's instructions carried a phrase agy also refuses with 429s.
+const EXPLICIT_QUOTA = /quota exceeded|quota reached|usage limit reached|ai credits balance|insufficient_quota|billing/i;
+
+// agy answers known third-party harness prompt lines with 429s whatever quota
+// is left. When the session's instructions carried such a phrase, quota is the
+// wrong explanation. Explicit metered-quota wording still wins, because the
+// same 429 text also appears for genuine throttling and rate limits.
+const PROMPT_REJECTED_RULE: FailureRule = {
+  code: "prompt_rejected",
+  match: /resource.?exhausted|code\s*[:=]?\s*429|http\s*429|too many requests/i,
+  ensure: /fingerprint/i,
+  append: "prompt fingerprint refused by Antigravity despite remaining quota",
 };
 const RATE_LIMIT_RULE: FailureRule = {
   code: "rate_limit",
@@ -66,18 +97,25 @@ const PROTOCOL_RULE: FailureRule = {
   ensure: /protocol|ownership|permission mode|already/i,
   append: "protocol error",
 };
+const MODEL_RULE: FailureRule = {
+  code: "model",
+  match: /unknown model key|model not found|unsupported model|no longer advertises model/i,
+  ensure: /model/i,
+  append: "model error",
+};
 const SERVER_RULE: FailureRule = {
   code: "server",
-  match: /internal.?error|server.?error|5\d\d|service.?(?:is.?)?(?:temporarily.?)?unavailable/i,
+  match: /internal.?error|server.?error|5\d\d|service.?(?:is.?)?(?:temporarily.?)?unavailable|\b(?:NOT_FOUND|INTERNAL|UNAVAILABLE|DATA_LOSS)\s*\(code\s*\d+\)|requested entity was not found/i,
   ensure: /server|5\d\d|unavailable/i,
   append: "server error",
 };
 const TRANSPORT_RULE: FailureRule = {
   code: "transport",
   match: /network|connection|fetch failed|socket|stream ended|closed|ENOTFOUND|EAI_AGAIN|broken pipe|EPIPE|failed to bind|process exited/i,
-  ensure: /connection|network|socket|stream|bind|process/i,
-  append: "connection error",
+  ensure: /connection|network|socket|stream|bind|process|proxy/i,
+  append: "connection/network error — check network or HTTP_PROXY/HTTPS_PROXY",
 };
+const OAUTH_NETWORK_REFRESH = /(?:token refresh failed due to network|oauth2\.googleapis\.com\/token[^:]*:\s*(?:EOF|unexpected EOF|context deadline exceeded|timeout|ENOTFOUND|EAI_AGAIN|connection|network))/i;
 const RULES: FailureRule[] = [
   AUTH_RULE,
   QUOTA_RULE,
@@ -85,9 +123,16 @@ const RULES: FailureRule[] = [
   CONTEXT_RULE,
   TIMEOUT_RULE,
   PROTOCOL_RULE,
+  MODEL_RULE,
   SERVER_RULE,
   TRANSPORT_RULE,
 ];
+
+// Safe to display even when the underlying diagnostic contains a transcript.
+export function acpFailureHint(code: AcpFailureCode): string {
+  if (code === "prompt_rejected") return `HTTP 429: ${PROMPT_REJECTED_RULE.append}`;
+  return RULES.find(rule => rule.code === code)?.append ?? code;
+}
 
 function appendHint(message: string, rule: FailureRule): string {
   return rule.ensure.test(message) ? message : `${message} (${rule.append})`;
@@ -102,22 +147,71 @@ function isAntigravityAcpError(error: unknown): error is AntigravityAcpErrorLike
     && typeof (error as { code?: unknown }).code === "string";
 }
 
-export function classifyAcpFailure(error: unknown): Error {
+function sanitizedCause(error: unknown): Error {
+  const message = error instanceof Error ? error.message : String(error);
+  const sanitized = new Error(redactSensitiveText(message));
+  if (error instanceof Error) {
+    sanitized.name = error.name;
+    if (error.stack) sanitized.stack = redactSensitiveText(error.stack);
+    const code = (error as { code?: unknown }).code;
+    if (typeof code === "string") Object.assign(sanitized, { code });
+  }
+  return sanitized;
+}
+
+function needsSanitization(error: unknown): boolean {
+  return error instanceof Error
+    && (error.cause !== undefined || Boolean(error.stack && redactSensitiveText(error.stack) !== error.stack));
+}
+
+function sanitizedError(error: unknown): Error {
+  const sanitized = sanitizedCause(error);
+  if (error instanceof Error && error.cause !== undefined) sanitized.cause = sanitizedCause(error.cause);
+  return sanitized;
+}
+
+export function classifyAcpFailure(error: unknown, context: AcpFailureContext = {}): Error {
+  if (error instanceof AcpFailure) return error;
   if (isAntigravityAcpError(error)) {
     if (error.code === "aborted") return error;
-    if (error.code === "auth") return new AcpFailure("auth", redactSensitiveText(appendHint(error.message, AUTH_RULE)), { cause: error });
-    if (error.code === "quota") return new AcpFailure("quota", redactSensitiveText(appendHint(error.message, QUOTA_RULE)), { cause: error });
-    if (error.code === "timeout") return new AcpFailure("timeout", redactSensitiveText(appendHint(error.message, TIMEOUT_RULE)), { cause: error });
-    if (error.code === "spawn" || error.code === "process_exit") return new AcpFailure("transport", redactSensitiveText(appendHint(error.message, TRANSPORT_RULE)), { cause: error });
-    if (error.code === "invalid_input") return new AcpFailure("protocol", redactSensitiveText(appendHint(error.message, PROTOCOL_RULE)), { cause: error });
-    if (error.code === "model") return new AcpFailure("model", redactSensitiveText(error.message), { cause: error });
+    const cause = { cause: error };
+    if (error.code === "auth") return new AcpFailure("auth", appendHint(error.message, AUTH_RULE), cause);
+    if (error.code === "quota") {
+      if (context.promptFingerprinted && !EXPLICIT_QUOTA.test(error.message) && PROMPT_REJECTED_RULE.match.test(error.message)) {
+        return new AcpFailure("prompt_rejected", appendHint(error.message, PROMPT_REJECTED_RULE), cause);
+      }
+      return new AcpFailure("quota", appendHint(error.message, QUOTA_RULE), cause);
+    }
+    if (error.code === "timeout") return new AcpFailure("timeout", appendHint(error.message, TIMEOUT_RULE), cause);
+    if (error.code === "spawn" || error.code === "process_exit") return new AcpFailure("transport", appendHint(error.message, TRANSPORT_RULE), cause);
+    if ((error.code === "protocol" || error.code === "invalid_input")
+      && OAUTH_NETWORK_REFRESH.test(error.message) && !/invalid_grant/i.test(error.message)) {
+      return new AcpFailure("transport", appendHint(error.message, TRANSPORT_RULE), cause);
+    }
+    if ((error.code === "protocol" || error.code === "invalid_input") && CONTEXT_RULE.match.test(error.message)) {
+      return new AcpFailure("context", appendHint(error.message, CONTEXT_RULE), { ...cause, requiresCompaction: true });
+    }
+    if (error.code === "protocol" || error.code === "invalid_input") return new AcpFailure("protocol", appendHint(error.message, PROTOCOL_RULE), cause);
+    if (error.code === "model") return new AcpFailure("model", error.message, cause);
   }
   const message = error instanceof Error ? error.message : String(error);
-  if (!message.trim()) return error instanceof Error ? error : new Error(message);
+  if (!message.trim()) return needsSanitization(error) ? sanitizedError(error) : error instanceof Error ? error : new Error(message);
+  if (OAUTH_NETWORK_REFRESH.test(message) && !/invalid_grant/i.test(message)) {
+    return new AcpFailure("transport", appendHint(message, TRANSPORT_RULE), { cause: error });
+  }
+  if (context.promptFingerprinted && !EXPLICIT_QUOTA.test(message) && PROMPT_REJECTED_RULE.match.test(message)) {
+    return new AcpFailure("prompt_rejected", appendHint(message, PROMPT_REJECTED_RULE), { cause: error });
+  }
   for (const rule of RULES) {
-    if (rule.match.test(message)) return new AcpFailure(rule.code, redactSensitiveText(appendHint(message, rule)), { cause: error });
+    if (rule.match.test(message)) {
+      return new AcpFailure(rule.code, appendHint(message, rule), {
+        cause: error,
+        ...(rule.code === "context" ? { requiresCompaction: true } : {}),
+      });
+    }
   }
   const redacted = redactSensitiveText(message);
-  if (redacted === message) return error instanceof Error ? error : new Error(message);
-  return new Error(redacted);
+  const needs = needsSanitization(error);
+  if (redacted === message && !needs) return error instanceof Error ? error : new Error(message);
+  return redacted === message ? sanitizedError(error) : new Error(redacted);
 }

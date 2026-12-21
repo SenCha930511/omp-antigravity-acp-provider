@@ -1,0 +1,8 @@
+{
+  "name": "omp-ci-tools",
+  "version": "0.0.0",
+  "private": true,
+  "dependencies": {
+    "@oh-my-pi/pi-coding-agent": "19.4.11"
+  }
+}

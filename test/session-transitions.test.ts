@@ -1,4 +1,4 @@
-import { after, test } from "node:test";
+import { after, test, type TestContext } from "node:test";
 import { MessageChannel } from "node:worker_threads";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
@@ -6,9 +6,12 @@ import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { setImmediate as tick } from "node:timers/promises";
-import { AcpSessionStore, AntigravityRuntime } from "../extension/runtime.mjs";
+import { RequestError } from "@agentclientprotocol/sdk/unstable";
+import { AcpSessionStore } from "../extension/session-store.ts";
+import { AntigravityRuntime } from "../extension/runtime/runtime.ts";
 import { SessionRuntimePool } from "../extension/runtime-pool.ts";
 import { selectRuntimeModel } from "../extension/model-catalog.ts";
+import { Diagnostics, instrumentRuntime } from "../extension/diagnostics.ts";
 
 // Existing transition tests exercise the explicit interrupt mode; queue mode
 // has its own regression below.
@@ -23,18 +26,46 @@ after(() => {
   eventLoop.port2.close();
 });
 
-const model = { id: "gemini-3.8-flash", name: "Offline Flash", api: "antigravity-acp", provider: "antigravity-acp",
+const model = { id: "gemini-3.8-flash", name: "Offline Flash", api: "antigravity-acp-provider", provider: "antigravity-acp-provider",
   contextWindow: 524288, maxTokens: 32000, reasoning: false, input: ["text"],
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
 const otherModel = { ...model, id: "fixture-other", name: "Offline other" };
 const user = (content: string) => ({ role: "user", content, timestamp: 1 });
+interface TextBlock { type: "text"; text: string }
+interface ImageBlock { type: "image"; data: string; mimeType: string }
+interface ToolResult {
+  role: "toolResult"; toolName: string; toolCallId: string; isError: boolean;
+  content: Array<TextBlock | ImageBlock>; timestamp: number; prunedAt?: number;
+}
+const text = (value: string): TextBlock => ({ type: "text", text: value });
+const image = (data: string): ImageBlock => ({ type: "image", data, mimeType: "image/png" });
+const toolResult = (name: string, id: string, value: string): ToolResult => ({
+  role: "toolResult", toolName: name, toolCallId: id, isError: false, content: [text(value)], timestamp: 2,
+});
+function prune(result: ToolResult) {
+  result.content = [text("PRUNED_OUTPUT")];
+  result.prunedAt = 0;
+}
+function captureRebuildTrace(t: TestContext) {
+  const traces: string[] = [];
+  const previous = process.env.OMP_ACP_TRACE;
+  process.env.OMP_ACP_TRACE = "1";
+  t.after(() => {
+    if (previous === undefined) delete process.env.OMP_ACP_TRACE;
+    else process.env.OMP_ACP_TRACE = previous;
+  });
+  t.mock.method(console, "error", (tag, json) => { if (tag === "[ACP rebuild]") traces.push(json); });
+  return traces;
+}
 const payload = (prompt: any) => JSON.stringify(prompt.prompt);
 const current = (prompt: any) => prompt.prompt.filter((b: any) => b.type === "text").map((b: any) => b.text).join("\n");
 const quotaResetReply = "Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset on Nov 12, 2026 01:02 UTC.";
+const contextOverflowReply = "The input token count exceeds the maximum number of tokens allowed (1048576); input token count: 1098935.";
 
 async function fixture(maxIdleEntries = 2) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-session-transitions-"));
   const store = new AcpSessionStore(path.join(root, "sessions.json"));
+  const diagnostics = new Diagnostics(path.join(root, "diagnostics.json"), true);
   const sessions = new Map<string, any>(), connections: any[] = [], actions: string[] = [];
   const cancelState = { unsupported: false };
   const hangs: Array<{ promise: Promise<void>; resolve: () => void }> = [];
@@ -70,12 +101,13 @@ async function fixture(maxIdleEntries = 2) {
         },
         async resumeSession(id: string) {
           connection.restored.push({ method: "resume", id });
-          if (failResume || !sessions.has(id)) throw new Error("Fixture resume unavailable");
+          if (failResume) throw RequestError.methodNotFound("session/resume");
+          if (!sessions.has(id)) throw RequestError.sessionNotFound(id);
           connection.id = id; return connection.getSessionState();
         },
         async loadSession(id: string) {
           connection.restored.push({ method: "load", id });
-          if (failLoad || !sessions.has(id)) throw new Error("Fixture load unavailable");
+          if (failLoad || !sessions.has(id)) throw RequestError.sessionNotFound(id);
           connection.id = id; return connection.getSessionState();
         },
         async setModel(_id: string, id: string) { connection.getSessionState().models.currentModelId = id; },
@@ -99,7 +131,8 @@ async function fixture(maxIdleEntries = 2) {
           connection.frozen.delete(connection.id);
           connection.prompts.push({ ...structuredClone(request), model: connection.getSessionState().models.currentModelId });
           try {
-            const action = actions[0] === "seed-quota-reset" && payload(request).includes("Historical context chunk (seed step)")
+            const seedAction = actions[0] === "seed-quota-reset" || actions[0] === "seed-overflow";
+            const action = seedAction && payload(request).includes("Historical context chunk (seed step)")
               ? actions[0]
               : actions.shift();
             if (action === "tools" || action === "tools-cap" || action === "tools-max") {
@@ -122,6 +155,7 @@ async function fixture(maxIdleEntries = 2) {
               }
               return okResponse();
             }
+            if (action === "cancelled") return { stopReason: "cancelled" };
             if (action === "foreign") {
               const foreign = randomUUID();
               connection.foreignPermission = await options.handlers.onPermission({ sessionId: foreign,
@@ -143,13 +177,26 @@ async function fixture(maxIdleEntries = 2) {
               connection.emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
               return action === "seed-quota-reset" || action === "seed-quota-reply" ? { stopReason: "end_turn" } : okResponse();
             }
+            if (action === "overflow" || action === "preamble-overflow" || action === "refusal-overflow") {
+              const text = action === "preamble-overflow" ? `Normal explanation follows\n${contextOverflowReply}` : contextOverflowReply;
+              connection.emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+              return action === "refusal-overflow" ? { stopReason: "refusal" } : okResponse();
+            }
+            if (action === "seed-overflow") {
+              if (payload(request).includes("Historical context chunk (seed step)")) {
+                connection.emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "OK" } });
+                return { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 2, thoughtTokens: 1 } };
+              }
+              connection.emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: contextOverflowReply } });
+              return { stopReason: "end_turn" };
+            }
             if (action === "presentation") {
               connection.emit({ sessionUpdate: "plan", entries: [{ status: "in_progress", content: "Synthetic plan" }] });
               connection.emit({ sessionUpdate: "tool_call", toolCallId: "synthetic-call", title: "Synthetic tool", status: "in_progress" });
               connection.emit({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "REAL_THOUGHT" } });
             }
             connection.emit({ sessionUpdate: "agent_message_chunk",
-              content: { type: "text", text: `ACK:${connection.id}:${connection.prompts.length}` } });
+              content: { type: "text", text: current(request).endsWith("Reply only with: OK") ? "OK" : `ACK:${connection.id}:${connection.prompts.length}` } });
             return okResponse();
           } finally { connection.activePrompts--; }
         },
@@ -160,6 +207,7 @@ async function fixture(maxIdleEntries = 2) {
       };
       connections.push(connection); return connection;
     }, "yolo", store);
+    instrumentRuntime(runtime, diagnostics);
     return runtime;
   }, runtime => runtime.close(), { timeoutMs: 0, maxIdleEntries,
     canDispose: runtime => ![...runtime.resolvedBindings].some((b: any) => b.connection.activePrompts > 0) });
@@ -171,11 +219,15 @@ async function fixture(maxIdleEntries = 2) {
         { sessionId: id, promptCacheKey: options.promptCacheKey, signal: options.signal }).stream) events.push(structuredClone(event));
       await tick();
       const error = events.find(e => e.type === "error");
-      if (error) throw new Error(error.error.errorMessage);
+      if (error) {
+        const failure = new Error(error.error.errorMessage);
+        if (error.error.errorRequiresCompaction) Object.assign(failure, { errorRequiresCompaction: true });
+        throw failure;
+      }
       return events.find(e => e.type === "done")?.message;
     } finally { lease.release(); }
   }
-  return { root, store, pool, connections, actions, turn, cancel: cancelState, hangs, muted,
+  return { root, store, pool, connections, actions, turn, cancel: cancelState, hangs, muted, diagnostics,
     releaseHangs() { for (const hang of hangs) hang.resolve(); },
     failRestoration(resume: boolean, load: boolean) { failResume = resume; failLoad = load; },
     setPromptUsage(value: any) { promptUsage = value; },
@@ -208,17 +260,16 @@ test("quota exhaustion responses fail with their reset time before checkpoint pe
       return true;
     });
     const initialCheckpoint = await f.store.get("quota");
-    assert.equal(initialCheckpoint?.messageCount, 0, "only the pre-prompt checkpoint may survive a quota failure");
-    assert.equal(initialCheckpoint?.expectedAssistantFingerprint, undefined, "the exhausted text must not become an accepted assistant response");
+    assert.equal(initialCheckpoint, undefined, "post-dispatch quota must retire the uncertain checkpoint");
     const connection = f.connections[0];
     assert.equal(connection.prompts.length, 1, "quota exhaustion must not trigger an automatic inference retry");
-    assert.equal(connection.process.alive, true, "a healthy ACP process must remain available after quota exhaustion");
+    assert.equal(connection.process.alive, false, "the uncertain ACP session must be closed");
 
     await f.turn("quota", [user("REQ_QUOTA_RESET")]);
-    assert.equal(f.connections.length, 1, "the next request must reuse the healthy ACP process");
-    assert.equal(f.connections[0], connection);
-    assert.equal(connection.prompts.length, 2, "only the explicit user retry sends another inference");
-    assert.equal((await f.store.get("quota"))!.acpSessionId, connection.id);
+    assert.equal(f.connections.length, 2, "the explicit retry must rebuild on a fresh ACP session");
+    assert.notEqual(f.connections[1], connection);
+    assert.equal(f.connections[1].prompts.length, 1, "only the explicit user retry sends another inference");
+    assert.equal((await f.store.get("quota"))!.acpSessionId, f.connections[1].id);
   } finally { await f.close(); }
 });
 
@@ -233,23 +284,81 @@ test("a quoted quota notice after ordinary text remains a normal assistant answe
   } finally { await f.close(); }
 });
 
-test("quota checkpoints clear in-flight state and restore the healthy session after runtime disposal", async () => {
+test("a plain-text context overflow notice fails the turn with a compacting error and retires the checkpoint", async () => {
+  const f = await fixture();
+  try {
+    f.actions.push("overflow");
+    await assert.rejects(f.turn("overflow", [user("REQ_OVERFLOW")]), error => {
+      assert.match(String(error), /Antigravity context overflow/);
+      assert.equal((error as any).errorRequiresCompaction, true, "OMP must be told to compact");
+      return true;
+    });
+    assert.equal(await f.store.get("overflow"), undefined, "the overflowed checkpoint must not be resumed");
+    const connection = f.connections[0];
+    assert.equal(connection.prompts.length, 1, "overflow must not trigger an automatic inference retry");
+    assert.equal(connection.process.alive, false, "the overflowed ACP session must be closed");
+
+    await f.turn("overflow", [user("REQ_OVERFLOW")]);
+    assert.equal(f.connections.length, 2, "the explicit retry must rebuild on a fresh connection");
+    assert.notEqual(f.connections[1], connection);
+    assert.equal(f.connections[1].prompts.length, 1, "only the explicit user retry sends another inference");
+    assert.equal((await f.store.get("overflow"))!.acpSessionId, f.connections[1].id);
+  } finally { await f.close(); }
+});
+
+test("a quoted context overflow notice after ordinary text remains a normal assistant answer", async () => {
+  const f = await fixture();
+  try {
+    f.actions.push("preamble-overflow");
+    const answer = await f.turn("quoted-overflow", [user("REQ_QUOTED_OVERFLOW")]);
+    assert.match(answer.content.map((block: any) => block.type === "text" ? block.text : "").join(""), /Normal explanation follows/);
+    assert.ok((await f.store.get("quoted-overflow"))!.expectedAssistantFingerprint);
+    assert.equal(f.connections[0].process.alive, true);
+  } finally { await f.close(); }
+});
+
+test("a refusal overflow reply fails with compaction even without usage", async () => {
+  const f = await fixture();
+  try {
+    f.actions.push("refusal-overflow");
+    await assert.rejects(f.turn("refusal-overflow", [user("REQ_REFUSAL_OVERFLOW")]), error => {
+      assert.match(String(error), /Antigravity context overflow/);
+      assert.equal((error as any).errorRequiresCompaction, true, "OMP must be told to compact");
+      return true;
+    });
+    assert.equal(await f.store.get("refusal-overflow"), undefined, "the overflowed checkpoint must be retired");
+  } finally { await f.close(); }
+});
+
+test("an exact overflow notice with response usage remains a normal answer", async () => {
+  const f = await fixture();
+  try {
+    f.setPromptUsage({ inputTokens: 10, outputTokens: 2, thoughtTokens: 1 });
+    f.actions.push("overflow");
+    const answer = await f.turn("metered-overflow", [user("REQ_METERED_OVERFLOW")]);
+    assert.match(answer.content.map((block: any) => block.type === "text" ? block.text : "").join(""), /The input token count exceeds/);
+    assert.ok((await f.store.get("metered-overflow"))!.expectedAssistantFingerprint);
+    assert.equal(f.connections[0].process.alive, true);
+  } finally { await f.close(); }
+});
+
+test("quota failure retires the checkpoint and rebuilds after runtime disposal", async () => {
   const f = await fixture();
   try {
     const request = user("REQ_QUOTA_RESTORE");
     const originalId = f.connections.length;
     f.actions.push("quota-reset");
     await assert.rejects(f.turn("quota-restore", [request]), /Antigravity quota exceeded/);
-    const acpSessionId = (await f.store.get("quota-restore"))!.acpSessionId;
-    assert.equal((await f.store.get("quota-restore"))!.ompInFlight, false);
+    const acpSessionId = f.connections[0].id;
+    assert.equal(await f.store.get("quota-restore"), undefined);
 
     await f.pool.close("quota-restore");
     await f.turn("quota-restore", [request]);
-    assert.equal(f.connections.length, originalId + 2, "a new runtime owns the restored connection");
+    assert.equal(f.connections.length, originalId + 2, "a new runtime owns the rebuilt connection");
     const restored = f.connections.at(-1);
-    assert.equal(restored.id, acpSessionId, "quota failure must not force a new ACP session after runtime disposal");
-    assert.deepEqual(restored.restored, [{ method: "resume", id: acpSessionId }]);
-    assert.equal(restored.prompts.length, 1, "restoration sends only the explicit retry");
+    assert.notEqual(restored.id, acpSessionId, "the uncertain ACP session must not be resumed");
+    assert.deepEqual(restored.restored, []);
+    assert.equal(restored.prompts.length, 1, "the rebuild sends only the explicit retry");
   } finally { await f.close(); }
 });
 
@@ -307,6 +416,8 @@ test("tree navigation to a shorter or same-length edited branch rebuilds without
       assert.notEqual(request.sessionId, old);
       assert.doesNotMatch(payload(request), /REQ_DISCARDED_BRANCH/);
       assert.match(current(request), rewind ? /REQ_REWIND/ : /REQ_BRANCH_NEXT/);
+      assert.deepEqual(f.diagnostics.status().rebuilds.byReason,
+        rewind ? { "main:assistant-missing": 1 } : { "main:prefix-mismatch": 1 });
     } finally { await f.close(); }
   }
 });
@@ -416,6 +527,7 @@ test("changed system instructions rebuild the conversation and cannot retain sta
     assert.match(payload(request), /POLICY_NEW/);
     assert.doesNotMatch(payload(request), /POLICY_OLD/);
     assert.doesNotMatch(current(request), /REQ_POLICY_FIRST/);
+    assert.deepEqual(f.diagnostics.status().rebuilds.byReason, { "main:instructions-changed": 1 });
   } finally { await f.close(); }
 });
 
@@ -443,6 +555,7 @@ test("switching model while an ACP tool is parked cannot continue silently on th
     const request = f.connections.at(-1).prompts.at(-1);
     assert.equal(request.model, otherModel.id);
     assert.equal(f.connections[0].prompts.length, 1);
+    assert.deepEqual(f.diagnostics.status().rebuilds.byReason, { "main:model-changed": 1 });
   } finally { await f.close(); }
 });
 
@@ -458,6 +571,7 @@ test("moving cwd with an unchanged routing id cannot reuse the old ACP workspace
     assert.equal(await fs.realpath(connection.cwd), await fs.realpath(f.root));
     assert.equal(connection.prompts.length, 1);
     assert.match(current(connection.prompts[0]), /REQ_AFTER_MOVE/);
+    assert.deepEqual(f.diagnostics.status().rebuilds.byReason, { "main:cwd-changed": 1 });
   } finally { process.chdir(originalCwd); await f.close(); }
 });
 
@@ -665,12 +779,12 @@ test("mid-session tool changes and volatile system-reminder/tool-name updates ke
     const writeTool = { name: "write", description: "Write", parameters: { type: "object", properties: {} } };
     const first = user("REQ_TOOLS_FIRST");
     const answer = await f.turn("warm-tools", [first], {
-      systemPrompt: "CORE_POLICY\n\nOMP tool names: pi_read",
+      systemPrompt: "CORE_POLICY\n\nOMP tool names: omp_read",
       tools: [readTool],
     });
     const sessionId = (await f.store.get("warm-tools"))!.acpSessionId;
     await f.turn("warm-tools", [first, answer, user("REQ_TOOLS_SECOND")], {
-      systemPrompt: "CORE_POLICY\n\n<system-reminder>\nToday: 2026-11-08\n</system-reminder>\n\nOMP tool names: pi_read, pi_write",
+      systemPrompt: "CORE_POLICY\n\n<system-reminder>\nToday: 2026-11-08\n</system-reminder>\n\nOMP tool names: omp_read, omp_write",
       tools: [readTool, writeTool],
     });
     assert.equal(f.connections.length, 1, "tool and reminder updates must not tear down the warm session");
@@ -713,7 +827,6 @@ test("assistant boundary tolerates stripped thinking blocks and host metadata no
       provider: "",
       model: "custom-alias",
       content: [
-        { type: "thinking", thinking: "HOST_ADDED_OR_STRIPPED_THOUGHT" },
         { type: "text", text: "" },
         ...answer.content.map((b: any) => ({ ...b, extraHostField: 123 })),
       ],
@@ -785,7 +898,7 @@ test("multi-step seed usage is included in the final assistant usage", async () 
   } finally { await f.close(); }
 });
 
-test("quota during a hidden seed stops replay immediately and leaves a retryable checkpoint", async () => {
+test("quota during a hidden seed retires the incomplete checkpoint before retry", async () => {
   const f = await fixture();
   try {
     f.actions.push("seed-quota-reply");
@@ -796,13 +909,13 @@ test("quota during a hidden seed stops replay immediately and leaves a retryable
     ];
     await assert.rejects(f.turn("early-seed-quota", messages), /2026-11-12T01:02:00\.000Z/);
     assert.equal(f.connections[0].prompts.length, 1, "no later seed or current request may be sent after quota exhaustion");
-    assert.equal(f.connections[0].process.alive, true);
-    const checkpoint = await f.store.get("early-seed-quota");
-    assert.equal(checkpoint?.ompInFlight, false);
-    assert.equal(checkpoint?.expectedAssistantFingerprint, undefined);
+    assert.equal(await f.store.get("early-seed-quota"), undefined);
 
     await f.turn("early-seed-quota", messages);
-    assert.ok(f.connections[0].prompts.length >= 3, "the explicit retry can replay independent seed steps before its final prompt");
+    assert.equal(f.connections[0].process.alive, false);
+    assert.equal(f.connections.length, 2);
+    assert.match(JSON.stringify(f.connections[1].prompts), /EARLY_QUOTA_1_/);
+    assert.match(current(f.connections[1].prompts.at(-1)), /EARLY_QUOTA_3_/);
   } finally { await f.close(); }
 });
 
@@ -825,8 +938,28 @@ test("seed-step usage cannot hide a final quota notice that has no response usag
     });
     assert.ok(f.connections[0].prompts.length >= 2, "the test must include usage-bearing seed steps");
     const checkpoint = await f.store.get("seed-quota");
-    assert.equal(checkpoint?.messageCount, 0);
-    assert.equal(checkpoint?.expectedAssistantFingerprint, undefined);
+    assert.equal(checkpoint, undefined, "the quota-uncertain seed checkpoint must be retired");
+  } finally { await f.close(); }
+});
+
+test("seed-step usage cannot hide a final overflow notice that has no response usage", async () => {
+  const f = await fixture();
+  try {
+    f.actions.push("seed-overflow");
+    const messages = [
+      user("OVERFLOW_SEED_1_" + "a".repeat(75_000)),
+      { role: "assistant", content: [{ type: "text", text: "OVERFLOW_SEED_2_" + "b".repeat(75_000) }] },
+      user("OVERFLOW_SEED_3_" + "c".repeat(75_000)),
+      { role: "assistant", content: [{ type: "text", text: "OVERFLOW_SEED_4_" + "d".repeat(75_000) }] },
+      user("FINAL_OVERFLOW_QUESTION"),
+    ];
+    await assert.rejects(f.turn("seed-overflow", messages), error => {
+      assert.match(String(error), /Antigravity context overflow/);
+      assert.equal((error as any).errorRequiresCompaction, true, "OMP must be told to compact");
+      return true;
+    });
+    assert.ok(f.connections[0].prompts.length >= 2, "the test must include usage-bearing seed steps");
+    assert.equal(await f.store.get("seed-overflow"), undefined, "the overflowed checkpoint must be retired");
   } finally { await f.close(); }
 });
 
@@ -884,5 +1017,237 @@ test("steering turn with changed core system instructions forces cold reconstruc
     assert.match(secondPrompt, /POLICY_NEW/);
     assert.match(secondPrompt, /REQ_STEER_POLICY_FIRST/);
     assert.match(secondPrompt, /REQ_STEER_POLICY_NEW/);
+  } finally { await f.close(); }
+});
+
+test("background pruning of accepted wait and read results sends only the next request", async (t) => {
+  const traces = captureRebuildTrace(t);
+  const f = await fixture();
+  try {
+    const wait = toolResult("wait", "wait-1", "OLD_WAIT"), read = toolResult("read", "read-1", "OLD_READ");
+    const history = [user("PRUNING_OLD_REQUEST"), wait, read, user("PRUNING_ACCEPTED_REQUEST")];
+    const answer = await f.turn("pruning", history);
+    const id = f.connections[0].id;
+    prune(wait);
+    prune(read);
+    await f.turn("pruning", [...history, answer, user("PRUNING_NEW_REQUEST")]);
+    assert.equal(f.connections.length, 1);
+    assert.equal(f.connections[0].prompts.length, 2);
+    const next = f.connections[0].prompts[1];
+    assert.equal(next.sessionId, id);
+    assert.match(current(next), /PRUNING_NEW_REQUEST/);
+    assert.doesNotMatch(payload(next), /PRUNING_OLD_REQUEST|PRUNING_ACCEPTED_REQUEST|OLD_WAIT|OLD_READ|PRUNED_OUTPUT|seed step/);
+    assert.equal(f.diagnostics.status().rebuilds.count, 0);
+    assert.deepEqual(traces, []);
+  } finally { await f.close(); }
+});
+
+test("system delta, oldest-image eviction and tool pruning compose without replay or checkpoint drift", async () => {
+  const f = await fixture();
+  try {
+    const read = toolResult("read", "read-mixed", "OLD_READ_MIXED");
+    const pictures = { ...user(""), content: [image("b2xk"), image("a2VwdA==")] };
+    const tool = { name: "read", description: "Read", parameters: { type: "object", properties: {} } };
+    const history = [{ role: "system", content: "FIXTURE_RULES", toolsAdded: [tool] }, pictures, read, user("MIXED_OLD_QUESTION")];
+    const answer = await f.turn("mixed", history, { tools: [tool] });
+    pictures.content.shift();
+    prune(read);
+    const changed = [{ role: "system", content: "FIXTURE_RULES", toolsRemoved: [{ name: "read" }] }, ...history.slice(1)];
+    const next = [...changed, answer, user("MIXED_NEXT")];
+    const followup = await f.turn("mixed", next);
+    await f.turn("mixed", [...next, followup, user("MIXED_THIRD")]);
+    assert.equal(f.connections.length, 1);
+    assert.equal(f.connections[0].prompts.length, 3);
+    for (const [offset, expected] of ["MIXED_NEXT", "MIXED_THIRD"].entries()) {
+      const request = f.connections[0].prompts[offset + 1];
+      assert.match(current(request), new RegExp(expected));
+      assert.doesNotMatch(payload(request), /MIXED_OLD_QUESTION|PRUNED_OUTPUT|a2VwdA==/);
+    }
+  } finally { await f.close(); }
+});
+
+test("pruning a prefix during a parked tool call does not start a second prompt", async () => {
+  const f = await fixture();
+  try {
+    const older = toolResult("wait", "prior-wait", "OLD_WAIT");
+    const history = [user("PARKED_FIRST"), older, user("PARKED_CURRENT")];
+    f.actions.push("tools");
+    const partial = await f.turn("parked-prune", history);
+    assert.equal(partial.stopReason, "toolUse");
+    prune(older);
+    const next = await f.turn("parked-prune", [...history, partial, toolResult("read", "pending-read", "READ_DONE")]);
+    assert.equal(next.stopReason, "stop");
+    assert.equal(f.connections.length, 1);
+    assert.equal(f.connections[0].prompts.length, 1);
+  } finally { await f.close(); }
+});
+
+test("a queued request reconciles pruning that happens after enqueue", { timeout: 4000 }, async () => {
+  const f = await fixture();
+  const previousMode = process.env.OMP_ACP_STEER_MODE;
+  process.env.OMP_ACP_STEER_MODE = "queue";
+  try {
+    f.actions.push("hang");
+    const older = toolResult("read", "queued-read", "QUEUED_OLD_OUTPUT");
+    const history = [user("QUEUED_OLD_REQUEST"), older, user("QUEUED_ACTIVE")];
+    const active = f.turn("queued-prune", history);
+    while (!f.hangs.length) await tick();
+    const connection = f.connections[0];
+    const queued = f.turn("queued-prune", [...history, user("QUEUED_NEXT")]);
+    while (!f.muted.length) await tick();
+    prune(older);
+    f.releaseHangs();
+    await Promise.all([active, queued]);
+    assert.equal(f.connections.length, 1);
+    assert.equal(connection.prompts.length, 2);
+    assert.match(current(connection.prompts[1]), /QUEUED_NEXT/);
+    assert.doesNotMatch(payload(connection.prompts[1]), /QUEUED_OLD_REQUEST|PRUNED_OUTPUT/);
+  } finally {
+    if (previousMode === undefined) delete process.env.OMP_ACP_STEER_MODE;
+    else process.env.OMP_ACP_STEER_MODE = previousMode;
+    await f.close();
+  }
+});
+
+for (const action of ["quota-reset", "cancelled"]) {
+  test(`pruning after ${action} ${action === "quota-reset" ? "rebuilds without the pruned output" : "preserves the last accepted checkpoint"}`, async () => {
+    const f = await fixture();
+    try {
+      const older = toolResult("read", "retained-read", "RETAINED_OUTPUT");
+      const history = [user("RETAINED_OLD"), older, user("RETAINED_FIRST")];
+      const answer = await f.turn("retained", history);
+      const failed = [...history, answer, user("RETAINED_INTERRUPTED")];
+      f.actions.push(action);
+      await assert.rejects(f.turn("retained", failed), action === "quota-reset" ? /quota exceeded/i : /abort|cancel/i);
+      prune(older);
+      const prefix = action === "cancelled" ? failed : [...history, answer];
+      await f.turn("retained", [...prefix, user("RETAINED_NEXT")]);
+      if (action === "quota-reset") {
+        // The post-dispatch quota failure retired the old session. The new
+        // cold seed must honor the prune instead of replaying the old output.
+        assert.equal(f.connections.length, 2);
+        const rebuilt = f.connections[1];
+        assert.equal(rebuilt.prompts.length, 1);
+        assert.match(current(rebuilt.prompts[0]), /RETAINED_NEXT/);
+        assert.doesNotMatch(payload(rebuilt.prompts[0]), /PRUNED_OUTPUT/);
+      } else {
+        assert.equal(f.connections.length, 1);
+        assert.equal(f.connections[0].prompts.length, 3);
+        assert.match(current(f.connections[0].prompts[2]), /RETAINED_NEXT/);
+        assert.doesNotMatch(payload(f.connections[0].prompts[2]), /RETAINED_OLD|PRUNED_OUTPUT/);
+      }
+    } finally { await f.close(); }
+  });
+}
+
+test("a non-pruning rewrite rebuilds once and traces only the first mismatching entry", async (t) => {
+  const traces = captureRebuildTrace(t);
+  const f = await fixture();
+  try {
+    const result = toolResult("read", "SECRET_TOOL_ID", "SECRET_ORIGINAL_OUTPUT");
+    const history = [user("SECRET_USER_TEXT"), result, user("SECRET_ORIGINAL_ASK")];
+    const answer = await f.turn("secret-routing-id", history);
+    result.content = [text("SECRET_REWRITTEN_OUTPUT")];
+    await f.turn("secret-routing-id", [...history, answer, user("SECRET_NEXT_ASK")]);
+    assert.equal(f.connections.length, 2);
+    assert.equal(traces.length, 1);
+    assert.doesNotMatch(traces[0], /SECRET_|secret-routing-id|ACK:|sessions\.json/);
+    const event = {
+      routeKind: "main", reason: "prefix-mismatch", previousCount: 4, incomingCount: 6, restored: false,
+      checkpointAvailable: true, firstMismatch: {
+        index: 2, expectedRole: "toolResult", actualRole: "toolResult",
+        toolName: "read", hasPrunedAt: false, reason: "missing-pruned-at",
+      },
+    };
+    assert.deepEqual(JSON.parse(traces[0]), event);
+    assert.deepEqual(f.diagnostics.status().rebuilds.recent, [event]);
+  } finally { await f.close(); }
+});
+
+for (const prunedWhileClosed of [false, true]) {
+  test(`restored history ${prunedWhileClosed ? "verifies offline pruning against the persisted ledger" : "captures a new ledger for later pruning"}`, async () => {
+    const f = await fixture();
+    try {
+      const older = toolResult("read", "restored-read", "OFFLINE_OLD_OUTPUT");
+      const history = [user("OFFLINE_OLD"), older, user("OFFLINE_FIRST")];
+      const first = await f.turn("prune-restored", history);
+      const id = f.connections[0].id;
+      await f.pool.close("prune-restored");
+      if (prunedWhileClosed) prune(older);
+      const restoredHistory = [...history, first, user("OFFLINE_RESTORE")];
+      const restored = await f.turn("prune-restored", restoredHistory);
+      assert.deepEqual(f.connections[1].restored, [{ method: "resume", id }]);
+      if (prunedWhileClosed) {
+        assert.equal(f.connections.length, 2);
+        assert.equal(f.connections[1].id, id);
+        assert.doesNotMatch(payload(f.connections[1].prompts[0]), /OFFLINE_OLD|PRUNED_OUTPUT/);
+        assert.deepEqual(f.diagnostics.status().rebuilds.recent, []);
+      } else {
+        prune(older);
+        await f.turn("prune-restored", [...restoredHistory, restored, user("OFFLINE_NEW")]);
+        assert.equal(f.connections.length, 2);
+        assert.equal(f.connections[1].id, id);
+        assert.doesNotMatch(payload(f.connections[1].prompts[1]), /OFFLINE_OLD|PRUNED_OUTPUT/);
+      }
+    } finally { await f.close(); }
+  });
+}
+
+test("an ACP compaction notification invalidates a parked continuation once", async () => {
+  const f = await fixture();
+  try {
+    f.actions.push("tools");
+    const first = user("COMPACTION_OLD");
+    const partial = await f.turn("compaction", [first]);
+    assert.equal(partial.stopReason, "toolUse");
+    f.connections[0].emit({ sessionUpdate: "compaction_update" });
+    await f.turn("compaction", [first, partial, toolResult("read", "pending-read", "LATE_RESULT")]);
+    assert.equal(f.connections.length, 2);
+    assert.deepEqual(f.diagnostics.status().rebuilds.byReason, { "main:compaction-invalidated": 1 });
+  } finally { await f.close(); }
+});
+
+for (const reason of ["mode-changed", "tools-incompatible"]) {
+  test(`a warm binding reports ${reason} once when dispatch requires replacement`, async () => {
+    const f = await fixture();
+    const previousRelay = process.env.OMP_ACP_TOOL_RELAY_MS;
+    process.env.OMP_ACP_TOOL_RELAY_MS = "0";
+    try {
+      const first = user("BEFORE_DRIFT"), answer = await f.turn("drift", [first]);
+      if (reason === "mode-changed") f.connections[0].getSessionState().modes.currentModeId = "default";
+      else process.env.OMP_ACP_TOOL_RELAY_MS = "5000";
+      await f.turn("drift", [first, answer, user("AFTER_DRIFT")]);
+      assert.equal(f.connections.length, 2);
+      assert.deepEqual(f.diagnostics.status().rebuilds.byReason, { [`main:${reason}`]: 1 });
+    } finally {
+      if (previousRelay === undefined) delete process.env.OMP_ACP_TOOL_RELAY_MS;
+      else process.env.OMP_ACP_TOOL_RELAY_MS = previousRelay;
+      await f.close();
+    }
+  });
+}
+
+test("a changed assistant at the accepted boundary is classified before a prefix comparison", async () => {
+  const f = await fixture();
+  try {
+    const first = user("ASSISTANT_BOUNDARY_FIRST");
+    const answer = await f.turn("assistant-edited", [first]);
+    await f.turn("assistant-edited", [first, { ...answer, content: [text("EDITED_ASSISTANT")] }, user("ASSISTANT_NEXT")]);
+    assert.equal(f.connections.length, 2);
+    assert.deepEqual(f.diagnostics.status().rebuilds.byReason, { "main:assistant-mismatch": 1 });
+  } finally { await f.close(); }
+});
+
+test("a shortened history without a missing assistant boundary reports history-shortened", { timeout: 4000 }, async () => {
+  const f = await fixture();
+  try {
+    f.actions.push("hang");
+    const active = f.turn("shortened", [user("FIRST"), user("SECOND")]);
+    while (!f.hangs.length) await tick();
+    f.releaseHangs();
+    await active;
+    await f.turn("shortened", [user("REWOUND")]);
+    assert.equal(f.connections.length, 2);
+    assert.deepEqual(f.diagnostics.status().rebuilds.byReason, { "main:history-shortened": 1 });
   } finally { await f.close(); }
 });

@@ -1,4 +1,4 @@
-import { usageFromPrompt as upstreamUsage } from "./vendor/pi-antigravity-acp-provider/src/stream/usage.ts";
+import { usageFromPrompt as upstreamUsage } from "./runtime/stream/usage.ts";
 
 // Named shape of the upstream usage projection (pi-ai Usage) plus this
 // adapter's contextTokens extension, so callers never depend on
@@ -16,7 +16,7 @@ export interface PromptUsageResult {
 }
 
 export function usageFromPrompt(
-  response: Parameters<typeof upstreamUsage>[0] & { _meta?: { ompContextTokens?: unknown } },
+  response: Parameters<typeof upstreamUsage>[0] & { _meta?: { ompContextTokens?: unknown } | null },
   fallbackContextTokens?: number,
 ): PromptUsageResult {
   const usage: PromptUsageResult = upstreamUsage(response);

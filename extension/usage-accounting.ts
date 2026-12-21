@@ -1,8 +1,16 @@
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { AcpFailure } from "./acp-errors.ts";
+import { isWindowsBatchFile, resolveCommandProbe } from "./runtime/launch.ts";
 
-const execFileAsync = promisify(execFile);
+const CLI_QUOTA_WORKDIR = path.join(os.tmpdir(), "omp-antigravity-acp-quota");
+
+function quotaWorkingDirectory(): string {
+  try { fs.mkdirSync(CLI_QUOTA_WORKDIR, { recursive: true, mode: 0o700 }); } catch { /* Best effort; spawn reports an unusable cwd. */ }
+  return CLI_QUOTA_WORKDIR;
+}
 
 export interface SessionUsage {
   input: number; completion: number; thinking: number; cached?: number; total: number;
@@ -48,10 +56,13 @@ const QUOTA_GROUP = /^- \*\*(.+)\*\*$/u;
 const QUOTA_BUCKET = /^ {2}- \*\*(.+?):\*\* (\d+)% remaining(?: \(resets (.+)\))?$/u;
 const QUOTA_RESET = new RegExp(`^(${MONTHS.join("|")}) (\\d{1,2}), (\\d{4}), (\\d{2}):(\\d{2}) UTC$`, "u");
 const UNIT_MS: Record<string, number> = { day: 86_400_000, hour: 3_600_000, minute: 60_000, second: 1_000 };
-const QUOTA_NOTICE_PREFIX = "Usage Limit Reached\n\nYou have reached your current quota for this period.";
+export const QUOTA_NOTICE_PREFIX = "Usage Limit Reached\n\nYou have reached your current quota for this period.";
 const QUOTA_NOTICE_RESET = /^ Your limit will reset (.+)\.$/u;
 const QUOTA_RELATIVE_RESET = /^in ((?:\d+ (?:day|hour|minute|second)s?(?:, )?)+)$/u;
 const QUOTA_ABSOLUTE_RESET = new RegExp(`^on (${MONTHS.join("|")}) (\\d{1,2}), (\\d{4}) (\\d{2}):(\\d{2}) UTC$`, "u");
+const QUOTA_BANNER_HEAD = /^⚠\s+(?:(?:agent executor error:\s*)?(?:generating and executing:\s*)?(?:transport error \([^)]*\):\s*)?)?(?:RESOURCE_EXHAUSTED \(code 429\):\s*)?(?:Individual quota reached\.|You have exhausted your capacity on this model\.|You have reached your current quota\b)/iu;
+const QUOTA_BANNER_RESET = /(?:resets?\s+(in|after)\s+|limit will reset\s+)([^\n]+?)(?:\.(?:[:\s]|$)|$)/iu;
+const COMPACT_DURATION = /^(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?$/u;
 
 function quotaResetDate(month: string, day: string, year: string, hours: string, minutes: string): Date | undefined {
   const monthIndex = MONTHS.indexOf(month);
@@ -75,6 +86,7 @@ function resetIso(text: string): string | undefined {
 }
 
 export function parseUsageQuota(markdown: string, now = Date.now()): AntigravityQuotaSnapshot {
+  markdown = markdown.replace(/\r\n?/gu, "\n");
   const section = /^### Quota Limits$([\s\S]*?)(?=^### |(?![\s\S]))/mu.exec(markdown)?.[1] ?? "";
   const groups: AntigravityQuotaSnapshot["groups"] = [];
   let notice: string | undefined;
@@ -159,40 +171,180 @@ function parseCliResetTime(value: string): string | undefined {
 }
 
 export async function fetchCliQuota(cliPath: string, signal?: AbortSignal): Promise<AntigravityQuotaSnapshot> {
-  const { stdout } = await execFileAsync(cliPath, ["--app_data_dir=antigravity-acp", "-p", "/usage"], {
-    encoding: "utf8",
-    timeout: 30_000,
+  const launch = resolveCommandProbe(cliPath, ["--app_data_dir=antigravity-acp", "-p", "/usage"]);
+  const env: NodeJS.ProcessEnv = process.env.AGY_CLI_DISABLE_AUTO_UPDATE !== undefined
+    ? process.env
+    : { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
+  return parseCliUsageQuota(await runWithoutTerminal(launch.command, launch.args, {
+    cwd: quotaWorkingDirectory(),
+    env,
+    timeoutMs: 30_000,
     maxBuffer: 1024 * 1024,
-    windowsHide: true,
-    ...(signal ? { signal } : {}),
-  });
-  return parseCliUsageQuota(stdout);
+    windowsVerbatimArguments: process.platform === "win32" && isWindowsBatchFile(cliPath),
+    signal,
+  }));
 }
 
-export function quotaExhaustion(text: string, now = Date.now()): { resetAt?: string } | undefined {
-  const notice = text.trim();
-  if (!notice.startsWith(QUOTA_NOTICE_PREFIX)) return undefined;
-  const suffix = notice.slice(QUOTA_NOTICE_PREFIX.length);
-  if (!suffix) return {};
-  const reset = QUOTA_NOTICE_RESET.exec(suffix)?.[1];
-  if (!reset) return undefined;
-  const relative = QUOTA_RELATIVE_RESET.exec(reset)?.[1];
+interface QuotaProcessOptions {
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  timeoutMs: number;
+  maxBuffer: number;
+  windowsVerbatimArguments: boolean;
+  signal?: AbortSignal;
+}
+
+// The usage probe runs in the background of an interactive OMP session. On POSIX,
+// when its agy profile has no login, `-p /usage` opens /dev/tty and waits for a
+// pasted authorization code, reading the user's keystrokes meant for OMP; a
+// detached child starts a new session without a controlling terminal, so that
+// open fails (Bun 1.4's execFile ignores `detached`; spawn honors it in both).
+// On Windows, `detached: true` sets DETACHED_PROCESS which cancels
+// CREATE_NO_WINDOW and flashes a visible console window, so Windows keeps
+// `detached: false` with `stdio: ["ignore", "pipe", "pipe"]` and `windowsHide: true`.
+function runWithoutTerminal(command: string, args: readonly string[], options: QuotaProcessOptions): Promise<string> {
+  const { cwd, env, timeoutMs, maxBuffer, windowsVerbatimArguments, signal } = options;
+  const { promise, resolve, reject } = Promise.withResolvers<string>();
+  if (signal?.aborted) {
+    reject(signal.reason instanceof Error ? signal.reason : new Error("aborted"));
+    return promise;
+  }
+  const child = spawn(command, args, {
+    cwd,
+    env,
+    detached: process.platform !== "win32",
+    shell: false,
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
+    windowsVerbatimArguments,
+  });
+  let stdout = "";
+  let stderr = "";
+  let failure: Error | undefined;
+  let killTimer: NodeJS.Timeout | undefined;
+  const signalGroup = (name: NodeJS.Signals) => {
+    try {
+      if (process.platform === "win32" && child.pid) {
+        const taskkillArgs = ["/PID", String(child.pid), "/T"];
+        if (name === "SIGKILL") taskkillArgs.push("/F");
+        const killer = spawn("taskkill", taskkillArgs, { stdio: "ignore", windowsHide: true });
+        killer.once("error", () => {
+          try { child.kill(name); } catch { /* The process tree is already gone. */ }
+        });
+        return;
+      }
+      process.kill(-child.pid!, name);
+    } catch {
+      try { child.kill(name); } catch { /* The process is already gone. */ }
+    }
+  };
+  const stop = (error: Error) => {
+    failure ??= error;
+    if (killTimer) return;
+    signalGroup("SIGTERM");
+    killTimer = setTimeout(() => signalGroup("SIGKILL"), 2_000);
+  };
+  const timer = setTimeout(() => stop(new Error(`${command} timed out after ${timeoutMs} ms`)), timeoutMs);
+  const onAbort = () => stop(signal?.reason instanceof Error ? signal.reason : new Error("aborted"));
+  signal?.addEventListener("abort", onAbort, { once: true });
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stdout.on("data", (chunk: string) => {
+    stdout += chunk;
+    if (stdout.length > maxBuffer) stop(new Error(`${command} stdout exceeded ${maxBuffer} bytes`));
+  });
+  child.stderr.on("data", (chunk: string) => {
+    stderr = (stderr + chunk).slice(-4096);
+  });
+  child.once("error", (error) => {
+    if (child.pid !== undefined) {
+      stop(error);
+      return;
+    }
+    // The process never started, so no "close" event follows.
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+    reject(error);
+  });
+  child.once("close", (code, closeSignal) => {
+    clearTimeout(timer);
+    if (killTimer) {
+      // The leader exited after SIGTERM; a member that ignored it must not outlive the probe.
+      clearTimeout(killTimer);
+      signalGroup("SIGKILL");
+    }
+    signal?.removeEventListener("abort", onAbort);
+    if (failure) reject(failure);
+    else if (code !== 0) reject(new Error(`${command} exited with ${code ?? closeSignal}: ${stderr.trim() || stdout.trim()}`.slice(0, 2000)));
+    else resolve(stdout);
+  });
+  return promise;
+}
+
+function parseCompactDurationMs(text: string): number | undefined {
+  const match = COMPACT_DURATION.exec(text.trim());
+  if (!match || (!match[1] && !match[2] && !match[3] && !match[4])) return undefined;
+  const ms = (Number(match[1] ?? 0) * 86_400_000)
+    + (Number(match[2] ?? 0) * 3_600_000)
+    + (Number(match[3] ?? 0) * 60_000)
+    + (Number(match[4] ?? 0) * 1_000);
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
+function parseQuotaResetAt(reset: string, now: number): string | undefined {
+  const trimmed = reset.trim();
+  const compactMs = parseCompactDurationMs(trimmed);
+  if (compactMs !== undefined) {
+    const resetAt = new Date(now + compactMs);
+    return Number.isFinite(resetAt.getTime()) ? resetAt.toISOString() : undefined;
+  }
+  const relative = QUOTA_RELATIVE_RESET.exec(trimmed)?.[1];
   if (relative) {
     let ms = 0;
     for (const [, count, unit] of relative.matchAll(/(\d+) (day|hour|minute|second)/gu)) {
       ms += Number(count) * UNIT_MS[unit!]!;
-      if (!Number.isFinite(ms)) return {};
+      if (!Number.isFinite(ms)) return undefined;
     }
     const resetAt = new Date(now + ms);
-    return Number.isFinite(resetAt.getTime()) ? { resetAt: resetAt.toISOString() } : {};
+    return Number.isFinite(resetAt.getTime()) ? resetAt.toISOString() : undefined;
   }
-  const absolute = QUOTA_ABSOLUTE_RESET.exec(reset);
+  const absolute = QUOTA_ABSOLUTE_RESET.exec(trimmed);
   if (absolute) {
     const [, month, day, year, hours, minutes] = absolute;
     const resetAt = quotaResetDate(month!, day!, year!, hours!, minutes!);
-    return resetAt ? { resetAt: resetAt.toISOString() } : {};
+    return resetAt ? resetAt.toISOString() : undefined;
   }
-  // The exact official notice remains quota exhaustion even when its reset
-  // wording is new; never invent a timestamp or treat it as assistant output.
-  return {};
+  return undefined;
+}
+
+export function quotaExhaustion(text: string, now = Date.now()): { resetAt?: string } | undefined {
+  const notice = text.replace(/\r\n?/gu, "\n").trim();
+  if (notice.startsWith(QUOTA_NOTICE_PREFIX)) {
+    const suffix = notice.slice(QUOTA_NOTICE_PREFIX.length);
+    if (!suffix) return {};
+    const reset = QUOTA_NOTICE_RESET.exec(suffix)?.[1];
+    if (!reset) return undefined;
+    const resetAt = parseQuotaResetAt(reset, now);
+    // The exact official notice remains quota exhaustion even when its reset
+    // wording is new; never invent a timestamp or treat it as assistant output.
+    return resetAt ? { resetAt } : {};
+  }
+  if (!notice.includes("\n") && QUOTA_BANNER_HEAD.test(notice)) {
+    const match = QUOTA_BANNER_RESET.exec(notice);
+    const reset = match?.[2];
+    const resetAt = reset
+      ? parseQuotaResetAt(reset, now) ?? (match[1] ? parseQuotaResetAt(`in ${reset}`, now) : undefined)
+      : undefined;
+    return resetAt ? { resetAt } : {};
+  }
+  return undefined;
+}
+
+// agy answers an oversized prompt with this plain-text notice as an ordinary
+// end_turn reply that reports no usage.
+const CONTEXT_OVERFLOW = /^The input token count exceeds the maximum number of tokens allowed \(\d+\)(?:; input token count: \d+)?\.?$/u;
+
+export function contextOverflow(text: string): string | undefined {
+  const notice = text.trim();
+  return CONTEXT_OVERFLOW.test(notice) ? `Antigravity context overflow: ${notice}` : undefined;
 }

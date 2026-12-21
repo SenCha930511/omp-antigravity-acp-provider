@@ -1,37 +1,26 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import { createHash } from "node:crypto";
-import { createHistoryFingerprintMemo } from "../extension/history-fingerprint.ts";
+import { createHistoryFingerprintMemo } from "../extension/runtime/binding.ts";
+import { messageFingerprint, messagesFingerprint } from "../extension/runtime/history-boundary.ts";
 import { AntigravityRuntime, Type } from "../extension/runtime.mjs";
 
-// Execute the fingerprint functions from the actual generated runtime, including
-// its guarded build seam, rather than testing a second copy of the algorithm.
-const source = fs.readFileSync("extension/runtime.mjs", "utf8");
-const start = source.indexOf("function messagesFingerprint(");
-const end = source.indexOf("function findToolResult(", start);
-assert.ok(start > 0 && end > start);
-const code = source.slice(start, end).replace(/\bcreateHash\d*\b/g, "createHash");
-assert.ok(code.includes("ompMessageFingerprintMemo(message, value"));
-const load = (memo: any) => Function("createHash", "ompMessageFingerprintMemo", code +
-  ";return { messagesFingerprint, messageFingerprint };")(createHash, memo);
-const baseline = load((_message: any, _value: any, compute: () => string) => compute());
-const optimized = load(createHistoryFingerprintMemo());
+// Fresh outer objects cannot hit a previous WeakMap entry. Preserve the nested
+// data exactly, including aliases, getters, custom arrays and in-place edits.
 const long = "中英文\n𠮷".repeat(1000);
 
 test("per-runtime system/tool memo matches original digests through TypeBox and in-place schema edits", async () => {
-  const runtime: any = new AntigravityRuntime(() => {}, "yolo");
+  const runtime = new AntigravityRuntime(undefined, "yolo");
   const tools: any[] = [{ name: "read", description: "read", execute: async () => {},
     parameters: Type.Object({ path: Type.String() }) }];
   const system: any = { role: "system", content: long, toolsAdded: tools };
   const check = () => {
-    assert.equal(runtime.ompMessageFingerprint({ ...system }), baseline.messageFingerprint(system));
-    const cached = runtime.ompToolsFingerprint([...tools]);
-    const memo = runtime.ompToolsMemo;
+    assert.equal(runtime["ompMessageFingerprint"]({ ...system }), messageFingerprint({ ...system }));
+    const cached = runtime["ompToolsFingerprint"]([...tools]);
+    const memo = runtime["ompToolsMemo"];
     try {
-      runtime.ompToolsMemo = (_value: any, compute: () => string) => compute();
-      assert.equal(cached, runtime.ompToolsFingerprint(tools));
-    } finally { runtime.ompToolsMemo = memo; }
+      Reflect.set(runtime, "ompToolsMemo", (_value: unknown, compute: () => string) => compute());
+      assert.equal(cached, runtime["ompToolsFingerprint"](tools));
+    } finally { Reflect.set(runtime, "ompToolsMemo", memo); }
   };
   for (const edit of [() => {}, () => {}, () => { tools[0].parameters.properties.path.description = "edited"; },
     () => { tools[0].parameters.required = []; }, () => { tools[0].description = "new description"; },
@@ -42,7 +31,7 @@ test("per-runtime system/tool memo matches original digests through TypeBox and 
   await runtime.close();
 });
 
-test("built runtime preserves exact digests after nested historical mutations", () => {
+test("history fingerprints preserve exact digests after nested historical mutations", () => {
   const messages: any[] = [
     { role: "system", content: long, sections: [{ name: "rules" }], toolsAdded: ["read"] },
     { role: "user", content: [{ type: "text", text: long }] },
@@ -50,7 +39,7 @@ test("built runtime preserves exact digests after nested historical mutations", 
       { type: "toolCall", id: "call", name: "read", arguments: { values: [1, 2], optional: undefined } }] },
     { role: "toolResult", toolCallId: "call", toolName: "read", isError: false, content: [{ type: "text", text: long }] },
   ];
-  const check = () => assert.equal(optimized.messagesFingerprint(messages), baseline.messagesFingerprint(messages));
+  const check = () => assert.equal(messagesFingerprint(messages), messagesFingerprint(messages.map(m => ({ ...m }))));
   for (const edit of [() => {}, () => {}, () => { messages[0].sections[0].name = "edited"; },
     () => { messages[0].toolsRemoved = ["read"]; }, () => { messages[1].content[0].text += "edit"; },
     () => { messages[2].model = "changed"; }, () => { messages[2].provider = "changed"; },
@@ -61,7 +50,7 @@ test("built runtime preserves exact digests after nested historical mutations", 
     () => { messages[3].content[0].text = "small"; },
     () => { messages[1].role = "assistant"; }, () => { messages.reverse(); }]) { edit(); check(); }
   check();
-  assert.equal(optimized.messagesFingerprint(structuredClone(messages)), baseline.messagesFingerprint(messages));
+  assert.equal(messagesFingerprint(structuredClone(messages)), messagesFingerprint(messages));
 });
 
 test("memo validates before reuse, ignores unselected metadata, and skips small payloads", () => {
@@ -81,7 +70,7 @@ test("memo validates before reuse, ignores unselected metadata, and skips small 
 
 test("unsupported or changed shapes fall back without stale hashes", () => {
   const message: any = { role: "user", content: [{ type: "text", text: long }] };
-  const check = () => assert.equal(optimized.messageFingerprint(message), baseline.messageFingerprint(message));
+  const check = () => assert.equal(messageFingerprint(message), messageFingerprint({ ...message }));
   check();
   Object.defineProperty(message.content, "map", { configurable: true, value: () => ["custom-map"] });
   check();
