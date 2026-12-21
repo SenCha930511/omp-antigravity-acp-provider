@@ -10,7 +10,13 @@ import { z } from "zod";
 
 import { loadConfig, type RuntimeUpdateMode } from "./config.ts";
 import { usableApiKey } from "./constants.ts";
-import { resolveAntigravityAcpDirectory, resolveAntigravityAcpLaunch, type AntigravityLaunch } from "./acp/antigravity.ts";
+import {
+	inspectAntigravityAuth,
+	isAntigravityLoggedOut,
+	resolveAntigravityAcpDirectory,
+	resolveAntigravityAcpLaunch,
+	type AntigravityLaunch,
+} from "./acp/antigravity.ts";
 import { AntigravityAcpConnection } from "./acp/connection.ts";
 import { AcpOperationTimeoutError, AntigravityAcpError, errorMessage } from "./acp/errors.ts";
 import { resolveManagedAcpCommand, type DirectCommand, type RuntimeLaunchPlan } from "./launch.ts";
@@ -115,6 +121,8 @@ export interface RuntimeUpdateStatus {
 export interface ManagedConfigOptions {
 	/** Explicit adapter config.json path (e.g. OMP's stateDir/config.json). */
 	configPath?: string;
+	/** "managed" ignores ambient AGY_ACP_BIN / PATH / ~/.local/bin overrides. */
+	mode?: ManagedEnsureMode;
 }
 
 function resolveManagedLaunch(): AntigravityLaunch | undefined {
@@ -123,15 +131,28 @@ function resolveManagedLaunch(): AntigravityLaunch | undefined {
 	return { command: managed.command, args: [...managed.args], source: "managed" };
 }
 
-export function inspectRuntimeSetup(options: ManagedConfigOptions = {}): RuntimeSetupStatus {
-	let launch: AntigravityLaunch | undefined;
+function resolveLaunchForMode(mode: ManagedEnsureMode = "auto"): AntigravityLaunch | undefined {
+	if (mode === "managed") return resolveManagedLaunch();
 	try {
-		launch = resolveAntigravityAcpLaunch();
+		return resolveAntigravityAcpLaunch();
 	} catch {
-		// Not installed.
+		return undefined;
 	}
+}
+
+function managedInstalledVersion(launch: AntigravityLaunch | undefined, mode: ManagedEnsureMode = "auto"): string | undefined {
+	if (launch?.source === "managed") return readInstallRecord(path.dirname(launch.command))?.version;
+	if (mode === "managed" && !launch) {
+		return readInstallRecord(path.join(runtimeRoot(), "current"))?.version;
+	}
+	return undefined;
+}
+
+export function inspectRuntimeSetup(options: ManagedConfigOptions = {}): RuntimeSetupStatus {
+	const mode = options.mode ?? "auto";
+	const launch = resolveLaunchForMode(mode);
 	const key = platformKey();
-	const installedVersion = launch?.source === "managed" ? readInstallRecord(path.dirname(launch.command))?.version : undefined;
+	const installedVersion = managedInstalledVersion(launch, mode);
 	const approvedVersion = latestManifestRelease(readCachedManifest()?.manifest ?? readBundledRuntimeManifest()).version;
 	return {
 		installed: launch !== undefined,
@@ -225,23 +246,22 @@ export async function prepareManagedRuntime(
 	};
 }
 
-export async function checkAntigravityAcpUpdate(force = false): Promise<RuntimeUpdateStatus> {
+export async function checkAntigravityAcpUpdate(
+	force = false,
+	options: ManagedConfigOptions = {},
+): Promise<RuntimeUpdateStatus> {
+	const mode = options.mode ?? "auto";
 	const key = platformKey();
 	const { release, officialVersion } = await resolveLatestRelease(key, force);
-	let launch: AntigravityLaunch | undefined;
-	try {
-		launch = resolveAntigravityAcpLaunch();
-	} catch {
-		// Missing runtimes are install candidates.
-	}
-	const installedVersion = launch?.source === "managed" ? readInstallRecord(path.dirname(launch.command))?.version : undefined;
+	const launch = resolveLaunchForMode(mode);
+	const installedVersion = managedInstalledVersion(launch, mode);
 	return {
 		...(installedVersion ? { installedVersion } : {}),
 		latestVersion: officialVersion,
 		approvedVersion: release.version,
 		updateAvailable: installedVersion === undefined || compareRuntimeVersions(installedVersion, release.version) < 0,
 		approvalPending: compareRuntimeVersions(release.version, officialVersion) < 0,
-		managed: launch === undefined || launch.source === "managed",
+		managed: mode === "managed" || launch === undefined || launch.source === "managed",
 		...(launch ? { launch } : {}),
 	};
 }
@@ -251,7 +271,8 @@ export async function updateAntigravityAcpRuntime(
 	options: ManagedConfigOptions = {},
 ): Promise<{ version: string; changed: boolean; binary: string }> {
 	configureDefaultAuth();
-	const selected = inspectRuntimeSetup(options).launch;
+	const mode = options.mode ?? "auto";
+	const selected = mode === "managed" ? undefined : inspectRuntimeSetup(options).launch;
 	if (selected && selected.source !== "managed") {
 		throw new AntigravityAcpError(
 			"spawn",
@@ -275,6 +296,35 @@ async function ensureOnce(
 	seams: ManagedInstallSeams = {},
 ): Promise<void> {
 	configureDefaultAuth();
+	const updateMode = loadConfig(seams.configPath).runtimeUpdates;
+	const currentDir = path.join(runtimeRoot(), "current");
+	const envOverride = process.env.AGY_ACP_BIN?.trim();
+	let hasEnvOverride = false;
+	if (envOverride) {
+		const expanded = envOverride === "~" || envOverride.startsWith("~/") || envOverride.startsWith("~\\")
+			? path.join(os.homedir(), envOverride.slice(2))
+			: envOverride;
+		try {
+			fs.accessSync(expanded, fs.constants.X_OK);
+			hasEnvOverride = fs.statSync(expanded).isFile();
+		} catch {
+			hasEnvOverride = false;
+		}
+	}
+	// Repair lost execute bits BEFORE launch resolution so a non-executable
+	// agy_acp_server.par neither bypasses manual/notify policies nor falls
+	// through to an unverified PATH executable in auto mode.
+	let repairedDir: string | undefined;
+	if ((mode === "managed" || !hasEnvOverride) && fs.existsSync(currentDir)) {
+		repairedDir = currentDir;
+		try {
+			repairRuntimeExecutablePermissions(currentDir);
+		} catch (error) {
+			// Automatic mode can reinstall a damaged payload; manual/notify keep
+			// the existing fail-closed behavior rather than silently updating.
+			if (updateMode !== "automatic") throw error;
+		}
+	}
 	let managedLaunch: AntigravityLaunch | undefined;
 	if (mode === "managed") {
 		// Never let AGY_ACP_BIN (e.g. a stale adapter wrapper) blind managed
@@ -289,14 +339,11 @@ async function ensureOnce(
 		if (launch && launch.source !== "managed") return;
 		managedLaunch = launch;
 	}
-	const updateMode = loadConfig(seams.configPath).runtimeUpdates;
 	const managedDirectory = managedLaunch ? path.dirname(managedLaunch.command) : undefined;
-	if (managedDirectory) {
+	if (managedDirectory && managedDirectory !== repairedDir) {
 		try {
 			repairRuntimeExecutablePermissions(managedDirectory);
 		} catch (error) {
-			// Automatic mode can reinstall a damaged payload; manual/notify keep
-			// the existing fail-closed behavior rather than silently updating.
 			if (updateMode !== "automatic") throw error;
 		}
 	}
@@ -1097,16 +1144,24 @@ function pointCurrentAt(root: string, destination: string): void {
 
 function configureDefaultAuth(): void {
 	const directory = resolveAntigravityAcpDirectory();
+	if (isAntigravityLoggedOut(directory)) return;
 	const settingsFile = path.join(directory, "settings.json");
 	const tokenFile = path.join(directory, "acp_token.json");
 	const cliTokenFile = path.join(directory, "antigravity-oauth-token");
 	if (fs.existsSync(tokenFile) || fs.existsSync(cliTokenFile)) return;
 	let settings: Record<string, unknown> = {};
-	try {
-		settings = JSON.parse(fs.readFileSync(settingsFile, "utf8")) as Record<string, unknown>;
-		if (settings.auth && typeof settings.auth === "object") return;
-	} catch {
+	if (fs.existsSync(settingsFile)) {
+		try {
+			const parsed: unknown = JSON.parse(fs.readFileSync(settingsFile, "utf8"));
+			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+			settings = parsed as Record<string, unknown>;
+			if (settings.auth && typeof settings.auth === "object") return;
+		} catch {
+			// Never overwrite a corrupt settings.json file.
+			return;
+		}
 	}
+	if (inspectAntigravityAuth(directory).status === "gcp-adc") return;
 	fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
 	const type = usableApiKey(process.env.GEMINI_API_KEY) ? "gemini-api-key" : "oauth-personal";
 	const temporary = `${settingsFile}.${randomUUID()}.tmp`;

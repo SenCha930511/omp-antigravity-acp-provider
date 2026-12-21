@@ -84,12 +84,14 @@ function parseAdapterConfig(parsed: unknown, seed: AdapterConfigSeed): AdapterCo
   if (record.sharedDaemon !== undefined && typeof record.sharedDaemon !== "boolean") {
     throw new Error("sharedDaemon must be boolean");
   }
+  const rawPermissions = record.permissions === "auto-edit" ? "auto_edit" : record.permissions;
+  const rawRuntimeUpdates = record.runtimeUpdates === "off" ? "manual" : record.runtimeUpdates;
   return {
-    permissions: record.permissions === "default" || record.permissions === "auto_edit"
-      || record.permissions === "yolo" || record.permissions === "follow"
-      ? record.permissions : DEFAULTS.permissions,
-    runtimeUpdates: record.runtimeUpdates === "automatic" || record.runtimeUpdates === "notify" || record.runtimeUpdates === "manual"
-      ? record.runtimeUpdates : DEFAULTS.runtimeUpdates,
+    permissions: rawPermissions === "default" || rawPermissions === "auto_edit"
+      || rawPermissions === "yolo" || rawPermissions === "follow"
+      ? rawPermissions : DEFAULTS.permissions,
+    runtimeUpdates: rawRuntimeUpdates === "automatic" || rawRuntimeUpdates === "notify" || rawRuntimeUpdates === "manual"
+      ? rawRuntimeUpdates : DEFAULTS.runtimeUpdates,
     runtimeSource: runtimeSource ?? DEFAULTS.runtimeSource,
     nativeTools: record.nativeTools ?? seed.nativeTools ?? DEFAULTS.nativeTools,
     debugToolUpdates: record.debugToolUpdates ?? seed.debugToolUpdates ?? DEFAULTS.debugToolUpdates,

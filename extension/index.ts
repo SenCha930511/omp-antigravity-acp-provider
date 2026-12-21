@@ -75,6 +75,7 @@ import {
   inspectRuntimeSetup,
   inspectSharedDaemons,
   loadConfig,
+  migrateLegacyConfig,
   planToolProjection,
   prepareManagedRuntime,
   registerSessionStoreMutationObserver,
@@ -327,6 +328,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
   const toolPolicyPath = path.join(stateDir, "omp-tools.json");
   const contextPath = path.join(stateDir, "context.json");
   // Preserve restrictive legacy permissions before merged defaults are derived.
+  migrateLegacyConfig(configPath);
   loadConfig(configPath);
   let legacyContextSettings: ContextSettings;
   try {
@@ -1145,7 +1147,13 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     getDiagnosticsStatus: () => diagnostics.status(),
     isWarmupEnabled: () => warmupEnabled,
     async updateManagedRuntime({ checkOnly, onProgress }) {
-      const plan = await inspectRuntimeLaunchPlan(stateDir).catch(() => undefined);
+      const runtimeSource = loadAdapterConfig(configPath).runtimeSource;
+      let plan: RuntimeLaunchPlan | undefined;
+      try {
+        plan = await inspectRuntimeLaunchPlan(stateDir);
+      } catch (error) {
+        if (runtimeSource === "cli") throw error;
+      }
       if (plan && plan.source !== "managed") {
         return {
           mode: checkOnly ? "check" : "update",
@@ -1155,7 +1163,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
         };
       }
       if (checkOnly) {
-        const status = await checkAntigravityAcpUpdate(true);
+        const status = await checkAntigravityAcpUpdate(true, { configPath, mode: "managed" });
         return {
           mode: "check",
           channel: status.managed ? "managed" : (status.launch?.source ?? "missing"),
@@ -1172,9 +1180,12 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       if (roleTurns.size > 0 || runtimes.values().some(bundle => bundle.isBusy())) {
         throw new Error("Wait for active Antigravity requests to finish before updating the managed runtime.");
       }
-      const updated = await updateAntigravityAcpRuntime(onProgress, { configPath });
+      const updated = await updateAntigravityAcpRuntime(onProgress, { configPath, mode: "managed" });
       if (updated.changed) {
         await closePool();
+        await stopSharedDaemons(stateDir);
+        invalidateQuota();
+        invalidateCatalog();
         readiness = undefined;
         launchPlan = undefined;
         selectedLaunchPlan = undefined;
