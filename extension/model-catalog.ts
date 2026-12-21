@@ -8,6 +8,8 @@ export interface AdvertisedModel {
   selector?: boolean;
   thoughtLevels?: string[];
   defaultThoughtLevel?: string;
+  contextWindow?: number;
+  maxTokens?: number;
 }
 export interface PublicCatalogModel {
   id: string;
@@ -30,6 +32,10 @@ export function validId(value: unknown): value is string {
     value === value.trim() && !/[\u0000-\u001f\u007f]/u.test(value);
 }
 
+function validLimit(value: unknown, min: number, max: number): boolean {
+  return value === undefined || (typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max);
+}
+
 export function readModels(value: unknown): AdvertisedModel[] {
   if (!Array.isArray(value) || value.length > 2048) return [];
   return value.filter((model): model is AdvertisedModel => Boolean(model) && typeof model === "object" && validId(model.modelId) &&
@@ -37,7 +43,9 @@ export function readModels(value: unknown): AdvertisedModel[] {
     (model.selector === undefined || typeof model.selector === "boolean") &&
     (model.thoughtLevels === undefined || (Array.isArray(model.thoughtLevels) &&
       model.thoughtLevels.length <= 64 && model.thoughtLevels.every(validId))) &&
-    (model.defaultThoughtLevel === undefined || validId(model.defaultThoughtLevel)));
+    (model.defaultThoughtLevel === undefined || validId(model.defaultThoughtLevel)) &&
+    validLimit(model.contextWindow, 4096, 16_777_216) &&
+    validLimit(model.maxTokens, 1, 1_048_576));
 }
 
 export function thoughtRoute(modelId: string, effort: string): string {
@@ -93,7 +101,13 @@ export const PARTNER_FALLBACK_MODELS: readonly PublicCatalogModel[] = [
   publicModel("gpt-oss-120b", "GPT-OSS-120b"),
 ];
 
-function publicModel(id: string, name: string, map: Record<string, string> = {}, current?: string): PublicCatalogModel {
+function publicModel(
+  id: string,
+  name: string,
+  map: Record<string, string> = {},
+  current?: string,
+  advertised?: { contextWindow?: number; maxTokens?: number },
+): PublicCatalogModel {
   const efforts = EFFORTS.filter(effort => map[effort]);
   const known = knownModelMetadata(id);
   const defaultLevel = current && (efforts as readonly string[]).includes(current) ? current
@@ -101,9 +115,10 @@ function publicModel(id: string, name: string, map: Record<string, string> = {},
   return {
     id, name, api: "antigravity-acp-provider", provider: "antigravity-acp-provider", baseUrl: "",
     reasoning: efforts.length > 0, input: ["text", "image"],
-    // These are conservative client metadata defaults, not inferred server limits.
-    contextWindow: known?.contextWindow ?? UNKNOWN_MODEL_LIMITS.contextWindow,
-    maxTokens: known?.maxTokens ?? UNKNOWN_MODEL_LIMITS.maxTokens,
+    // Prefer ACP-reported context/output limits when discovered; fall back to
+    // the known CloudCode-observed table and then the conservative floor.
+    contextWindow: advertised?.contextWindow ?? known?.contextWindow ?? UNKNOWN_MODEL_LIMITS.contextWindow,
+    maxTokens: advertised?.maxTokens ?? known?.maxTokens ?? UNKNOWN_MODEL_LIMITS.maxTokens,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     ...(efforts.length ? {
       thinkingLevelMap: Object.fromEntries(EFFORTS.map(effort => [effort, map[effort] ?? null])),
@@ -114,7 +129,7 @@ function publicModel(id: string, name: string, map: Record<string, string> = {},
 
 export function projectCatalog(value: unknown): PublicCatalogModel[] {
   const records = readModels(value);
-  const groups = new Map<string, { name: string; map: Record<string, string>; count: number }>();
+  const groups = new Map<string, { name: string; map: Record<string, string>; count: number; contextWindow?: number; maxTokens?: number }>();
   for (const record of records) {
     if (record.selector) continue;
     const legacy = splitLegacyEffort(record.modelId);
@@ -122,6 +137,8 @@ export function projectCatalog(value: unknown): PublicCatalogModel[] {
     const group = groups.get(legacy.base) ?? { name: record.name.replace(/\s*\((?:off|minimal|low|medium|high|xhigh|max)\)\s*$/i, ""), map: {}, count: 0 };
     group.map[legacy.effort] = record.modelId;
     group.count = Object.keys(group.map).length;
+    if (group.contextWindow === undefined && record.contextWindow !== undefined) group.contextWindow = record.contextWindow;
+    if (group.maxTokens === undefined && record.maxTokens !== undefined) group.maxTokens = record.maxTokens;
     groups.set(legacy.base, group);
   }
   const emitted = new Set<string>();
@@ -132,7 +149,10 @@ export function projectCatalog(value: unknown): PublicCatalogModel[] {
       const map = Object.fromEntries((record.thoughtLevels ?? [])
         .filter(level => (EFFORTS as readonly string[]).includes(level))
         .map(level => [level, thoughtRoute(record.modelId, level)]));
-      models.push(publicModel(record.modelId, record.name || record.modelId, map, record.defaultThoughtLevel));
+      models.push(publicModel(record.modelId, record.name || record.modelId, map, record.defaultThoughtLevel, {
+        ...(record.contextWindow !== undefined ? { contextWindow: record.contextWindow } : {}),
+        ...(record.maxTokens !== undefined ? { maxTokens: record.maxTokens } : {}),
+      }));
       emitted.add(record.modelId);
       continue;
     }
@@ -140,7 +160,12 @@ export function projectCatalog(value: unknown): PublicCatalogModel[] {
     const group = legacy ? groups.get(legacy.base) : groups.get(record.modelId);
     const id = group && group.count > 1 && legacy ? legacy.base : record.modelId;
     if (emitted.has(id)) continue;
-    models.push(publicModel(id, group?.name || record.name || id, group?.map));
+    const contextWindow = group?.contextWindow ?? record.contextWindow;
+    const maxTokens = group?.maxTokens ?? record.maxTokens;
+    models.push(publicModel(id, group?.name || record.name || id, group?.map, undefined, {
+      ...(contextWindow !== undefined ? { contextWindow } : {}),
+      ...(maxTokens !== undefined ? { maxTokens } : {}),
+    }));
     emitted.add(id);
   }
   return models;

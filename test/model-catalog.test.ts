@@ -206,3 +206,76 @@ test("CatalogStore closes discovery session before discarding and closing the co
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("ACP-discovered contextWindow and maxTokens override static limits and validate bounds", () => {
+  const valid = advertisedRecord(state(["gemini-helium"], ["low", "high"]), "gemini-helium", "Gemini Helium", {
+    contextWindow: 1_048_576,
+    maxTokens: 131_072,
+  });
+  assert.equal(valid.contextWindow, 1_048_576);
+  assert.equal(valid.maxTokens, 131_072);
+
+  const [projected] = projectCatalog([
+    valid,
+    { modelId: "claude-opus-5-5", name: "Claude Opus 5.5", selector: true, contextWindow: 500_000 },
+    { modelId: "legacy-x-low", name: "Legacy X (low)", contextWindow: 262_144 },
+    { modelId: "legacy-x-high", name: "Legacy X (high)" },
+  ]);
+  assert.equal(projected?.contextWindow, 1_048_576);
+  assert.equal(projected?.maxTokens, 131_072);
+
+  const all = projectCatalog([
+    valid,
+    { modelId: "claude-opus-5-5", name: "Claude Opus 5.5", selector: true, contextWindow: 500_000 },
+    { modelId: "legacy-x-low", name: "Legacy X (low)", contextWindow: 262_144 },
+    { modelId: "legacy-x-high", name: "Legacy X (high)" },
+  ]);
+  assert.equal(all[1]?.contextWindow, 500_000);
+  assert.equal(all[1]?.maxTokens, 128_000); // falls back to KNOWN_MODEL_LIMITS
+  assert.equal(all[2]?.contextWindow, 262_144); // inherited from grouped variant
+
+  assert.equal(readModels([{ modelId: "bad-ctx", name: "Bad", contextWindow: 100 }]).length, 0);
+  assert.equal(readModels([{ modelId: "bad-max", name: "Bad", maxTokens: 0 }]).length, 0);
+  assert.equal(readModels([{ modelId: "bad-float", name: "Bad", contextWindow: 8192.5 }]).length, 0);
+});
+
+test("CatalogStore captures dynamic contextWindow from usage_update during model discovery", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-catalog-usage-"));
+  const contextUsage = new Map<string, { used: number; size: number; rev: number; promptStartRev: number }>();
+  const sizes: Record<string, number> = { "gemini-helium": 1_048_576, "claude-opus-5-5": 1_000_000 };
+  try {
+    const store = new CatalogStore(
+      path.join(dir, "models-cache.json"),
+      {} as SessionCleanup,
+      async () => {},
+      () => [],
+      async () => {},
+      () => ({
+        contextUsage,
+        async initialize() { return { protocolVersion: 1, agentCapabilities: {}, authMethods: [] }; },
+        async authenticate() {},
+        async newSession() {
+          contextUsage.set("disc-2", { used: 0, size: 1_048_576, rev: 1, promptStartRev: 0 });
+          return { sessionId: "disc-2", ...state(["gemini-helium", "claude-opus-5-5"]) };
+        },
+        async setModel(sessionId: string, modelId: string) {
+          const size = sizes[modelId];
+          if (size !== undefined && contextUsage.get(sessionId)?.size !== size) {
+            contextUsage.set(sessionId, { used: 0, size, rev: 2, promptStartRev: 0 });
+          }
+        },
+        getSessionState() { return state(["gemini-helium", "claude-opus-5-5"]); },
+        async closeSession() { return true; },
+        async discardSession() {},
+        async close() {},
+      }) as unknown as TierConnection,
+    );
+    const models = await store.discoverModels();
+    assert.deepEqual(models.map(m => [m.modelId, m.contextWindow]), [
+      ["gemini-helium", 1_048_576],
+      ["claude-opus-5-5", 1_000_000],
+    ]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

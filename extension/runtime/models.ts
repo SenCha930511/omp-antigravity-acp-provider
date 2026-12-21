@@ -35,6 +35,7 @@ export const KNOWN_MODEL_LIMITS: Readonly<Record<string, { contextWindow: number
 	"gemini-4-argon": { contextWindow: 1_048_576, maxTokens: 65_536 },
 	"gemini-4-hydrogen": { contextWindow: 1_048_576, maxTokens: 262_144 },
 	"gemini-4-neon": { contextWindow: 1_048_576, maxTokens: 65_536 },
+	"gemini-helium": { contextWindow: 1_048_576, maxTokens: 65_536 },
 	"gemini-pro-orchestrator": { contextWindow: 1_048_576, maxTokens: 262_144 },
 	"gemini-pro-orchestrator-g1-pro": { contextWindow: 1_048_576, maxTokens: 65_536 },
 	"gemini-pro-orchestrator-argon": { contextWindow: 1_048_576, maxTokens: 65_536 },

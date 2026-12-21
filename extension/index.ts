@@ -108,6 +108,10 @@ export function offlineFallbackModels(): PublicCatalogModel[] {
       { modelId: "gemini-4-hydrogen-medium", name: "Gemini 4 Hydrogen (medium)" },
       { modelId: "gemini-4-hydrogen-high", name: "Gemini 4 Hydrogen (high)" },
       { modelId: "gemini-4-hydrogen-xhigh", name: "Gemini 4 Hydrogen (xhigh)" },
+      { modelId: "gemini-helium-low", name: "Gemini Helium (low)" },
+      { modelId: "gemini-helium-medium", name: "Gemini Helium (medium)" },
+      { modelId: "gemini-helium-high", name: "Gemini Helium (high)" },
+      { modelId: "gemini-helium-xhigh", name: "Gemini Helium (xhigh)" },
     ]),
     ...PARTNER_FALLBACK_MODELS,
   ];

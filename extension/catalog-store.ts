@@ -192,13 +192,31 @@ export class CatalogStore {
       discoveredSession = session.sessionId;
       const modern = choices(selector(session, "model"));
       if (modern.length) {
+        const usageMap = connection.contextUsage instanceof Map ? connection.contextUsage : undefined;
+        // agy acp emits usage_update.size asynchronously after session/new and
+        // whenever switching to a model with a different context window.
+        if (usageMap && !usageMap.get(session.sessionId)?.size) {
+          const deadline = Date.now() + 500;
+          while (!usageMap.get(session.sessionId)?.size && Date.now() < deadline) {
+            await new Promise<void>(resolve => setTimeout(resolve, 25));
+          }
+        }
         const models: AdvertisedModel[] = [];
         for (const option of modern) {
           // Model changes can alter reasoning choices; inspect each model's
           // confirmed configuration rather than sharing one global tier list.
           try {
             await connection.setModel(session.sessionId, option.value);
-            models.push(advertisedRecord(connection.getSessionState(session.sessionId), option.value, option.name));
+            if (usageMap) {
+              await new Promise<void>(resolve => setTimeout(resolve, 150));
+            }
+            const contextWindow = usageMap?.get(session.sessionId)?.size;
+            models.push(advertisedRecord(
+              connection.getSessionState(session.sessionId),
+              option.value,
+              option.name,
+              contextWindow !== undefined ? { contextWindow } : undefined,
+            ));
           } catch {
             // An advertised preview/retired model can reject selection without
             // making the remaining models unusable.

@@ -348,10 +348,13 @@ test("awaitContinuation honors queue-mode steer after tool return and cleans up 
   }
 });
 
-test("loginGoogle disposes headless relay temp dir if createConnection throws and honors pre-aborted signals", async () => {
-  const prevMode = process.env.PI_ANTIGRAVITY_ACP_OAUTH_MODE;
-  process.env.PI_ANTIGRAVITY_ACP_OAUTH_MODE = "manual";
-  const beforeDirs = new Set(fs.readdirSync(os.tmpdir()).filter(name => name.startsWith("pi-antigravity-oauth-")));
+test("loginGoogle honors pre-aborted signals and uses `agy login`, not ACP authenticate", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-login-stub-"));
+  const log = path.join(dir, "calls.log");
+  const stub = path.join(dir, "agy");
+  fs.writeFileSync(stub, `#!/bin/sh\necho "$@" >> "${log}"\nexit 0\n`, { mode: 0o755 });
+  const prevBin = process.env.OMP_ACP_LOGIN_BIN;
+  process.env.OMP_ACP_LOGIN_BIN = stub;
   try {
     let spawns = 0;
     const runtime = new AntigravityRuntime(() => {
@@ -364,21 +367,12 @@ test("loginGoogle disposes headless relay temp dir if createConnection throws an
     await assert.rejects(runtime.verifyApiKey("AIza-test-key", preAborted), /abort|cancel/i);
     assert.equal(spawns, 0);
 
-    if (process.platform !== "win32") {
-      await assert.rejects(
-        runtime.loginGoogle(undefined, undefined, {
-          showAuthorizationUrl() {},
-          promptForCallback: async () => "http://127.0.0.1:1/cb?code=x&state=y",
-        }),
-        /sync spawn boom/,
-      );
-      const afterDirs = fs.readdirSync(os.tmpdir()).filter(name => name.startsWith("pi-antigravity-oauth-"));
-      const leaked = afterDirs.filter(name => !beforeDirs.has(name));
-      assert.deepEqual(leaked, []);
-    }
+    await assert.rejects(runtime.loginGoogle(), /sync spawn boom/);
+    assert.equal(fs.readFileSync(log, "utf8").trim(), "login --status");
   } finally {
-    if (prevMode === undefined) delete process.env.PI_ANTIGRAVITY_ACP_OAUTH_MODE;
-    else process.env.PI_ANTIGRAVITY_ACP_OAUTH_MODE = prevMode;
+    if (prevBin === undefined) delete process.env.OMP_ACP_LOGIN_BIN;
+    else process.env.OMP_ACP_LOGIN_BIN = prevBin;
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 

@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { AcpFailure, acpFailureHint, classifyAcpFailure, isAcpFailure, type AcpFailureContext } from "../acp-errors.ts";
 import { isFixedTerminalNotice } from "../agent-notices.ts";
 import { ToolRelay, resolveRelayConfig, relayControlTool, projectedMcpName, TOOL_RELAY_CONTROL_NAME } from "./tools/relay.ts";
@@ -85,7 +86,6 @@ import {
 export { MANAGED_AUTH_MARKER, PERMISSION_RESULT_KIND, PERMISSION_TOOL_NAME, usableApiKey } from "./constants.ts";
 import { mapSessionUpdate } from "./acp/events.ts";
 import { ensureAntigravityAcpReady } from "./managed.ts";
-import { HeadlessOAuthRelay, shouldUseHeadlessOAuth } from "./acp/headless-oauth.ts";
 import {
 	PiMcpBridge,
 	piToolFingerprint,
@@ -486,6 +486,54 @@ function defaultQuotaRefreshDelay(signal: AbortSignal, delayMs: number): Promise
 		signal.removeEventListener("abort", onAbort);
 		clearTimeout(timer);
 	});
+}
+
+/** Official sign-in: the agy CLI's own `agy login` (credentials are shared with
+ * `agy acp` through the system keyring). `--status` exits 0 when signed in.
+ * With `--no-browser` the CLI prints the Google URL and reads the pasted
+ * authorization code (or callback URL) from stdin. */
+function runAgy(args: string[], options: {
+	env?: NodeJS.ProcessEnv;
+	signal?: AbortSignal;
+	timeoutMs: number;
+	interactive?: { onUrl: (url: string) => void; promptForCode: (signal: AbortSignal) => Promise<string> };
+}): Promise<number> {
+	return new Promise((resolve, reject) => {
+		const signals = [AbortSignal.timeout(options.timeoutMs), ...(options.signal ? [options.signal] : [])];
+		const piped = options.interactive !== undefined;
+		const child = spawn(process.env.OMP_ACP_LOGIN_BIN?.trim() || "agy", args, {
+			stdio: piped ? ["pipe", "pipe", "ignore"] : "ignore",
+			env: options.env ?? process.env,
+			signal: AbortSignal.any(signals),
+		});
+		const prompt = new AbortController();
+		let announced = false;
+		let buffer = "";
+		child.stdout?.on("data", (chunk: Buffer) => {
+			buffer = (buffer + chunk.toString("utf8")).slice(-64 * 1024);
+			const url = /https:\/\/accounts\.google\.com\/\S+/u.exec(buffer)?.[0];
+			if (!announced && url && options.interactive) {
+				announced = true;
+				options.interactive.onUrl(url);
+				options.interactive.promptForCode(prompt.signal)
+					.then((code) => { child.stdin?.write(`${code.trim()}\n`); child.stdin?.end(); })
+					.catch(() => child.kill());
+			}
+		});
+		child.on("error", (error) => {
+			prompt.abort();
+			reject(options.signal?.aborted ? abortError() : new AntigravityAcpError("auth", `Unable to run \`agy ${args.join(" ")}\`: ${(error as Error).message}`));
+		});
+		child.on("exit", (code) => { prompt.abort(); resolve(code ?? 1); });
+	});
+}
+
+function wantsManualLogin(): boolean {
+	const mode = process.env.OMP_ACP_LOGIN_MODE?.trim().toLowerCase();
+	if (mode === "manual") return true;
+	if (mode === "browser") return false;
+	if (process.env.SSH_CONNECTION || process.env.SSH_CLIENT || process.env.SSH_TTY) return true;
+	return process.platform === "linux" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY;
 }
 
 export class AntigravityRuntime {
@@ -993,16 +1041,34 @@ export class AntigravityRuntime {
 		if (this.ensureAgent) await ensureAntigravityAcpReady(onProgress);
 		if (signal?.aborted) throw abortError();
 		this.assertEpoch(epoch);
-		const useManualOAuth = manualInteraction !== undefined && shouldUseHeadlessOAuth();
-		const relay = useManualOAuth ? new HeadlessOAuthRelay() : undefined;
 		if (accountId && tried?.has(accountId)) {
 			throw new AntigravityAcpError("auth", "Antigravity account " + accountId + " was already tried in this login");
 		}
 		const resolvedAccountId = accountId ?? this.currentAccountId;
 		const geminiHome = this.accountGeminiHomeFor(resolvedAccountId);
-		const loginEnv = relay
-			? { ...relay.env, ...(geminiHome ? { GEMINI_HOME: geminiHome } : {}) }
-			: (geminiHome ? { ...process.env, GEMINI_HOME: geminiHome } : undefined);
+		const loginEnv = geminiHome ? { ...process.env, GEMINI_HOME: geminiHome } : undefined;
+		const args = (extra: string[]) => ["login", ...extra];
+		const status = await runAgy(args(["--status"]), { ...(loginEnv ? { env: loginEnv } : {}), ...(signal ? { signal } : {}), timeoutMs: 15_000 });
+		this.assertEpoch(epoch);
+		if (status === 0) {
+			onProgress?.("Antigravity CLI is already signed in.");
+		} else {
+			const manual = manualInteraction !== undefined && wantsManualLogin();
+			onProgress?.(manual ? "Open the Google sign-in URL and paste the authorization code." : "Complete the Google sign-in in your browser (agy login)...");
+			const code = await runAgy(args(manual ? ["--no-browser"] : []), {
+				...(loginEnv ? { env: loginEnv } : {}),
+				...(signal ? { signal } : {}),
+				timeoutMs: 10 * 60_000,
+				...(manual && manualInteraction ? {
+					interactive: {
+						onUrl: (url: string) => manualInteraction.showAuthorizationUrl(url, "Open this URL in a browser on your local machine, sign in, then paste the authorization code (or the full callback URL) below."),
+						promptForCode: (promptSignal: AbortSignal) => manualInteraction.promptForCallback(promptSignal),
+					},
+				} : {}),
+			});
+			this.assertEpoch(epoch);
+			if (code !== 0) throw new AntigravityAcpError("auth", `\`agy login\` did not complete (exit ${code})`);
+		}
 		let connection: AntigravityAcpConnection | undefined;
 		try {
 			connection = this.createConnection({
@@ -1010,53 +1076,12 @@ export class AntigravityRuntime {
 				...(geminiHome ? { accountGeminiHome: geminiHome } : {}),
 				...(loginEnv ? { env: loginEnv } : {}),
 			}, resolvedAccountId);
-			const initialize = await connection.initialize(signal);
-			this.assertEpoch(epoch);
-			const method = initialize.authMethods?.find((candidate) =>
-				/log\s*in\s+with\s+google|google\s+account|oauth-personal/iu.test(
-					`${candidate.id} ${candidate.name}`,
-				),
-			);
-			if (!method) throw new AntigravityAcpError("auth", "Antigravity ACP did not advertise Google login");
-			const authentication = connection.authenticate(
-				{ methodId: method.id },
-				signal,
-				relay ? 10 * 60_000 : undefined,
-			);
-			void authentication.catch(() => undefined);
-			if (relay && manualInteraction) {
-				const captured = await raceAuthentication(relay.waitForAuthorization(signal), authentication);
-				if (captured.authenticated) {
-					onProgress?.("Antigravity reused the saved Google login.");
-				} else {
-					const instructions =
-						"Open this URL in a browser on your local machine. After Google redirects to localhost, the page may fail to load; copy the complete localhost URL from the browser address bar and paste it below.";
-					manualInteraction.showAuthorizationUrl(captured.value.url, instructions);
-					const promptController = new AbortController();
-					let entered: Awaited<ReturnType<typeof raceAuthentication<string>>>;
-					try {
-						entered = await raceAuthentication(
-							manualInteraction.promptForCallback(promptController.signal),
-							authentication,
-						);
-					} catch (error) {
-						promptController.abort();
-						throw error;
-					}
-					if (entered.authenticated) {
-						promptController.abort();
-					} else {
-						await relay.forwardCallback(entered.value, captured.value, signal);
-					}
-				}
-			}
-			await authentication;
+			await connection.initialize(signal);
 			this.assertEpoch(epoch);
 			const session = await connection.newSession(process.cwd(), signal);
 			try { this.assertEpoch(epoch); } finally { await connection.discardSession?.(session.sessionId); }
 			this.assertEpoch(epoch);
 		} finally {
-			relay?.dispose();
 			await connection?.close();
 		}
 	}
@@ -4179,16 +4204,6 @@ function cancelPiTools(binding: Binding, reason: string, resetDelivery = true): 
 		pending.resolve({ content: [{ type: "text", text: reason }], isError: true });
 	}
 	binding.pendingTools.clear();
-}
-
-async function raceAuthentication<T>(
-	step: Promise<T>,
-	authentication: Promise<void>,
-): Promise<{ authenticated: true } | { authenticated: false; value: T }> {
-	return Promise.race([
-		step.then((value) => ({ authenticated: false as const, value })),
-		authentication.then(() => ({ authenticated: true as const })),
-	]);
 }
 
 // A live agy process never refreshes its OAuth token; the first model call
