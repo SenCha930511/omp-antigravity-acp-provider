@@ -191,20 +191,25 @@ exit 0`);
   assert.equal(resolveAcpPermissionProfile(repeated, "yolo").wireMode, "default");
   assert.equal(resolveAcpPermissionProfile(repeated, "yolo").autoApproveProcess, true);
 
-  for (const marker of ["1", "0", undefined, ""]) {
-    const childEnv = freshEnv();
-    if (marker !== undefined) childEnv.OMP_ACP_DANGEROUSLY_SKIP_PERMISSIONS = marker;
-    fs.rmSync(argvRecord, { force: true });
-    const launch = resolveLaunchSpawn(plan);
-    assert.equal(launch.command, wrapper);
-    assert.deepEqual(launch.args, []);
-    const result = spawnSync(launch.command, [...launch.args, "--fixture-argument"], { env: childEnv, encoding: "utf8" });
-    assert.equal(result.status, 0, result.stderr);
-    const argv = fs.readFileSync(argvRecord, "utf8").trimEnd().split("\n");
-    assert.equal(argv.filter(value => value === "--dangerously-skip-permissions").length, marker === "1" ? 1 : 0,
-      `dangerous flag count with marker ${JSON.stringify(marker)}`);
-    assert.deepEqual(argv.slice(0, 2), ["acp", "--app_data_dir=antigravity-acp"]);
-    assert.equal(argv.at(-1), "--fixture-argument");
+  for (const agent of [undefined, "", "code-reviewer", "agent with spaces"]) {
+    for (const marker of ["1", "0", undefined, ""]) {
+      const childEnv = freshEnv();
+      if (agent !== undefined) childEnv.OMP_ACP_AGENT = agent;
+      if (marker !== undefined) childEnv.OMP_ACP_DANGEROUSLY_SKIP_PERMISSIONS = marker;
+      fs.rmSync(argvRecord, { force: true });
+      const launch = resolveLaunchSpawn(plan);
+      assert.equal(launch.command, wrapper);
+      assert.deepEqual(launch.args, []);
+      const result = spawnSync(launch.command, [...launch.args, "--fixture-argument"], { env: childEnv, encoding: "utf8" });
+      assert.equal(result.status, 0, result.stderr);
+      const argv = fs.readFileSync(argvRecord, "utf8").trimEnd().split("\n");
+      const expected = ["acp", "--app_data_dir=antigravity-acp"];
+      if (agent) expected.push("--agent", agent);
+      if (marker === "1") expected.push("--dangerously-skip-permissions");
+      expected.push("--fixture-argument");
+      assert.deepEqual(argv, expected,
+        `argv with agent ${JSON.stringify(agent)} and marker ${JSON.stringify(marker)}`);
+    }
   }
 
   // The wrapper bytes are pinned: any replacement fails before spawning.
@@ -260,7 +265,7 @@ for (const version of ["1.4.5", "1.0.0"]) {
   assert.equal(plan.managedVersion, undefined);
 }
 
-// A CLI without a usable `acp --version` is never selected.
+// A CLI without any usable version probe is never selected.
 for (const script of ["exit 1", "echo prerelease"]) {
   stubAgy(script);
   setManagedVersion("1.4.5");
@@ -271,6 +276,84 @@ for (const script of ["exit 1", "echo prerelease"]) {
   assert.equal(plan.installManaged, true);
   assert.deepEqual(plan.target, { kind: "direct", value: { command: managedBinary(), args: [] } });
   assert.equal(env.AGY_ACP_BIN, undefined);
+}
+
+// Antigravity 1.6.1 rejects `agy acp --version` but serves ACP: the fallback
+// verifies `acp --help` and takes the top-level `--version`. The old
+// `acp --version` path still wins first when it works.
+{
+  removeAgy();
+  stubAgy(`case "$1 $2" in
+  "acp --version") echo "acp: unknown option --version" >&2; exit 2 ;;
+  "acp --help") exit 0 ;;
+  "--version ") echo "agy 1.6.1" ;;
+esac`);
+  setManagedVersion("1.0.0");
+  const env = freshEnv();
+  const stateDir = freshStateDir();
+  const plan = await planFor(stateDir, { env });
+  assert.equal(plan.source, "cli");
+  assert.equal(plan.cliVersion, "1.6.1");
+  assert.equal(plan.managedVersion, "1.0.0");
+  assert.equal(env.AGY_ACP_BIN, undefined);
+  const script = fs.readFileSync(wrapperPath(stateDir), "utf8");
+  assert.match(script, /acp --app_data_dir=antigravity-acp/);
+}
+
+// `acp --help` failing proves the CLI has no ACP subcommand even though the
+// top-level `--version` reports a valid version: never selected.
+{
+  removeAgy();
+  stubAgy(`case "$1 $2" in
+  "acp --version") exit 2 ;;
+  "acp --help") echo "unknown command acp" >&2; exit 1 ;;
+  "--version ") echo "agy 1.6.1" ;;
+esac`);
+  setManagedVersion("1.4.5");
+  const env = freshEnv();
+  const stateDir = freshStateDir();
+  const plan = await planFor(stateDir, { env });
+  assert.equal(plan.source, "managed");
+  assert.equal(plan.installManaged, true);
+  assertPlanUntouched(stateDir, env, "acp-less CLI with valid top-level version");
+}
+
+// A fallback whose top-level `--version` fails or prints no semver is
+// rejected even when `acp --help` succeeds.
+for (const versionProbe of [`exit 1`, `echo prerelease`]) {
+  removeAgy();
+  stubAgy(`case "$1 $2" in
+  "acp --version") exit 2 ;;
+  "acp --help") exit 0 ;;
+  "--version ") ${versionProbe} ;;
+esac`);
+  setManagedVersion("1.4.5");
+  const env = freshEnv();
+  const stateDir = freshStateDir();
+  const plan = await planFor(stateDir, { env });
+  assert.equal(plan.source, "managed");
+  assert.equal(plan.installManaged, true);
+  assertPlanUntouched(stateDir, env, `unparseable fallback version (${versionProbe})`);
+}
+
+// A pre-aborted signal cancels the whole probe including the fallback, so an
+// aborting caller never selects the CLI through the new path.
+{
+  removeAgy();
+  stubAgy(`case "$1 $2" in
+  "acp --version") exit 2 ;;
+  "acp --help") exit 0 ;;
+  "--version ") echo "agy 1.6.1" ;;
+esac`);
+  setManagedVersion("1.4.5");
+  const env = freshEnv();
+  const stateDir = freshStateDir();
+  const controller = new AbortController();
+  controller.abort();
+  const plan = await planFor(stateDir, { env, signal: controller.signal });
+  assert.equal(plan.source, "managed");
+  assert.equal(plan.installManaged, true);
+  assertPlanUntouched(stateDir, env, "aborted probe");
 }
 
 // No CLI on PATH keeps the managed runtime.
@@ -455,7 +538,9 @@ if (process.platform !== "win32") {
   const script = fs.readFileSync(wrapper, "utf8");
   assert.match(script, /^@echo off\r\n/);
   assert.match(script, /acp --app_data_dir=antigravity-acp/);
-  assert.match(script, /if "%OMP_ACP_DANGEROUSLY_SKIP_PERMISSIONS%"=="1" set "OMP_ACP_EXTRA=--dangerously-skip-permissions"/);
+  assert.match(script, /if not defined OMP_ACP_AGENT goto launch\r\nsetlocal EnableDelayedExpansion\r\nif not "!OMP_ACP_AGENT!"=="" goto launch_with_agent\r\nendlocal\r\ngoto launch\r\n:launch_with_agent\r\n/);
+  assert.match(script, /--agent "!OMP_ACP_AGENT!" %OMP_ACP_EXTRA% %\*\r\n/);
+  assert.doesNotMatch(script, /%OMP_ACP_AGENT%/);
   assert.doesNotMatch(script, /if defined[^\r\n]*\(/);
   // No credential copy: an unconditional `copy /y` here could replace a newer
   // ACP token with an older CLI one and ignores GEMINI_HOME.

@@ -61,6 +61,32 @@ test("a rejected cut tries an earlier step once and sends only the completed suf
   assert.equal(f.diagnostics.status().recoveries.recent.at(-1)?.replayedMessages, 2);
 });
 
+test("unknown history after an anchor cannot consume a rewind, dispatch, or replace the checkpoint", async t => {
+  const f = await fixture(t);
+  f.start({ onPrompt: [answer, second, third] });
+  const root = await f.begin();
+  await f.begin({}, [...root, user("withdrawn")]);
+  const saved = await f.checkpoint();
+  let grants = 0;
+  const navigation = { epoch: 1, isCurrent: () => true, identity: () => "unknown" as const,
+    claimRewind: () => ++grants === 1 };
+  const bad: any = { ...root.at(-1), content: [{ type: "text", text: "unchanged" }, { type: "future", text: "SECRET" }] };
+  const next = user("changed");
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const result = await f.turn([...root, user("intermediate"), bad, next], { navigation });
+    assert.equal(result.stopReason, "error");
+    assert.match(result.errorMessage!, /message 4, block 2/i, "the separate system prompt is not a history entry");
+    assert.doesNotMatch(result.errorMessage!, /SECRET/);
+    assert.deepEqual(await f.checkpoint(), saved);
+  }
+  assert.equal(grants, 0);
+  assert.equal(f.methods("new").length, 1);
+  assert.equal(f.methods("prompt").length, 2);
+  assert.equal(f.methods("fork").length, 0);
+  await f.begin({ navigation }, [...root, next]);
+  assert.deepEqual(f.methods("fork").map(p => p._meta.jetbrains.air.fork.messageId), ["step-12"]);
+});
+
 test("uncertain fork outcome stops without a second fork, new session, or prompt", async t => {
   const f = await fixture(t);
   f.start({ onPrompt: [answer, second], onFork: ["uncertain"] });
