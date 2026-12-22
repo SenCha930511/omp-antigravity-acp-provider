@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -42,36 +42,35 @@ function gateScript(gate: string) {
   return path.resolve(import.meta.dirname, `../scripts/verify-warm-${gate}-live.mjs`);
 }
 
-test("only an independently verified rewind transcript enables this server build", t => {
+test("rewind checks the entire transcript without changing the OMP profile", t => {
   const home = mkdtempSync(path.join(os.tmpdir(), "omp-test-rewind-gate-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const script = gateScript("rewind");
-  const evidence = path.join(home, "antigravity-acp-provider", "warm-rewind-verified.json");
+  const state = path.join(home, "antigravity-acp-provider");
   const args = ["--live", "--agy", path.resolve(privateMarker)];
   for (const catalog of ["none", "neon-only"]) {
     const pass = cli(home, script, args, catalog);
     assert.equal(pass.status, 0, pass.err);
     assert.equal(pass.err, "");
-    assert.deepEqual(JSON.parse(readFileSync(evidence, "utf8")), {
-      version: 1, agentName: "Antigravity ACP Server", agentVersion: "1.5.32",
-    });
+    assert.deepEqual(JSON.parse(pass.out), { scenario: "rewind", version: "1.5.32", result: "passed" });
+    assert.equal(existsSync(state), false);
   }
   // The peer reports success, but its final grandchild inherited the wrong
-  // cut. A final answer alone or the first successful hop cannot enable it.
+  // cut. A final answer alone or the first successful hop is not a pass.
   const failed = cli(home, script, args, "wrong-ancestor");
   assert.equal(failed.status, 1);
   assert.deepEqual(JSON.parse(failed.err), { scenario: "chain-ancestor", result: "failed", stage: "transcript" });
-  assert.equal(existsSync(evidence), false);
+  assert.equal(existsSync(state), false);
 });
 
 for (const fault of ["wrong-marker", "repeated"]) {
-  test(`a ${fault} tool permission cannot enable rewind`, t => {
+  test(`a ${fault} tool permission fails the rewind scenario`, t => {
     const home = mkdtempSync(path.join(os.tmpdir(), "omp-test-permission-"));
     t.after(() => rmSync(home, { recursive: true, force: true }));
     const result = cli(home, gateScript("rewind"), ["--live"], fault);
     assert.equal(result.status, 1);
     assert.deepEqual(JSON.parse(result.err), { scenario: "tool", result: "failed", stage: "activity" });
-    assert.equal(existsSync(path.join(home, "antigravity-acp-provider", "warm-rewind-verified.json")), false);
+    assert.equal(existsSync(path.join(home, "antigravity-acp-provider")), false);
   });
 }
 

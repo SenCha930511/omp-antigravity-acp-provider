@@ -34,12 +34,14 @@ for (const restart of [false, true]) test(`A → B → A → B uses two real ACP
 for (const interrupted of [{ ...cancel, thought: "private thought" }, { ...cancel, text: "partial answer" }]) {
   test(`cancel after ${"thought" in interrupted ? "thinking" : "visible output"} keeps earlier anchors across restart`, async t => {
     const f = await fixture(t);
-    const first = f.start({ onPrompt: [longAnswer, interrupted] });
+    const first = f.start({ version: "1.5.30", onPrompt: [longAnswer, interrupted] });
     const root = await f.begin();
     await f.cancelled(root);
     await first.close();
-    f.start({ onPrompt: [third] });
+    f.start({ version: "1.6.1", onPrompt: [third] });
     await f.begin({}, [...root, user("changed")]);
+    assert.equal(f.methods("new").length, 1);
+    assert.equal(f.methods("fork").length, 1);
     assert.equal(f.methods("fork")[0]._meta.jetbrains.air.fork.messageId, "step-12");
     assert.doesNotMatch(JSON.stringify(f.methods("prompt").at(-1)), /CANCELLED_PRIVATE|partial answer|真实回答|private thought/);
   });
@@ -135,14 +137,14 @@ test("a stale navigation epoch cannot publish or dispatch the prepared child", a
   assert.deepEqual(await f.store.readDirectory(chat), before);
 });
 
-test("zero-output cancellation still forks after restart without extended capability evidence", async t => {
+test("zero-output cancellation forks at the same saved answer after restart", async t => {
   const f = await fixture(t);
-  const first = f.start({ verified: false, onPrompt: [longAnswer, cancel] });
+  const first = f.start({ onPrompt: [longAnswer, cancel] });
   const root = await f.begin();
   await f.cancelled(root);
   const parent = await f.checkpoint();
   await first.close();
-  f.start({ verified: false, onPrompt: [third] });
+  f.start({ onPrompt: [third] });
   await f.begin({}, [...root, user("edit after restart")]);
   const child = await f.checkpoint();
   assert.notEqual(child.acpSessionId, parent.acpSessionId);
@@ -179,10 +181,10 @@ for (const failure of ["missing", "uncertain"]) test(`restart: ${failure} resume
   }
 });
 
-for (const [verified, policy] of [[false, undefined], [false, "new policy"], [true, "new policy"]] as const)
-test(`a conflicting same-text answer marker is not an append (verified=${verified}, policy=${policy})`, async t => {
+for (const policy of [undefined, "new policy"])
+test(`a conflicting same-text answer marker restores the original branch (policy=${policy})`, async t => {
   const f = await fixture(t);
-  f.start({ verified, onPrompt: [answer, answer, second] });
+  f.start({ onPrompt: [answer, answer, second] });
   const a = await f.begin();
   const idA = (await f.checkpoint()).acpSessionId;
   const navigation = { epoch: 2, isCurrent: () => true, identity: () => "unknown" as const, claimRewind: () => true };
@@ -192,7 +194,7 @@ test(`a conflicting same-text answer marker is not an append (verified=${verifie
   await f.begin({ policy }, [...a, user("continue original")]);
   const target = f.methods("prompt").at(-1)?.sessionId;
   assert.notEqual(target, idB);
-  if (verified) assert.equal(target, idA);
+  assert.equal(target, idA);
   assert.equal(f.methods("fork").length, 0);
 });
 
@@ -316,12 +318,15 @@ for (const parked of [false, true]) test(`a new connection cannot reuse a manage
   assert.deepEqual(discarded, []);
 });
 
-test("an unverified build cannot apply extended fork semantics", async t => {
+test("editing a completed turn uses the saved anchor even on an older server build", async t => {
   const f = await fixture(t);
-  f.start({ verified: false, onPrompt: [answer, second] });
+  f.start({ version: "1.5.30", onPrompt: [answer, second, third] });
   const root = await f.begin();
   await f.begin({}, [...root, user("old")]);
   await f.begin({}, [...root, user("changed")]);
-  assert.equal(f.methods("fork").length, 0);
-  assert.equal(f.methods("new").length, 2);
+  assert.deepEqual(f.methods("fork").map(p => p._meta.jetbrains.air.fork.messageId), ["step-12"]);
+  assert.equal(f.methods("new").length, 1);
+  const prompt = f.methods("prompt").at(-1)?.prompt;
+  assert.deepEqual(prompt?.at(-1), { type: "text", text: "changed" });
+  assert.doesNotMatch(JSON.stringify(prompt), /ORIGINAL_PRIVATE|真实回答|old|answer A/);
 });

@@ -11,7 +11,7 @@ import { TierConnection } from "../extension/tier-connection.ts";
 
 const agent = path.resolve("test/fixtures/fork-tier-wire-agent.mjs");
 const evidence = (): OmpModelPromptEvidence => ({
-  messageId: undefined, continuedPhysicalPrompt: false, anchorInvalidated: false, sawMutedOrHiddenActivity: false,
+  messageId: undefined, anchorInvalidated: false, sawMutedOrHiddenActivity: false,
   finalOutput: "none",
 });
 const request = (sessionId: string, text: string) => ({ sessionId, prompt: [{ type: "text" as const, text }] });
@@ -54,7 +54,6 @@ for (const [prompt, chunks, expected] of [
     assert.deepEqual(seen, chunks);
     assert.equal(captured.messageId, expected);
     assert.equal(captured.finalOutput, expected ? "identified" : "unidentified");
-    assert.equal(captured.continuedPhysicalPrompt, prompt.startsWith("continue-first"));
   });
 }
 

@@ -433,18 +433,19 @@ function isForkMatch(match: HistoryMatch): match is ForkMatch {
 
 export function planRecovery(
 	matches: readonly HistoryMatch[], retainedEnd: number, loadedSessionId: string | undefined,
-	canResume: boolean, canFork: boolean,
+	canAttach: boolean,
 ): RecoveryPlan {
 	let resume: HistoryMatch | undefined;
 	let fork: ForkMatch | undefined;
 	for (const match of matches) {
 		if (match.unseenStart > retainedEnd) continue;
 		const loaded = match.acpSessionId === loadedSessionId;
+		if (!loaded && !canAttach) continue;
 		if (match.kind === "head") {
 			if (match.unseenStart !== retainedEnd) continue;
 			if (loaded) return { kind: "continue", match };
-			if (canResume) resume ??= match;
-		} else if (canFork && isForkMatch(match) &&
+			resume ??= match;
+		} else if (isForkMatch(match) &&
 			(!fork || match.unseenStart > fork.unseenStart || match.unseenStart === fork.unseenStart && loaded)) {
 			fork = match;
 		}

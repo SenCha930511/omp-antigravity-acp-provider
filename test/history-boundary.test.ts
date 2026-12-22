@@ -69,14 +69,13 @@ test("cancelled, in-flight and incomplete heads do not hide a prior settled anch
     const record = directory({ ...branch("A", end, [start]), ...flags });
     assert.deepEqual(matchHistory(record, target, 4, "policy").map(m => [m.kind, m.messageId]), [["anchor", "step-300"]]);
   }
-  const legacy = directory({ ...branch("A", end), ompCancelledCheckpoint: true });
-  legacy.ompForkEvidence = { kind: "cancelled-base", messageId: "step-300", base: start };
-  assert.deepEqual(matchHistory(legacy, target, 4, "policy"), []);
+  const cancelled = directory({ ...branch("A", end), ompCancelledCheckpoint: true });
+  assert.deepEqual(matchHistory(cancelled, target, 4, "policy"), []);
 });
 
 test("only a trusted final physical output can locate a settled end_turn", () => {
   const evidence = { messageId: "step-9", finalOutput: "identified" as const, anchorInvalidated: false,
-    continuedPhysicalPrompt: true, sawMutedOrHiddenActivity: false };
+    sawMutedOrHiddenActivity: false };
   assert.equal(mintTurnAnchor(end, evidence, "end_turn", true)?.messageId, "step-9");
   for (const change of [{ messageId: "step-09" }, { messageId: undefined }, { finalOutput: "unidentified" as const },
     { finalOutput: undefined }, { anchorInvalidated: true }, { sawMutedOrHiddenActivity: true }]) {
@@ -94,14 +93,14 @@ test("same-visible retries require identity even if one source is unavailable; s
   const record = directory(a, b);
   const ambiguous = matchHistory(record, target, 4, "policy");
   assert.deepEqual(ambiguous.map(m => m.unseenStart), [2, 2]);
-  const fork = planRecovery(ambiguous, 4, "parked", true, true);
+  const fork = planRecovery(ambiguous, 4, "parked", true);
   assert.equal(fork.kind, "fork");
   assert.equal(fork.match.messageId, "step-7");
   const marked = context(...history.slice(0, 3), assistant([text("second")], retry), user("next"));
   const selected = matchHistory(record, marked, 4, "policy");
   assert.deepEqual(selected.filter(m => m.unseenStart === 4).map(m => m.acpSessionId), ["parked"]);
   const confirmed = matchHistory(record, target, 4, "policy", b => b.boundaryId === retry ? "confirmed" : "unknown");
-  assert.equal(planRecovery(confirmed, 4, "active", true, true).kind, "resume");
+  assert.equal(planRecovery(confirmed, 4, "active", true).kind, "resume");
   assert.deepEqual(matchHistory(record, marked, 4, "policy", () => "conflict"), []);
   const offline = directory(a, { ...b, history: { ...b.history, unavailable: true } });
   assert.deepEqual(matchHistory(offline, target, 4, "policy").map(m => m.unseenStart), [2]);
@@ -226,16 +225,15 @@ test("planner prefers full heads, then deepest eligible cut rather than largest 
   const deeper = { ...end, messageId: "step-2" };
   const record = directory(branch("A", end, [start]), branch("B", end, [deeper]));
   const matches = matchHistory(record, target, 4, "policy");
-  const live = planRecovery(matches, 4, "B", true, true);
+  const live = planRecovery(matches, 4, "B", true);
   assert.equal(live.kind, "continue");
   assert.equal(live.match.acpSessionId, "B");
-  assert.equal(planRecovery(matches, 4, undefined, true, true).kind, "resume");
-  const fork = planRecovery([...matches].reverse(), 6, "A", true, true);
+  assert.equal(planRecovery(matches, 4, undefined, true).kind, "resume");
+  const fork = planRecovery([...matches].reverse(), 6, "A", true);
   assert.equal(fork.kind, "fork");
   assert.equal(fork.match.messageId, "step-2");
-  const fallback = planRecovery(matches.filter(m => m !== fork.match), 6, "A", true, true);
+  const fallback = planRecovery(matches, 6, "A", false);
   assert.equal(fallback.kind, "fork");
   assert.equal(fallback.match.messageId, "step-300");
-  assert.equal(planRecovery(matches, 6, "A", true, false).kind, "cold");
-  assert.equal(planRecovery(matches, 4, undefined, false, false).kind, "cold");
+  assert.equal(planRecovery(matches, 4, undefined, false).kind, "cold");
 });

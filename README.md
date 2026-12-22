@@ -324,9 +324,9 @@ By default a new user message waits for the active ACP turn to finish (`OMP_ACP_
 
 ### Editing a previous request or returning to a branch
 
-If you cancel before any answer, reasoning or tool activity and edit just the last request, the adapter can continue from the previous answer without replaying the conversation. This requires a saved main session, a verified message boundary and an official `agy` server (1.5.31 or later) advertising ACP `session/fork`. An unchanged failure retry stays on the original session.
+Warm recovery is automatic, including after restarting OMP or upgrading `agy`. You can edit a request before any output, during reasoning, after a partial answer, or several turns later. The adapter reuses a saved ACP session when its history matches. Otherwise, it requests `session/fork` at the latest matching completed answer and sends only the missing history and your new request.
 
-On a verified server build, you can also edit after reasoning, a partial answer or several completed turns. Returning to a saved branch reuses its ACP session when the history matches. Otherwise, the adapter forks at the latest verified common answer and sends only the missing history and your new request. OMP's menu Retry can undo and rerun the same text when the host supplies navigation evidence. It is distinct from `/retry` after a failed request. Rewinding a conversation does not undo changes already made by tools.
+OMP's menu Retry can undo and rerun the same text when the host supplies navigation evidence. An unchanged `/retry` after a failed request stays on the original session. Rewinding a conversation does not undo changes already made by tools.
 
 The adapter keeps up to four inactive branches per conversation and 32 fork points per branch. The usual 30-day history retention applies. The adapter stores fingerprints and tool-delivery proofs, not copies of prompts, answers or tool results. If a result is still owed to a branch, the adapter keeps it separate and stops rather than guessing when it cannot verify delivery.
 
@@ -336,7 +336,7 @@ If a non-system message contains an unsupported content block or invalid tool ar
 
 If no safe position is available, the adapter rebuilds from OMP history. Both a missing history suffix and a full replay use the same `maxColdSeedSteps` limit (default 6). A replay over the limit asks OMP to compact before sending any history. A timeout or an unknown fork outcome stops the request rather than risking duplicate execution.
 
-**Opt-in verification:** From a source checkout, `bun scripts/verify-warm-rewind-live.ts --live` runs real inference with synthetic conversations. It consumes quota and can leave session records in your signed-in `agy` profile. Only a successful run enables extended recovery for that exact server version in the current OMP profile. Restart OMP after verifying. Re-running the check clears the prior verification first. Server upgrades require fresh verification. The original zero-output behavior does not require this check. `bun scripts/verify-warm-fork-live.ts --live` tests that narrower behavior separately.
+**Optional developer tests:** `bun scripts/verify-warm-rewind-live.ts --live` exercises branch recovery and `bun scripts/verify-warm-fork-live.ts --live` tests cancellation before output. Both run real inference with synthetic conversations, consume quota and can leave session records in your signed-in `agy` profile. Neither changes how the adapter recovers sessions.
 
 The adapter rejects duplicate requests while the original turn is active or while a duplicate is queued behind that turn's checkpoint. Pruning old tool results, evicting the oldest images, or updating tools without changing instructions does not make the queued request a new turn. An explicit `/retry` after the turn has finished can still regenerate on the warm session.
 

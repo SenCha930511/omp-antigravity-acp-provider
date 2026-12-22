@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import type { NavigationEvidence } from "../../extension/omp-session-lifecycle.ts";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -24,7 +24,7 @@ export const answer = { text: "真实回答", messageId: "step-12" };
 export const longAnswer = { ...answer, repeat: 120_000 };
 export const cancel = { stopReason: "cancelled" };
 interface Action { text?: string; thought?: string; repeat?: number; messageId?: string; stopReason?: string; tool?: boolean; hold?: boolean }
-interface Script { newId?: string; verified?: boolean; onPrompt?: Action[]; onFork?: string[]; version?: string; resume?: boolean; onResume?: string[] }
+interface Script { newId?: string; onPrompt?: Action[]; onFork?: string[]; version?: string; resume?: boolean; onResume?: string[] }
 interface Turn { navigation?: NavigationEvidence; policy?: string; tools?: Context["tools"]; signal?: AbortSignal; selection?: AntigravityModel }
 interface Frame {
   method: string;
@@ -52,11 +52,6 @@ export async function fixture(t: TestContext, withCleanup = false) {
     await fs.rm(dir, { recursive: true, force: true });
   });
   function start(script: Script = {}, configure?: (connection: TierConnection) => void) {
-    const receipt = path.join(dir, "warm-rewind-verified.json");
-    if (script.verified === false) rmSync(receipt, { force: true });
-    else writeFileSync(receipt, JSON.stringify({
-      version: 1, agentName: "Antigravity ACP Server", agentVersion: script.version ?? "1.5.32",
-    }));
     const runtime = new AntigravityRuntime(options => {
       const log = path.join(dir, `peer-${peers.length}.log`);
       const peer = new TierConnection({ ...options, command: process.execPath,

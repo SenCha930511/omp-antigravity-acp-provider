@@ -3,14 +3,13 @@ import { test } from "node:test";
 import { nextDirectory } from "../extension/session-store.ts";
 import { answer, cancel, fixture, longAnswer, user } from "./fixtures/fork-runtime.ts";
 
-for (const reason of ["unsupported", "rpc-failed", "prefix-mismatch", "assistant-mismatch", "suffix-mismatch", "mode-failed",
-  "no-checkpoint", "had-output", "policy-incompatible", "compaction-pending"]) {
+for (const reason of ["unsupported", "rpc-failed", "prefix-mismatch", "assistant-mismatch", "mode-failed",
+  "no-checkpoint", "policy-incompatible", "compaction-pending"]) {
   test(`long cold replay reports ${reason} without disclosing the transcript`, async t => {
     const f = await fixture(t);
-    f.start({ verified: false, version: reason === "unsupported" ? "1.5.30" : "1.5.31", resume: reason !== "policy-incompatible",
-      onPrompt: [{ ...longAnswer, messageId: reason === "no-checkpoint" ? undefined : answer.messageId },
-        reason === "had-output" ? { ...cancel, text: "partial" } : cancel],
-      onFork: [reason === "mode-failed" ? "unsupported-mode" : "reject"] });
+    f.start({ resume: reason !== "policy-incompatible",
+      onPrompt: [{ ...longAnswer, messageId: reason === "no-checkpoint" ? undefined : answer.messageId }, cancel],
+      onFork: [reason === "unsupported" ? "unsupported" : reason === "mode-failed" ? "unsupported-mode" : "reject"] });
     const history = await f.begin();
     await f.cancelled(history);
     const saved = await f.checkpoint();
@@ -18,13 +17,13 @@ for (const reason of ["unsupported", "rpc-failed", "prefix-mismatch", "assistant
     if (reason === "prefix-mismatch") history[0] = user("MIDDLE_EDIT_PRIVATE");
     if (reason === "assistant-mismatch") history[1] = user("not the expected assistant");
     const messages = [...history, user("EDIT_PRIVATE")];
-    if (reason === "suffix-mismatch") messages.push(user("extra"));
     const result = await f.turn(messages, { policy: reason === "policy-incompatible" ? "new" : undefined });
-    assert.equal(f.methods("fork").length, ["mode-failed", "rpc-failed"].includes(reason) ? 1 : 0);
+    assert.equal(f.methods("fork").length, ["unsupported", "mode-failed", "rpc-failed"].includes(reason) ? 1 : 0);
     assert.equal(f.methods("new").length, 2);
     const events = f.diagnostics.status().rebuilds.recent;
     assert.equal(events.length, 1);
-    assert.equal(events[0].forkFallback, reason);
+    const fallback = reason === "assistant-mismatch" ? "prefix-mismatch" : reason;
+    assert.equal(events[0].forkFallback, fallback);
     if (reason !== "assistant-mismatch") {
       assert.equal(result.stopReason, "error");
       assert.equal(Reflect.get(result, "errorRequiresCompaction"), true);
@@ -36,12 +35,12 @@ for (const reason of ["unsupported", "rpc-failed", "prefix-mismatch", "assistant
   });
 }
 
-test("an edit invalidating a cancelling legacy turn keeps the original cause through cold startup", async t => {
+test("an edit queued during cancellation reports a missing anchor through cold startup", async t => {
   const old = process.env.OMP_ACP_STEER_MODE;
   process.env.OMP_ACP_STEER_MODE = "steer";
   t.after(() => { if (old === undefined) delete process.env.OMP_ACP_STEER_MODE; else process.env.OMP_ACP_STEER_MODE = old; });
   const f = await fixture(t);
-  f.start({ verified: false, onPrompt: [{ ...longAnswer, messageId: undefined }, { hold: true }] });
+  f.start({ onPrompt: [{ ...longAnswer, messageId: undefined }, { hold: true }] });
   const history = await f.begin();
   const controller = new AbortController();
   const cancelled = f.turn([...history, user("obsolete")], { signal: controller.signal });
@@ -55,7 +54,7 @@ test("an edit invalidating a cancelling legacy turn keeps the original cause thr
 
 test("a shared runtime with cleanup but no upstream PID must not send a fork", async t => {
   const f = await fixture(t);
-  f.start({ verified: false, onPrompt: [answer, cancel] });
+  f.start({ onPrompt: [answer, cancel] });
   const history = await f.begin();
   await f.cancelled(history);
   const peer = f.peers[0];
@@ -66,9 +65,9 @@ test("a shared runtime with cleanup but no upstream PID must not send a fork", a
   assert.equal(f.diagnostics.status().rebuilds.recent.at(-1)?.forkFallback, "unsupported");
 });
 
-test("a rejected second fork rebuilds once without prompting or confirming the cancelled child", async t => {
+test("rejected cuts on both branches rebuild once without prompting or confirming the cancelled child", async t => {
   const f = await fixture(t);
-  f.start({ verified: false, onPrompt: [longAnswer, cancel, cancel], onFork: ["ok", "reject"] });
+  f.start({ onPrompt: [longAnswer, cancel, cancel], onFork: ["ok", "reject", "reject"] });
   const prefix = await f.begin();
   const confirm = t.mock.method(f.peers[0], "confirmReplacement");
   await f.cancelled(prefix);
@@ -76,46 +75,51 @@ test("a rejected second fork rebuilds once without prompting or confirming the c
   const child = await f.checkpoint();
   const response = await f.turn([...prefix, user("third")]);
   assert.match(response.errorMessage ?? "", /warm fork unavailable: rpc-failed/);
-  assert.equal(f.methods("fork").at(-1)?.sessionId, child.acpSessionId);
+  const forks = f.methods("fork");
+  assert.deepEqual(forks.map(frame => frame.sessionId), [forks[0].sessionId, child.acpSessionId, forks[0].sessionId]);
   assert.equal(f.methods("new").length, 2);
   assert.equal(f.methods("prompt").length, 3);
   assert.equal(confirm.mock.callCount(), 0);
 });
 
-test("an undelivered relay result takes priority over a cancelled step", async t => {
+test("a settled relay result stays with the cancelled branch, not the edit", async t => {
   const f = await fixture(t);
-  const runtime = f.start({ verified: false, onPrompt: [answer, cancel] });
+  const runtime = f.start({ onPrompt: [answer, cancel, answer] });
   const history = await f.begin();
   await f.cancelled(history);
   const [binding] = Reflect.get(runtime, "resolvedBindings");
   binding.delivery.adopt([{ callId: "pending", toolName: "read", result: { content: [{ type: "text", text: "PRIVATE" }] } }]);
-  await f.turn([...history, user("changed")]);
-  assert.equal(f.methods("fork").length, 0);
-  assert.equal(f.diagnostics.status().rebuilds.recent.at(-1)?.forkFallback, "open-delivery");
+  const result = await f.turn([...history, user("changed")]);
+  assert.equal(result.stopReason, "stop", result.errorMessage);
+  assert.equal(f.methods("fork").length, 1);
+  assert.doesNotMatch(JSON.stringify(f.methods("prompt").at(-1)), /PRIVATE|<tool_result/);
+  const row = await f.checkpoint();
+  assert.equal(row.ompPendingDeliveries, undefined);
+  assert.equal(row.ompDirectory?.parked[0].ompPendingDeliveries?.[0].callId, "pending");
 });
 
 for (const reason of ["in-flight-checkpoint", "checkpoint-version-mismatch", "cwd-changed", "restore-failed"]) {
   test(`cold overflow explains ${reason} without a warm rebuild event`, async t => {
     const f = await fixture(t);
-    const first = f.start({ verified: false, onPrompt: [longAnswer] });
+    const first = f.start({ onPrompt: [longAnswer] });
     const history = await f.begin();
     await first.close();
     const row = await f.checkpoint();
-    const next = nextDirectory(row, { ...row, ompForkEvidence: undefined,
+    const next = nextDirectory(row, { ...row,
       ompInFlight: reason === "in-flight-checkpoint", ompCheckpointVersion: reason === "checkpoint-version-mismatch" ? 1 : 2,
-      cwd: reason === "cwd-changed" ? "/different" : row.cwd }, { legacy: undefined });
+      cwd: reason === "cwd-changed" ? "/different" : row.cwd });
     assert.equal(await f.store.commitDirectory(row.piSessionId, row.ompDirectory?.revision, next), "committed");
-    f.start({ verified: false, onResume: ["method-not-found"] });
+    f.start({ onResume: ["method-not-found"] });
     const result = await f.turn([...history, user("current")]);
     assert.ok(result.errorMessage?.includes(`(reason: ${reason})`), result.errorMessage);
     assert.deepEqual(f.diagnostics.status().rebuilds.recent, []);
   });
 }
 
-test("a rejected legacy fork records only the final cold recovery and its actual replay", async t => {
+test("a rejected fork records only the final cold recovery and its actual replay", async t => {
   const f = await fixture(t);
   // Both records fit individually, but replaying them together needs one hidden seed prompt.
-  f.start({ verified: false, onPrompt: [{ ...answer, repeat: 10_000 }, cancel], onFork: ["reject"] });
+  f.start({ onPrompt: [{ ...answer, repeat: 10_000 }, cancel], onFork: ["reject"] });
   const history = await f.begin({}, [user("问".repeat(40_000))]);
   await f.cancelled(history);
   f.diagnostics.reset();
@@ -165,7 +169,7 @@ test("append, rewind and branch return report only the successful routes with no
 
 test("a cold start explains overflow without inventing a warm rebuild", async t => {
   const f = await fixture(t);
-  f.start({ verified: false });
+  f.start();
   const result = await f.turn([user("长历史".repeat(160_000)), user("current")]);
   assert.match(result.errorMessage ?? "", /reason: no-saved-session\)/);
   assert.deepEqual(f.diagnostics.status().rebuilds.recent, []);

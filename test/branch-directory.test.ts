@@ -132,21 +132,52 @@ test("expiry uses independent lastUsed timestamps and never hides a healthy sibl
   assert.deepEqual(c.ompDirectory.parked.map(b => b.acpSessionId), ["A"]);
 });
 
-test("an in-flight marker retains earlier general anchors but cannot authorize a prior restricted checkpoint", async t => {
+test("an in-flight marker retains earlier anchors but does not let the head become a parked branch", async t => {
   const store = await fixture(t);
-  const first = nextDirectory(undefined, {
-    ...checkpoint("A"), ompForkEvidence: { kind: "completed", messageId: "step-12" },
-    ompConversationFingerprint: hash("context"), expectedAssistantFingerprint: hash("expected"),
-    ompExpectedAssistantNormalized: hash("normalized"), ompExpectedAssistantHasOutput: true,
-  }, { anchors: [anchor(3)] });
+  const original = anchor(3);
+  const first = nextDirectory(undefined, checkpoint("A"), { anchors: [original] });
   await store.commitDirectory("chat", undefined, first);
   const inFlight = nextDirectory(first, { ...checkpoint("A"), ompInFlight: true });
   await store.commitDirectory("chat", first.ompDirectory.revision, inFlight);
   const saved = await store.get("chat");
-  assert.equal(saved?.ompForkEvidence, undefined);
-  assert.deepEqual(saved?.ompDirectory?.active.anchors, first.ompDirectory.active.anchors);
+  assert.equal(saved?.ompInFlight, true);
+  assert.deepEqual(saved?.ompDirectory?.active.anchors, [original]);
   const after = await publish(store, checkpoint("B"));
   assert.deepEqual(after.ompDirectory.parked, []);
+});
+
+test("old directories restore active and parked anchors independently of obsolete fork metadata", async t => {
+  const store = await fixture(t);
+  const afterCancel = { ...checkpoint("A"), ompCancelledCheckpoint: true, ompCancelledHadOutput: false };
+  const sibling = { ...checkpoint("B"), ompForkUnconfirmed: true as const };
+  const { piSessionId, cwd, ...parkedCheckpoint } = sibling;
+  const active = { generation: 2, lastUsed: afterCancel.lastActive, anchors: [anchor(2)] };
+  const parked = { generation: 3, lastUsed: sibling.lastActive, anchors: [anchor(3)] };
+  const revision = randomUUID();
+  const raw = JSON.stringify([{ ...afterCancel, ompDirectory: {
+    version: 1, revision,
+    active: { ...active, legacy: { kind: "cancelled-base", messageId: "step-12" } },
+    parked: [{ ...parkedCheckpoint, history: { ...parked, legacy: { kind: "completed", messageId: "step-42" } } }],
+  } }]);
+  await fs.writeFile(store.file, raw);
+
+  const restored = await store.readDirectory(piSessionId);
+  assert.deepEqual(restored?.ompDirectory, { version: 1, revision, active, parked: [{ ...parkedCheckpoint, history: parked }] });
+  assert.equal(await fs.readFile(store.file, "utf8"), raw);
+  await publish(store, { ...parkedCheckpoint, piSessionId, cwd });
+  const reopened = (await new AcpSessionStore(store.file).readDirectory(piSessionId))!;
+  assert.equal(reopened.ompForkUnconfirmed, true);
+  assert.deepEqual(reopened.ompDirectory!.active.anchors, parked.anchors);
+  assert.deepEqual(reopened.ompDirectory!.parked[0].history.anchors, active.anchors);
+  const [persisted] = JSON.parse(await fs.readFile(store.file, "utf8"));
+  assert.equal(persisted.ompDirectory.active.legacy, undefined);
+  assert.equal(persisted.ompDirectory.parked[0].history.legacy, undefined);
+
+  assert.equal(await store.clearForkEvidenceIfMatches(piSessionId, "A"), true);
+  const invalidated = (await store.readDirectory(piSessionId))!.ompDirectory!;
+  assert.deepEqual(invalidated.active.anchors, parked.anchors);
+  assert.deepEqual(invalidated.parked[0].history.anchors, []);
+  assert.equal(invalidated.parked[0].history.generation, active.generation + 1);
 });
 
 test("a parked ACP identity cannot be claimed elsewhere, even after a restart", async t => {

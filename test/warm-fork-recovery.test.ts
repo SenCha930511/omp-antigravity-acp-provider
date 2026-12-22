@@ -109,7 +109,7 @@ for (const shortened of [true, false]) test(`MCP cancellation on an empty writer
   assert.equal(response.stopReason, "aborted");
   const row = await f.checkpoint();
   assert.equal(row.ompCancelledHadOutput, false);
-  assert.equal(row.ompForkEvidence, undefined);
+  assert.deepEqual(row.ompDirectory?.active.anchors.map(a => a.messageId), ["step-12"]);
   const edit = await f.turn(shortened ? [...history, user("edited")] : [...boundary.slice(0, -1), user("edited")], options);
   if (shortened) {
     assert.equal(edit.stopReason, "stop", edit.errorMessage);
@@ -232,7 +232,7 @@ for (const failure of ["abort", "compaction", "other-owner"]) test(`undispatched
   assert.equal(row.ompInFlight, false);
   assert.equal(row.ompForkUnconfirmed, true);
   assert.equal(row.acpModelId, model.id);
-  assert.equal(row.ompForkEvidence?.messageId, failure === "abort" ? "step-12" : undefined);
+  assert.deepEqual(row.ompDirectory?.active.anchors.map(a => a.messageId), failure === "abort" ? ["step-12"] : []);
   f.store.save = save;
   f.start({ onPrompt: [answer] });
   assert.equal((await f.turn([...prefix, user("next")])).stopReason, "stop");

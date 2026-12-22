@@ -7,11 +7,8 @@ import os from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import type { InitializeResponse, McpServer, SessionNotification } from "@agentclientprotocol/sdk/unstable";
-import { writeJsonAtomic } from "../extension/fs-atomic.ts";
-import { resolveAdapterStateDir } from "../extension/state-path.ts";
 import { choices, selector } from "../extension/selectors.ts";
-import { isCanonicalForkMessageId, sessionRoutingRequest, supportsReplaceableSystemPrompt,
-  supportsTargetedSessionFork, WARM_REWIND_EVIDENCE } from "../extension/tool-routing.ts";
+import { isCanonicalForkMessageId, sessionRoutingRequest, supportsReplaceableSystemPrompt } from "../extension/tool-routing.ts";
 import type { TierConnection } from "../extension/tier-connection.ts";
 import type { AntigravityConnectionHandlers } from "../extension/runtime/acp/connection.ts";
 
@@ -22,7 +19,7 @@ export type RewindScenario = "zero-v2" | "thinking" | "partial" | "completed-v1"
   "tool" | "multi-turn" | "resume" | "cross-process" | "chain-cut" | "chain-ancestor";
 type Scenario = "fork" | "rewind" | "zero-v1" | RewindScenario;
 type Stage = "arguments" | "initialize" | "capabilities" | "new" | "configure" | "prompt" | "cancel" |
-  "fork" | "unload" | "resume" | "replay" | "transcript" | "tools" | "cleanup" | "evidence" |
+  "fork" | "unload" | "resume" | "replay" | "transcript" | "tools" | "cleanup" |
   "answer" | "usage" | "anchor" | "stop" | "activity" | "policy" | "history" | "receipt";
 interface Progress { scenario: Scenario; stage: Stage }
 interface Resource { close(): Promise<void> }
@@ -46,8 +43,8 @@ interface WarmGate {
 export async function runWarmLive(name: "fork" | "rewind", verify: (gate: WarmGate) => Promise<void>) {
   const progress: Progress = { scenario: name, stage: "arguments" };
   const usage = `Usage: bun scripts/verify-warm-${name}-live.ts --live [--agy /absolute/path/to/agy]${name === "fork" ? " [--cancel-after-ms 100]" : ""}
-Requires a signed-in official agy ACP >= 1.5.31 and Gemini 3.8 Flash or Gemini 4 Neon. Consumes quota and creates ACP sessions.
-Uses a temporary workspace and synthetic data. ACP session history may remain in the agy profile.${name === "rewind" ? "\nRuns a synthetic local MCP tool. Clears prior verification for this OMP profile and records the server version only on a complete pass." : ""}`;
+Requires a signed-in official agy ACP and Gemini 3.8 Flash or Gemini 4 Neon. Consumes quota and creates ACP sessions.
+Uses a temporary workspace and synthetic data. ACP session history may remain in the agy profile.${name === "rewind" ? "\nRuns a synthetic local MCP tool." : ""}`;
   try {
     const { values } = parseArgs({ options: {
       live: { type: "boolean" }, help: { type: "boolean", short: "h" }, agy: { type: "string" },
@@ -64,12 +61,6 @@ Uses a temporary workspace and synthetic data. ACP session history may remain in
     assert.ok(values.agy === undefined || path.isAbsolute(values.agy));
     // TierConnection can otherwise print selector values outside this allowlist.
     delete process.env.OMP_ACP_TRACE;
-    const evidenceFile = name === "rewind" ? path.join(resolveAdapterStateDir(), WARM_REWIND_EVIDENCE) : undefined;
-    if (evidenceFile) {
-      // A failed or interrupted revalidation must not preserve a stale pass.
-      progress.stage = "evidence";
-      await rm(evidenceFile, { force: true });
-    }
     progress.stage = "initialize";
     const cwd = await mkdtemp(path.join(os.tmpdir(), `omp-warm-${name}-live-`));
     const resources: Resource[] = [];
@@ -84,12 +75,6 @@ Uses a temporary workspace and synthetic data. ACP session history may remain in
       } finally {
         await rm(cwd, { recursive: true, force: true });
       }
-    }
-    if (evidenceFile) {
-      progress.stage = "evidence";
-      writeJsonAtomic(evidenceFile, {
-        version: 1, agentName: gate.agent.name, agentVersion: gate.agent.version,
-      });
     }
     console.log(JSON.stringify({ scenario: name, version: gate.agent.version, result: "passed" }));
   } catch {
@@ -197,7 +182,7 @@ async function createGate(command: string, cwd: string, delay: number, progress:
     const connection = track(new TierConnection({ ...options, ompNativeTools: "disabled" }));
     const initialize = await connection.initialize();
     stage("capabilities");
-    assert.ok(initialize.agentInfo && supportsTargetedSessionFork(initialize) && supportsReplaceableSystemPrompt(initialize));
+    assert.ok(initialize.agentInfo && supportsReplaceableSystemPrompt(initialize));
     assert.ok(initialize.agentCapabilities?.sessionCapabilities?.close && initialize.agentCapabilities.loadSession);
     return { connection, agent: initialize.agentInfo, initialize };
   }

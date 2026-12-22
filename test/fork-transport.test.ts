@@ -25,9 +25,9 @@ const peer = String.raw`
     switch (method) {
       case "initialize":
         return reply(id, {protocolVersion: 1, authMethods: [],
-          agentInfo: {name: "Antigravity ACP Server", version: options.version ?? "1.5.31"},
+          agentInfo: {name: "Fixture", version: "1.5.30"},
           agentCapabilities: {sessionCapabilities: {
-            fork: {}, ...(options.close === "unsupported" ? {} : {close: {}}), list: {}, resume: {},
+            ...(options.close === "unsupported" ? {} : {close: {}}), list: {}, resume: {},
           }}});
       case "session/resume": return reply(id, params.sessionId === "conflict" ? {sessionId: "source"} : {});
       case "session/list": return reply(id, {sessions: [], _meta: {methods}});
@@ -78,7 +78,7 @@ async function rpcMethods(connection: BaseConnection): Promise<unknown> {
   return (await connection.listSessions(process.cwd()))._meta?.methods;
 }
 
-test("base fork sends a targeted wire request and keeps both sessions loaded", async t => {
+test("base fork sends the target even without advertised fork support and keeps both sessions loaded", async t => {
   const connection = await fixture(t);
   const child = await connection.forkSession(input);
   assert.deepEqual(child._meta?.request, {
@@ -94,11 +94,7 @@ test("base fork sends a targeted wire request and keeps both sessions loaded", a
   assert.equal((await connection.prompt({ sessionId: "child", prompt: [] })).stopReason, "end_turn");
 });
 
-test("base fork rejects unsupported peers, absent or busy sources, and invalid or aborted input before sending", async t => {
-  const unsupported = await fixture(t, { version: "1.5.30" });
-  await assert.rejects(unsupported.forkSession(input), AntigravityAcpError);
-  assert.deepEqual(await rpcMethods(unsupported), ["initialize", "session/resume", "session/list"]);
-
+test("base fork rejects absent or busy sources and invalid or aborted input before sending", async t => {
   const connection = await fixture(t);
   await assert.rejects(connection.forkSession({ ...input, sessionId: "unloaded" }), AntigravityAcpError);
   await assert.rejects(connection.forkSession({ ...input, messageId: "step-01" }), AntigravityAcpError);
