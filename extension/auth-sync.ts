@@ -6,11 +6,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import {
-  clearAntigravityLogoutMarker,
   inspectAntigravityAuth,
   isAntigravityLoggedOut,
   resolveAntigravityAcpDirectory,
 } from "./runtime.mjs";
+import { legacyGeminiHomeFromEnv, legacyGlobalFileLoginPresent, type AccountStore } from "./account-store.ts";
 import type { AntigravityAuthHealth } from "./runtime/acp/antigravity.ts";
 import { FORCE_FILE_STORAGE_ENV, KEYCHAIN_ACCOUNT } from "./runtime/acp/credential-storage.ts";
 import type { RuntimeLaunchSource } from "./runtime/launch.ts";
@@ -165,20 +165,29 @@ function emailFromCliTokenJson(raw: string): string | undefined {
 
 // Account/login callers may inspect both stores. Quota must use the store
 // belonging to the selected runtime, even if the other one has a valid login.
-export async function antigravityAccountEmail(source?: "cli" | "managed"): Promise<string | undefined> {
-  const directory = resolveAntigravityAcpDirectory();
-  if (source !== "cli") {
-    try {
-      const fileEmail = emailFromTokenJson(fs.readFileSync(path.join(directory, "acp_token.json"), "utf8"));
-      if (fileEmail) return fileEmail;
-    } catch { /* no token file */ }
+export async function antigravityAccountEmail(source?: "cli" | "managed" | "managed-acp", home?: string): Promise<string | undefined> {
+  const directories = home
+    ? [path.join(home, "antigravity-acp"), path.join(home, ".gemini", "antigravity-acp")]
+    : [resolveAntigravityAcpDirectory()];
+  if (source === undefined || source === "managed-acp") {
+    for (const directory of directories) {
+      try {
+        const fileEmail = emailFromTokenJson(fs.readFileSync(path.join(directory, "acp_token.json"), "utf8"));
+        if (fileEmail) return fileEmail;
+      } catch { /* no token file */ }
+    }
   }
-  if (source !== "managed") {
-    try {
-      const cliEmail = emailFromCliTokenJson(fs.readFileSync(path.join(directory, "antigravity-oauth-token"), "utf8"));
-      if (cliEmail) return cliEmail;
-    } catch { /* no token file */ }
+  if (source === undefined || source === "cli" || source === "managed") {
+    const files = directories.map(directory => path.join(directory, "antigravity-oauth-token"));
+    if (home) files.push(path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token"));
+    for (const file of files) {
+      try {
+        const cliEmail = emailFromCliTokenJson(fs.readFileSync(file, "utf8"));
+        if (cliEmail) return cliEmail;
+      } catch { /* no token file */ }
+    }
   }
+  if (home) return undefined;
   return source === "cli" ? undefined : await secretService.accountEmail?.();
 }
 
@@ -238,7 +247,11 @@ function authStatusOf(value: unknown): AntigravityAuthHealth["status"] | undefin
   }
 }
 
-export async function inspectAcpAuth(directory?: string, env: NodeJS.ProcessEnv = process.env): Promise<AcpAuthHealth> {
+export async function inspectAcpAuth(
+  directory?: string,
+  env: NodeJS.ProcessEnv = process.env,
+  options: { includeKeyring?: boolean } = {},
+): Promise<AcpAuthHealth> {
   // The directory and the credential environment must describe the same child
   // process: an explicit GEMINI_HOME relocates both the token file and the store.
   const base: RawAuthHealth = inspectAntigravityAuth(directory ?? resolveAntigravityAcpDirectory(env), env);
@@ -254,11 +267,29 @@ export async function inspectAcpAuth(directory?: string, env: NodeJS.ProcessEnv 
   // corrupt or unauthenticated file store must still fall through: the ACP
   // server reads the keyring first, so a valid keyring login remains usable.
   if (status === "api-key-env" || status === "oauth-refreshable" || status === "gcp-adc") return health;
+  if (options.includeKeyring === false) return health;
   if ((await secretService.present()) !== true) return health;
   return { ...health, status: "oauth-refreshable", authType: health.authType ?? "oauth-personal", keyring: true };
 }
 
-export async function authReady(getSource?: () => RuntimeLaunchSource | Promise<RuntimeLaunchSource>): Promise<boolean> {
+export interface AuthReadyOptions {
+  /** Isolated profile home: inspect only its file store and never the global keychain. */
+  primaryHome?: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+export async function authReady(
+  getSource?: () => RuntimeLaunchSource | Promise<RuntimeLaunchSource>,
+  options: AuthReadyOptions = {},
+): Promise<boolean> {
+  if (options.primaryHome) {
+    const health = await inspectAcpAuth(
+      path.join(options.primaryHome, "antigravity-acp"),
+      options.env ?? process.env,
+      { includeKeyring: false },
+    );
+    return health.status === "api-key-env" || health.status === "oauth-refreshable" || health.status === "gcp-adc";
+  }
   const health = await inspectAcpAuth();
   if (health.status === "api-key-env" || health.status === "oauth-refreshable" || health.status === "gcp-adc") return true;
   if (await getSource?.() !== "managed-acp") return (await keychain.present()) === true;
@@ -266,6 +297,23 @@ export async function authReady(getSource?: () => RuntimeLaunchSource | Promise<
   // The registry server accepts these values case-insensitively for its file backend.
   if (/^(?:1|true|yes)$/i.test(process.env[FORCE_FILE_STORAGE_ENV] ?? "")) return false;
   return (await keychain.present(KEYCHAIN_ACCOUNT)) === true;
+}
+
+/** Attribute-only detection of a legacy global login (file tokens, GCP ADC,
+ * keychain or Secret Service presence). Secret values are never read. */
+export async function legacyGlobalLoginDetected(accountStore?: AccountStore): Promise<boolean> {
+  const fileLogin = accountStore
+    ? accountStore.legacyFileLoginPresent()
+    : legacyGlobalFileLoginPresent(legacyGeminiHomeFromEnv());
+  if (fileLogin) return true;
+  try {
+    if ((await keychain.present()) === true) return true;
+  } catch { /* An unavailable platform store is not a detected login. */ }
+  try {
+    return (await secretService.present()) === true;
+  } catch {
+    return false;
+  }
 }
 
 interface OmpCredentialStore {
@@ -366,6 +414,8 @@ export interface AuthCoordinatorDeps {
   clearCredentials: (request?: CredentialClearRequest) => void;
   /** Clear a scoped account's logout marker after its login succeeds. */
   clearAccountLogoutMarker?: (accountId: string) => void;
+  /** Clear the primary profile's logout markers after its login succeeds. */
+  clearPrimaryLogoutMarker?: () => void;
   closeAllRuntimes: () => Promise<void>;
   /** Stop any shared ACP daemon for this stateDir before deleting credentials. */
   stopSharedDaemons?: () => Promise<void>;
@@ -654,10 +704,10 @@ export class OmpAuthCoordinator implements CommandAuthCoordinator {
     if (!this.activeLogins.delete(attempt)) return;
     // A completed sign-in ends the durable logout state; a failed or cancelled
     // one keeps the marker so the next token sync cannot restore the old login.
-    if (attempt.accountId) {
+    if (attempt.accountId && attempt.accountId !== "primary") {
       try { this.deps.clearAccountLogoutMarker?.(attempt.accountId); } catch { /* Best effort: the login itself succeeded. */ }
     } else {
-      try { clearAntigravityLogoutMarker(); } catch { /* Best effort: the login itself succeeded. */ }
+      try { this.deps.clearPrimaryLogoutMarker?.(); } catch { /* Best effort: the login itself succeeded. */ }
     }
     if (this.activeLogins.size > 0) {
       this.baseSuppressFollow = false;
@@ -728,16 +778,15 @@ try {
       // The previous account's catalog and cache must not leak into the new
       // login, even if the browser sign-in is later cancelled or refused.
       this.deps.onCatalogInvalidate?.();
-      // The old credentials must be gone before a new sign-in can start; an
-      // unconfirmed removal refuses the login instead of silently reusing it.
+      // The old local credentials must be gone before a new sign-in can start.
       // removeCredentialsDurably first proves every owned process has exited,
       // so a surviving server cannot flush its token back after the delete.
-      const scopedAccount = accountId !== undefined;
-      const { keychainRemoved, keyringRemoved } = await this.removeCredentialsDurably({
+      // Platform keychain/keyring entries belong to the legacy global login
+      // and are never touched by an isolated profile login.
+      await this.removeCredentialsDurably({
         beforeRemove: () => this.deps.clearCredentials({ kind: "login", accountId }),
-        removePlatformStores: !scopedAccount,
+        removePlatformStores: false,
       });
-      if (!scopedAccount) this.requirePlatformCredentialsRemoved({ keychainRemoved, keyringRemoved });
       return attempt;
     } catch (error) {
       // A refused or aborted login cleans up its own identity. The caller has

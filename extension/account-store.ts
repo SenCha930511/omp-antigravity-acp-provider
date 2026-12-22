@@ -6,9 +6,94 @@ import path from "node:path";
 import {
 	inspectAccountEmail,
 	inspectAntigravityAuth,
+	isAntigravityLoggedOut,
+	resolveAntigravityAccountAcpDirectory,
+	resolveAntigravityAccountCliTokenPath,
 	resolveAntigravityAccountGeminiHome,
 	type AntigravityAuthHealth,
 } from "./runtime/acp/antigravity.ts";
+
+export type LegacyPrimaryMigrationResult = "profile-present" | "migrated" | "logged-out" | "none";
+
+const MAX_LEGACY_PROFILE_FILE_BYTES = 1024 * 1024;
+
+function readBoundedFile(file: string, maxBytes = MAX_LEGACY_PROFILE_FILE_BYTES): Buffer | undefined {
+	try {
+		const stat = fs.statSync(file);
+		if (!stat.isFile() || stat.size <= 0 || stat.size > maxBytes) return undefined;
+		const bytes = fs.readFileSync(file);
+		return bytes.length > 0 && bytes.length <= maxBytes ? bytes : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function refreshableTokenJson(bytes: Buffer, shape: "cli" | "acp" | "either"): boolean {
+	try {
+		const parsed: unknown = JSON.parse(bytes.toString("utf8"));
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+		const record = parsed as Record<string, unknown>;
+		const direct = typeof record.refresh_token === "string" && record.refresh_token.length > 0;
+		const token = record.token;
+		const nested = Boolean(token) && typeof token === "object" && !Array.isArray(token)
+			&& typeof (token as Record<string, unknown>).refresh_token === "string"
+			&& ((token as Record<string, unknown>).refresh_token as string).length > 0;
+		if (shape === "cli") return nested;
+		if (shape === "acp") return direct;
+		return direct || nested;
+	} catch {
+		return false;
+	}
+}
+
+function readRefreshableToken(file: string, shape: "cli" | "acp" | "either"): Buffer | undefined {
+	const bytes = readBoundedFile(file);
+	return bytes && refreshableTokenJson(bytes, shape) ? bytes : undefined;
+}
+
+function mtimeMs(file: string): number {
+	try {
+		return fs.statSync(file).mtimeMs;
+	} catch {
+		return 0;
+	}
+}
+
+function readGcpSettings(file: string): Buffer | undefined {
+	const bytes = readBoundedFile(file);
+	if (!bytes) return undefined;
+	try {
+		const parsed: unknown = JSON.parse(bytes.toString("utf8"));
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+		const gcp = (parsed as Record<string, unknown>).gcp;
+		if (!gcp || typeof gcp !== "object" || Array.isArray(gcp)) return undefined;
+		const project = (gcp as Record<string, unknown>).project;
+		return typeof project === "string" && project.trim() ? bytes : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function writeFileAtomic(target: string, contents: Buffer | string): void {
+	const directory = path.dirname(target);
+	fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+	try { fs.chmodSync(directory, 0o700); } catch { /* Best effort on platforms without POSIX modes. */ }
+	const temporary = `${target}.${randomUUID()}.tmp`;
+	try {
+		fs.writeFileSync(temporary, contents, { mode: 0o600 });
+		fs.renameSync(temporary, target);
+	} finally {
+		fs.rmSync(temporary, { force: true });
+	}
+}
+
+export function legacyGlobalFileLoginPresent(legacyGeminiHome: string, env: NodeJS.ProcessEnv = process.env): boolean {
+	const fileEnv = { ...env };
+	delete fileEnv.GEMINI_API_KEY;
+	const status = inspectAntigravityAuth(path.join(legacyGeminiHome, "antigravity-acp"), fileEnv).status;
+	if (status === "oauth-refreshable" || status === "gcp-adc") return true;
+	return readRefreshableToken(path.join(legacyGeminiHome, "antigravity-cli", "antigravity-oauth-token"), "cli") !== undefined;
+}
 
 export interface AccountRecord {
 	readonly id: string;
@@ -79,8 +164,74 @@ export class AccountStore {
 		return resolveAntigravityAccountGeminiHome(path.dirname(this.accountsRoot), id);
 	}
 
-	primaryHome(): string {
+	legacyGlobalHome(): string {
 		return this.legacyGeminiHome;
+	}
+
+	primaryProfileHome(): string {
+		return path.join(path.dirname(this.accountsRoot), "profiles", "primary");
+	}
+
+	primaryProfileEnv(baseEnv: NodeJS.ProcessEnv = this.legacyEnv): NodeJS.ProcessEnv {
+		return {
+			...baseEnv,
+			GEMINI_HOME: this.primaryProfileHome(),
+			AGY_ACP_FORCE_FILE_STORAGE: "1",
+		};
+	}
+
+	legacyFileLoginPresent(): boolean {
+		return legacyGlobalFileLoginPresent(this.legacyGlobalHome(), this.legacyEnv);
+	}
+
+	migrateLegacyPrimaryLogin(): LegacyPrimaryMigrationResult {
+		const profileHome = this.primaryProfileHome();
+		const acpDirs = [
+			path.join(profileHome, "antigravity-acp"),
+			resolveAntigravityAccountAcpDirectory(profileHome),
+		];
+		if (acpDirs.some(directory => isAntigravityLoggedOut(directory))) return "logged-out";
+
+		const fileEnv = { ...this.primaryProfileEnv() };
+		delete fileEnv.GEMINI_API_KEY;
+		const profileReady = acpDirs.some(directory => {
+			const status = inspectAntigravityAuth(directory, fileEnv).status;
+			return status === "oauth-refreshable" || status === "gcp-adc";
+		});
+		if (profileReady) return "profile-present";
+
+		const legacyHome = this.legacyGlobalHome();
+		let migrated = false;
+		const legacyCliPath = path.join(legacyHome, "antigravity-cli", "antigravity-oauth-token");
+		const legacyAcpCliPath = path.join(legacyHome, "antigravity-acp", "antigravity-oauth-token");
+		const cliToken = readRefreshableToken(legacyCliPath, "cli");
+		const acpCliToken = readRefreshableToken(legacyAcpCliPath, "either");
+		if (cliToken) {
+			writeFileAtomic(resolveAntigravityAccountCliTokenPath(profileHome), cliToken);
+			migrated = true;
+		}
+		const oauthToken = cliToken && acpCliToken
+			? (mtimeMs(legacyAcpCliPath) > mtimeMs(legacyCliPath) ? acpCliToken : cliToken)
+			: cliToken ?? acpCliToken;
+		if (oauthToken) {
+			for (const directory of acpDirs) writeFileAtomic(path.join(directory, "antigravity-oauth-token"), oauthToken);
+			migrated = true;
+		}
+		const acpToken = readRefreshableToken(path.join(legacyHome, "antigravity-acp", "acp_token.json"), "acp");
+		if (acpToken) {
+			for (const directory of acpDirs) writeFileAtomic(path.join(directory, "acp_token.json"), acpToken);
+			migrated = true;
+		}
+		const gcpSettings = readGcpSettings(path.join(legacyHome, "antigravity-acp", "settings.json"));
+		if (gcpSettings) {
+			for (const directory of acpDirs) {
+				const target = path.join(directory, "settings.json");
+				if (fs.existsSync(target)) continue;
+				writeFileAtomic(target, gcpSettings);
+				migrated = true;
+			}
+		}
+		return migrated ? "migrated" : "none";
 	}
 
 	parsed(): AccountStoreConfig & { accounts: AccountRecord[] } {
@@ -278,11 +429,11 @@ export class AccountStore {
 	}
 
 	legacyHealth(): AntigravityAuthHealth {
-		return inspectAntigravityAuth(path.join(this.primaryHome(), "antigravity-acp"), this.legacyEnv);
+		return inspectAntigravityAuth(path.join(this.legacyGlobalHome(), "antigravity-acp"), this.legacyEnv);
 	}
 
 	primaryHealth(): AntigravityAuthHealth {
-		return this.legacyHealth();
+		return inspectAntigravityAuth(path.join(this.primaryProfileHome(), "antigravity-acp"), this.primaryProfileEnv());
 	}
 
 	private save(config: AccountStoreConfig & { accounts: AccountRecord[] }): void {

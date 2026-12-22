@@ -13,6 +13,8 @@ import { SessionRuntimePool } from "../extension/runtime-pool.ts";
 const MARKER = "pi-antigravity-acp:managed-by-antigravity";
 const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-auth-command-"));
 const geminiHome = await fs.mkdtemp(path.join(os.tmpdir(), "omp-auth-gemini-"));
+const profileHome = path.join(stateDir, "profiles", "primary");
+const profileAcp = path.join(profileHome, "antigravity-acp");
 // Isolate every Antigravity-owned path the handlers touch.
 process.env.GEMINI_HOME = geminiHome;
 // A local executable makes ensureAntigravityAcpReady resolve offline; the
@@ -91,16 +93,14 @@ try {
   };
   await fs.writeFile(path.join(stateDir, "sessions.json"), JSON.stringify([sessionRecord], null, 2));
 
-  // account: read-only view over OMP marker, isolated ACP state and keychain.
+  // account: read-only view over OMP marker and the isolated primary profile.
   await command.handler("account", context);
   const account = notices.pop();
   assert.match(account, /Antigravity ACP account/);
-  assert.match(account, /Google account:\s+signed in · keychain token; email unavailable/);
+  assert.match(account, /Google account:\s+not signed in/);
   assert.match(account, /ACP authentication:\s+missing/);
-  const expectedCredentialStorage = process.platform === "darwin"
-    ? "server default (expected: no refreshable token file to reuse)"
-    : "server default (secure file)";
-  assert.ok(account.split("\n").some(line => line.trim() === `Credential storage: ${expectedCredentialStorage}`), account);
+  assert.match(account, /Credential storage:\s+secure file \(isolated profile; AGY_ACP_FORCE_FILE_STORAGE=1\)/);
+  assert.match(account, /Legacy login:\s+present · run \/login to move it into the isolated profile/);
   assert.match(account, /OMP login marker:\s+present · non-secret managed marker · authorized 2009-02-13T23:31:30\.123Z · account marker@example\.com/);
   assert.match(account, /OMP auth source:\s+local store \(oauth marker\)/);
   assert.match(account, /Saved ACP sessions:\s+1/);
@@ -110,8 +110,8 @@ try {
 
   // A stored id_token file provides the account email without keychain access.
   const b64url = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
-  await fs.mkdir(path.join(geminiHome, "antigravity-acp"), { recursive: true });
-  await fs.writeFile(path.join(geminiHome, "antigravity-acp", "acp_token.json"),
+  await fs.mkdir(profileAcp, { recursive: true });
+  await fs.writeFile(path.join(profileAcp, "acp_token.json"),
     JSON.stringify({ id_token: `${b64url({ alg: "RS256" })}.${b64url({ email: "acp-file@example.com" })}.sig` }));
   await command.handler("account", context);
   assert.match(notices.pop(), /Google account:\s+acp-file@example\.com/);
@@ -124,9 +124,10 @@ try {
     manual.showAuthorizationUrl("https://accounts.google.com/o/oauth2/v2/auth?scope=test", "Open the authorization URL");
     loginSeen.pasted = await manual.promptForCallback();
   } as any;
-  // A stale token file must be cleared so the login cannot reuse the old account.
-  await fs.mkdir(path.join(geminiHome, "antigravity-acp"), { recursive: true });
-  await fs.writeFile(path.join(geminiHome, "antigravity-acp", "acp_token.json"), JSON.stringify({ refresh_token: "stale" }));
+  // A stale profile token must be cleared so the login cannot reuse the old account.
+  await fs.mkdir(profileAcp, { recursive: true });
+  await fs.writeFile(path.join(profileAcp, "acp_token.json"), JSON.stringify({ refresh_token: "stale" }));
+  const removesBeforeLogin = keychainCalls.filter(call => call === "remove").length;
   await command.handler("login", context);
   assert.equal(inputs.length, 1);
   assert.equal(inputs[0].message, "Paste the final localhost callback URL (or authorization code):");
@@ -138,11 +139,12 @@ try {
   assert.ok(loginNotice.includes("https://accounts.google.com/o/oauth2/v2/auth?scope=test"));
   assert.ok(loginNotice.includes("Antigravity Google login finished — fresh sign-in"), notices.join(" | "));
   assert.ok(loginNotice.includes("fresh sign-in"), notices.join(" | "));
-  await assert.rejects(fs.access(path.join(geminiHome, "antigravity-acp", "acp_token.json")));
+  await assert.rejects(fs.access(path.join(profileAcp, "acp_token.json")));
   await assert.rejects(fs.access(path.join(stateDir, "sessions.json")),
     "Fresh login must not restore ACP mappings owned by the previous Google account");
-  assert.equal(JSON.parse(await fs.readFile(path.join(geminiHome, "antigravity-acp", "settings.json"), "utf8").catch(() => "{}")).auth, undefined);
-  assert.ok(keychainCalls.includes("remove"), "Login must clear stored credentials for a fresh sign-in");
+  assert.equal(JSON.parse(await fs.readFile(path.join(profileAcp, "settings.json"), "utf8").catch(() => "{}")).auth, undefined);
+  assert.equal(keychainCalls.filter(call => call === "remove").length, removesBeforeLogin,
+    "An isolated login must not remove the legacy platform keychain entry");
   // login must refuse while an Antigravity request is active.
   SessionRuntimePool.prototype.values = function () { return [{ isBusy: () => true }]; } as any;
   await assert.rejects(command.handler("login", context), /Wait for active Antigravity requests/);
@@ -158,7 +160,8 @@ try {
   // logout with one failing runtime must not let another runtime clear shared
   // sessions or credentials. The auth coordinator clears those only after the
   // whole pool has closed successfully.
-  await fs.writeFile(path.join(geminiHome, "antigravity-acp", "acp_token.json"), JSON.stringify({ refresh_token: "secret-ref" }));
+  await fs.mkdir(profileAcp, { recursive: true });
+  await fs.writeFile(path.join(profileAcp, "acp_token.json"), JSON.stringify({ refresh_token: "secret-ref" }));
   await fs.writeFile(path.join(stateDir, "sessions.json"), JSON.stringify([sessionRecord], null, 2));
   let sharedSessionClears = 0;
   const sharedSessionStore = { clear: async () => { sharedSessionClears++; } };
@@ -189,21 +192,21 @@ try {
   await assert.rejects(command.handler("logout", context), /still running; credentials were not removed/);
   SessionRuntimePool.prototype.values = originalPoolValues;
   assert.equal(sharedSessionClears, 0, "a surviving runtime must not let a peer clear shared sessions");
-  assert.equal(await fs.readFile(path.join(geminiHome, "antigravity-acp", "acp_token.json"), "utf8"),
+  assert.equal(await fs.readFile(path.join(profileAcp, "acp_token.json"), "utf8"),
     JSON.stringify({ refresh_token: "secret-ref" }));
   assert.equal(JSON.parse(await fs.readFile(path.join(stateDir, "sessions.json"), "utf8")).length, 1);
   assert.ok(ompCredentials.has("antigravity-acp-provider"), "Failed global logout must keep the OMP marker");
 
   // logout: real upstream runtime.logout() against isolated directories.
-  await fs.writeFile(path.join(geminiHome, "antigravity-acp", "acp_token.json"), JSON.stringify({ refresh_token: "secret-ref" }));
+  await fs.writeFile(path.join(profileAcp, "acp_token.json"), JSON.stringify({ refresh_token: "secret-ref" }));
   await command.handler("logout", context);
   const logoutNotice = notices.pop();
   assert.match(logoutNotice, /Antigravity ACP: logged out — Google credentials, saved ACP sessions, the macOS keychain entry and the OMP marker record cleared/);
   assert.equal(registrations[registrations.length - 1], false, "Logout must drop the config apiKey fallback");
   assert.equal(refreshCalls, 1, "Logout must refresh the provider after removing the marker");
   await assert.rejects(fs.access(path.join(stateDir, "sessions.json")));
-  await assert.rejects(fs.access(path.join(geminiHome, "antigravity-acp", "acp_token.json")));
-  assert.equal(JSON.parse(await fs.readFile(path.join(geminiHome, "antigravity-acp", "settings.json"), "utf8").catch(() => "{}")).auth, undefined);
+  await assert.rejects(fs.access(path.join(profileAcp, "acp_token.json")));
+  assert.equal(JSON.parse(await fs.readFile(path.join(profileAcp, "settings.json"), "utf8").catch(() => "{}")).auth, undefined);
   assert.equal(ompCredentials.size, 0);
   // The keychain stub mirrors the removed ACP item after logout.
   // The next request must build a fresh runtime pool entry, not the closed one.
@@ -235,7 +238,8 @@ try {
   // OMP /logout removing the marker finishes the Antigravity-side logout.
   // The keychain stub simulates a dying server flushing its token back once;
   // the durable removal must retry past it.
-  await fs.writeFile(path.join(geminiHome, "antigravity-acp", "acp_token.json"), JSON.stringify({ refresh_token: "secret-ref" }));
+  await fs.mkdir(profileAcp, { recursive: true });
+  await fs.writeFile(path.join(profileAcp, "acp_token.json"), JSON.stringify({ refresh_token: "secret-ref" }));
   await fs.writeFile(path.join(stateDir, "sessions.json"), JSON.stringify([sessionRecord], null, 2));
   keychainEntry = true;
   flushOnce = true;
@@ -248,7 +252,7 @@ try {
   assert.equal(followed.length, 1, "OMP-side marker removal must trigger the followed logout");
   assert.match(followed[0], /Antigravity ACP: finished the logout OMP started — Google credentials, saved ACP sessions and the macOS keychain entry cleared/);
   assert.equal(keychainEntry, false, "The flushed-back keychain entry must be removed again");
-  await assert.rejects(fs.access(path.join(geminiHome, "antigravity-acp", "acp_token.json")));
+  await assert.rejects(fs.access(path.join(profileAcp, "acp_token.json")));
   await assert.rejects(fs.access(path.join(stateDir, "sessions.json")));
 
   // Automatic soft-disables (credential_disabled) must not destroy the login.

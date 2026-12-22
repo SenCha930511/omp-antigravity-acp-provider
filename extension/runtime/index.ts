@@ -3,7 +3,7 @@
 // extension may reach at load time (OMP's marketplace launcher cannot resolve
 // bare package specifiers inside that dynamic-import subgraph).
 export { createAntigravityProvider } from "./provider.ts";
-export { AntigravityRuntime, PERMISSION_TOOL_NAME, PERMISSION_RESULT_KIND, authenticateForCredential } from "./runtime.ts";
+export { AntigravityRuntime, PERMISSION_TOOL_NAME, PERMISSION_RESULT_KIND, authenticateForCredential, syncAntigravityAccountCliToken } from "./runtime.ts";
 export type { OmpSessionContinuity, OmpStreamOptions } from "./runtime.ts";
 export { MANAGED_AUTH_MARKER, sharedDaemonCredentialFingerprint, usableApiKey } from "./constants.ts";
 export { loadConfig, migrateLegacyConfig, savePermissionMode } from "./config.ts";

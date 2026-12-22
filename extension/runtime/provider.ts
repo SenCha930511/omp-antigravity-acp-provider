@@ -8,7 +8,6 @@ import type {
 	StreamOptions,
 } from "@earendil-works/pi-ai";
 
-import { hasAntigravityAuth } from "./acp/antigravity.ts";
 import { usableApiKey } from "./constants.ts";
 import { type AntigravityModel, FALLBACK_MODELS, projectModels, PROVIDER_ID } from "./models.ts";
 import { AntigravityRuntime, MANAGED_AUTH_MARKER, type OmpStreamOptions } from "./runtime.ts";
@@ -115,7 +114,7 @@ export function createAntigravityProvider(runtime = new AntigravityRuntime()): A
 				async check({ ctx, credential }) {
 					if (usableApiKey(credential?.key)) return { type: "api_key", source: "Pi auth store" };
 					if (usableApiKey(await ctx.env("GEMINI_API_KEY"))) return { type: "api_key", source: "GEMINI_API_KEY" };
-					if (hasAntigravityAuth() || runtime.anyAccountReady()) {
+					if (runtime.anyAccountReady()) {
 						return { type: "api_key", source: "Antigravity OAuth refresh token" };
 					}
 					return undefined;
@@ -130,7 +129,7 @@ export function createAntigravityProvider(runtime = new AntigravityRuntime()): A
 							source: stored ? "Pi auth store" : "GEMINI_API_KEY",
 						};
 					}
-					if (hasAntigravityAuth() || runtime.anyAccountReady()) {
+					if (runtime.anyAccountReady()) {
 						return { auth: { apiKey: MANAGED_AUTH_MARKER }, source: "Antigravity OAuth refresh token" };
 					}
 					return undefined;

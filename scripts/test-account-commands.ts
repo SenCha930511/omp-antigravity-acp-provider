@@ -7,7 +7,12 @@ import { createAntigravityCommandHandler } from "../extension/commands.ts";
 import { AccountStore } from "../extension/account-store.ts";
 import { AntigravityRuntime } from "../extension/runtime.mjs";
 import { registerOmpAdapter } from "../extension/index.ts";
-import { secretService } from "../extension/auth-sync.ts";
+import { keychain, secretService } from "../extension/auth-sync.ts";
+
+// Keep diagnostics probes away from the developer's real platform stores.
+keychain.present = async () => false;
+keychain.remove = async () => false;
+secretService.present = async () => undefined;
 
 const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-account-cmd-"));
 const geminiHome = await fs.mkdtemp(path.join(os.tmpdir(), "omp-account-cmd-gemini-"));

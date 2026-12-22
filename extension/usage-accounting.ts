@@ -169,11 +169,11 @@ function parseCliResetTime(value: string): string | undefined {
   return new Date(timestamp).toISOString();
 }
 
-export async function fetchCliQuota(cliPath: string, signal?: AbortSignal): Promise<AntigravityQuotaSnapshot> {
+export async function fetchCliQuota(cliPath: string, signal?: AbortSignal, baseEnv: NodeJS.ProcessEnv = process.env): Promise<AntigravityQuotaSnapshot> {
   const launch = resolveCommandProbe(cliPath, ["--app_data_dir=antigravity-acp", "-p", "/usage"]);
-  const env: NodeJS.ProcessEnv = process.env.AGY_CLI_DISABLE_AUTO_UPDATE !== undefined
-    ? process.env
-    : { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
+  const env: NodeJS.ProcessEnv = baseEnv.AGY_CLI_DISABLE_AUTO_UPDATE !== undefined
+    ? baseEnv
+    : { ...baseEnv, AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
   const cwd = createQuotaWorkingDirectory();
   try {
     return parseCliUsageQuota(await runWithoutTerminal(launch.command, launch.args, {

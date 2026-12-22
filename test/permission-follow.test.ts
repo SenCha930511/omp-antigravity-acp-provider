@@ -182,22 +182,26 @@ async function fixture(t: TestContext, options: {
     await setImmediate();
     return answer;
   }
+  const profileHome = path.join(state, "profiles", "primary");
   async function cliToken(email: string, source = "antigravity-acp") {
-    const directory = path.join(gemini, source);
+    const directory = source === "antigravity-cli"
+      ? path.join(profileHome, ".gemini", "antigravity-cli")
+      : path.join(profileHome, source);
     await fs.mkdir(directory, { recursive: true });
     await fs.writeFile(path.join(directory, "antigravity-oauth-token"), JSON.stringify({
       id_token_email: email, token: { refresh_token: "fixture" },
     }));
   }
   async function managedToken(email: string) {
-    const directory = path.join(gemini, "antigravity-acp");
-    await fs.mkdir(directory, { recursive: true });
     const claims = Buffer.from(JSON.stringify({ email })).toString("base64url");
-    await fs.writeFile(path.join(directory, "acp_token.json"), JSON.stringify({
-      id_token: `fixture.${claims}.signature`, refresh_token: "fixture",
-    }));
+    for (const directory of [path.join(profileHome, "antigravity-acp"), path.join(profileHome, ".gemini", "antigravity-acp")]) {
+      await fs.mkdir(directory, { recursive: true });
+      await fs.writeFile(path.join(directory, "acp_token.json"), JSON.stringify({
+        id_token: `fixture.${claims}.signature`, refresh_token: "fixture",
+      }));
+    }
   }
-  return { actions, approval, connections, permission, notices, shutdown, turn, cliToken, managedToken, provider,
+  return { actions, approval, connections, permission, notices, shutdown, turn, cliToken, managedToken, provider, profileHome,
     event: (name: string) => hooks.get(name)!({ provider: "antigravity-acp-provider" }, ctx),
     command: (args: string, id = "owner-b") => command.handler(args, { ...ctx, sessionManager: { getSessionId: () => id } }),
     image: (apiKey?: string) => provider.generateImage(IMAGE_MODEL, { prompt: "Blue sky" }, { apiKey }),
@@ -420,13 +424,13 @@ test("CLI quota uses only the CLI login and switches to API-key quota within the
   const f = await fixture(t);
   delete process.env.GEMINI_API_KEY;
   await f.managedToken("managed-only@example.test");
-  assert.equal(await antigravityAccountEmail("cli"), undefined);
+  assert.equal(await antigravityAccountEmail("cli", f.profileHome), undefined);
   await f.cliToken("cli-quota@example.test", "antigravity-cli");
   const oauth = await f.quota();
   const oauthVersion = f.provider.usage.cacheVersion;
   assert.equal(oauth?.limits[0].amount.remainingFraction, 0.41);
   assert.equal(oauth?.metadata?.email, "cli-quota@example.test");
-  assert.equal(await antigravityAccountEmail(), "managed-only@example.test", "account command keeps managed-first lookup");
+  assert.equal(await antigravityAccountEmail(undefined, f.profileHome), "managed-only@example.test", "account command keeps managed-first lookup");
   process.env.GEMINI_API_KEY = "fixture-api-key";
   assert.notEqual(f.provider.usage.cacheVersion, oauthVersion, "OMP's persisted cache also needs a new identity");
   const apiKey = await f.quota();
@@ -564,7 +568,7 @@ test("CLI token import aborts an old quota probe and rejects its late result wit
   const stale = f.quota();
   try {
     const signal = await Promise.race([entered.promise, stale.then(() => assert.fail("quota probe did not start"))]);
-    const oldToken = path.join(process.env.GEMINI_HOME!, "antigravity-acp", "antigravity-oauth-token");
+    const oldToken = path.join(f.profileHome, "antigravity-acp", "antigravity-oauth-token");
     await fs.utimes(oldToken, 1, 1);
     await f.cliToken("new@example.test", "antigravity-cli");
     await f.image();
@@ -572,7 +576,7 @@ test("CLI token import aborts an old quota probe and rejects its late result wit
     assert.equal(f.connections.length, 2);
     assert.equal(f.connections[0].process.alive, false);
     const current = await f.quota();
-    assert.equal(await antigravityAccountEmail("cli"), "new@example.test");
+    assert.equal(await antigravityAccountEmail("cli", f.profileHome), "new@example.test");
     assert.equal(current?.metadata?.email, undefined, "a managed quota probe must not claim the imported CLI identity");
     assert.equal(current?.limits[0].amount.remainingFraction, 0.75);
   } finally { release.resolve(); }

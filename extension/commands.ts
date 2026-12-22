@@ -1,10 +1,12 @@
 import { describeCredentialStorage, usableApiKey } from "./runtime.mjs";
 import { saveAdapterPermissionMode, updateAdapterConfig, type AdapterPermissionMode } from "./adapter-config.ts";
-import { antigravityAccountEmail, authReady, formatLogoutSummary, inspectAcpAuth, keychain, ompCredentialSummary, type CommandAuthCoordinator, type OmpCommandContext } from "./auth-sync.ts";
+import { antigravityAccountEmail, authReady, formatLogoutSummary, inspectAcpAuth, keychain, legacyGlobalLoginDetected, ompCredentialSummary, type CommandAuthCoordinator, type OmpCommandContext } from "./auth-sync.ts";
 import { AccountStore, isSafeAccountId, normalizeAccountId } from "./account-store.ts";
 import fs from "node:fs";
-import { ensureAccountHome, inspectStoreAccount } from "./account-env.ts";
+import path from "node:path";
+import { ensureAccountHome, inspectStoreAccount, withAccountEnv } from "./account-env.ts";
 import { clearAntigravityAccountCredentials } from "./runtime/acp/antigravity.ts";
+import { FORCE_FILE_STORAGE_ENV } from "./runtime/acp/credential-storage.ts";
 import { parseNativeToolMode, type NativeToolMode } from "./tool-routing.ts";
 import { saveToolPolicy, type ToolPolicy } from "./tool-policy.ts";
 import { DEFAULT_MAX_COLD_HISTORY_SEED_STEPS, DEFAULT_USAGE_MODE, updateContextSettings, resolveContextOptions, resolveEffectiveMaxColdSeedSteps, saveContextSettings, type ContextSettings } from "./context-settings.ts";
@@ -416,6 +418,59 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
     for (const bundle of deps.getAllRuntimes()) await bundle.runtime.closeAccount?.(accountId);
   }
 
+  function profileEnvFor(home: string): NodeJS.ProcessEnv {
+    const store = deps.accountStore;
+    return store && home === store.primaryProfileHome() ? store.primaryProfileEnv() : withAccountEnv(process.env, home);
+  }
+
+  async function inspectProfileAuth(home?: string) {
+    const store = deps.accountStore;
+    if (!store) return inspectAcpAuth();
+    const target = home ?? store.primaryProfileHome();
+    return inspectAcpAuth(path.join(target, "antigravity-acp"), profileEnvFor(target), { includeKeyring: false });
+  }
+
+  async function profileAuthReady(home?: string): Promise<boolean> {
+    const store = deps.accountStore;
+    if (!store) return authReady(deps.authRuntimeSource);
+    const target = home ?? store.primaryProfileHome();
+    return authReady(deps.authRuntimeSource, { primaryHome: target, env: profileEnvFor(target) });
+  }
+
+  async function profileAccountEmail(source?: "cli" | "managed", home?: string): Promise<string | undefined> {
+    const store = deps.accountStore;
+    if (!store) return antigravityAccountEmail(source);
+    return antigravityAccountEmail(source, home ?? store.primaryProfileHome());
+  }
+
+  async function anyProfileReady(ompApiKey?: string): Promise<boolean> {
+    if (ompApiKey) return true;
+    if (await profileAuthReady()) return true;
+    const store = deps.accountStore;
+    if (!store) return false;
+    return store.list().some(account => {
+      const status = store.healthOf(account.id).status;
+      return status === "oauth-refreshable" || status === "gcp-adc";
+    });
+  }
+
+  async function legacyLoginHint(): Promise<string | undefined> {
+    try {
+      return (await legacyGlobalLoginDetected(deps.accountStore))
+        ? "present · run /login to move it into the isolated profile"
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  function credentialStorageDescription(): string {
+    const store = deps.accountStore;
+    return store
+      ? `secure file (isolated profile; ${FORCE_FILE_STORAGE_ENV}=1)`
+      : describeCredentialStorage();
+  }
+
   return async function handleCommand(args: string, ctx: OmpCommandContext): Promise<void> {
     deps.auth.watchOmpCredentials(ctx);
     const parts = args.trim().split(/\s+/);
@@ -553,6 +608,7 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
       }
       let loginAttempt: Awaited<ReturnType<typeof deps.auth.beginFreshGoogleLogin>> | undefined;
       let loginLease: ReturnType<NonNullable<typeof deps.acquireRuntimeForSession>> | undefined;
+      let loggedInHome: string | undefined;
       try {
         loginAttempt = await deps.auth.beginFreshGoogleLogin(pendingAccountId, new Set());
         await deps.syncFollowedPermissions?.();
@@ -591,6 +647,9 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
           if (pendingHome && !pendingAccountExisted && !pendingHomeExisted && registered?.id !== pendingAccountId) {
             try { fs.rmSync(pendingHome, { recursive: true, force: true }); } catch {}
           }
+          loggedInHome = registered ? store.homeOf(registered.id) : home;
+        } else if (store) {
+          loggedInHome = store.primaryProfileHome();
         }
       } catch (error) {
         if (loginAttempt) deps.auth.cancelFreshGoogleLogin(loginAttempt);
@@ -608,8 +667,8 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
         }
         throw error;
       }
-      const auth = await inspectAcpAuth();
-      const email = await antigravityAccountEmail();
+      const auth = await inspectProfileAuth(loggedInHome);
+      const email = await profileAccountEmail(undefined, loggedInHome);
       ctx.ui.notify(`Antigravity Google login finished${email ? ` as ${email}` : ""} — fresh sign-in; ACP auth: ${auth.status}${auth.authType ? ` (${auth.authType})` : ""}.`, "info");
       return;
     }
@@ -661,11 +720,16 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
         const cool = store.isCoolingDown(a.id) ? " · quota cooldown" : "";
         return a.id + active + (info.email ? " <" + info.email + ">" : "") + " · " + info.health.status + cool;
       });
-      const legacy = store.legacyHealth();
+      const primary = store.primaryHealth();
+      const primaryEmail = await profileAccountEmail();
+      const readyStatus = (status: string) => status === "api-key-env" || status === "oauth-refreshable" || status === "gcp-adc";
+      const anyReady = readyStatus(primary.status) || store.list().some(account => readyStatus(store.healthOf(account.id).status));
+      const legacyHint = anyReady ? undefined : await legacyLoginHint();
 
       ctx.ui.notify(section("Antigravity ACP accounts", [
         ["Selector", store.selector() + " · cooldown " + Math.round(store.cooldownMs() / 1000) + "s"],
-        ["Primary (legacy profile)", legacy.status],
+        ["Primary profile", primary.status + (primaryEmail ? " <" + primaryEmail + ">" : "")],
+        ["Legacy login", legacyHint],
         ...rows.map((row, i) => ["Account " + (i + 1), row] as DisplayField),
       ]), "info");
       return;
@@ -674,7 +738,7 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
     if (command === "account") {
       if (value) throw new Error("Usage: /antigravity-acp account");
       await deps.syncFollowedPermissions?.();
-      const auth = await inspectAcpAuth();
+      const auth = await inspectProfileAuth();
       let ompSource: string | undefined;
       try { ompSource = ctx?.modelRegistry?.authStorage?.keys?.describe?.("antigravity-acp-provider", sessionIdOf(ctx)); } catch { /* host version dependent */ }
       // Reading saved state needs no live runtime; show live numbers only
@@ -687,7 +751,9 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
       const ompApiKey = await resolveOmpApiKey(ctx, sessionId);
       const accountEmail = ompApiKey || auth.status === "api-key-env" || auth.status === "gcp-adc"
         ? undefined
-        : await antigravityAccountEmail();
+        : await profileAccountEmail();
+      const profileReady = auth.status === "api-key-env" || auth.status === "oauth-refreshable" || auth.status === "gcp-adc";
+      const legacyHint = ompApiKey || profileReady ? undefined : await legacyLoginHint();
       const googleAccount = ompApiKey
         ? "signed in · OMP API key"
         : auth.status === "api-key-env"
@@ -697,7 +763,7 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
             : accountEmail
               ?? (auth.keyring === true ? "signed in · system keyring entry; email unavailable"
                 : auth.status === "oauth-refreshable" ? "signed in · token file; email unavailable"
-                : (await keychain.present()) === true
+                : (!deps.accountStore && (await keychain.present()) === true)
                   ? (process.platform === "win32"
                     ? "signed in · Windows Credential Manager; email unavailable"
                     : "signed in · keychain token; email unavailable")
@@ -708,7 +774,8 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
       const fields: DisplayField[] = [
         ["Google account", googleAccount],
         ["ACP authentication", `${auth.status}${auth.authType ? ` · ${auth.authType}` : ""}`],
-        ["Credential storage", describeCredentialStorage()],
+        ["Credential storage", credentialStorageDescription()],
+        ["Legacy login", legacyHint],
         ["OMP login marker", marker],
         ["OMP auth source", ompSource],
         ["Saved ACP sessions", deps.getSavedSessionCount()],
@@ -819,10 +886,11 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
     if (command === "doctor") {
       if (value !== undefined) throw new Error("Usage: /antigravity-acp doctor");
       const sessionId = sessionIdOf(ctx);
-      const auth = await inspectAcpAuth();
+      const auth = await inspectProfileAuth();
       const ompApiKey = await resolveOmpApiKey(ctx, sessionId);
       const omp = ompCredentialSummary(ctx);
-      const ready = Boolean(ompApiKey) || await authReady(deps.authRuntimeSource);
+      const ready = await anyProfileReady(ompApiKey);
+      const legacyHint = ready ? undefined : await legacyLoginHint();
       const launchPlan = deps.inspectLaunchPlan ? await deps.inspectLaunchPlan().catch(() => undefined) : undefined;
       let setup: RuntimeSetupStatus | undefined;
       try { setup = deps.getRuntimeSetup?.(); } catch { setup = undefined; }
@@ -859,10 +927,11 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
       sections.push(section("Authentication", [
         ["Ready", ready ? "yes" : "no"],
         ["ACP status", `${auth.status}${auth.authType ? ` · ${auth.authType}` : ""}`],
-        ["Storage", describeCredentialStorage()],
+        ["Storage", credentialStorageDescription()],
+        ["Legacy login", legacyHint],
         ["OMP API key", ompApiKey ? "present" : undefined],
         ["OMP marker", omp.present === undefined ? "unknown" : omp.present ? "present" : "missing"],
-        ["Force file storage", process.env.AGY_ACP_FORCE_FILE_STORAGE || undefined],
+        ["Force file storage", (deps.accountStore ? deps.accountStore.primaryProfileEnv().AGY_ACP_FORCE_FILE_STORAGE : process.env.AGY_ACP_FORCE_FILE_STORAGE) || undefined],
       ]));
 
       sections.push(section("Policies & transport", [
@@ -952,8 +1021,9 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
       const stopped = snapshot.processes.filter(process => process.alive === false).length;
       const ignoredNoise = snapshot.processes.reduce((total, process) => total + (process.ignoredStdoutNoiseLines ?? 0), 0);
       const ompApiKey = await resolveOmpApiKey(ctx, sessionId);
-      const ready = Boolean(ompApiKey) || await authReady(deps.authRuntimeSource);
-      const login = ready ? "ready" : `not ready · ${(await inspectAcpAuth()).status}`;
+      const ready = await anyProfileReady(ompApiKey);
+      const login = ready ? "ready" : `not ready · ${(await inspectProfileAuth()).status}`;
+      const legacyHint = ready ? undefined : await legacyLoginHint();
       const sharedEnabled = deps.isSharedDaemonEnabled?.() === true;
       const sharedDaemons = deps.inspectSharedDaemons ? await deps.inspectSharedDaemons().catch(() => []) : [];
       const sharedSummary = sharedDaemons.length > 0
@@ -962,6 +1032,7 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
         : sharedEnabled ? "on · idle (no daemon running)" : undefined;
       ctx.ui.notify(section("Antigravity ACP (OMP adapter)", [
         ["Login", login],
+        ["Legacy login", legacyHint],
         ["Runtime", versions.join(", ") || undefined],
         ["Shared daemon", sharedSummary],
         ["Native channel", channels.join(", ") || undefined],

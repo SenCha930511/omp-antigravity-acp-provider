@@ -65,7 +65,7 @@ export function createLoginStub(options: LoginStubOptions): LoginStub {
     'const login = args[0] === "login" && !status;',
   ];
   if (options.envLogPath) {
-    lines.push(`fs.writeFileSync(${JSON.stringify(options.envLogPath)}, JSON.stringify({ HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, GEMINI_HOME: process.env.GEMINI_HOME, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE }));`);
+    lines.push(`fs.writeFileSync(${JSON.stringify(options.envLogPath)}, JSON.stringify({ HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, GEMINI_HOME: process.env.GEMINI_HOME, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE, AGY_ACP_FORCE_FILE_STORAGE: process.env.AGY_ACP_FORCE_FILE_STORAGE }));`);
   }
   if (options.startedPath) {
     lines.push(`if (login) fs.writeFileSync(${JSON.stringify(options.startedPath)}, "started");`);

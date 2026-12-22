@@ -19,6 +19,7 @@ import {
   runCmdKey,
   runSecurity,
   secretService,
+  type CredentialClearRequest,
   type FreshGoogleLoginAttempt,
   type OmpCommandContext,
 } from "../extension/auth-sync.ts";
@@ -52,7 +53,7 @@ interface AuthFixture {
 function authCoordinatorFixture(overrides: {
   logoutAllRuntimes?: () => Promise<void>;
   clearSessions?: () => Promise<void>;
-  clearCredentials?: () => void;
+  clearCredentials?: (request?: CredentialClearRequest) => void;
   closeAllRuntimes?: () => Promise<void>;
   isPoolBusy?: () => boolean;
   stateDir?: string;
@@ -501,7 +502,7 @@ test("a hung security subprocess rejects through the timeout path", async () => 
   await assert.rejects(kc.present(), /Unable to inspect the Antigravity keychain entry/);
 });
 
-test("durable removal fails closed before marker removal and fresh login refuses", async () => {
+test("durable removal fails closed before marker removal and fresh login skips platform stores", async () => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "omp-auth-sync-"));
   const savedHome = process.env.GEMINI_HOME;
   process.env.GEMINI_HOME = home;
@@ -521,8 +522,10 @@ test("durable removal fails closed before marker removal and fresh login refuses
     assert.equal(fixture.coordinator.apiKeyFallback, true,
       "a failed platform-store removal must not sync the provider as logged out");
     assert.equal(fixture.catalogInvalidationCount(), 0);
-    await assert.rejects(fixture.coordinator.beginFreshGoogleLogin(),
-      /Unable to confirm removal of the Antigravity/);
+    const attempt = await fixture.coordinator.beginFreshGoogleLogin();
+    fixture.coordinator.cancelFreshGoogleLogin(attempt);
+    assert.equal(fixture.coordinator.ompMarkerStored(fixture.ctx), true,
+      "an isolated fresh login must not touch the OMP marker");
   } finally {
     keychain.present = originalPresent;
     keychain.remove = originalRemove;
@@ -711,7 +714,34 @@ test("the CLI file token supplies the account email when acp_token.json is absen
   assert.equal(process.env.GEMINI_HOME, savedHome);
 });
 
-test("fresh login clears a present keyring entry only after runtime shutdown", async () => {
+test("account email sources distinguish managed agy CLI tokens from legacy managed-acp tokens", async () => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "omp-auth-email-source-"));
+  const b64url = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  try {
+    await fs.mkdir(path.join(home, "antigravity-acp"), { recursive: true });
+    await fs.writeFile(path.join(home, "antigravity-acp", "acp_token.json"),
+      JSON.stringify({ id_token: `x.${b64url({ email: "legacy-acp@example.com" })}.y` }));
+    await fs.writeFile(path.join(home, "antigravity-acp", "antigravity-oauth-token"),
+      JSON.stringify({ id_token_email: "managed-cli@example.com", token: { refresh_token: "r" } }));
+    await fs.mkdir(path.join(home, ".gemini", "antigravity-cli"), { recursive: true });
+    await fs.writeFile(path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
+      JSON.stringify({ id_token_email: "home-cli@example.com", token: { refresh_token: "r" } }));
+
+    assert.equal(await antigravityAccountEmail("managed-acp", home), "legacy-acp@example.com");
+    assert.equal(await antigravityAccountEmail("managed", home), "managed-cli@example.com");
+    assert.equal(await antigravityAccountEmail("cli", home), "managed-cli@example.com");
+    assert.equal(await antigravityAccountEmail(undefined, home), "legacy-acp@example.com");
+
+    await fs.rm(path.join(home, "antigravity-acp", "antigravity-oauth-token"));
+    assert.equal(await antigravityAccountEmail("managed", home), "home-cli@example.com");
+    assert.equal(await antigravityAccountEmail("cli", home), "home-cli@example.com");
+    assert.equal(await antigravityAccountEmail("managed-acp", home), "legacy-acp@example.com");
+  } finally {
+    await fs.rm(home, { recursive: true, force: true });
+  }
+});
+
+test("fresh login leaves platform keyring entries untouched while closing runtimes", async () => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "omp-auth-keyring-"));
   const savedHome = process.env.GEMINI_HOME;
   const originalKeychainApplicable = keychain.applicable;
@@ -749,9 +779,12 @@ test("fresh login clears a present keyring entry only after runtime shutdown", a
     assert.equal(keychainRemoves, 0);
     assert.ok(order.indexOf("logout") < order.indexOf("keyring-remove"), JSON.stringify(order));
     assert.ok(order.indexOf("close") < order.indexOf("keyring-remove"), JSON.stringify(order));
-    // A second fresh login finds the entry gone and must not remove it again.
-    await fixture.coordinator.beginFreshGoogleLogin();
-    assert.equal(keyringRemoves, 1, "an absent keyring entry is not removed again");
+    present = true;
+    const attempt = await fixture.coordinator.beginFreshGoogleLogin();
+    fixture.coordinator.cancelFreshGoogleLogin(attempt);
+    assert.equal(keyringRemoves, 1, "an isolated fresh login never removes the global keyring entry");
+    assert.equal(present, true, "the keyring entry stays intact for the legacy profile");
+    assert.ok(order.lastIndexOf("close") > order.indexOf("keyring-remove"), "fresh login still closes runtimes");
   } finally {
     keychain.applicable = originalKeychainApplicable;
     keychain.present = originalKeychainPresent;
@@ -766,7 +799,7 @@ test("fresh login clears a present keyring entry only after runtime shutdown", a
   assert.equal(process.env.GEMINI_HOME, savedHome);
 });
 
-test("a keyring entry that survives removal refuses a fresh login", async () => {
+test("a keyring entry that survives logout removal does not block an isolated fresh login", async () => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "omp-auth-keyring-"));
   const savedHome = process.env.GEMINI_HOME;
   const originalKeychainApplicable = keychain.applicable;
@@ -789,12 +822,9 @@ test("a keyring entry that survives removal refuses a fresh login", async () => 
       /Unable to confirm removal of the Antigravity/);
     assert.ok(removes >= 2, "removal is verified across repeated attempts");
     const beforeLogin = removes;
-    await assert.rejects(fixture.coordinator.beginFreshGoogleLogin(), (error: Error) => {
-      assert.match(error.message, /Unable to confirm removal of the Antigravity/);
-      assert.doesNotMatch(error.message, /synthetic|refresh_token|token=/);
-      return true;
-    });
-    assert.ok(removes > beforeLogin, "the refused login re-checks instead of trusting the old result");
+    const attempt = await fixture.coordinator.beginFreshGoogleLogin();
+    fixture.coordinator.cancelFreshGoogleLogin(attempt);
+    assert.equal(removes, beforeLogin, "an isolated fresh login never probes or removes the global keyring entry");
   } finally {
     keychain.applicable = originalKeychainApplicable;
     keychain.present = originalKeychainPresent;
@@ -808,7 +838,7 @@ test("a keyring entry that survives removal refuses a fresh login", async () => 
   assert.equal(process.env.GEMINI_HOME, savedHome);
 });
 
-test("a failing keyring removal cannot certify a fresh login", async () => {
+test("a failing keyring removal fails logout but does not block an isolated fresh login", async () => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "omp-auth-keyring-"));
   const savedHome = process.env.GEMINI_HOME;
   const originalKeychainApplicable = keychain.applicable;
@@ -827,11 +857,8 @@ test("a failing keyring removal cannot certify a fresh login", async () => {
     const fixture = authCoordinatorFixture();
     await assert.rejects(fixture.coordinator.performCommandLogout(fixture.ctx),
       /Unable to confirm removal of the Antigravity/);
-    await assert.rejects(fixture.coordinator.beginFreshGoogleLogin(), (error: Error) => {
-      assert.match(error.message, /Unable to (?:remove|confirm)/);
-      assert.doesNotMatch(error.message, /synthetic|refresh_token|token=/);
-      return true;
-    });
+    const attempt = await fixture.coordinator.beginFreshGoogleLogin();
+    fixture.coordinator.cancelFreshGoogleLogin(attempt);
   } finally {
     keychain.applicable = originalKeychainApplicable;
     keychain.present = originalKeychainPresent;
@@ -1730,10 +1757,7 @@ test("a failed preparation keeps a newer attempt's flags intact", async t => {
   const originalDelayMs = logoutFollow.delayMs;
   const originalRetryMs = logoutFollow.removalRetryMs;
   let failFirstPreparation = false;
-  keychain.present = async () => {
-    if (failFirstPreparation) throw new Error("synthetic first preparation failure");
-    return false;
-  };
+  keychain.present = async () => false;
   keychain.remove = async () => true;
   logoutFollow.delayMs = 5;
   logoutFollow.removalRetryMs = 0;
@@ -1748,6 +1772,9 @@ test("a failed preparation keeps a newer attempt's flags intact", async t => {
         closeAllRuntimes: async () => {
           closeCalls++;
           if (closeCalls === 1) await firstClosing;
+        },
+        clearCredentials: request => {
+          if (request?.kind === "login" && failFirstPreparation) throw new Error("synthetic first preparation failure");
         },
       });
       fixture.coordinator.watchOmpCredentials(fixture.ctx);
@@ -1831,10 +1858,7 @@ test("an earlier success prevents a later preparation failure from restoring sta
   const originalDelayMs = logoutFollow.delayMs;
   const originalRetryMs = logoutFollow.removalRetryMs;
   let failSecondPreparation = false;
-  keychain.present = async () => {
-    if (failSecondPreparation) throw new Error("synthetic second preparation failure");
-    return false;
-  };
+  keychain.present = async () => false;
   keychain.remove = async () => true;
   logoutFollow.delayMs = 5;
   logoutFollow.removalRetryMs = 0;
@@ -1848,6 +1872,9 @@ test("an earlier success prevents a later preparation failure from restoring sta
         closeAllRuntimes: async () => {
           closeCalls++;
           if (closeCalls === 2) await secondClosing;
+        },
+        clearCredentials: request => {
+          if (request?.kind === "login" && failSecondPreparation) throw new Error("synthetic second preparation failure");
         },
       });
       fixture.coordinator.watchOmpCredentials(fixture.ctx);
@@ -1891,10 +1918,9 @@ test("a refused fresh login restores suppression so a later logout still follows
   const originalDelayMs = logoutFollow.delayMs;
   const originalRetryMs = logoutFollow.removalRetryMs;
   let entry = true;
-  let failing = true;
+  let refuseLogin = true;
   keychain.present = async () => entry;
   keychain.remove = async () => {
-    if (failing) throw new Error("Unable to remove the Antigravity keychain entry");
     entry = false;
     return true;
   };
@@ -1902,14 +1928,18 @@ test("a refused fresh login restores suppression so a later logout still follows
   logoutFollow.removalRetryMs = 0;
   try {
     await withTempGeminiHome(async () => {
-      const fixture = authCoordinatorFixture();
+      const fixture = authCoordinatorFixture({
+        clearCredentials: request => {
+          if (request?.kind === "login" && refuseLogin) throw new Error("Unable to clear the isolated profile");
+        },
+      });
       fixture.coordinator.watchOmpCredentials(fixture.ctx);
       fixture.storeMarker();
       await assert.rejects(fixture.coordinator.beginFreshGoogleLogin(),
-        /Unable to remove the Antigravity keychain entry/);
+        /Unable to clear the isolated profile/);
       assert.equal(fixture.logoutCallCount(), 1, "the refused login still tore down the runtimes");
       // An explicit OMP logout after the refused login must still be followed.
-      failing = false;
+      refuseLogin = false;
       fixture.removeMarker();
       await settle(30);
       assert.equal(fixture.logoutCallCount(), 2);
@@ -1935,13 +1965,17 @@ test("a refused fresh login keeps an unrelated suppression instead of clearing i
   logoutFollow.removalRetryMs = 0;
   try {
     await withTempGeminiHome(async () => {
-      const fixture = authCoordinatorFixture();
+      const fixture = authCoordinatorFixture({
+        clearCredentials: request => {
+          if (request?.kind === "login") throw new Error("Unable to clear the isolated profile");
+        },
+      });
       fixture.coordinator.watchOmpCredentials(fixture.ctx);
       fixture.storeMarker();
       // OMP soft-disabled the provider (for example invalid_grant) before the login.
       fixture.emit("credential_disabled", { provider: "antigravity-acp-provider" });
       await assert.rejects(fixture.coordinator.beginFreshGoogleLogin(),
-        /Unable to confirm removal of the Antigravity credentials/);
+        /Unable to clear the isolated profile/);
       fixture.removeMarker();
       await settle(30);
       assert.equal(fixture.followedNotices().length, 0,
