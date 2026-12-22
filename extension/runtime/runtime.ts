@@ -92,7 +92,7 @@ import {
 export { MANAGED_AUTH_MARKER, PERMISSION_RESULT_KIND, PERMISSION_TOOL_NAME, accountAuthMarker, isInvalidAccountAuthMarker, isManagedAuthMarker, parseAccountAuthMarker, usableApiKey } from "./constants.ts";
 import { mapSessionUpdate } from "./acp/events.ts";
 import { AgyAuthUrlParser, agyAuthorizationCode } from "./acp/login.ts";
-import { resolveManagedAgyCli } from "./agy-cli.ts";
+import { resolveManagedAgyCli, verifyManagedAgyCli } from "./agy-cli.ts";
 import { ensureAntigravityAcpReady } from "./managed.ts";
 import { resolveLoginBinary, resolveLoginCommand } from "./launch.ts";
 import {
@@ -1278,7 +1278,8 @@ export class AntigravityRuntime {
 					{ cause: error },
 				);
 			}
-			loginBin = resolveManagedAgyCli()?.binary;
+			const managed = resolveManagedAgyCli();
+			if (managed && await verifyManagedAgyCli(managed)) loginBin = managed.binary;
 		}
 		if (signal?.aborted) throw abortError();
 		this.assertEpoch(epoch);

@@ -300,7 +300,7 @@ try {
   logoutStore.flush = () => flushGate.promise;
   const logoutRuntime = Object.assign(new AntigravityRuntime(factory, "yolo", logoutStore), {
     quotaCache: quotaBeforeLogout,
-    quotaCacheOwner: "managed",
+    quotaCacheOwner: "managed\u0000primary",
   });
   assert.deepEqual(await logoutRuntime.quota(undefined), quotaBeforeLogout, "a live snapshot may be read before logout");
   const pendingLogout = logoutRuntime.logout();

@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 
 import { AntigravityAcpError } from "../extension/runtime/acp/errors.ts";
+import { isMuslLinux, managedAgyCliPlatformKey, managedAgyCliRoot } from "../extension/runtime/agy-cli.ts";
 import { AGY_OAUTH_CLIENT_ID, AgyAuthUrlParser, agyAuthorizationCode } from "../extension/runtime/acp/login.ts";
 import { createAntigravityProvider } from "../extension/runtime/provider.ts";
 import { AntigravityRuntime, runAgy, type ManualGoogleLoginInteraction } from "../extension/runtime/runtime.ts";
@@ -369,6 +371,63 @@ test("loginGoogle keeps the status then browser login sequence with a valid OMP_
   assert.equal(connections.length, 1);
   const log = fs.readFileSync(stub.log, "utf8").replace(/\r\n?/g, "\n").trim().split("\n");
   assert.deepEqual(log, ["login --status", "login"]);
+});
+
+test("login refuses a tampered managed CLI after standalone fallback", async (t) => {
+  const home = tempRoot(t, "agy-login-managed-integrity-");
+  const saved = saveEnv();
+  saved.set("HOME", home);
+  saved.set("USERPROFILE", home);
+  saved.set("GEMINI_HOME", path.join(home, "gemini"));
+  saved.set("PATH", "");
+  saved.set("AGY_ACP_BIN", undefined);
+  saved.set("OMP_ACP_LOGIN_BIN", undefined);
+  saved.set("OMP_ACP_LOGIN_MODE", "browser");
+  if (os.homedir() !== home) {
+    t.skip("os.homedir() does not follow HOME in this runtime");
+    return;
+  }
+  const platformKey = managedAgyCliPlatformKey(process.platform, process.arch, isMuslLinux(process.platform));
+  const root = managedAgyCliRoot(home);
+  const directory = path.join(root, "versions", "1.6.2");
+  fs.mkdirSync(directory, { recursive: true });
+  const binary = path.join(directory, process.platform === "win32" ? "agy.exe" : "agy");
+  const original = `#!/bin/sh\necho 1.6.2\n${"#".repeat(256)}\n`;
+  fs.writeFileSync(binary, original);
+  fs.chmodSync(binary, 0o755);
+  const suffix = process.platform === "win32" ? ".exe" : ".tar.gz";
+  fs.writeFileSync(path.join(root, "install.json"), JSON.stringify({
+    version: "1.6.2",
+    platform: platformKey,
+    url: `https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.2/cli_${platformKey}${suffix}`,
+    sha512: "0".repeat(128),
+    binaryBytes: Buffer.byteLength(original),
+    binarySha512: createHash("sha512").update(original).digest("hex"),
+    installedAt: "2026-01-01T00:00:00.000Z",
+    checkedAt: "2026-01-01T00:00:00.000Z",
+  }));
+  const marker = path.join(home, "tampered-login-ran");
+  const prefix = `#!/bin/sh\ntouch ${JSON.stringify(marker)}\n`;
+  const tampered = prefix + "#".repeat(Buffer.byteLength(original) - Buffer.byteLength(prefix) - 1) + "\n";
+  assert.equal(Buffer.byteLength(tampered), Buffer.byteLength(original));
+  fs.writeFileSync(binary, tampered);
+  fs.chmodSync(binary, 0o755);
+  const legacyDir = path.join(home, ".local", "opt", "agy-acp", "current");
+  fs.mkdirSync(legacyDir, { recursive: true });
+  const legacy = path.join(legacyDir, process.platform === "win32" ? "agy_acp_server.exe" : "agy_acp_server.par");
+  fs.writeFileSync(legacy, "fixture legacy runtime");
+  fs.chmodSync(legacy, 0o755);
+  const previousFetch = globalThis.fetch;
+  globalThis.fetch = async () => { throw new Error("offline"); };
+  try {
+    const runtime = new AntigravityRuntime();
+    await assert.rejects(runtime.loginGoogle(), /Google login needs the agy CLI/);
+    assert.equal(fs.existsSync(marker), false);
+    await runtime.close().catch(() => undefined);
+  } finally {
+    globalThis.fetch = previousFetch;
+    saved.restore();
+  }
 });
 
 test("provider callback prompt marks the pasted code as secret", async () => {
