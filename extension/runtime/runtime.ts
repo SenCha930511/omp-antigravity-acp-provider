@@ -123,6 +123,11 @@ interface OmpQuotaRequest {
 const PERMISSION_TIMEOUT_MS = 120_000;
 const TOOL_BATCH_MS = 100;
 
+// Host tools that open a prompt the user must interact with. Their yield
+// must not wait for the batch timer: the host opens the prompt while the
+// stream is still live, which is what binds focus to its first input.
+const INTERACTIVE_TOOL_NAMES: Record<string, true> = { ask: true };
+
 // OMP passes its routing identity beside the Pi stream options. The complete Pi
 // option object stays intact; only these adapter-only fields are read here.
 export interface OmpStreamOptions extends Omit<SimpleStreamOptions, "reasoning"> {
@@ -3677,12 +3682,19 @@ export class AntigravityRuntime {
 				const held = release;
 				binding.pendingTools.set(invocation.id, { invocation, resolve: (result) => { held(); resolve(result); } });
 				binding.writer?.toolCall(invocation.id, invocation.name, invocation.arguments);
-				if (binding.toolBatchTimer) clearTimeout(binding.toolBatchTimer);
-				binding.toolBatchTimer = setTimeout(() => {
-					binding.toolBatchTimer = undefined;
+				clearTimeout(binding.toolBatchTimer);
+				if (INTERACTIVE_TOOL_NAMES[invocation.name]) {
+					// Interactive tools open a host-owned prompt (e.g. `ask` renders
+					// a form). Yielding on the batch timer would end the stream
+					// before the host opens it, leaving its input unfocused.
 					this.yieldToolBoundary(binding);
-				}, TOOL_BATCH_MS);
-				binding.toolBatchTimer.unref();
+				} else {
+					binding.toolBatchTimer = setTimeout(() => {
+						binding.toolBatchTimer = undefined;
+						this.yieldToolBoundary(binding);
+					}, TOOL_BATCH_MS);
+					binding.toolBatchTimer.unref();
+				}
 			} catch {
 				binding.pendingTools.delete(invocation.id);
 				release?.();
