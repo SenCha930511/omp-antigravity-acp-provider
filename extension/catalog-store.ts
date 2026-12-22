@@ -192,13 +192,38 @@ export class CatalogStore {
       discoveredSession = session.sessionId;
       const modern = choices(selector(session, "model"));
       if (modern.length) {
+        const usageMap = connection.contextUsage instanceof Map ? connection.contextUsage : undefined;
+        const sessionId = session.sessionId;
+        const waitForUsageSize = async (timeoutMs: number): Promise<void> => {
+          if (!usageMap || usageMap.get(sessionId)?.size) return;
+          const deadline = Date.now() + timeoutMs;
+          while (!usageMap.get(sessionId)?.size && Date.now() < deadline) {
+            await new Promise<void>(resolve => setTimeout(resolve, 25));
+          }
+        };
+        // agy acp emits usage_update.size asynchronously after session/new and
+        // whenever switching to a model with a different context window.
+        await waitForUsageSize(500);
+        const currentModel = selector(session, "model")?.currentValue;
         const models: AdvertisedModel[] = [];
         for (const option of modern) {
           // Model changes can alter reasoning choices; inspect each model's
           // confirmed configuration rather than sharing one global tier list.
           try {
-            await connection.setModel(session.sessionId, option.value);
-            models.push(advertisedRecord(connection.getSessionState(session.sessionId), option.value, option.name));
+            // A stale size from the previous model must not be attributed to
+            // the next model when the server emits no new usage_update. Keep
+            // the initial size only for the first option when it is current.
+            const keepInitialUsage = option.value === currentModel && models.length === 0;
+            if (usageMap && !keepInitialUsage) usageMap.delete(sessionId);
+            await connection.setModel(sessionId, option.value);
+            await waitForUsageSize(500);
+            const contextWindow = usageMap?.get(sessionId)?.size;
+            models.push(advertisedRecord(
+              connection.getSessionState(sessionId),
+              option.value,
+              option.name,
+              contextWindow !== undefined ? { contextWindow } : undefined,
+            ));
           } catch {
             // An advertised preview/retired model can reject selection without
             // making the remaining models unusable.

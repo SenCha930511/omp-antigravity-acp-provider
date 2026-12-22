@@ -545,6 +545,34 @@ export function resolveCommandProbe(
   return wrapperCommand(file, platform, args);
 }
 
+export interface LoginCommand extends DirectCommand {
+  windowsVerbatimArguments: boolean;
+}
+
+// Resolve the `agy login` executable with the same PATH preference as CLI
+// selection. Windows batch shims go through cmd.exe so spawn() never invokes a
+// .cmd file directly.
+export function resolveLoginCommand(
+  args: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  configured = env.OMP_ACP_LOGIN_BIN?.trim(),
+): LoginCommand {
+  let file = configured || undefined;
+  if (!file) {
+    const names = platform === "win32" ? ["agy.exe", "agy.cmd", "agy.bat", "agy"] : ["agy", "agy.exe"];
+    for (const name of names) {
+      file = findExecutableOnPath(name, env);
+      if (file) break;
+    }
+  }
+  if (!file) return { command: "agy", args: [...args], windowsVerbatimArguments: false };
+  return {
+    ...resolveCommandProbe(file, args, platform),
+    windowsVerbatimArguments: platform === "win32" && isWindowsBatchFile(file),
+  };
+}
+
 function wrapperCommand(file: string, platform: NodeJS.Platform, args: readonly string[] = []): DirectCommand {
   if (platform !== "win32") return { command: file, args: [...args] };
   // cmd /c tails do not follow a batch file's %% escape rule. Reject these

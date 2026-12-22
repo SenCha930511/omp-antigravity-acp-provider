@@ -13,6 +13,7 @@ import { IMAGE_MODEL } from "../extension/image-role.ts";
 import type { QuotaUsageProvider } from "../extension/quota-usage.ts";
 import type { PermissionMode } from "../extension/runtime/config.ts";
 import { AntigravityRuntime, PERMISSION_TOOL_NAME, type TierConnection } from "../extension/runtime.mjs";
+import { createLoginStub, watchForFile } from "./fixtures/login-stub.ts";
 
 const modelId = "gemini-3.8-flash";
 const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR1sAAAAASUVORK5CYII=";
@@ -47,7 +48,7 @@ async function fixture(t: TestContext, options: {
     PATH: bin,
     OMP_ACP_WARMUP: "on", OMP_ACP_STANDBY_TTL_MS: "0", OMP_ACP_IDLE_TIMEOUT_MS: "0",
     OMP_ACP_MAX_IDLE_RUNTIMES: "0", OMP_ACP_DANGEROUSLY_SKIP_PERMISSIONS: "1",
-    OMP_ACP_SHARED_DAEMON: undefined, PI_ANTIGRAVITY_ACP_OAUTH_MODE: "browser",
+    OMP_ACP_SHARED_DAEMON: undefined, OMP_ACP_LOGIN_MODE: "browser",
   };
   const previous = new Map(Object.keys(env).map(key => [key, process.env[key]]));
   const hooks = new Map<string, Parameters<OmpHostApi["on"]>[1]>();
@@ -104,7 +105,7 @@ async function fixture(t: TestContext, options: {
   await fs.writeFile(path.join(state, "models-cache.json"), JSON.stringify({
     schemaVersion: 2, models: [{ modelId, name: "Fixture Flash", selector: true }],
   }));
-  const actions: { prompt?: () => Promise<void>; login?: () => Promise<void>; permission?: boolean } = {};
+  const actions: { prompt?: () => Promise<void>; permission?: boolean } = {};
   const connections: Array<{
     options: SpawnOptions; process: { alive: boolean; pid: number }; sessions: string[]; modes: string[]; prompts: string[];
   }> = [];
@@ -133,7 +134,7 @@ async function fixture(t: TestContext, options: {
           agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } },
           authMethods: [{ id: "oauth-personal", name: "Log in with Google" }, { id: "key", name: "API key" }] };
       },
-      async authenticate({ methodId }: { methodId: string }) { if (methodId === "oauth-personal") await actions.login?.(); },
+      async authenticate() {},
       async newSession(dir: string) {
         sessions.push(dir);
         return { sessionId: `fixture-${proc.pid}-${sessions.length}`, ...getSessionState() };
@@ -506,16 +507,40 @@ for (const login of ["command", "oauth"]) {
     const old = await f.quota();
     assert.equal(old?.metadata?.email, "old@example.test");
     assert.equal(old?.limits[0].amount.remainingFraction, 0.25);
-    f.actions.login = async () => {
+
+    const stubDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-login-stub-"));
+    const started = path.join(stubDir, "started");
+    const release = path.join(stubDir, "release");
+    const stub = createLoginStub({ dir: stubDir, statusExit: 1, loginExit: 0, startedPath: started, releasePath: release });
+    const previousLoginBin = process.env.OMP_ACP_LOGIN_BIN;
+    process.env.OMP_ACP_LOGIN_BIN = stub.bin;
+    const pending = login === "command"
+      ? f.command("login")
+      : f.provider.oauth.login({ onAuth() {}, async onPrompt() { throw new Error("Unexpected interactive prompt"); } });
+    const startedWatch = watchForFile(started);
+    try {
+      const didStart = await Promise.race([
+        startedWatch.promise.then(() => true),
+        pending.then(() => false, (error: unknown) => { throw error; }),
+      ]);
+      assert.equal(didStart, true, "login stub must start before login completes");
       await f.managedToken("new@example.test");
       process.env.GEMINI_API_KEY = "temporary-fixture-key";
       const during = await f.quota();
       assert.equal(during?.limits[0].amount.remainingFraction, 0.5);
       assert.equal(during?.metadata?.email, undefined);
       delete process.env.GEMINI_API_KEY;
-    };
-    if (login === "command") await f.command("login");
-    else await f.provider.oauth.login({ onAuth() {}, async onPrompt() { throw new Error("Unexpected interactive prompt"); } });
+      await fs.writeFile(release, "release");
+      await pending;
+    } finally {
+      startedWatch.close();
+      delete process.env.GEMINI_API_KEY;
+      await fs.writeFile(release, "release").catch(() => {});
+      await pending.catch(() => {});
+      if (previousLoginBin === undefined) delete process.env.OMP_ACP_LOGIN_BIN;
+      else process.env.OMP_ACP_LOGIN_BIN = previousLoginBin;
+      await fs.rm(stubDir, { recursive: true, force: true });
+    }
     const fresh = await f.quota();
     assert.equal(fresh?.metadata?.email, "new@example.test");
     assert.equal(fresh?.limits[0].amount.remainingFraction, 0.75);

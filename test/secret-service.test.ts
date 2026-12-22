@@ -6,8 +6,12 @@ import test from "node:test";
 
 import { createSecretService, runSecretTool } from "../extension/secret-service.ts";
 
-const LOOKUP = ["lookup", "service", "gemini", "username", "antigravity"];
-const CLEAR = ["clear", "service", "gemini", "username", "antigravity"];
+const UNIFIED_LOOKUP = ["lookup", "service", "gemini", "username", "antigravity-unified"];
+const LEGACY_LOOKUP = ["lookup", "service", "gemini", "username", "antigravity"];
+const UNIFIED_CLEAR = ["clear", "service", "gemini", "username", "antigravity-unified"];
+const LEGACY_CLEAR = ["clear", "service", "gemini", "username", "antigravity"];
+const ACP_CLEAR = ["clear", "service", "gemini", "username", "antigravity-acp"];
+const ALL_CLEARS = [UNIFIED_CLEAR, LEGACY_CLEAR, ACP_CLEAR];
 const SYNTHETIC_SECRET = "synthetic-secret-value";
 const RAW_FAILURE = "synthetic raw failure detail";
 
@@ -23,16 +27,17 @@ function failure(detail: Omit<ExecFailure, "name" | "message">): ExecFailure {
 	return Object.assign(new Error(RAW_FAILURE), detail);
 }
 
-test("linux lookup and clear use the gemini/antigravity secret-tool argv", async () => {
+test("linux lookup checks unified then legacy and clear removes all gemini usernames", async () => {
 	const calls: string[][] = [];
 	const service = createSecretService(async (args) => {
 		calls.push(args);
-		return args[0] === "lookup" ? `${SYNTHETIC_SECRET}\n` : "";
+		if (args[0] === "lookup") return args[4] === "antigravity" ? `${SYNTHETIC_SECRET}\n` : "";
+		return "";
 	}, "linux");
 
 	assert.equal(await service.present(), true);
 	assert.equal(await service.remove(), true);
-	assert.deepEqual(calls, [LOOKUP, CLEAR]);
+	assert.deepEqual(calls, [UNIFIED_LOOKUP, LEGACY_LOOKUP, ...ALL_CLEARS]);
 });
 
 test("extracts a non-secret account email from keyring metadata", async () => {
@@ -119,7 +124,7 @@ test("clear succeeds, a bare exit 1 is already absent, other failures are fixed"
 		return "";
 	}, "linux");
 	assert.equal(await service.remove(), true);
-	assert.deepEqual(calls, [CLEAR]);
+	assert.deepEqual(calls, ALL_CLEARS);
 
 	const absent = createSecretService(async () => {
 		throw failure({ code: 1, killed: false, signal: null, stdout: "", stderr: "" });

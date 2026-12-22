@@ -11,9 +11,12 @@ export {
   inspectAntigravityAuth,
   hasAntigravityAuth,
   clearAntigravityCredentials,
+  clearAntigravityAccountCredentials,
   clearAntigravityLogoutMarker,
   isAntigravityLoggedOut,
   resolveAntigravityAcpDirectory,
+  resolveAntigravityAccountAcpDirectory,
+  resolveAntigravityAccountCliTokenPath,
   resolveAntigravityCliTokenPath,
 } from "./acp/antigravity.ts";
 export { sessionModes } from "./acp/session-state.ts";

@@ -5,8 +5,11 @@ const execFileAsync = promisify(execFile);
 
 // The item the Antigravity ACP server stores its Google refresh token in on
 // Linux: `service=gemini`, `username=antigravity`.
-const LOOKUP = ["lookup", "service", "gemini", "username", "antigravity"];
-const CLEAR = ["clear", "service", "gemini", "username", "antigravity"];
+// agy 1.6+ stores its unified login under `antigravity-unified`; older runtimes
+// use `antigravity` (or `antigravity-acp` for the managed runtime).
+const USERNAMES = ["antigravity-unified", "antigravity", "antigravity-acp"] as const;
+const lookupArgs = (username: string) => ["lookup", "service", "gemini", "username", username];
+const clearArgs = (username: string) => ["clear", "service", "gemini", "username", username];
 
 const INSPECT_FAILURE = "Unable to inspect the Antigravity keyring entry";
 const REMOVE_FAILURE = "Unable to remove the Antigravity keyring entry";
@@ -74,9 +77,9 @@ function extractEmailFromKeyringPayload(stdout: string): string | undefined {
 // removed). A lookup answer is only the presence of non-empty stdout: the
 // secret itself is dropped immediately and never cached, logged or persisted.
 export function createSecretService(run: (args: string[]) => Promise<string>, platform: NodeJS.Platform = process.platform) {
-  const present = async (): Promise<boolean | undefined> => {
+  const lookupOne = async (username: string): Promise<boolean | undefined> => {
     try {
-      const stdout = await run(LOOKUP);
+      const stdout = await run(lookupArgs(username));
       return stdout.trim().length > 0;
     } catch (error) {
       const failure = execFailure(error);
@@ -85,9 +88,18 @@ export function createSecretService(run: (args: string[]) => Promise<string>, pl
       throw new Error(INSPECT_FAILURE);
     }
   };
-  const remove = async (): Promise<boolean | undefined> => {
+  const present = async (): Promise<boolean | undefined> => {
+    let result: boolean | undefined = false;
+    for (const username of USERNAMES) {
+      const found = await lookupOne(username);
+      if (found === true) return true;
+      if (found === undefined) result = undefined;
+    }
+    return result;
+  };
+  const removeOne = async (username: string): Promise<boolean | undefined> => {
     try {
-      await run(CLEAR);
+      await run(clearArgs(username));
       return true;
     } catch (error) {
       const failure = execFailure(error);
@@ -100,13 +112,30 @@ export function createSecretService(run: (args: string[]) => Promise<string>, pl
       throw new Error(REMOVE_FAILURE);
     }
   };
+  const remove = async (): Promise<boolean | undefined> => {
+    let result: boolean | undefined = false;
+    for (const username of USERNAMES) {
+      const removed = await removeOne(username);
+      if (removed === undefined) return undefined;
+      if (removed) result = true;
+    }
+    return result;
+  };
+  const accountEmailOf = async (): Promise<string | undefined> => {
+    for (const username of USERNAMES) {
+      try {
+        const email = extractEmailFromKeyringPayload(await run(lookupArgs(username)));
+        if (email) return email;
+      } catch { /* try the next account */ }
+    }
+    return undefined;
+  };
   return {
     applicable: platform === "linux",
     present: (): Promise<boolean | undefined> => platform === "linux" ? present() : Promise.resolve(undefined),
     accountEmail: async (): Promise<string | undefined> => {
       if (platform !== "linux") return undefined;
-      try { return extractEmailFromKeyringPayload(await run(LOOKUP)); }
-      catch { return undefined; }
+      return accountEmailOf();
     },
     remove: (): Promise<boolean | undefined> => platform === "linux" ? remove() : Promise.resolve(undefined),
   };

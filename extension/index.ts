@@ -72,6 +72,7 @@ import {
   TierConnection,
   Type,
   checkAntigravityAcpUpdate,
+  clearAntigravityAccountCredentials,
   clearAntigravityCredentials,
   clearAntigravityLogoutMarker,
   createAntigravityProvider,
@@ -108,6 +109,10 @@ export function offlineFallbackModels(): PublicCatalogModel[] {
       { modelId: "gemini-4-hydrogen-medium", name: "Gemini 4 Hydrogen (medium)" },
       { modelId: "gemini-4-hydrogen-high", name: "Gemini 4 Hydrogen (high)" },
       { modelId: "gemini-4-hydrogen-xhigh", name: "Gemini 4 Hydrogen (xhigh)" },
+      { modelId: "gemini-helium-low", name: "Gemini Helium (low)" },
+      { modelId: "gemini-helium-medium", name: "Gemini Helium (medium)" },
+      { modelId: "gemini-helium-high", name: "Gemini Helium (high)" },
+      { modelId: "gemini-helium-xhigh", name: "Gemini Helium (xhigh)" },
     ]),
     ...PARTNER_FALLBACK_MODELS,
   ];
@@ -799,6 +804,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     instrumentRuntime(runtime, diagnostics);
     runtime.setAccountStore(accountStore);
     runtime.setCurrentAccount(currentAccountId);
+    runtime.setLoginCliPath(() => selectedLaunchPlan?.cliPath);
     return {
       runtime,
       autoApproveProcess: bundleAutoApprove,
@@ -917,13 +923,13 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
         // Only the profile being signed in loses its stored login; every
         // other registered account and its token files stay intact.
         if (request.accountId) {
-          clearAntigravityCredentials(path.join(accountStore.homeOf(request.accountId), "antigravity-acp"));
+          clearAntigravityAccountCredentials(accountStore.homeOf(request.accountId));
         } else {
           clearAntigravityCredentials();
         }
         return;
       }
-      for (const a of accountStore.list()) clearAntigravityCredentials(accountStore.homeOf(a.id) + "/antigravity-acp");
+      for (const a of accountStore.list()) clearAntigravityAccountCredentials(accountStore.homeOf(a.id));
       clearAntigravityCredentials();
       try {
         for (const name of fs.readdirSync(accountStore.accountsRoot)) {

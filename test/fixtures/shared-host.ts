@@ -11,6 +11,7 @@ import { registerOmpAdapter, type OmpAdapterOptions } from "../../extension/inde
 import { keychain, secretService, type OmpCommandContext } from "../../extension/auth-sync.ts";
 import type { OmpProviderSessionState } from "../../extension/omp-session-lifecycle.ts";
 import type { TierConnection } from "../../extension/tier-connection.ts";
+import { createLoginStub } from "./login-stub.ts";
 
 const providerId = "antigravity-acp-provider";
 const modelId = "gemini-3.8-flash";
@@ -84,10 +85,11 @@ export async function sharedHostFixture(t: TestContext) {
   await fs.mkdir(journals);
   await fs.writeFile(path.join(state, "config.json"), JSON.stringify({ permissions: "yolo", diagnostics: true, runtimeUpdates: "off" }));
   await fs.writeFile(path.join(state, "models-cache.json"), JSON.stringify({ schemaVersion: 2, models: [{ modelId, name: "Fixture Flash", selector: true }] }));
+  const loginStub = createLoginStub({ dir: path.join(root, "login-stub"), statusExit: 1, loginExit: 0 });
   const env: Record<string, string | undefined> = { HOME: root, USERPROFILE: root, AGY_ACP_BIN: process.execPath,
     PI_CODING_AGENT_DIR: path.dirname(state), XDG_STATE_HOME: root, XDG_CACHE_HOME: root,
     GEMINI_HOME: path.join(root, "gemini"), GEMINI_API_KEY: "offline-fixture", OMP_ACP_WARMUP: "on",
-    OMP_ACP_STANDBY_TTL_MS: "0", PI_ANTIGRAVITY_ACP_OAUTH_MODE: "browser",
+    OMP_ACP_STANDBY_TTL_MS: "0", OMP_ACP_LOGIN_MODE: "browser", OMP_ACP_LOGIN_BIN: loginStub.bin,
     OMP_ACP_MAX_IDLE_RUNTIMES: undefined, OMP_ACP_IDLE_TIMEOUT_MS: "0", OMP_ACP_USAGE: "off" };
   const previous = new Map(Object.keys(env).map(key => [key, process.env[key]]));
   for (const [key, value] of Object.entries(env)) {
@@ -160,5 +162,5 @@ export async function sharedHostFixture(t: TestContext) {
       },
     };
   }
-  return { state, connections, attach, latest, nextConnection };
+  return { state, connections, attach, latest, nextConnection, loginLog: loginStub.log };
 }

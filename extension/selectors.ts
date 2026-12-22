@@ -30,11 +30,22 @@ export function choices(option: ConfigOption | undefined): { value: string; name
     .filter((entry): entry is { value: string; name: string } => validId(entry.value) && typeof entry.name === "string");
 }
 
-export function advertisedRecord(state: SelectorState | undefined, modelId: string, name: string): AdvertisedModel {
+export function advertisedRecord(
+  state: SelectorState | undefined,
+  modelId: string,
+  name: string,
+  limits?: { contextWindow?: number; maxTokens?: number },
+): AdvertisedModel {
   const thought = selector(state, "thought_level");
+  const contextWindow = typeof limits?.contextWindow === "number" && Number.isSafeInteger(limits.contextWindow) && limits.contextWindow >= 4096 && limits.contextWindow <= 16_777_216
+    ? limits.contextWindow : undefined;
+  const maxTokens = typeof limits?.maxTokens === "number" && Number.isSafeInteger(limits.maxTokens) && limits.maxTokens >= 1 && limits.maxTokens <= 1_048_576
+    ? limits.maxTokens : undefined;
   return {
     modelId, name, selector: true,
     ...(thought ? { thoughtLevels: choices(thought).map(option => option.value), ...(typeof thought.currentValue === "string" ? { defaultThoughtLevel: thought.currentValue } : {}) } : {}),
+    ...(contextWindow !== undefined ? { contextWindow } : {}),
+    ...(maxTokens !== undefined ? { maxTokens } : {}),
   };
 }
 

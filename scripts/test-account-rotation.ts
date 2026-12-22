@@ -112,7 +112,18 @@ async function run(runtime: any, sessionId: string) {
   store.markQuotaExhausted("acct-a");
   store.markQuotaExhausted("acct-b");
   runtime.setCurrentAccount("acct-b");
-  await runtime.loginGoogle(undefined, undefined, undefined, "acct-a");
+  const stubDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-rot-stub-"));
+  const stub = path.join(stubDir, "agy");
+  await fs.writeFile(stub, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const prevBin = process.env.OMP_ACP_LOGIN_BIN;
+  process.env.OMP_ACP_LOGIN_BIN = stub;
+  try {
+    await runtime.loginGoogle(undefined, undefined, undefined, "acct-a");
+  } finally {
+    if (prevBin === undefined) delete process.env.OMP_ACP_LOGIN_BIN;
+    else process.env.OMP_ACP_LOGIN_BIN = prevBin;
+    await fs.rm(stubDir, { recursive: true, force: true });
+  }
   assert.equal(spawnedHomes.at(-1), "acct-a", "explicit login uses the requested account even when every account is cooling");
   await runtime.close();
 }
