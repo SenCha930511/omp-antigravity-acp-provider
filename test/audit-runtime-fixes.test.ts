@@ -500,3 +500,64 @@ test("/antigravity-acp update fails closed when runtimeSource is pinned to cli a
     fs.rmSync(work, { recursive: true, force: true });
   }
 });
+
+interface AskTestWriter {
+  finished: boolean;
+  toolCall(): void;
+  done(this: AskTestWriter): void;
+}
+
+interface AskTestBinding {
+  session: { sessionId: string };
+  connection: {
+    holdPromptWatchdog(id: string): () => void;
+    getFreshContextTokens(id: string): undefined;
+  };
+  pendingTools: Map<string, { resolve: (result: unknown) => void }>;
+  route: { kind: string };
+  abortRequested: boolean;
+  permission: undefined;
+  writer: AskTestWriter;
+  toolBatchTimer?: NodeJS.Timeout;
+}
+
+test("requestPiTool yields ask immediately and batches ordinary tools", async () => {
+  const runtime = Object.create(AntigravityRuntime.prototype) as unknown as {
+    requestPiTool: (binding: AskTestBinding, invocation: {
+      id: string; name: string; arguments: Record<string, unknown>;
+    }) => Promise<unknown>;
+  };
+  const makeBinding = (): AskTestBinding => ({
+    session: { sessionId: "acp-ask-1" },
+    connection: {
+      holdPromptWatchdog() { return () => {}; },
+      getFreshContextTokens() { return undefined; },
+    },
+    pendingTools: new Map(),
+    route: { kind: "main" },
+    abortRequested: false,
+    permission: undefined,
+    writer: {
+      finished: false,
+      toolCall() {},
+      done(this: AskTestWriter) { this.finished = true; },
+    },
+  });
+
+  // `ask` opens a host-owned form; the stream must end synchronously so the
+  // host opens it while the stream is still live and focuses its input.
+  const askBinding = makeBinding();
+  void runtime.requestPiTool(askBinding, { id: "ask-1", name: "ask", arguments: { html: "<form/>" } });
+  assert.equal(askBinding.writer.finished, true);
+  assert.equal(askBinding.toolBatchTimer, undefined);
+  askBinding.pendingTools.get("ask-1")!.resolve({ content: [] });
+
+  // Ordinary tools still wait for the batch timer so consecutive calls
+  // arrive in one boundary.
+  const readBinding = makeBinding();
+  void runtime.requestPiTool(readBinding, { id: "read-1", name: "read", arguments: { path: "x" } });
+  assert.equal(readBinding.writer.finished, false);
+  assert.notEqual(readBinding.toolBatchTimer, undefined);
+  clearTimeout(readBinding.toolBatchTimer);
+  readBinding.pendingTools.get("read-1")!.resolve({ content: [] });
+});
