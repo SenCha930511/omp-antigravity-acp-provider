@@ -22,12 +22,18 @@ store.register("acct-b", "b@example.com");
 
 let current: string | undefined;
 const notices: string[] = [];
+const logoutCalls: Array<{ global?: boolean } | undefined> = [];
 const auth = {
   watchOmpCredentials() {},
   async beginFreshGoogleLogin() { return {} as never; },
   noteLoginSucceeded() {},
   cancelFreshGoogleLogin() {},
-  async performCommandLogout() { return { keychainRemoved: undefined, keyringRemoved: undefined, ompMarker: "absent" as const }; },
+  async performCommandLogout(_ctx: unknown, options?: { global?: boolean }) {
+    logoutCalls.push(options);
+    return options?.global
+      ? { keychainRemoved: true, keyringRemoved: true, ompMarker: "absent" as const }
+      : { keychainRemoved: undefined, keyringRemoved: undefined, ompMarker: "absent" as const };
+  },
 };
 const deps: any = {
   configPath: path.join(stateDir, "config.json"),
@@ -65,6 +71,14 @@ assert.match(listing, /acct-b/);
 
 await assert.rejects(run("logout", ctx), /Usage:.*multiple accounts/, "bare logout with several accounts needs an id");
 await assert.rejects(run("logout ghost", ctx), /Usage:.*unknown account/);
+for (const bad of ["logout --global acct-a", "logout acct-a --global", "logout --global extra"]) {
+  await assert.rejects(run(bad, ctx), /Usage: \/antigravity-acp logout \[account-id\|--global\]/,
+    "--global rejects an account id and extra arguments");
+}
+await run("logout --global", ctx);
+assert.deepEqual(logoutCalls.at(-1), { global: true }, "--global works with multiple accounts registered");
+assert.match(notices.pop() ?? "", /system keyring entry cleared/, "global logout reports platform cleanup");
+assert.ok(store.get("acct-a") && store.get("acct-b"), "the coordinator stub leaves the registry to the real adapter");
 await run("logout acct-a", ctx);
 assert.equal(store.get("acct-a"), undefined, "logout <id> removes only that account");
 assert.ok(store.get("acct-b"), "other accounts stay registered");
@@ -72,6 +86,8 @@ assert.ok(store.get("acct-b"), "other accounts stay registered");
 await run("logout", ctx);
 assert.equal(store.list().length, 0, "bare logout with a single account clears it");
 assert.equal(current, undefined, "the active account hint is cleared with it");
+assert.equal(logoutCalls.at(-1), undefined, "bare logout stays local");
+assert.doesNotMatch(notices.pop() ?? "", /keychain|keyring/, "local logout summary omits platform stores");
 
 await assert.rejects(run("login ../evil", ctx), /Usage:/, "unsafe account ids are refused");
 await assert.rejects(run("login a b", ctx), /Usage:/, "extra words are refused");

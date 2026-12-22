@@ -76,7 +76,7 @@ import {
   checkAntigravityAcpUpdate,
   checkManagedAgyCliUpdate,
   clearAntigravityAccountCredentials,
-  clearAntigravityCredentials,
+  clearAntigravityLegacyGlobalCredentials,
   clearAntigravityLogoutMarker,
   createAntigravityProvider,
   isAntigravityLoggedOut,
@@ -960,9 +960,12 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
         }
         return;
       }
+      // Local logout clears only adapter-owned profiles and accounts. The
+      // legacy global ACP tree and agy CLI token belong to pre-profile logins
+      // and are removed only by an explicit `logout --global`.
       for (const a of accountStore.list()) clearAntigravityAccountCredentials(accountStore.homeOf(a.id));
       clearAntigravityAccountCredentials(accountStore.primaryProfileHome());
-      clearAntigravityCredentials();
+      if (request?.kind === "logout" && request.global === true) clearAntigravityLegacyGlobalCredentials();
       try {
         for (const name of fs.readdirSync(accountStore.accountsRoot)) {
           if (accountStore.list().some(a => a.id === name)) continue;

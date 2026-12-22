@@ -3,8 +3,10 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 
-// The item the Antigravity ACP server stores its Google refresh token in on
-// Linux: `service=gemini`, `username=antigravity`.
+// Legacy global Linux Secret Service items. Isolated profiles store tokens in
+// files; these entries are only inspected by legacy login detection/diagnostics
+// and removed by an explicit `logout --global`.
+// `service=gemini`, `username=antigravity`.
 // agy 1.6+ stores its unified login under `antigravity-unified`; older runtimes
 // use `antigravity` (or `antigravity-acp` for the managed runtime).
 const USERNAMES = ["antigravity-unified", "antigravity", "antigravity-acp"] as const;

@@ -12,6 +12,7 @@ export {
   hasAntigravityAuth,
   clearAntigravityCredentials,
   clearAntigravityAccountCredentials,
+  clearAntigravityLegacyGlobalCredentials,
   clearAntigravityLogoutMarker,
   isAntigravityLoggedOut,
   resolveAntigravityAcpDirectory,

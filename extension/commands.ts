@@ -172,11 +172,19 @@ const CONTEXT_SETTING_KEYS: Array<[label: string, description: string]> = [
   ["maxColdSeedSteps", "Maximum hidden history seed steps when rebuilding a cold ACP session"],
 ];
 
+const LOGOUT_SCOPE_HINT = "/antigravity-acp logout clears adapter-owned isolated profiles and sessions; --global also clears the legacy global agy keychain, keyring and CLI token.";
+const LEGACY_LOGIN_HINT = "present · run /login to move it into the isolated profile or /antigravity-acp logout --global to remove it";
+
 const SUBCOMMANDS: SubcommandSpec[] = [
   { name: "status", description: "Runtime, permissions and usage report (default)" },
   { name: "account", description: "Signed-in Google account and credential state" },
   { name: "login", description: "Start a fresh Antigravity Google authorization" },
-  { name: "logout", description: "Clear Antigravity credentials, saved sessions and the OMP marker" },
+  {
+    name: "logout",
+    description: "Clear adapter-owned profiles, saved sessions and the OMP marker",
+    usage: "[account-id|--global]",
+    values: [["--global", "Also clear the legacy global agy keychain, keyring and CLI token"]],
+  },
   {
     name: "usage",
     description: "Usage accounting and connection state",
@@ -425,6 +433,8 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
 
   async function inspectProfileAuth(home?: string) {
     const store = deps.accountStore;
+    // Hosts without the isolated profile store fall back to legacy global
+    // diagnostics, which may include the platform keyring entry.
     if (!store) return inspectAcpAuth();
     const target = home ?? store.primaryProfileHome();
     return inspectAcpAuth(path.join(target, "antigravity-acp"), profileEnvFor(target), { includeKeyring: false });
@@ -457,7 +467,7 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
   async function legacyLoginHint(): Promise<string | undefined> {
     try {
       return (await legacyGlobalLoginDetected(deps.accountStore))
-        ? "present · run /login to move it into the isolated profile"
+        ? LEGACY_LOGIN_HINT
         : undefined;
     } catch {
       return undefined;
@@ -674,11 +684,17 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
     }
 
     if (command === "logout") {
+      if (parts.length > 2) throw new Error("Usage: /antigravity-acp logout [account-id|--global]");
       const store = deps.accountStore;
       const accounts = store?.list() ?? [];
-      if (!value && store && accounts.length > 1) throw new Error("Usage: /antigravity-acp logout [account-id] (multiple accounts registered)");
+      if (value === "--global") {
+        const { keychainRemoved, keyringRemoved, ompMarker } = await deps.auth.performCommandLogout(ctx, { global: true });
+        ctx.ui.notify(formatLogoutSummary({ keychainRemoved, keyringRemoved, ompMarker }), "info");
+        return;
+      }
+      if (!value && store && accounts.length > 1) throw new Error("Usage: /antigravity-acp logout [account-id|--global] (multiple accounts registered)");
       const targetId = value ? normalizeAccountId(value) : undefined;
-      if (value && (!targetId || !store?.get(targetId))) throw new Error("Usage: /antigravity-acp logout [account-id] (unknown account: " + (value ?? "") + ")");
+      if (value && (!targetId || !store?.get(targetId))) throw new Error("Usage: /antigravity-acp logout [account-id|--global] (unknown account: " + (value ?? "") + ")");
       const implicitTarget = !value && store && accounts.length === 1 ? accounts[0] : undefined;
       const accountTargetId = targetId ?? implicitTarget?.id;
       if (store && accountTargetId) {
@@ -763,6 +779,7 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
             : accountEmail
               ?? (auth.keyring === true ? "signed in · system keyring entry; email unavailable"
                 : auth.status === "oauth-refreshable" ? "signed in · token file; email unavailable"
+                // Legacy diagnostics only: isolated profiles never report the global keychain.
                 : (!deps.accountStore && (await keychain.present()) === true)
                   ? (process.platform === "win32"
                     ? "signed in · Windows Credential Manager; email unavailable"
@@ -785,7 +802,7 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
         })()],
         ["Active sessions", snapshot?.bindings ?? 0],
         ["Token ownership", "Google OAuth tokens stay in Antigravity-owned storage; OMP stores only a non-secret marker."],
-        ["Logout", "/antigravity-acp logout clears both sides; OMP /logout also finishes Antigravity-side cleanup."],
+        ["Logout", `${LOGOUT_SCOPE_HINT} OMP /logout also finishes the local cleanup.`],
       ];
       const ompEmail = "email" in omp ? omp.email : undefined;
       const ompError = "error" in omp ? omp.error : undefined;
@@ -931,6 +948,7 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
         ["Legacy login", legacyHint],
         ["OMP API key", ompApiKey ? "present" : undefined],
         ["OMP marker", omp.present === undefined ? "unknown" : omp.present ? "present" : "missing"],
+        ["Logout", LOGOUT_SCOPE_HINT],
         ["Force file storage", (deps.accountStore ? deps.accountStore.primaryProfileEnv().AGY_ACP_FORCE_FILE_STORAGE : process.env.AGY_ACP_FORCE_FILE_STORAGE) || undefined],
       ]));
 
@@ -1033,6 +1051,7 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
       ctx.ui.notify(section("Antigravity ACP (OMP adapter)", [
         ["Login", login],
         ["Legacy login", legacyHint],
+        ["Logout", LOGOUT_SCOPE_HINT],
         ["Runtime", versions.join(", ") || undefined],
         ["Shared daemon", sharedSummary],
         ["Native channel", channels.join(", ") || undefined],

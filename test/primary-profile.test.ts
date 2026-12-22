@@ -7,7 +7,7 @@ import test from "node:test";
 import { AccountStore } from "../extension/account-store.ts";
 import { authReady, keychain, secretService } from "../extension/auth-sync.ts";
 import { registerOmpAdapter } from "../extension/index.ts";
-import { AntigravityRuntime, type TierConnection } from "../extension/runtime.mjs";
+import { AntigravityRuntime, clearAntigravityLegacyGlobalCredentials, type TierConnection } from "../extension/runtime.mjs";
 import { createLoginStub } from "./fixtures/login-stub.ts";
 
 const MODEL_ID = "gemini-3.8-flash";
@@ -474,3 +474,36 @@ test("profile logout clears profile files without touching legacy global files",
   assert.equal(fs.existsSync(legacyCliToken), true);
   assert.equal(fs.existsSync(path.join(legacyHome, "antigravity-acp", "logged-out")), false);
 }));
+
+test("legacy global cleanup removes only the legacy ACP tree and CLI token", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "omp-legacy-global-"));
+  try {
+    const legacyHome = path.join(root, "legacy");
+    const profileHome = path.join(root, "state", "profiles", "primary");
+    const accountHome = path.join(root, "state", "accounts", "acct-a");
+    const legacyAcp = path.join(legacyHome, "antigravity-acp");
+    const legacyCli = path.join(legacyHome, "antigravity-cli", "antigravity-oauth-token");
+    writeJson(path.join(legacyAcp, "acp_token.json"), JSON.parse(acpToken("legacy-acp", "legacy@example.com")));
+    writeJson(path.join(legacyAcp, "antigravity-oauth-token"), JSON.parse(cliToken("legacy-acp-cli")));
+    writeJson(path.join(legacyAcp, "settings.json"), { auth: { type: "oauth-personal" }, gcp: { project: "p" } });
+    writeJson(legacyCli, JSON.parse(cliToken("legacy-cli")));
+    const profileToken = path.join(profileHome, "antigravity-acp", "acp_token.json");
+    const accountToken = path.join(accountHome, "antigravity-acp", "acp_token.json");
+    writeJson(profileToken, JSON.parse(acpToken("profile-refresh")));
+    writeJson(accountToken, JSON.parse(acpToken("account-refresh")));
+
+    clearAntigravityLegacyGlobalCredentials({ GEMINI_HOME: legacyHome, HOME: path.join(root, "home") });
+
+    assert.equal(fs.existsSync(path.join(legacyAcp, "acp_token.json")), false);
+    assert.equal(fs.existsSync(path.join(legacyAcp, "antigravity-oauth-token")), false);
+    assert.equal(fs.existsSync(legacyCli), false);
+    assert.equal(fs.existsSync(path.join(legacyAcp, "logged-out")), true);
+    const settings = JSON.parse(fs.readFileSync(path.join(legacyAcp, "settings.json"), "utf8"));
+    assert.equal(settings.auth, undefined);
+    assert.deepEqual(settings.gcp, { project: "p" });
+    assert.equal(fs.existsSync(profileToken), true, "the primary profile home stays intact");
+    assert.equal(fs.existsSync(accountToken), true, "account homes stay intact");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

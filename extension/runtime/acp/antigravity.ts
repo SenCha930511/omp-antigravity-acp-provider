@@ -256,13 +256,22 @@ export function clearAntigravityCredentials(
 }
 
 /** Remove both the adapter's account profile store and the stores agy 1.6+
- * resolves from the isolated account HOME. */
+ * resolves from the isolated account HOME. Local logout uses this for profiles
+ * and accounts; it never touches the legacy global stores. */
 export function clearAntigravityAccountCredentials(geminiHome: string): void {
 	clearAntigravityCredentials(path.join(geminiHome, "antigravity-acp"));
 	const cliAcp = resolveAntigravityAccountAcpDirectory(geminiHome);
 	clearAntigravityCredentials(cliAcp);
 	fs.rmSync(path.join(cliAcp, ANTIGRAVITY_LOGOUT_MARKER), { force: true });
 	fs.rmSync(resolveAntigravityAccountCliTokenPath(geminiHome), { force: true });
+}
+
+/** Legacy global cleanup for an explicit `logout --global`: remove the ACP tree
+ * resolved from `env` and the agy CLI token file. Profile and account homes are
+ * separate and stay intact; local logout never calls this. */
+export function clearAntigravityLegacyGlobalCredentials(env: NodeJS.ProcessEnv = process.env): void {
+	clearAntigravityCredentials(resolveAntigravityAcpDirectory(env));
+	fs.rmSync(resolveAntigravityCliTokenPath(env), { force: true });
 }
 
 function directOrWrapper(command: string, source: AntigravityLaunch["source"]): AntigravityLaunch {

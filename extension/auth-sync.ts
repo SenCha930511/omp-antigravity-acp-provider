@@ -40,8 +40,9 @@ function isConfirmedMissing(error: unknown): boolean {
 }
 
 export const KEYCHAIN_SERVICE = "gemini";
-// Keep the managed account, the unified agy account, and its legacy account
-// covered by both readiness detection and logout.
+// Legacy global keychain accounts. Isolated profiles store credentials in files;
+// these platform entries are only inspected by legacy detection/diagnostics and
+// removed by an explicit `logout --global`.
 export const KEYCHAIN_ACCOUNTS = [KEYCHAIN_ACCOUNT, "antigravity-unified", "antigravity"] as const;
 
 export interface CmdKeyExecOptions {
@@ -137,6 +138,10 @@ export function createKeychain(
   };
 }
 
+// Platform credential stores are legacy-only: default profile login,
+// inference readiness, local logout and the OMP /logout follow-up never call
+// them. Only legacy global login detection, diagnostics and explicit
+// `logout --global` cleanup may probe or remove these entries.
 export const keychain = createKeychain(runSecurity);
 
 // The Linux Secret Service item behind the same mutable boundary as the macOS
@@ -217,11 +222,12 @@ export function formatLogoutSummary(options: {
     (options.keyringRemoved === false ? " The system keyring entry was not present or not removable." : "");
 }
 
-// ACP auth health plus the Linux Secret Service fallback. The ACP server reads
-// the system keyring before its file store, so a present keyring item is a
-// complete local login even when no acp_token.json exists. A keyring probe that
-// cannot reach the service (undefined) leaves the file-based health untouched:
-// it is neither a stored credential nor a confirmed absence.
+// ACP auth health plus the legacy Linux Secret Service fallback. The ACP server
+// reads the system keyring before its file store, so for legacy diagnostics a
+// present keyring item is a complete local login even when no acp_token.json
+// exists. Isolated profiles pass includeKeyring:false and inspect only files. A
+// keyring probe that cannot reach the service (undefined) leaves the file-based
+// health untouched: it is neither a stored credential nor a confirmed absence.
 export interface AcpAuthHealth extends AntigravityAuthHealth {
   keyring?: boolean;
 }
@@ -264,8 +270,9 @@ export async function inspectAcpAuth(
     ...(typeof base.authType === "string" ? { authType: base.authType } : {}),
   };
   // An API key or a refreshable token file is a complete login on its own. A
-  // corrupt or unauthenticated file store must still fall through: the ACP
-  // server reads the keyring first, so a valid keyring login remains usable.
+  // corrupt or unauthenticated file store must still fall through for legacy
+  // diagnostics: the ACP server reads the keyring first, so a valid keyring
+  // login remains visible. Isolated profiles pass includeKeyring: false.
   if (status === "api-key-env" || status === "oauth-refreshable" || status === "gcp-adc") return health;
   if (options.includeKeyring === false) return health;
   if ((await secretService.present()) !== true) return health;
@@ -290,6 +297,8 @@ export async function authReady(
     );
     return health.status === "api-key-env" || health.status === "oauth-refreshable" || health.status === "gcp-adc";
   }
+  // Legacy global readiness for hosts without an isolated profile; production
+  // inference and commands pass primaryHome and never probe platform stores.
   const health = await inspectAcpAuth();
   if (health.status === "api-key-env" || health.status === "oauth-refreshable" || health.status === "gcp-adc") return true;
   if (await getSource?.() !== "managed-acp") return (await keychain.present()) === true;
@@ -393,11 +402,12 @@ export async function removeOmpCredentialRecord(ctx: OmpCommandContext | undefin
   } catch { return "unavailable"; }
 }
 
-/** Login cleanup is scoped to the profile being signed in; only a logout
- * clears every registered account and the legacy profile. */
+/** Login cleanup is scoped to the profile being signed in. A local logout
+ * clears every adapter-owned profile and account; `global: true` also removes
+ * the legacy global ACP tree and agy CLI token. */
 export type CredentialClearRequest =
   | { readonly kind: "login"; readonly accountId?: string }
-  | { readonly kind: "logout" };
+  | { readonly kind: "logout"; readonly global?: boolean };
 
 export interface AuthCoordinatorDeps {
   pi?: {
@@ -410,7 +420,8 @@ export interface AuthCoordinatorDeps {
   /** Clear saved ACP sessions. The coordinator re-checks OMP's logout marker
    * before and after this await before touching credentials. */
   clearSessions: () => Promise<void>;
-  /** Remove local token files after the coordinator's marker guard. */
+  /** Remove local profile/account token files (and legacy global files for a
+   * global logout) after the coordinator's marker guard. */
   clearCredentials: (request?: CredentialClearRequest) => void;
   /** Clear a scoped account's logout marker after its login succeeds. */
   clearAccountLogoutMarker?: (accountId: string) => void;
@@ -442,7 +453,7 @@ export interface CommandAuthCoordinator {
   beginFreshGoogleLogin(accountId?: string, tried?: ReadonlySet<string>): Promise<FreshGoogleLoginAttempt>;
   noteLoginSucceeded(attempt: FreshGoogleLoginAttempt): void;
   cancelFreshGoogleLogin(attempt: FreshGoogleLoginAttempt): void;
-  performCommandLogout(ctx: OmpCommandContext): Promise<CommandLogoutResult>;
+  performCommandLogout(ctx: OmpCommandContext, options?: { global?: boolean }): Promise<CommandLogoutResult>;
 }
 
 const DEFAULT_HOST_KEY = Symbol("default auth host");
@@ -620,7 +631,7 @@ export class OmpAuthCoordinator implements CommandAuthCoordinator {
       beginFreshGoogleLogin: (accountId, tried) => this.beginFreshGoogleLogin(accountId, tried),
       noteLoginSucceeded: attempt => this.noteLoginSucceeded(attempt),
       cancelFreshGoogleLogin: attempt => this.cancelFreshGoogleLogin(attempt),
-      performCommandLogout: ctx => this.performCommandLogout(ctx),
+      performCommandLogout: (ctx, options) => this.performCommandLogout(ctx, options),
     };
   }
 
@@ -650,12 +661,14 @@ export class OmpAuthCoordinator implements CommandAuthCoordinator {
   // A dying ACP server can flush its in-memory token back to the keychain (or
   // the Secret Service) racing a plain deletion and restoring the previous
   // account. Wait for this adapter's server processes to fully exit first, then
-  // verify both stores.
+  // remove and verify the platform stores only when an explicit global logout
+  // asks for them.
   async removeCredentialsDurably(options: {
     beforeRemove?: () => void | Promise<void>;
     shouldContinue?: () => boolean;
-    /** Account profiles store credentials in files under GEMINI_HOME; the
-     * platform keychain/keyring belongs to the legacy profile. */
+    /** Remove the legacy global platform keychain/keyring entries. Only
+     * `logout --global` sets this; isolated profile login and local logout
+     * never touch them. */
     removePlatformStores?: boolean;
   } = {}): Promise<{ keychainRemoved: boolean | undefined; keyringRemoved: boolean | undefined }> {
     const shouldContinue = options.shouldContinue ?? (() => true);
@@ -690,7 +703,7 @@ export class OmpAuthCoordinator implements CommandAuthCoordinator {
     // platform-store delete.
     await options.beforeRemove?.();
     if (!shouldContinue()) return { keychainRemoved: undefined, keyringRemoved: undefined };
-    if (options.removePlatformStores === false) return { keychainRemoved: undefined, keyringRemoved: undefined };
+    if (options.removePlatformStores !== true) return { keychainRemoved: undefined, keyringRemoved: undefined };
     const keychainRemoved = await removeStoreDurably(keychain, shouldContinue);
     if (!shouldContinue()) return { keychainRemoved, keyringRemoved: undefined };
     const keyringRemoved = await removeStoreDurably(secretService, shouldContinue);
@@ -800,7 +813,7 @@ try {
     }
   }
 
-  async performCommandLogout(ctx: OmpCommandContext): Promise<CommandLogoutResult> {
+  async performCommandLogout(ctx: OmpCommandContext, options: { global?: boolean } = {}): Promise<CommandLogoutResult> {
     await this.awaitFollowedLogout();
     if (this.deps.isPoolBusy()) {
       throw new Error("Wait for active Antigravity requests to finish before logging out.");
@@ -811,10 +824,15 @@ try {
     this.followRetry = undefined;
     await this.deps.logoutAllRuntimes();
     await this.deps.closeAllRuntimes();
+    const global = options.global === true;
+    // Local logout clears only adapter-owned profiles and sessions. Platform
+    // keychain/keyring entries belong to the legacy global login and are
+    // removed only by an explicit `logout --global`.
     const { keychainRemoved, keyringRemoved } = await this.removeCredentialsDurably({
-      beforeRemove: () => this.deps.clearCredentials({ kind: "logout" }),
+      beforeRemove: () => this.deps.clearCredentials({ kind: "logout", global }),
+      removePlatformStores: global,
     });
-    this.requirePlatformCredentialsRemoved({ keychainRemoved, keyringRemoved });
+    if (global) this.requirePlatformCredentialsRemoved({ keychainRemoved, keyringRemoved });
     this.deps.onCatalogInvalidate?.();
     // Removing the marker ourselves must not trigger the follow-up logout.
     this.selfLogout = true;
@@ -855,20 +873,25 @@ try {
     await this.deps.closeAllRuntimes();
     if (this.ompMarkerStored(this.activeContext) !== false) return;
     await this.deps.clearSessions();
-    // The session clear is also asynchronous; re-check before deleting the
-    // platform keychain/keyring entries. Only the synchronous file-credential
-    // clear happens after this final guard.
+    // The session clear is also asynchronous; re-check before clearing the local
+    // credentials. Only the synchronous file-credential clear happens after
+    // this final guard.
     if (this.ompMarkerStored(this.activeContext) !== false) return;
     const shouldContinue = () => this.ompMarkerStored(this.activeContext) === false;
-    const { keychainRemoved, keyringRemoved } = await this.removeCredentialsDurably({ shouldContinue });
+    // The OMP /logout follow-up is local: platform keychain/keyring entries
+    // belong to the legacy global login and stay until an explicit
+    // `logout --global`.
+    await this.removeCredentialsDurably({
+      shouldContinue,
+      beforeRemove: () => this.deps.clearCredentials({ kind: "logout", global: false }),
+      removePlatformStores: false,
+    });
     if (!shouldContinue()) return;
-    this.requirePlatformCredentialsRemoved({ keychainRemoved, keyringRemoved });
-    this.deps.clearCredentials({ kind: "logout" });
     this.deps.onCatalogInvalidate?.();
     // Keep the confirmation terse; /antigravity-acp account shows the details.
     try {
       this.activeContext?.ui?.notify?.(
-        formatLogoutSummary({ keychainRemoved, keyringRemoved, followed: true }), "info");
+        formatLogoutSummary({ keychainRemoved: undefined, keyringRemoved: undefined, followed: true }), "info");
     } catch { /* the host UI may already be gone */ }
   }
 
