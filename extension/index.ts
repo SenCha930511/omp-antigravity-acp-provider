@@ -72,6 +72,7 @@ import {
   TierConnection,
   Type,
   checkAntigravityAcpUpdate,
+  checkManagedAgyCliUpdate,
   clearAntigravityAccountCredentials,
   clearAntigravityCredentials,
   clearAntigravityLogoutMarker,
@@ -89,6 +90,7 @@ import {
   sharedDaemonCredentialFingerprint,
   stopSharedDaemons,
   updateAntigravityAcpRuntime,
+  updateManagedAgyCli,
   usableApiKey,
   type OmpStreamOptions,
 } from "./runtime.mjs";
@@ -1243,7 +1245,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       } catch (error) {
         if (runtimeSource === "cli") throw error;
       }
-      if (plan && plan.source !== "managed") {
+      if (plan && (plan.source === "env" || plan.source === "cli")) {
         return {
           mode: checkOnly ? "check" : "update",
           channel: plan.source,
@@ -1251,19 +1253,36 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
           message: `The active runtime is managed externally (${plan.source}). Update it with its own installer; no managed runtime was downloaded.`,
         };
       }
+      const channel: "managed" | "managed-acp" =
+        runtimeSource === "managed-acp" || plan?.source === "managed-acp" ? "managed-acp" : "managed";
       if (checkOnly) {
-        const status = await checkAntigravityAcpUpdate(true, { configPath, mode: "managed" });
+        if (channel === "managed-acp") {
+          const status = await checkAntigravityAcpUpdate(true, { configPath, mode: "managed" });
+          return {
+            mode: "check",
+            channel: "managed-acp",
+            ...(status.installedVersion ? { installedVersion: status.installedVersion } : {}),
+            approvedVersion: status.approvedVersion,
+            latestVersion: status.latestVersion,
+            updateAvailable: status.updateAvailable,
+            approvalPending: status.approvalPending,
+            message: status.updateAvailable
+              ? `Managed ACP runtime ${status.approvedVersion} is available. Run /antigravity-acp update to install it.`
+              : "Managed ACP runtime is up to date with the signed manifest.",
+          };
+        }
+        const status = await checkManagedAgyCliUpdate(true, { configPath });
         return {
           mode: "check",
-          channel: status.managed ? "managed" : (status.launch?.source ?? "missing"),
+          channel: "managed",
           ...(status.installedVersion ? { installedVersion: status.installedVersion } : {}),
           approvedVersion: status.approvedVersion,
           latestVersion: status.latestVersion,
           updateAvailable: status.updateAvailable,
           approvalPending: status.approvalPending,
           message: status.updateAvailable
-            ? `Managed runtime ${status.approvedVersion} is available. Run /antigravity-acp update to install it.`
-            : "Managed runtime is up to date with the signed manifest.",
+            ? `Managed agy CLI ${status.approvedVersion} is available. Run /antigravity-acp update to install it.`
+            : "Managed agy CLI is up to date with the Google manifest.",
         };
       }
       if (managedUpdateActive) throw new Error("An Antigravity ACP runtime update is already in progress.");
@@ -1272,7 +1291,9 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
         if (roleTurns.size > 0 || activeStreams > 0 || runtimes.values().some(bundle => bundle.isBusy())) {
           throw new Error("Wait for active Antigravity requests to finish before updating the managed runtime.");
         }
-        const updated = await updateAntigravityAcpRuntime(onProgress, { configPath, mode: "managed" });
+        const updated = channel === "managed"
+          ? await updateManagedAgyCli(onProgress, { configPath })
+          : await updateAntigravityAcpRuntime(onProgress, { configPath, mode: "managed" });
         if (updated.changed) {
           await closePool();
           await stopSharedDaemons(stateDir);
@@ -1284,12 +1305,16 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
         }
         return {
           mode: "update",
-          channel: "managed",
+          channel,
           installedVersion: updated.version,
           changed: updated.changed,
-          message: updated.changed
-            ? `Managed Antigravity ACP runtime updated to ${updated.version}. Subsequent turns will launch the updated binary.`
-            : `Managed Antigravity ACP runtime ${updated.version} is already installed and verified.`,
+          message: channel === "managed"
+            ? updated.changed
+              ? `Managed agy CLI updated to ${updated.version}. Subsequent turns will launch the updated binary.`
+              : `Managed agy CLI ${updated.version} is already installed and verified.`
+            : updated.changed
+              ? `Managed Antigravity ACP runtime updated to ${updated.version}. Subsequent turns will launch the updated binary.`
+              : `Managed Antigravity ACP runtime ${updated.version} is already installed and verified.`,
         };
       } finally {
         managedUpdateActive = false;

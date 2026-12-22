@@ -3,13 +3,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { resolveManagedAgyCli } from "../agy-cli.ts";
 import { AntigravityAcpError } from "./errors.ts";
 import { usableApiKey } from "../constants.ts";
 
 export interface AntigravityLaunch {
 	command: string;
 	args: string[];
-	source: "env" | "user-bin" | "managed" | "path";
+	source: "env" | "user-bin" | "managed" | "managed-acp" | "path";
 }
 
 export function resolveAntigravityAcpLaunch(): AntigravityLaunch {
@@ -19,12 +20,23 @@ export function resolveAntigravityAcpLaunch(): AntigravityLaunch {
 		if (executable(command)) return directOrWrapper(command, "env");
 	}
 
+	// The manifest-managed agy CLI is the primary managed runtime; the legacy
+	// .par stays available as an explicit fallback.
+	const managedCli = resolveManagedAgyCli();
+	if (managedCli) {
+		return {
+			command: managedCli.binary,
+			args: ["acp", "--app_data_dir=antigravity-acp"],
+			source: "managed",
+		};
+	}
+
 	// Prefer the provider's verified active release over ambient executables.
 	// AGY_ACP_BIN remains the explicit opt-out for user-managed installations.
 	const managedRoot = path.join(os.homedir(), ".local", "opt", "agy-acp", "current");
 	for (const name of process.platform === "win32" ? ["agy_acp_server.exe"] : ["agy_acp_server.par", "agy_acp_server.exe"]) {
 		const managed = path.join(managedRoot, name);
-		if (executable(managed)) return directOrWrapper(managed, "managed");
+		if (executable(managed)) return directOrWrapper(managed, "managed-acp");
 	}
 
 	const executableName = process.platform === "win32" ? "agy_acp_server.exe" : "agy_acp_server.par";

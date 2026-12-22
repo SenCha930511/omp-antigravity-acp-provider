@@ -21,7 +21,7 @@ const tools = [{ name: "read", description: "Read a synthetic value without exec
 
 type RequestedMode = "default" | "auto_edit" | "yolo";
 interface ProbeCase {
-  channel: "cli" | "managed";
+  channel: "cli" | "managed-acp";
   requested: RequestedMode;
   modelId: string;
 }
@@ -117,14 +117,14 @@ try {
   const managedCommand = resolveManagedAcpCommand();
   if (!managedCommand) throw new Error("The managed ACP runtime is not installed");
   const managedPlan: RuntimeLaunchPlan = {
-    source: "managed",
+    source: "managed-acp",
     target: { kind: "direct", value: managedCommand },
     quota: { kind: "acp", value: managedCommand },
     installManaged: false,
     managedVersion: managedRecord.version,
   };
   for (const requested of ["default", "auto_edit", "yolo"] as const) {
-    await probe(managedPlan, { channel: "managed", requested, modelId: "gemini-3.8-flash" });
+    await probe(managedPlan, { channel: "managed-acp", requested, modelId: "gemini-3.8-flash" });
   }
 } finally {
   fs.rmSync(stateDir, { recursive: true, force: true });

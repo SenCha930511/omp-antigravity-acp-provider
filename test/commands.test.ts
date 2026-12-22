@@ -845,7 +845,22 @@ test("update and update check report status and reject invalid arguments", async
   await fixture.handler("update", fixture.ctx);
   assert.ok(fixture.notices.some(n => n.includes("Verified signed runtime manifest.")));
   assert.match(fixture.notices.at(-1)!, /Antigravity ACP runtime update/);
+  assert.match(fixture.notices.at(-1)!, /Channel:\s+managed/);
   assert.match(fixture.notices.at(-1)!, /Changed:\s+yes/);
+
+  fixture.deps.updateManagedRuntime = async ({ checkOnly }) => ({
+    mode: checkOnly ? "check" : "update",
+    channel: "managed-acp",
+    installedVersion: "1.4.5",
+    approvedVersion: "1.4.5",
+    latestVersion: "1.4.5",
+    updateAvailable: false,
+    approvalPending: false,
+    changed: false,
+    message: "Managed ACP runtime is up to date with the signed manifest.",
+  });
+  await fixture.handler("update check", fixture.ctx);
+  assert.match(fixture.notices.at(-1)!, /Channel:\s+managed-acp/);
 
   await assert.rejects(fixture.handler("update force", fixture.ctx), /Usage: \/antigravity-acp update \[check\]/);
   await assert.rejects(fixture.handler("update check extra", fixture.ctx), /Usage: \/antigravity-acp update \[check\]/);
@@ -910,7 +925,7 @@ test("doctor resolves followed permissions without mutating, shows launchPlan ta
   });
   fixture.deps.getRuntimeSetup = () => ({
     installed: true,
-    launch: { command: "/unused/managed/agy_acp_server.par", args: [], source: "managed" },
+    launch: { command: "/unused/managed/agy_acp_server.par", args: [], source: "managed-acp" },
     installedVersion: "1.3.0",
     approvedVersion: "1.4.5",
     updateAvailable: true,
@@ -937,6 +952,31 @@ test("doctor resolves followed permissions without mutating, shows launchPlan ta
   });
   await fixture.handler("doctor", fixture.ctx);
   assert.match(fixture.notices.at(-1)!, /Update available:\s+yes/);
+
+  fixture.deps.inspectLaunchPlan = async () => ({
+    source: "managed-acp",
+    target: { kind: "direct", value: { command: "/managed/agy_acp_server.par", args: [] } },
+    quota: { kind: "acp", value: { command: "/managed/agy_acp_server.par", args: [] } },
+    installManaged: false,
+    managedVersion: "1.3.0",
+  });
+  fixture.deps.getRuntimeSetup = () => ({
+    installed: true,
+    launch: { command: "/managed/agy_acp_server.par", args: [], source: "managed-acp" },
+    installedVersion: "1.3.0",
+    approvedVersion: "1.4.5",
+    updateAvailable: true,
+    updateMode: "automatic",
+    platform: "darwin-aarch64",
+    musl: false,
+    channel: "managed-acp",
+  });
+  await fixture.handler("doctor", fixture.ctx);
+  const legacyReport = fixture.notices.at(-1)!;
+  assert.match(legacyReport, /Channel:\s+managed-acp/);
+  assert.match(legacyReport, /Managed version:\s+1\.3\.0/);
+  assert.match(legacyReport, /Approved version:\s+1\.4\.5/);
+  assert.match(legacyReport, /Update available:\s+yes/);
 });
 
 test("cleanup budget handles fractional MiB and rejects invalid numeric inputs with usage error", async t => {

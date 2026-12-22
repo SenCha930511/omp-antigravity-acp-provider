@@ -418,8 +418,8 @@ test("authReady accepts a CLI-only keychain login", async () => {
       const directory = path.join(process.env.GEMINI_HOME!, "antigravity-acp");
       await fs.mkdir(directory);
       await fs.writeFile(path.join(directory, "settings.json"), JSON.stringify({ auth: { type: "oauth-personal" } }));
-      assert.equal(await authReady(() => "managed"), false,
-        "the managed channel must not trust a CLI-only keychain login");
+      assert.equal(await authReady(() => "managed-acp"), false,
+        "the legacy managed channel must not trust a CLI-only keychain login");
       assert.equal(lookedUpCli, false, "the managed channel must not query the CLI account");
     });
   } finally {
@@ -441,7 +441,7 @@ test("managed OAuth accepts its own macOS keychain item without reading its secr
       const directory = path.join(process.env.GEMINI_HOME!, "antigravity-acp");
       await fs.mkdir(directory);
       const settings = path.join(directory, "settings.json");
-      const managed = () => "managed" as const;
+      const managed = () => "managed-acp" as const;
       assert.equal(await authReady(managed), false, "a different profile's item does not select OAuth in this profile");
       await fs.writeFile(settings, JSON.stringify({ auth: { type: "oauth-personal" } }));
       assert.equal(await authReady(managed), true);

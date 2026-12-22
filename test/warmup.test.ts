@@ -464,7 +464,7 @@ test("managed catalog and turns use the same keychain account before and after s
   const handle = await startAdapter(t, {
     isolateHome: true,
     seedCache: false,
-    configJson: { runtimeSource: "managed" },
+    configJson: { runtimeSource: "managed-acp" },
     env: { AGY_ACP_BIN: undefined, GEMINI_API_KEY: undefined, AGY_ACP_FORCE_FILE_STORAGE: undefined },
   });
   try {

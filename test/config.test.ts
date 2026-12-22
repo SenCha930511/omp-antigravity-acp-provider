@@ -44,15 +44,18 @@ test("runtimeSource defaults to auto and survives permission updates", () => {
     saveAdapterPermissionMode("default", file);
     assert.equal(loadAdapterConfig(file).permissions, "default");
     assert.equal(loadAdapterConfig(file).runtimeSource, "cli");
-    assert.throws(() => updateAdapterConfig(file, { runtimeSource: "invalid" } as never), /runtimeSource must be "auto", "cli", or "managed"/);
+    assert.throws(() => updateAdapterConfig(file, { runtimeSource: "invalid" } as never), /runtimeSource must be "auto", "cli", "managed", or "managed-acp"/);
     assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).runtimeSource, "cli", "an invalid update must not be written");
+    fs.writeFileSync(file, JSON.stringify({ runtimeSource: "managed-acp" }));
+    assert.equal(loadRuntimeSourcePreference(directory), "managed-acp");
+    assert.equal(loadAdapterConfig(file).runtimeSource, "managed-acp");
     fs.writeFileSync(file, JSON.stringify({ permissions: "invalid", runtimeSource: "cli" }));
     assert.equal(loadAdapterConfig(file).permissions, "follow");
     updateAdapterConfig(file, { runtimeSource: "auto" });
     assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).permissions, "follow", "an invalid permission value is normalized before write");
     fs.writeFileSync(file, JSON.stringify({ runtimeSource: "invalid" }));
-    assert.throws(() => loadAdapterConfig(file), /runtimeSource must be "auto", "cli", or "managed"/);
-    assert.throws(() => loadRuntimeSourcePreference(directory), /runtimeSource must be "auto", "cli", or "managed"/);
+    assert.throws(() => loadAdapterConfig(file), /runtimeSource must be "auto", "cli", "managed", or "managed-acp"/);
+    assert.throws(() => loadRuntimeSourcePreference(directory), /runtimeSource must be "auto", "cli", "managed", or "managed-acp"/);
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }

@@ -11,6 +11,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { managedAgyCliPlatformKey } from "../extension/runtime/agy-cli.ts";
 import {
   inspectRuntimeLaunchPlan,
   quotaSourceForPlan,
@@ -71,8 +72,40 @@ function setManagedVersion(version: string): void {
   fs.chmodSync(binary, 0o755);
 }
 
+function removeLegacyManaged(): void {
+  fs.rmSync(path.join(home, ".local", "opt", "agy-acp"), { recursive: true, force: true });
+}
+
 function managedBinary(): string {
   return path.join(home, ".local", "opt", "agy-acp", "current", "agy_acp_server.par");
+}
+
+function managedCliBinary(version = "1.6.2"): string {
+  return path.join(home, ".local", "opt", "agy-cli", "versions", version, "agy");
+}
+
+function setManagedCliVersion(version: string, script = `echo ${version}`): void {
+  const root = path.join(home, ".local", "opt", "agy-cli");
+  const directory = path.join(root, "versions", version);
+  fs.mkdirSync(directory, { recursive: true });
+  const binary = path.join(directory, "agy");
+  const body = `#!/bin/sh\n${script}\n`;
+  fs.writeFileSync(binary, body);
+  fs.chmodSync(binary, 0o755);
+  fs.writeFileSync(path.join(root, "install.json"), JSON.stringify({
+    version,
+    platform: managedAgyCliPlatformKey("darwin", process.arch, false),
+    url: `https://storage.googleapis.com/antigravity-public/antigravity-cli/${version}/cli_mac_arm64.tar.gz`,
+    sha512: "0".repeat(128),
+    binaryBytes: Buffer.byteLength(body),
+    binarySha512: createHash("sha512").update(body).digest("hex"),
+    installedAt: "2026-01-01T00:00:00.000Z",
+    checkedAt: "2026-01-01T00:00:00.000Z",
+  }));
+}
+
+function removeManagedCli(): void {
+  fs.rmSync(path.join(home, ".local", "opt", "agy-cli"), { recursive: true, force: true });
 }
 
 function freshStateDir(): string {
@@ -156,7 +189,7 @@ exit 0`);
 {
   const argvRecord = path.join(work, "agy-argv.txt");
   stubAgy(`if [ "$1" = "acp" ] && [ "$2" = "--version" ]; then\n  echo 9.9.9\n  exit 0\nfi\nprintf '%s\\n' "$@" > '${argvRecord}'`);
-  setManagedVersion("1.4.5");
+  setManagedCliVersion("1.4.5");
   const env = freshEnv();
   const stateDir = freshStateDir();
   const plan = await planFor(stateDir, { env });
@@ -228,22 +261,26 @@ exit 0`);
 // A record-write failure falls back to managed without selecting CLI.
 {
   stubAgy("echo 9.9.9");
-  setManagedVersion("1.4.5");
+  setManagedCliVersion("1.4.5");
   const env = freshEnv();
   const stateDir = freshStateDir();
   fs.mkdirSync(recordPath(stateDir));
   const plan = await planFor(stateDir, { env });
   assert.equal(plan.source, "managed");
   assert.equal(plan.installManaged, true);
-  assert.deepEqual(plan.target, { kind: "direct", value: { command: managedBinary(), args: [] } });
-  assert.deepEqual(quotaSourceForPlan(plan), { kind: "acp", command: managedBinary(), args: [] });
+  assert.equal(plan.cliVersion, "1.4.5");
+  assert.deepEqual(plan.target, {
+    kind: "direct",
+    value: { command: managedCliBinary("1.4.5"), args: ["acp", "--app_data_dir=antigravity-acp"] },
+  });
+  assert.deepEqual(quotaSourceForPlan(plan), { kind: "cli", cliPath: managedCliBinary("1.4.5") });
   assert.equal(env.AGY_ACP_BIN, undefined);
 }
 
 // A working CLI is preferred even when managed is newer or equal.
 for (const version of ["1.4.5", "1.0.0"]) {
   stubAgy(`echo ${version}`);
-  setManagedVersion("1.4.5");
+  setManagedCliVersion("1.4.5");
   const env = freshEnv();
   const stateDir = freshStateDir();
   const plan = await planFor(stateDir, { env });
@@ -268,13 +305,17 @@ for (const version of ["1.4.5", "1.0.0"]) {
 // A CLI without any usable version probe is never selected.
 for (const script of ["exit 1", "echo prerelease"]) {
   stubAgy(script);
-  setManagedVersion("1.4.5");
+  setManagedCliVersion("1.4.5");
   const env = freshEnv();
   const stateDir = freshStateDir();
   const plan = await planFor(stateDir, { env });
   assert.equal(plan.source, "managed");
   assert.equal(plan.installManaged, true);
-  assert.deepEqual(plan.target, { kind: "direct", value: { command: managedBinary(), args: [] } });
+  assert.deepEqual(plan.target, {
+    kind: "direct",
+    value: { command: managedCliBinary("1.4.5"), args: ["acp", "--app_data_dir=antigravity-acp"] },
+  });
+  assert.equal(plan.cliVersion, "1.4.5");
   assert.equal(env.AGY_ACP_BIN, undefined);
 }
 
@@ -288,7 +329,7 @@ for (const script of ["exit 1", "echo prerelease"]) {
   "acp --help") exit 0 ;;
   "--version ") echo "agy 1.6.1" ;;
 esac`);
-  setManagedVersion("1.0.0");
+  setManagedCliVersion("1.0.0");
   const env = freshEnv();
   const stateDir = freshStateDir();
   const plan = await planFor(stateDir, { env });
@@ -309,12 +350,16 @@ esac`);
   "acp --help") echo "unknown command acp" >&2; exit 1 ;;
   "--version ") echo "agy 1.6.1" ;;
 esac`);
-  setManagedVersion("1.4.5");
+  setManagedCliVersion("1.4.5");
   const env = freshEnv();
   const stateDir = freshStateDir();
   const plan = await planFor(stateDir, { env });
   assert.equal(plan.source, "managed");
   assert.equal(plan.installManaged, true);
+  assert.deepEqual(plan.target, {
+    kind: "direct",
+    value: { command: managedCliBinary("1.4.5"), args: ["acp", "--app_data_dir=antigravity-acp"] },
+  });
   assertPlanUntouched(stateDir, env, "acp-less CLI with valid top-level version");
 }
 
@@ -327,12 +372,16 @@ for (const versionProbe of [`exit 1`, `echo prerelease`]) {
   "acp --help") exit 0 ;;
   "--version ") ${versionProbe} ;;
 esac`);
-  setManagedVersion("1.4.5");
+  setManagedCliVersion("1.4.5");
   const env = freshEnv();
   const stateDir = freshStateDir();
   const plan = await planFor(stateDir, { env });
   assert.equal(plan.source, "managed");
   assert.equal(plan.installManaged, true);
+  assert.deepEqual(plan.target, {
+    kind: "direct",
+    value: { command: managedCliBinary("1.4.5"), args: ["acp", "--app_data_dir=antigravity-acp"] },
+  });
   assertPlanUntouched(stateDir, env, `unparseable fallback version (${versionProbe})`);
 }
 
@@ -345,7 +394,7 @@ esac`);
   "acp --help") exit 0 ;;
   "--version ") echo "agy 1.6.1" ;;
 esac`);
-  setManagedVersion("1.4.5");
+  setManagedCliVersion("1.4.5");
   const env = freshEnv();
   const stateDir = freshStateDir();
   const controller = new AbortController();
@@ -353,26 +402,32 @@ esac`);
   const plan = await planFor(stateDir, { env, signal: controller.signal });
   assert.equal(plan.source, "managed");
   assert.equal(plan.installManaged, true);
+  assert.equal(plan.target, undefined);
   assertPlanUntouched(stateDir, env, "aborted probe");
 }
 
-// No CLI on PATH keeps the managed runtime.
+// No CLI on PATH keeps the managed agy CLI.
 {
   removeAgy();
-  setManagedVersion("1.4.5");
+  setManagedCliVersion("1.4.5");
   const env = freshEnv();
   const stateDir = freshStateDir();
   const plan = await planFor(stateDir, { env });
   assert.equal(plan.source, "managed");
   assert.equal(plan.installManaged, true);
-  assert.deepEqual(plan.target, { kind: "direct", value: { command: managedBinary(), args: [] } });
+  assert.equal(plan.cliVersion, "1.4.5");
+  assert.equal(plan.managedVersion, "1.4.5");
+  assert.deepEqual(plan.target, {
+    kind: "direct",
+    value: { command: managedCliBinary("1.4.5"), args: ["acp", "--app_data_dir=antigravity-acp"] },
+  });
   assert.equal(env.AGY_ACP_BIN, undefined);
 }
 
 // A pinned CLI source wins over a newer managed runtime.
 {
   stubAgy("echo 1.0.0");
-  setManagedVersion("9.9.9");
+  setManagedCliVersion("9.9.9");
   const env = freshEnv();
   const stateDir = freshStateDir();
   setRuntimeSource(stateDir, "cli");
@@ -386,7 +441,7 @@ esac`);
 // A pinned CLI source fails instead of downloading managed.
 {
   removeAgy();
-  setManagedVersion("1.4.5");
+  setManagedCliVersion("1.4.5");
   const env = freshEnv();
   const stateDir = freshStateDir();
   setRuntimeSource(stateDir, "cli");
@@ -395,18 +450,30 @@ esac`);
   assert.equal(fs.existsSync(wrapperPath(stateDir)), false);
 }
 
-// A pinned managed source uses the runtime even when the CLI exists.
+// A pinned managed source uses the managed agy CLI even when the CLI exists.
 {
   stubAgy("echo 9.9.9");
-  setManagedVersion("1.4.5");
+  setManagedCliVersion("1.6.2");
   const env = freshEnv();
   const stateDir = freshStateDir();
   setRuntimeSource(stateDir, "managed");
   const plan = await planFor(stateDir, { env });
   assert.equal(plan.source, "managed");
-  assert.equal(plan.managedVersion, "1.4.5");
+  assert.equal(plan.managedVersion, "1.6.2");
+  assert.equal(plan.cliVersion, "1.6.2");
+  assert.equal(plan.cliPath, managedCliBinary("1.6.2"));
   assert.equal(plan.installManaged, false);
-  assert.deepEqual(plan.target, { kind: "direct", value: { command: managedBinary(), args: [] } });
+  assert.deepEqual(plan.target, {
+    kind: "direct",
+    value: { command: managedCliBinary("1.6.2"), args: ["acp", "--app_data_dir=antigravity-acp"] },
+  });
+  assert.deepEqual(quotaSourceForPlan(plan), { kind: "cli", cliPath: managedCliBinary("1.6.2") });
+  assert.equal(resolveAcpPermissionProfile(plan, "yolo").wireMode, "default");
+  assert.equal(resolveAcpPermissionProfile(plan, "yolo").autoApproveProcess, true);
+  assert.deepEqual(resolveLaunchTarget(plan, { autoApproveProcess: true }), {
+    command: managedCliBinary("1.6.2"),
+    args: ["acp", "--app_data_dir=antigravity-acp", "--dangerously-skip-permissions"],
+  });
   assert.equal(env.AGY_ACP_BIN, undefined);
   assert.equal(fs.existsSync(wrapperPath(stateDir)), false);
 }
@@ -418,14 +485,55 @@ esac`);
   const env = freshEnv();
   const stateDir = freshStateDir();
   setRuntimeSource(stateDir, "managed");
-  await assert.rejects(planFor(stateDir, { env }), /runtimeSource is "managed".*managed ACP runtime is missing/);
+  await assert.rejects(planFor(stateDir, { env }), /runtimeSource is "managed".*managed agy CLI is missing/);
+  assert.equal(env.AGY_ACP_BIN, undefined);
+}
+
+// A pinned managed source rejects an installed but unusable managed CLI.
+{
+  stubAgy("echo 9.9.9");
+  removeManagedCli();
+  setManagedCliVersion("1.6.2", "exit 1");
+  const env = freshEnv();
+  const stateDir = freshStateDir();
+  setRuntimeSource(stateDir, "managed");
+  await assert.rejects(planFor(stateDir, { env }), /runtimeSource is "managed".*managed agy CLI is unusable/);
+  assert.equal(env.AGY_ACP_BIN, undefined);
+}
+
+// A pinned managed-acp source selects the legacy .par runtime without using the CLI.
+{
+  stubAgy("echo 9.9.9");
+  setManagedCliVersion("1.6.2");
+  setManagedVersion("1.4.5");
+  const env = freshEnv();
+  const stateDir = freshStateDir();
+  setRuntimeSource(stateDir, "managed-acp");
+  const plan = await planFor(stateDir, { env });
+  assert.equal(plan.source, "managed-acp");
+  assert.equal(plan.managedVersion, "1.4.5");
+  assert.equal(plan.installManaged, false);
+  assert.deepEqual(plan.target, { kind: "direct", value: { command: managedBinary(), args: [] } });
+  assert.deepEqual(quotaSourceForPlan(plan), { kind: "acp", command: managedBinary(), args: [] });
+  assert.equal(env.AGY_ACP_BIN, undefined);
+  assert.equal(fs.existsSync(wrapperPath(stateDir)), false);
+}
+
+// A pinned managed-acp source fails instead of downloading the legacy runtime.
+{
+  stubAgy("echo 9.9.9");
+  removeLegacyManaged();
+  const env = freshEnv();
+  const stateDir = freshStateDir();
+  setRuntimeSource(stateDir, "managed-acp");
+  await assert.rejects(planFor(stateDir, { env }), /runtimeSource is "managed-acp".*legacy managed ACP runtime is missing/);
   assert.equal(env.AGY_ACP_BIN, undefined);
 }
 
 // An explicit non-wrapper AGY_ACP_BIN remains authoritative.
 {
   stubAgy("echo 9.9.9");
-  setManagedVersion("1.4.5");
+  setManagedCliVersion("1.4.5");
   const env = freshEnv();
   env.AGY_ACP_BIN = "/opt/custom-agy";
   const stateDir = freshStateDir();
@@ -439,26 +547,31 @@ esac`);
 // An invalid pinned source fails closed instead of selecting automatically.
 {
   stubAgy("echo 9.9.9");
-  setManagedVersion("1.4.5");
+  setManagedCliVersion("1.4.5");
   const env = freshEnv();
   const stateDir = freshStateDir();
   setRuntimeSource(stateDir, "runtime");
-  await assert.rejects(planFor(stateDir, { env }), /runtimeSource must be "auto", "cli", or "managed"/);
+  await assert.rejects(planFor(stateDir, { env }), /runtimeSource must be "auto", "cli", "managed", or "managed-acp"/);
   assert.equal(env.AGY_ACP_BIN, undefined);
 }
 
 // Automatic CLI selection keeps quota on the same CLI wrapper as inference.
 {
   stubAgy("echo 3.0.0");
-  setManagedVersion("1.4.5");
+  setManagedCliVersion("1.4.5");
   const env = freshEnv();
   const stateDir = freshStateDir();
   const plan = await planFor(stateDir, { env });
   assert.equal(plan.source, "cli");
   assert.deepEqual(quotaSourceForPlan(plan), { kind: "cli", cliPath: path.join(bin, "agy") });
   assert.equal(plan.target?.kind === "wrapper" ? plan.target.path : undefined, wrapperPath(stateDir));
-  const command = managedBinary();
-  assert.deepEqual(resolveManagedAcpCommand(home, "linux"), { command, args: ["--uid="] });
+  const legacyHome = path.join(work, "legacy-command-home");
+  const legacyCurrent = path.join(legacyHome, ".local", "opt", "agy-acp", "current");
+  fs.mkdirSync(legacyCurrent, { recursive: true });
+  const legacyCommand = path.join(legacyCurrent, "agy_acp_server.par");
+  fs.writeFileSync(legacyCommand, "fixture");
+  fs.chmodSync(legacyCommand, 0o755);
+  assert.deepEqual(resolveManagedAcpCommand(legacyHome, "linux"), { command: legacyCommand, args: ["--uid="] });
   const explicit = { ...env, AGY_ACP_BIN: "/opt/custom-quota-bin" };
   const explicitPlan = await planFor(stateDir, { env: explicit });
   assert.equal(explicitPlan.source, "env");
@@ -473,7 +586,6 @@ if (process.platform !== "win32") {
   removeAgy();
   const probeEnvFile = path.join(work, "probe-env");
   const cliExe = stubAgyExe(`printf '%s\\n' "\${AGY_CLI_DISABLE_AUTO_UPDATE:-}" > '${probeEnvFile}'\necho 9.9.9`);
-  setManagedVersion("1.4.5");
   const env = freshEnv();
   const stateDir = freshStateDir();
   const plan = await planFor(stateDir, { env, platform: "win32" });
@@ -525,7 +637,6 @@ if (process.platform !== "win32") {
 {
   removeAgy();
   const cli = stubAgyCmd("1.5.8");
-  setManagedVersion("1.4.5");
   const env = freshEnv();
   const stateDir = freshStateDir();
   const plan = await planFor(stateDir, { env, platform: "win32" });
@@ -575,7 +686,7 @@ if (process.platform !== "win32") {
 // user override, so an in-place upgrade re-detects the CLI profile.
 {
   stubAgy("echo 1.5.3");
-  setManagedVersion("1.4.5");
+  setManagedCliVersion("1.4.5");
   const stateDir = freshStateDir();
   const wrapper = wrapperPath(stateDir);
   fs.writeFileSync(wrapper, "#!/bin/sh\nexit 0\n");
@@ -594,7 +705,7 @@ if (process.platform !== "win32") {
 // without touching the environment.
 {
   removeAgy();
-  setManagedVersion("1.4.5");
+  setManagedCliVersion("1.4.5");
   const stateDir = freshStateDir();
   const wrapper = wrapperPath(stateDir);
   fs.writeFileSync(wrapper, "#!/bin/sh\nexit 0\n");
@@ -607,7 +718,10 @@ if (process.platform !== "win32") {
   const plan = await planFor(stateDir, { env });
   assert.equal(plan.source, "managed");
   assert.equal(plan.installManaged, true);
-  assert.deepEqual(plan.target, { kind: "direct", value: { command: managedBinary(), args: [] } });
+  assert.deepEqual(plan.target, {
+    kind: "direct",
+    value: { command: managedCliBinary("1.4.5"), args: ["acp", "--app_data_dir=antigravity-acp"] },
+  });
   assert.equal(env.AGY_ACP_BIN, wrapper);
 }
 
@@ -637,7 +751,7 @@ if (process.platform !== "win32") {
 // never trusted as a CLI selection.
 {
   removeAgy();
-  setManagedVersion("1.4.5");
+  setManagedCliVersion("1.4.5");
   const env = freshEnv();
   const invalid = [
     "not json",
@@ -656,7 +770,10 @@ if (process.platform !== "win32") {
     fs.writeFileSync(recordPath(stateDir), payload);
     const plan = await planFor(stateDir, { env: { ...env, AGY_ACP_BIN: wrapper } });
     assert.equal(plan.source, "managed", `record ${payload} must not select a CLI`);
-    assert.deepEqual(plan.target, { kind: "direct", value: { command: managedBinary(), args: [] } });
+    assert.deepEqual(plan.target, {
+      kind: "direct",
+      value: { command: managedCliBinary("1.4.5"), args: ["acp", "--app_data_dir=antigravity-acp"] },
+    });
   }
 }
 
@@ -664,7 +781,7 @@ if (process.platform !== "win32") {
 // wrapper or the recorded decision.
 {
   stubAgy("echo 4.0.0");
-  setManagedVersion("1.4.5");
+  setManagedCliVersion("1.4.5");
   const env = freshEnv();
   const stateDir = freshStateDir();
   const plan = await inspectFor(stateDir, { env });
@@ -673,22 +790,54 @@ if (process.platform !== "win32") {
   assertPlanUntouched(stateDir, env, "inspect auto cli");
 }
 
-// Auto without a usable CLI reports the installed managed runtime.
+// Auto without a usable CLI reports the installed managed agy CLI.
 {
   removeAgy();
-  setManagedVersion("1.4.5");
+  setManagedCliVersion("1.4.5");
   const env = freshEnv();
   const stateDir = freshStateDir();
   const plan = await inspectFor(stateDir, { env });
   assert.equal(plan.source, "managed");
-  assert.deepEqual(quotaSourceForPlan(plan), { kind: "acp", command: managedBinary(), args: [] });
+  assert.deepEqual(quotaSourceForPlan(plan), { kind: "cli", cliPath: managedCliBinary("1.4.5") });
   assertPlanUntouched(stateDir, env, "inspect auto managed");
+}
+
+// Auto prefers the managed agy CLI over an installed legacy .par fallback.
+{
+  removeAgy();
+  setManagedCliVersion("1.6.2");
+  setManagedVersion("1.4.5");
+  const env = freshEnv();
+  const stateDir = freshStateDir();
+  const plan = await planFor(stateDir, { env });
+  assert.equal(plan.source, "managed");
+  assert.equal(plan.managedVersion, "1.6.2");
+  assert.deepEqual(plan.target, {
+    kind: "direct",
+    value: { command: managedCliBinary("1.6.2"), args: ["acp", "--app_data_dir=antigravity-acp"] },
+  });
+  assert.equal(env.AGY_ACP_BIN, undefined);
+}
+
+// Auto with only a legacy .par leaves the managed agy CLI install to prepare.
+{
+  removeAgy();
+  removeManagedCli();
+  setManagedVersion("1.4.5");
+  const env = freshEnv();
+  const stateDir = freshStateDir();
+  const plan = await planFor(stateDir, { env });
+  assert.equal(plan.source, "managed");
+  assert.equal(plan.installManaged, true);
+  assert.equal(plan.target, undefined);
+  assert.deepEqual(plan.quota, { kind: "none" });
+  assert.equal(env.AGY_ACP_BIN, undefined);
 }
 
 // A pinned CLI source never falls back to managed or downloads anything.
 {
   removeAgy();
-  setManagedVersion("1.4.5");
+  setManagedCliVersion("1.4.5");
   const env = freshEnv();
   const stateDir = freshStateDir();
   setRuntimeSource(stateDir, "cli");
@@ -775,7 +924,7 @@ if (process.platform !== "win32") {
 // channel without a write, and the caller's env must be identical after.
 {
   stubAgy("echo 5.0.0");
-  setManagedVersion("1.4.5");
+  setManagedCliVersion("1.4.5");
   const cliEnv = freshEnv();
   const cliState = freshStateDir();
   const cliBefore = { ...cliEnv };
@@ -878,7 +1027,7 @@ function probeCount(log: string): number {
   const cliFile = path.join(bin, "agy");
   const stub = (version: string) => stubAgy(`if [ "$1" = "acp" ] && [ "$2" = "--version" ]; then\n  printf 'probe\\n' >> '${probeLog}'\n  echo ${version}\n  exit 0\nfi`);
   stub("9.9.9");
-  setManagedVersion("1.4.5");
+  setManagedCliVersion("1.4.5");
   const env = freshEnv();
   const stateDir = freshStateDir();
   const first = await planFor(stateDir, { env });

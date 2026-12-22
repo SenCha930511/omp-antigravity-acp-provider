@@ -8,7 +8,15 @@ import { promisify } from "node:util";
 import type { File as ZipFile } from "unzipper";
 import { z } from "zod";
 
-import { loadConfig, type RuntimeUpdateMode } from "./config.ts";
+import { loadAdapterConfig } from "../adapter-config.ts";
+import {
+	ensureManagedAgyCli,
+	inspectManagedAgyCli,
+	isMuslLinux,
+	managedAgyCliPlatformKey,
+	resolveManagedAgyCli,
+} from "./agy-cli.ts";
+import { loadConfig, resolveConfigPath, type RuntimeUpdateMode } from "./config.ts";
 import { usableApiKey } from "./constants.ts";
 import {
 	inspectAntigravityAuth,
@@ -19,7 +27,25 @@ import {
 } from "./acp/antigravity.ts";
 import { AntigravityAcpConnection } from "./acp/connection.ts";
 import { AcpOperationTimeoutError, AntigravityAcpError, errorMessage } from "./acp/errors.ts";
-import { resolveManagedAcpCommand, type DirectCommand, type RuntimeLaunchPlan } from "./launch.ts";
+import { withInstallLock } from "./install-lock.ts";
+import { findAgyCli, probeAgyCli, resolveManagedAcpCommand, type RuntimeLaunchPlan } from "./launch.ts";
+
+export {
+	checkManagedAgyCliUpdate,
+	ensureManagedAgyCli,
+	isMuslLinux,
+	managedAgyCliPlatformKey,
+	managedAgyCliRoot,
+	resolveManagedAgyCli,
+	updateManagedAgyCli,
+	type ManagedAgyCliInstallRecord,
+	type ManagedAgyCliOptions,
+	type ManagedAgyCliSetupStatus,
+	type ManagedAgyCliUpdateStatus,
+	type ResolvedManagedAgyCli,
+} from "./agy-cli.ts";
+export { isStaleLock, tryClaimStaleLock } from "./install-lock.ts";
+export { withInstallLock };
 import {
 	compareRuntimeVersions,
 	latestManifestRelease,
@@ -37,9 +63,7 @@ const REGISTRY_URL =
 const INSTALL_TIMEOUT_MS = 45 * 60_000;
 const VALIDATION_TIMEOUT_MS = 90_000;
 const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60_000;
-const LOCK_POLL_MS = 250;
-const LOCK_STALE_MS = INSTALL_TIMEOUT_MS + 5 * 60_000;
-let inFlight: Promise<void> | undefined;
+let readyInFlight: Promise<void> | undefined;
 let managedInFlight: Promise<void> | undefined;
 let nextUpdateCheckAt = 0;
 let backgroundUpdate: Promise<void> | undefined;
@@ -96,19 +120,23 @@ function isPlainBasename(value: string): boolean {
 		path.posix.basename(value) === value && path.win32.basename(value) === value;
 }
 
+export type RuntimeSetupChannel = "managed" | "managed-acp";
+
 export interface RuntimeSetupStatus {
 	installed: boolean;
 	launch?: AntigravityLaunch;
 	installedVersion?: string;
-	approvedVersion: string;
+	approvedVersion?: string;
 	updateAvailable: boolean;
 	updateMode: RuntimeUpdateMode;
 	platform: string;
 	musl: boolean;
 	backgroundError?: string;
+	channel?: RuntimeSetupChannel;
 }
 
 export interface RuntimeUpdateStatus {
+	channel: "managed" | "managed-acp";
 	installedVersion?: string;
 	latestVersion: string;
 	approvedVersion: string;
@@ -121,18 +149,26 @@ export interface RuntimeUpdateStatus {
 export interface ManagedConfigOptions {
 	/** Explicit adapter config.json path (e.g. OMP's stateDir/config.json). */
 	configPath?: string;
-	/** "managed" ignores ambient AGY_ACP_BIN / PATH / ~/.local/bin overrides. */
+	/** "managed" forces the legacy managed ACP runtime for the legacy helpers. */
 	mode?: ManagedEnsureMode;
+	home?: string;
+	platform?: NodeJS.Platform;
+	arch?: string;
+	musl?: boolean;
 }
 
 function resolveManagedLaunch(): AntigravityLaunch | undefined {
 	const managed = resolveManagedAcpCommand();
 	if (!managed) return undefined;
-	return { command: managed.command, args: [...managed.args], source: "managed" };
+	return { command: managed.command, args: [...managed.args], source: "managed-acp" };
+}
+
+function isLegacyMode(mode: ManagedEnsureMode): boolean {
+	return mode === "managed" || mode === "managed-acp";
 }
 
 function resolveLaunchForMode(mode: ManagedEnsureMode = "auto"): AntigravityLaunch | undefined {
-	if (mode === "managed") return resolveManagedLaunch();
+	if (isLegacyMode(mode)) return resolveManagedLaunch();
 	try {
 		return resolveAntigravityAcpLaunch();
 	} catch {
@@ -141,36 +177,84 @@ function resolveLaunchForMode(mode: ManagedEnsureMode = "auto"): AntigravityLaun
 }
 
 function managedInstalledVersion(launch: AntigravityLaunch | undefined, mode: ManagedEnsureMode = "auto"): string | undefined {
-	if (launch?.source === "managed") return readInstallRecord(path.dirname(launch.command))?.version;
-	if (mode === "managed" && !launch) {
+	if (launch?.source === "managed-acp") return readInstallRecord(path.dirname(launch.command))?.version;
+	if (isLegacyMode(mode) && !launch) {
 		return readInstallRecord(path.join(runtimeRoot(), "current"))?.version;
 	}
 	return undefined;
 }
 
-export function inspectRuntimeSetup(options: ManagedConfigOptions = {}): RuntimeSetupStatus {
-	const mode = options.mode ?? "auto";
-	const launch = resolveLaunchForMode(mode);
-	const key = platformKey();
-	const installedVersion = managedInstalledVersion(launch, mode);
+function configuredRuntimeSource(options: ManagedConfigOptions): string {
+	try {
+		return loadAdapterConfig(options.configPath ?? resolveConfigPath()).runtimeSource;
+	} catch {
+		return "auto";
+	}
+}
+
+function inspectManagedCliSetup(options: ManagedConfigOptions, updateMode: RuntimeUpdateMode): RuntimeSetupStatus {
+	const platform = options.platform ?? process.platform;
+	const managed = inspectManagedAgyCli({
+		...(options.home !== undefined ? { home: options.home } : {}),
+		...(options.platform !== undefined ? { platform: options.platform } : {}),
+		...(options.arch !== undefined ? { arch: options.arch } : {}),
+		...(options.musl !== undefined ? { musl: options.musl } : {}),
+		...(options.configPath !== undefined ? { configPath: options.configPath } : {}),
+	});
+	const launch: AntigravityLaunch | undefined = managed.binary
+		? { command: managed.binary, args: ["acp", "--app_data_dir=antigravity-acp"], source: "managed" }
+		: undefined;
+	let key: string;
+	try {
+		key = managedAgyCliPlatformKey(platform, options.arch, options.musl ?? isMuslLinux(platform));
+	} catch {
+		key = "unsupported";
+	}
+	return {
+		channel: "managed",
+		installed: managed.installed,
+		...(launch ? { launch } : {}),
+		...(managed.installedVersion ? { installedVersion: managed.installedVersion } : {}),
+		...(managed.approvedVersion ? { approvedVersion: managed.approvedVersion } : {}),
+		updateAvailable: managed.updateAvailable,
+		updateMode,
+		platform: key,
+		musl: options.musl ?? isMuslLinux(platform),
+		...(managed.backgroundError ? { backgroundError: managed.backgroundError } : {}),
+	};
+}
+
+function inspectLegacySetup(updateMode: RuntimeUpdateMode): RuntimeSetupStatus {
+	const launch = resolveManagedLaunch();
+	const installedVersion = managedInstalledVersion(launch, "managed");
 	const approvedVersion = latestManifestRelease(readCachedManifest()?.manifest ?? readBundledRuntimeManifest()).version;
 	return {
+		channel: "managed-acp",
 		installed: launch !== undefined,
 		...(launch ? { launch } : {}),
 		...(installedVersion ? { installedVersion } : {}),
 		approvedVersion,
 		updateAvailable: installedVersion !== undefined && compareRuntimeVersions(installedVersion, approvedVersion) < 0,
-		updateMode: loadConfig(options.configPath).runtimeUpdates,
-		platform: key,
+		updateMode,
+		platform: platformKey(),
 		musl: isMuslLinux(),
 		...(backgroundUpdateError ? { backgroundError: backgroundUpdateError } : {}),
 	};
 }
 
+export function inspectRuntimeSetup(options: ManagedConfigOptions = {}): RuntimeSetupStatus {
+	const updateMode = loadConfig(options.configPath).runtimeUpdates;
+	const channel: RuntimeSetupChannel = (options.mode !== undefined && isLegacyMode(options.mode)) ||
+		configuredRuntimeSource(options) === "managed-acp"
+		? "managed-acp"
+		: "managed";
+	return channel === "managed-acp" ? inspectLegacySetup(updateMode) : inspectManagedCliSetup(options, updateMode);
+}
+
 /** "auto" preserves the historical entry point: an externally selected
- * runtime is left alone. "managed" is the launch plan's explicit request and
- * must never be vetoed by whatever AGY_ACP_BIN happens to name. */
-export type ManagedEnsureMode = "auto" | "managed";
+ * runtime is left alone. "managed" and "managed-acp" force the legacy managed
+ * ACP runtime for the legacy .par helpers and are never vetoed by AGY_ACP_BIN. */
+export type ManagedEnsureMode = "auto" | "managed" | "managed-acp";
 
 /** Offline seams for the managed-install regression tests. Production callers
  * pass none and reach the signed manifest plus the real installer. */
@@ -190,15 +274,36 @@ export interface ManagedInstallSeams extends ManagedConfigOptions {
 }
 
 export function ensureAntigravityAcpReady(onProgress?: (message: string) => void): Promise<void> {
-	inFlight ??= ensureOnce(onProgress, "auto").finally(() => {
-		inFlight = undefined;
+	readyInFlight ??= ensureStandaloneReady(onProgress).finally(() => {
+		readyInFlight = undefined;
 	});
-	return inFlight;
+	return readyInFlight;
 }
 
-/** Install or repair the managed runtime without consulting AGY_ACP_BIN. The
- * launch plan owns the decision to install; environment discovery must never
- * suppress it, and nothing here mutates the process environment. */
+async function ensureStandaloneReady(onProgress?: (message: string) => void): Promise<void> {
+	const envOverride = process.env.AGY_ACP_BIN?.trim();
+	if (envOverride && isExecutableFile(expandHomePath(envOverride))) return;
+	if (await findAgyCli(process.env)) return;
+	await ensureManagedAgyCli(onProgress);
+}
+
+function expandHomePath(value: string): string {
+	return value === "~" || value.startsWith("~/") || value.startsWith("~\\")
+		? path.join(os.homedir(), value.slice(2))
+		: value;
+}
+
+function isExecutableFile(file: string): boolean {
+	try {
+		fs.accessSync(file, fs.constants.X_OK);
+		return fs.statSync(file).isFile();
+	} catch {
+		return false;
+	}
+}
+
+/** Install or repair the legacy managed .par runtime without consulting
+ * AGY_ACP_BIN. The managed agy CLI uses ensureManagedAgyCli instead. */
 export function ensureManagedRuntime(
 	onProgress?: (message: string) => void,
 	seams: ManagedInstallSeams = {},
@@ -212,10 +317,12 @@ export function ensureManagedRuntime(
 export interface PrepareManagedRuntimeOptions extends ManagedConfigOptions {
 	home?: string;
 	platform?: NodeJS.Platform;
+	arch?: string;
+	musl?: boolean;
+	env?: NodeJS.ProcessEnv;
+	signal?: AbortSignal;
 	/** Defaults to the real installer; tests inject an offline stub. */
 	install?: (onProgress?: (message: string) => void) => Promise<void>;
-	/** Defaults to the managed command for `home`/`platform`. */
-	resolveManaged?: () => DirectCommand | undefined;
 	onProgress?: (message: string) => void;
 }
 
@@ -229,21 +336,68 @@ export async function prepareManagedRuntime(
 	plan: RuntimeLaunchPlan,
 	options: PrepareManagedRuntimeOptions = {},
 ): Promise<RuntimeLaunchPlan> {
-	if (!plan.installManaged) return plan;
-	// A target may already exist, but the managed channel still owns update and
-	// integrity checks. ensureManagedRuntime decides whether work is needed.
-	const install = options.install ?? ((onProgress?: (message: string) => void) => ensureManagedRuntime(onProgress, { configPath: options.configPath }));
-	await install(options.onProgress);
-	const managed = (options.resolveManaged
-		?? (() => resolveManagedAcpCommand(options.home, options.platform)))();
-	if (!managed) {
-		throw new Error("The managed ACP runtime is still missing after installation. Install it, set runtimeSource to \"cli\", or unset AGY_ACP_BIN if it names the adapter's generated wrapper.");
-	}
-	return {
-		...plan,
-		target: { kind: "direct", value: managed },
-		quota: { kind: "acp", value: managed },
+	if (plan.source !== "managed" || !plan.installManaged) return plan;
+	const env = options.env ?? process.env;
+	const managedOptions = {
+		...(options.configPath !== undefined ? { configPath: options.configPath } : {}),
+		...(options.home !== undefined ? { home: options.home } : {}),
+		...(options.platform !== undefined ? { platform: options.platform } : {}),
+		...(options.arch !== undefined ? { arch: options.arch } : {}),
+		...(options.musl !== undefined ? { musl: options.musl } : {}),
 	};
+	const install = options.install
+		?? ((onProgress?: (message: string) => void) => ensureManagedAgyCli(onProgress, managedOptions).then(() => undefined));
+	let failure: unknown;
+	try {
+		await install(options.onProgress);
+		const managed = resolveManagedAgyCli(managedOptions);
+		if (!managed) {
+			throw new Error('The managed agy CLI is still missing after installation. Run /antigravity-acp update to install it, or set runtimeSource to "auto".');
+		}
+		const probed = await probeAgyCli(managed.binary, env, options.signal);
+		if (!probed) {
+			throw new Error('The managed agy CLI is unusable after installation. Run /antigravity-acp update to repair it, or set runtimeSource to "auto".');
+		}
+		return {
+			source: "managed",
+			target: { kind: "direct", value: { command: managed.binary, args: ["acp", "--app_data_dir=antigravity-acp"] } },
+			quota: { kind: "cli", cliPath: managed.binary },
+			installManaged: true,
+			cliPath: managed.binary,
+			cliVersion: probed.version,
+			managedVersion: managed.version,
+		};
+	} catch (error) {
+		failure = error;
+	}
+	const legacy = resolveManagedAcpCommand(options.home, options.platform);
+	if (legacy) {
+		const legacyVersion = readLegacyManagedVersion(options.home ?? os.homedir());
+		return {
+			source: "managed-acp",
+			target: { kind: "direct", value: legacy },
+			quota: { kind: "acp", value: legacy },
+			installManaged: false,
+			...(legacyVersion !== undefined ? { managedVersion: legacyVersion } : {}),
+		};
+	}
+	throw failure;
+}
+
+function readLegacyManagedVersion(home: string): string | undefined {
+	const record = readInstallRecord(path.join(home, ".local", "opt", "agy-acp", "current"));
+	if (record) return record.version;
+	try {
+		const parsed: unknown = JSON.parse(
+			fs.readFileSync(path.join(home, ".local", "opt", "agy-acp", "current", "install-integrity.json"), "utf8"),
+		);
+		if (parsed && typeof parsed === "object" && "version" in parsed && typeof parsed.version === "string") {
+			return parsed.version;
+		}
+	} catch {
+		// Missing or unreadable legacy records leave managedVersion unset.
+	}
+	return undefined;
 }
 
 export async function checkAntigravityAcpUpdate(
@@ -256,12 +410,13 @@ export async function checkAntigravityAcpUpdate(
 	const launch = resolveLaunchForMode(mode);
 	const installedVersion = managedInstalledVersion(launch, mode);
 	return {
+		channel: "managed-acp",
 		...(installedVersion ? { installedVersion } : {}),
 		latestVersion: officialVersion,
 		approvedVersion: release.version,
 		updateAvailable: installedVersion === undefined || compareRuntimeVersions(installedVersion, release.version) < 0,
 		approvalPending: compareRuntimeVersions(release.version, officialVersion) < 0,
-		managed: mode === "managed" || launch === undefined || launch.source === "managed",
+		managed: isLegacyMode(mode) || launch === undefined || launch.source === "managed-acp",
 		...(launch ? { launch } : {}),
 	};
 }
@@ -277,8 +432,8 @@ export async function updateAntigravityAcpRuntime(
 ): Promise<{ version: string; changed: boolean; binary: string }> {
 	configureDefaultAuth();
 	const mode = options.mode ?? "auto";
-	const selected = mode === "managed" ? undefined : inspectRuntimeSetup(options).launch;
-	if (selected && selected.source !== "managed") {
+	const selected = isLegacyMode(mode) ? undefined : inspectRuntimeSetup(options).launch;
+	if (selected && selected.source !== "managed-acp") {
 		throw new AntigravityAcpError(
 			"spawn",
 			"The selected Antigravity ACP runtime is externally managed. Update it with its own installer; no managed runtime was installed.",
@@ -315,7 +470,7 @@ async function ensureOnce(
 		}
 	}
 	let repairedDir: string | undefined;
-	if ((mode === "managed" || !hasEnvOverride) && fs.existsSync(currentDir)) {
+	if ((isLegacyMode(mode) || !hasEnvOverride) && fs.existsSync(currentDir)) {
 		repairedDir = currentDir;
 		try {
 			repairRuntimeExecutablePermissions(currentDir);
@@ -326,7 +481,7 @@ async function ensureOnce(
 		}
 	}
 	let managedLaunch: AntigravityLaunch | undefined;
-	if (mode === "managed") {
+	if (isLegacyMode(mode)) {
 		managedLaunch = resolveManagedLaunch();
 	} else {
 		let launch: AntigravityLaunch | undefined;
@@ -334,7 +489,7 @@ async function ensureOnce(
 			launch = resolveAntigravityAcpLaunch();
 		} catch {
 		}
-		if (launch && launch.source !== "managed") return;
+		if (launch && launch.source !== "managed-acp") return;
 		managedLaunch = launch;
 	}
 	const managedDirectory = managedLaunch ? path.dirname(managedLaunch.command) : undefined;
@@ -869,198 +1024,6 @@ function runtimeRoot(): string {
 	return path.join(os.homedir(), ".local", "opt", "agy-acp");
 }
 
-const LOCK_OWNER_FILE = "owner.json";
-const LOCK_TAKEOVER_CLAIM = ".stale-takeover";
-const LOCK_CLAIM_STALE_MS = 1_000;
-
-interface LockOwner {
-	pid: number;
-	createdAt: number;
-	token: string;
-}
-
-interface LockRecord {
-	pid?: unknown;
-	createdAt?: unknown;
-	token?: unknown;
-}
-
-function readLockRecord(file: string): LockRecord | undefined {
-	try {
-		const value = JSON.parse(fs.readFileSync(file, "utf8")) as unknown;
-		if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
-		return value as LockRecord;
-	} catch {
-		return undefined;
-	}
-}
-
-function validLockOwner(record: LockRecord | undefined): record is LockOwner {
-	return (
-		typeof record?.pid === "number" && Number.isInteger(record.pid) && record.pid > 0 &&
-		typeof record.createdAt === "number" && typeof record.token === "string"
-	);
-}
-
-function processIsAlive(pid: number): boolean {
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch (error) {
-		// EPERM means the process exists but belongs to another user. Only
-		// ESRCH proves it is gone; unknown errors must not steal a live lock.
-		return (error as NodeJS.ErrnoException).code !== "ESRCH";
-	}
-}
-
-export function isStaleLock(lock: string): boolean {
-	const record = readLockRecord(path.join(lock, LOCK_OWNER_FILE));
-	if (record) {
-		if (typeof record.pid === "number" && Number.isInteger(record.pid) && record.pid > 0) {
-			// A live PID never expires by age, even if its timestamp is old.
-			return !processIsAlive(record.pid);
-		}
-		if (typeof record.createdAt !== "number") return true;
-		return Date.now() - record.createdAt > LOCK_STALE_MS;
-	}
-	try {
-		return Date.now() - fs.statSync(lock).mtimeMs > LOCK_STALE_MS;
-	} catch {
-		return true;
-	}
-}
-
-function readTakeoverClaim(claim: string): LockOwner | undefined {
-	const record = readLockRecord(claim);
-	return validLockOwner(record) ? record : undefined;
-}
-
-function ownsTakeoverClaim(lock: string, ownerToken: string): boolean {
-	return readTakeoverClaim(path.join(lock, LOCK_TAKEOVER_CLAIM))?.token === ownerToken;
-}
-
-function releaseTakeoverClaim(lock: string, ownerToken: string): void {
-	if (!ownsTakeoverClaim(lock, ownerToken)) return;
-	try {
-		fs.rmSync(path.join(lock, LOCK_TAKEOVER_CLAIM), { force: true });
-	} catch {
-		// The lock or claim is already gone.
-	}
-}
-
-function sameFile(left: fs.Stats, right: fs.Stats): boolean {
-	if (left.dev !== right.dev || left.ino !== right.ino) return false;
-	if (left.ino !== 0) return true;
-	return left.size === right.size && left.mtimeMs === right.mtimeMs;
-}
-
-// A claim left by a crashed taker must not block recovery forever. Rename the
-// observed claim to a unique quarantine path, then verify that the moved file
-// is the same one we inspected. If another taker won the race, put its claim
-// back instead of deleting it.
-function recoverStaleTakeoverClaim(lock: string): boolean {
-	const claim = path.join(lock, LOCK_TAKEOVER_CLAIM);
-	let observed: fs.Stats;
-	try {
-		observed = fs.lstatSync(claim);
-	} catch {
-		return true;
-	}
-	const record = observed.isFile() ? readLockRecord(claim) : undefined;
-	if (record && typeof record.pid === "number" && Number.isInteger(record.pid) && record.pid > 0) {
-		if (processIsAlive(record.pid)) return false;
-	} else if (Date.now() - observed.mtimeMs <= LOCK_CLAIM_STALE_MS) {
-		// A concurrent taker may still be writing its claim.
-		return false;
-	}
-	const quarantine = path.join(lock, `.stale-takeover-${process.pid}-${randomUUID()}`);
-	try {
-		fs.renameSync(claim, quarantine);
-	} catch {
-		return false;
-	}
-	let moved: fs.Stats;
-	try {
-		moved = fs.lstatSync(quarantine);
-	} catch {
-		return true;
-	}
-	if (!sameFile(observed, moved)) {
-		try {
-			fs.linkSync(quarantine, claim);
-			fs.rmSync(quarantine, { force: true });
-		} catch {
-			// Leave the quarantined claim; its owner will fail closed.
-		}
-		return false;
-	}
-	fs.rmSync(quarantine, { recursive: true, force: true });
-	return true;
-}
-
-export function tryClaimStaleLock(lock: string, ownerToken: string): boolean {
-	const claim = path.join(lock, LOCK_TAKEOVER_CLAIM);
-	const record: LockOwner = { pid: process.pid, createdAt: Date.now(), token: ownerToken };
-	for (;;) {
-		try {
-			fs.writeFileSync(claim, JSON.stringify(record), { flag: "wx", mode: 0o600 });
-			return true;
-		} catch (error) {
-			const code = (error as NodeJS.ErrnoException).code;
-			if (code === "ENOENT") return false;
-			if (code !== "EEXIST") throw error;
-		}
-		const existing = readLockRecord(claim);
-		if (existing?.token === ownerToken && existing.pid === process.pid) return true;
-		if (!recoverStaleTakeoverClaim(lock)) return false;
-	}
-}
-
-export async function withInstallLock<T>(root: string, operation: () => Promise<T>): Promise<T> {
-	fs.mkdirSync(root, { recursive: true, mode: 0o700 });
-	const lock = path.join(root, ".update-lock");
-	const ownerToken = randomUUID();
-	const deadline = Date.now() + INSTALL_TIMEOUT_MS;
-	for (;;) {
-		try {
-			fs.mkdirSync(lock, { mode: 0o700 });
-			fs.writeFileSync(path.join(lock, LOCK_OWNER_FILE), JSON.stringify({ pid: process.pid, createdAt: Date.now(), token: ownerToken }), {
-				mode: 0o600,
-			});
-			break;
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-			if (isStaleLock(lock) && tryClaimStaleLock(lock, ownerToken)) {
-				if (ownsTakeoverClaim(lock, ownerToken) && isStaleLock(lock)) {
-					try {
-						fs.rmSync(lock, { recursive: true, force: true });
-					} catch (error) {
-						releaseTakeoverClaim(lock, ownerToken);
-						throw error;
-					}
-					continue;
-				}
-				releaseTakeoverClaim(lock, ownerToken);
-			}
-			if (Date.now() >= deadline) throw new Error("Timed out waiting for another ACP runtime update");
-			await delay(LOCK_POLL_MS);
-		}
-	}
-	try {
-		return await operation();
-	} finally {
-		// A stale-lock takeover may have replaced this directory while the
-		// operation was running. Never remove the new owner's lock.
-		try {
-			if (readLockRecord(path.join(lock, LOCK_OWNER_FILE))?.token === ownerToken) {
-				fs.rmSync(lock, { recursive: true, force: true });
-			}
-		} catch {
-			// The lock is already gone or owned by someone else.
-		}
-	}
-}
-
 export function repairRuntimeExecutablePermissions(
 	directory: string,
 	platform: NodeJS.Platform = process.platform,
@@ -1185,13 +1148,6 @@ export function platformKey(): string {
 	return `${platform}-${architecture}`;
 }
 
-export function isMuslLinux(): boolean {
-	if (process.platform !== "linux") return false;
-	if (fs.existsSync("/etc/alpine-release")) return true;
-	const report = process.report?.getReport() as { header?: { glibcVersionRuntime?: string } } | undefined;
-	return !report?.header?.glibcVersionRuntime;
-}
-
 async function fileSha256(file: string): Promise<string> {
 	const hash = createHash("sha256");
 	for await (const chunk of fs.createReadStream(file)) hash.update(chunk as Buffer);
@@ -1230,11 +1186,4 @@ async function readBoundedText(response: Response, maxBytes: number): Promise<st
 	} finally {
 		reader.releaseLock();
 	}
-}
-
-function delay(ms: number): Promise<void> {
-	return new Promise((resolve) => {
-		const timer = setTimeout(resolve, ms);
-		timer.unref?.();
-	});
 }

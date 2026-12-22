@@ -261,7 +261,7 @@ export async function inspectAcpAuth(directory?: string, env: NodeJS.ProcessEnv 
 export async function authReady(getSource?: () => RuntimeLaunchSource | Promise<RuntimeLaunchSource>): Promise<boolean> {
   const health = await inspectAcpAuth();
   if (health.status === "api-key-env" || health.status === "oauth-refreshable" || health.status === "gcp-adc") return true;
-  if (await getSource?.() !== "managed") return (await keychain.present()) === true;
+  if (await getSource?.() !== "managed-acp") return (await keychain.present()) === true;
   if (health.authType !== "oauth-personal" || isAntigravityLoggedOut()) return false;
   // The registry server accepts these values case-insensitively for its file backend.
   if (/^(?:1|true|yes)$/i.test(process.env[FORCE_FILE_STORAGE_ENV] ?? "")) return false;

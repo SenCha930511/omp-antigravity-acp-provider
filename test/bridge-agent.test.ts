@@ -87,8 +87,12 @@ test("withBridgeAgent adds --agent only for a CLI plan with native tools disable
     assert.deepEqual(target.args, ["acp"], "the resolved target must not be mutated");
     assert.match(await fs.readFile(bridgeAgentFile(gemini), "utf8"), /^tools: \[\]$/m);
 
-    assert.equal(withBridgeAgent(cliPlan({ source: "managed" }), target, "disabled", env), target);
+    assert.equal(withBridgeAgent(cliPlan({ source: "managed-acp" }), target, "disabled", env), target);
     assert.equal(withBridgeAgent(cliPlan({ source: "env" }), target, "disabled", env), target);
+    assert.deepEqual(
+      withBridgeAgent(cliPlan({ source: "managed" }), target, "disabled", env),
+      { command: "/fixture/agy", args: ["acp", "--agent", "omp-acp-bridge"] },
+    );
     assert.equal(withBridgeAgent(cliPlan(), target, "prefer", env), target);
     assert.equal(withBridgeAgent(cliPlan(), target, "search", env), target);
     assert.equal(withBridgeAgent(cliPlan(), target, undefined, env), target);
@@ -180,7 +184,8 @@ test("withBridgeAgent leaves no agent file when the mode does not need it", asyn
   try {
     const env = { GEMINI_HOME: gemini };
     const target: DirectCommand = { command: "/fixture/agy", args: ["acp"] };
-    withBridgeAgent(cliPlan({ source: "managed" }), target, "disabled", env);
+    withBridgeAgent(cliPlan({ source: "managed-acp" }), target, "disabled", env);
+    withBridgeAgent(cliPlan({ source: "managed" }), target, "prefer", env);
     withBridgeAgent(cliPlan(), target, "prefer", env);
     withBridgeAgent(cliPlan({ cliVersion: "1.5.29" }), target, "disabled", env);
     withBridgeAgent(cliPlan({ cliVersion: undefined }), target, "disabled", env);

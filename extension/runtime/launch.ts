@@ -15,6 +15,7 @@ import { promisify } from "node:util";
 
 import { loadRuntimeSourcePreference } from "../adapter-config.ts";
 import { writeJsonAtomic } from "../fs-atomic.ts";
+import { resolveManagedAgyCli } from "./agy-cli.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -32,7 +33,11 @@ export type SpawnTarget =
 export interface ResolveLaunchOptions {
   autoApproveProcess?: boolean;
 }
-export type RuntimeLaunchSource = "env" | "cli" | "managed";
+export type RuntimeLaunchSource = "env" | "cli" | "managed" | "managed-acp";
+
+export function isCliLaunchSource(source: RuntimeLaunchSource): source is "cli" | "managed" {
+  return source === "cli" || source === "managed";
+}
 
 export type LaunchQuota =
   | { kind: "cli"; cliPath: string }
@@ -77,6 +82,8 @@ export interface LaunchOptions {
   env?: NodeJS.ProcessEnv;
   home?: string;
   platform?: NodeJS.Platform;
+  arch?: string;
+  musl?: boolean;
   signal?: AbortSignal;
 }
 
@@ -117,7 +124,7 @@ export function resolveAcpPermissionProfile(
   plan: PermissionPlan | undefined,
   requestedMode: AcpRequestedPermissionMode,
 ): AcpPermissionProfile {
-  const modernCli = plan?.source === "cli" && plan.cliVersion !== undefined &&
+  const modernCli = plan !== undefined && isCliLaunchSource(plan.source) && plan.cliVersion !== undefined &&
     compareVersions(plan.cliVersion, "1.5.3") >= 0;
   return {
     requestedMode,
@@ -140,7 +147,7 @@ export function resolveLaunchTarget(
     throw new Error(`No ACP runtime is installed for the ${plan.source} source. Install the managed runtime or provide a usable agy CLI.`);
   }
   if (target.kind === "direct") {
-    if (plan.source === "cli" && options.autoApproveProcess && !target.value.args.includes("--dangerously-skip-permissions")) {
+    if (isCliLaunchSource(plan.source) && options.autoApproveProcess && !target.value.args.includes("--dangerously-skip-permissions")) {
       return { command: target.value.command, args: [...target.value.args, "--dangerously-skip-permissions"] };
     }
     return { command: target.value.command, args: [...target.value.args] };
@@ -204,7 +211,13 @@ async function buildLaunchPlan(
     };
   }
   const runtimeSource = loadRuntimeSourcePreference(stateDir);
-  const managedVersion = readManagedVersion(home);
+  const managedVersion = readManagedVersion(home, platform, options.arch, options.musl);
+  const managedOptions = {
+    home,
+    platform,
+    ...(options.arch !== undefined ? { arch: options.arch } : {}),
+    ...(options.musl !== undefined ? { musl: options.musl } : {}),
+  };
   const recorded = readRuntimeSourceRecord(stateDir);
   if (runtimeSource === "cli") {
     const cli = await findAgyCli(env, platform, recorded, options.signal);
@@ -212,9 +225,22 @@ async function buildLaunchPlan(
     return cliPlan(stateDir, platform, cli, managedVersion, persist, recorded);
   }
   if (runtimeSource === "managed") {
+    const managed = resolveManagedAgyCli(managedOptions);
+    if (!managed) {
+      throw new Error('runtimeSource is "managed" in config.json, but the managed agy CLI is missing. Run /antigravity-acp update to install it, or set runtimeSource to "auto".');
+    }
+    const probed = await probeAgyCli(managed.binary, env, options.signal);
+    if (!probed) {
+      throw new Error('runtimeSource is "managed" in config.json, but the managed agy CLI is unusable. Run /antigravity-acp update to repair it, or set runtimeSource to "auto".');
+    }
+    return managedCliPlan(managed.binary, probed.version, managed.version, false);
+  }
+  if (runtimeSource === "managed-acp") {
     const managed = resolveManagedAcpCommand(home, platform);
-    if (!managed) throw new Error('runtimeSource is "managed" in config.json, but the managed ACP runtime is missing. Install it or set runtimeSource to "auto".');
-    return managedPlan(managed, managedVersion);
+    if (!managed) {
+      throw new Error('runtimeSource is "managed-acp" in config.json, but the legacy managed ACP runtime is missing. Run /antigravity-acp update to install it, or set runtimeSource to "auto".');
+    }
+    return managedAcpPlan(managed, readLegacyManagedVersion(home));
   }
   const cli = await findAgyCli(env, platform, recorded, options.signal);
   if (cli) {
@@ -234,14 +260,15 @@ async function buildLaunchPlan(
       }
     }
   }
-  const managed = resolveManagedAcpCommand(home, platform);
+  const managedCli = resolveManagedAgyCli(managedOptions);
+  if (managedCli) {
+    const probed = await probeAgyCli(managedCli.binary, env, options.signal);
+    if (probed) return managedCliPlan(managedCli.binary, probed.version, managedCli.version, true);
+  }
   return {
     source: "managed",
-    ...(managed
-      ? { target: { kind: "direct", value: managed }, quota: { kind: "acp", value: managed } }
-      : { quota: { kind: "none" } }),
+    quota: { kind: "none" },
     installManaged: true,
-    ...(cli ? { cliPath: cli.path, cliVersion: cli.version } : {}),
     ...(managedVersion !== undefined ? { managedVersion } : {}),
   };
 }
@@ -285,9 +312,26 @@ function cliPlan(
   };
 }
 
-function managedPlan(managed: DirectCommand, managedVersion: string | undefined): RuntimeLaunchPlan {
+function managedCliPlan(
+  binary: string,
+  cliVersion: string,
+  managedVersion: string | undefined,
+  installManaged: boolean,
+): RuntimeLaunchPlan {
   return {
     source: "managed",
+    target: { kind: "direct", value: { command: binary, args: ["acp", "--app_data_dir=antigravity-acp"] } },
+    quota: { kind: "cli", cliPath: binary },
+    installManaged,
+    cliPath: binary,
+    cliVersion,
+    ...(managedVersion !== undefined ? { managedVersion } : {}),
+  };
+}
+
+function managedAcpPlan(managed: DirectCommand, managedVersion: string | undefined): RuntimeLaunchPlan {
+  return {
+    source: "managed-acp",
     target: { kind: "direct", value: managed },
     quota: { kind: "acp", value: managed },
     installManaged: false,
@@ -380,7 +424,7 @@ function recordedCli(
   return { path: file, version: recorded.cliVersion, stamp };
 }
 
-async function findAgyCli(
+export async function findAgyCli(
   env: NodeJS.ProcessEnv,
   platform: NodeJS.Platform = process.platform,
   recorded?: RecordedCliRuntime,
@@ -416,7 +460,7 @@ async function recordedCliRuntime(
   return probeAgyCli(recorded.cliPath, env, signal);
 }
 
-async function probeAgyCli(
+export async function probeAgyCli(
   file: string,
   env: NodeJS.ProcessEnv,
   signal?: AbortSignal,
@@ -503,7 +547,7 @@ function isExecutableFile(file: string): boolean {
   }
 }
 
-function readManagedVersion(home: string): string | undefined {
+function readLegacyManagedVersion(home: string): string | undefined {
   let parsed: unknown;
   try {
     parsed = JSON.parse(
@@ -515,6 +559,21 @@ function readManagedVersion(home: string): string | undefined {
   if (typeof parsed !== "object" || parsed === null) return undefined;
   const version = "version" in parsed ? parsed.version : undefined;
   return typeof version === "string" ? version : undefined;
+}
+
+function readManagedVersion(
+  home: string,
+  platform: NodeJS.Platform,
+  arch?: string,
+  musl?: boolean,
+): string | undefined {
+  const managedCli = resolveManagedAgyCli({
+    home,
+    platform,
+    ...(arch !== undefined ? { arch } : {}),
+    ...(musl !== undefined ? { musl } : {}),
+  });
+  return managedCli?.version ?? readLegacyManagedVersion(home);
 }
 
 export function compareVersions(left: string, right: string): number {

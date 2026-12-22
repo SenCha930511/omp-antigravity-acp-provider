@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { isMissingFileError } from "../fs-atomic.ts";
 import { resolveAntigravityAcpDirectory } from "./acp/antigravity.ts";
-import { compareVersions, type DirectCommand, type RuntimeLaunchPlan } from "./launch.ts";
+import { compareVersions, isCliLaunchSource, type DirectCommand, type RuntimeLaunchPlan } from "./launch.ts";
 
 export const OMP_ACP_BRIDGE_AGENT = "omp-acp-bridge";
 // agy 1.5.9 through 1.5.29 hid session MCP tools from custom agents; 1.5.30 is
@@ -73,7 +73,7 @@ export function withBridgeAgent(
   nativeTools: string | undefined,
   env: NodeJS.ProcessEnv = process.env,
 ): DirectCommand {
-  if (plan.source !== "cli") return target;
+  if (!isCliLaunchSource(plan.source)) return target;
   const requestedAgent = env.OMP_ACP_AGENT;
   const hasAgent = target.args.some(arg => arg === "--agent" || arg.startsWith("--agent="));
   const wrapper = plan.target?.kind === "wrapper";

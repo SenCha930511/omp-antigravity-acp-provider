@@ -229,9 +229,9 @@ const SUBCOMMANDS: SubcommandSpec[] = [
   { name: "refresh", description: "Discover and cache advertised models" },
   {
     name: "update",
-    description: "Check or update/repair the managed ACP runtime",
+    description: "Check or update/repair the managed runtime",
     usage: "[check]",
-    values: [["check", "Check for a newer signed managed runtime without installing"]],
+    values: [["check", "Check for a newer managed runtime without installing"]],
   },
   { name: "doctor", description: "Read-only diagnostic check of runtime, auth, tools and config" },
 ];
@@ -838,10 +838,11 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
       const cleanupStatus = deps.cleanup.status?.();
       const sections: string[] = [];
 
-      const activeChannel = launchPlan?.source ?? setup?.launch?.source ?? "missing";
+      const activeChannel = launchPlan?.source ?? setup?.launch?.source ?? setup?.channel ?? "missing";
       const activeBinary = launchPlan?.cliPath
         ?? (launchPlan?.target?.kind === "direct" ? launchPlan.target.value.command : launchPlan?.target?.path)
         ?? (launchPlan ? undefined : setup?.launch?.command);
+      const managedChannel = activeChannel === "managed" || activeChannel === "managed-acp";
 
       sections.push(section("Runtime", [
         ["Channel", activeChannel],
@@ -851,7 +852,7 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
         ["Managed version", setup?.installedVersion ?? launchPlan?.managedVersion],
         ["Approved version", setup?.approvedVersion],
         ["Update mode", setup?.updateMode],
-        ["Update available", activeChannel === "managed" && setup?.installedVersion ? (setup.updateAvailable ? "yes" : "no") : undefined],
+        ["Update available", managedChannel && setup?.installedVersion ? (setup.updateAvailable ? "yes" : "no") : undefined],
         ["Background error", setup?.backgroundError],
       ]));
 

@@ -30,9 +30,22 @@ export {
   inspectRuntimeSetup,
   prepareManagedRuntime,
   updateAntigravityAcpRuntime,
+  type RuntimeSetupChannel,
   type RuntimeSetupStatus,
   type RuntimeUpdateStatus,
 } from "./managed.ts";
+export {
+  checkManagedAgyCliUpdate,
+  ensureManagedAgyCli,
+  inspectManagedAgyCli,
+  managedAgyCliPlatformKey,
+  managedAgyCliRoot,
+  resolveManagedAgyCli,
+  updateManagedAgyCli,
+  type ManagedAgyCliInstallRecord,
+  type ManagedAgyCliUpdateStatus,
+  type ResolvedManagedAgyCli,
+} from "./agy-cli.ts";
 export { planToolProjection, PiMcpBridge } from "./tools/bridge.ts";
 export { PiEventWriter } from "./stream/pi-events.ts";
 export { usageFromPrompt } from "../usage.ts";
