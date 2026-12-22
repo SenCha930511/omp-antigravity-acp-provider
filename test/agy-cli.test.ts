@@ -242,11 +242,12 @@ test("tar.gz extraction installs the antigravity executable and raw exe installs
     const now = Date.parse("2026-02-03T04:05:06.000Z");
     const result = await updateManagedAgyCli(message => progress.push(message), optionsFor(archiveHome, fetch, { now: () => now }));
     const root = managedAgyCliRoot(archiveHome);
-    const binary = path.join(root, "versions", "1.6.2", "agy");
+    const record = JSON.parse(fs.readFileSync(path.join(root, "install.json"), "utf8"));
+    assert.match(record.payloadDir, /^1\.6\.2-[0-9a-f]{16}-[0-9a-f]{8}$/);
+    const binary = path.join(root, "versions", record.payloadDir, "agy");
     assert.deepEqual(result, { version: "1.6.2", changed: true, binary });
     assert.equal(fs.readFileSync(binary, "utf8"), script);
     assert.notEqual(fs.statSync(binary).mode & 0o111, 0);
-    const record = JSON.parse(fs.readFileSync(path.join(root, "install.json"), "utf8"));
     assert.deepEqual(record, {
       version: "1.6.2",
       platform: "darwin_arm64",
@@ -254,6 +255,7 @@ test("tar.gz extraction installs the antigravity executable and raw exe installs
       sha512: sha512(archive),
       binaryBytes: Buffer.byteLength(script),
       binarySha512: sha512(script),
+      payloadDir: record.payloadDir,
       installedAt: new Date(now).toISOString(),
       checkedAt: new Date(now).toISOString(),
     });
@@ -272,10 +274,10 @@ test("tar.gz extraction installs the antigravity executable and raw exe installs
       arch: "x64",
       musl: false,
     }));
-    const winBinary = path.join(managedAgyCliRoot(exeHome), "versions", "2.0.0", "agy.exe");
+    const winRecord = JSON.parse(fs.readFileSync(path.join(managedAgyCliRoot(exeHome), "install.json"), "utf8"));
+    const winBinary = path.join(managedAgyCliRoot(exeHome), "versions", winRecord.payloadDir, "agy.exe");
     assert.deepEqual(winResult, { version: "2.0.0", changed: true, binary: winBinary });
     assert.deepEqual(fs.readFileSync(winBinary), exe);
-    const winRecord = JSON.parse(fs.readFileSync(path.join(managedAgyCliRoot(exeHome), "install.json"), "utf8"));
     assert.equal(winRecord.platform, "windows_amd64");
     assert.equal(winRecord.binaryBytes, exe.length);
     assert.equal(winRecord.binarySha512, sha512(exe));
@@ -319,19 +321,25 @@ test("install records select the current version, prune old versions, and stay i
       return { result, calls, url, archive };
     };
     const versions = () => fs.readdirSync(path.join(managedAgyCliRoot(home), "versions")).sort();
+    const record = () => JSON.parse(fs.readFileSync(path.join(managedAgyCliRoot(home), "install.json"), "utf8"));
 
     await installVersion("1.0.0");
-    assert.deepEqual(versions(), ["1.0.0"]);
+    assert.equal(versions().length, 1);
+    assert.match(versions()[0]!, /^1\.0\.0-/);
     await installVersion("1.1.0");
-    assert.deepEqual(versions(), ["1.0.0", "1.1.0"]);
+    assert.equal(versions().length, 2);
+    assert.ok(versions().some(name => name.startsWith("1.0.0-")));
+    assert.ok(versions().some(name => name.startsWith("1.1.0-")));
     const third = await installVersion("1.2.0");
-    assert.deepEqual(versions(), ["1.1.0", "1.2.0"]);
+    assert.equal(versions().length, 2);
+    assert.ok(versions().some(name => name.startsWith("1.1.0-")));
+    assert.ok(versions().some(name => name.startsWith("1.2.0-")));
     assert.equal(third.result.version, "1.2.0");
     assert.equal(third.result.changed, true);
 
     const resolved = resolveManagedAgyCli({ home, platform: "darwin", arch: "arm64", musl: false });
     assert.equal(resolved?.version, "1.2.0");
-    assert.equal(resolved?.binary, path.join(managedAgyCliRoot(home), "versions", "1.2.0", "agy"));
+    assert.equal(resolved?.binary, path.join(managedAgyCliRoot(home), "versions", record().payloadDir, "agy"));
     assert.equal(fs.readFileSync(resolved!.binary, "utf8"), "#!/bin/sh\necho 1.2.0\n");
     assert.equal(
       resolveManagedAgyCli({ home, platform: "linux", arch: "arm64", musl: false }),
@@ -365,11 +373,61 @@ test("install records select the current version, prune old versions, and stay i
     assert.equal(older.version, "1.2.0");
     assert.equal(older.changed, false);
     assert.deepEqual(olderCalls, [manifestUrl(key)]);
-    assert.deepEqual(versions(), ["1.1.0", "1.2.0"]);
+    assert.equal(versions().length, 2);
+    assert.ok(versions().some(name => name.startsWith("1.1.0-")));
+    assert.ok(versions().some(name => name.startsWith("1.2.0-")));
 
     // A missing binary invalidates the record until ensure repairs it.
     fs.rmSync(resolved!.binary);
     assert.equal(resolveManagedAgyCli({ home, platform: "darwin", arch: "arm64", musl: false }), undefined);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("same-version replacement keeps the previous payload when the record write fails", async (t) => {
+  const home = tempHome();
+  try {
+    const key = "darwin_arm64";
+    const url = artifactUrl("darwin", "arm64", "1.6.2");
+    const archiveA = makeTarGz([{ name: "antigravity", content: "#!/bin/sh\necho old\n" }]);
+    const fetchA = createFetch({
+      [manifestUrl(key)]: { body: manifestJson("1.6.2", url, sha512(archiveA)) },
+      [url]: { body: archiveA },
+    });
+    const first = await updateManagedAgyCli(undefined, optionsFor(home, fetchA));
+    const recordBefore = JSON.parse(fs.readFileSync(path.join(managedAgyCliRoot(home), "install.json"), "utf8"));
+
+    const archiveB = makeTarGz([{ name: "antigravity", content: "#!/bin/sh\necho new\n" }]);
+    const fetchB = createFetch({
+      [manifestUrl(key)]: { body: manifestJson("1.6.2", url, sha512(archiveB)) },
+      [url]: { body: archiveB },
+    });
+    const originalRename = fs.renameSync;
+    let failRecordWrite = true;
+    t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      if (failRecordWrite && String(to).endsWith("install.json")) {
+        failRecordWrite = false;
+        throw new Error("synthetic record write failure");
+      }
+      return originalRename(from, to);
+    });
+    await assert.rejects(updateManagedAgyCli(undefined, optionsFor(home, fetchB)), /synthetic record write failure/);
+    assert.equal(fs.readFileSync(first.binary, "utf8"), "#!/bin/sh\necho old\n");
+    assert.deepEqual(
+      JSON.parse(fs.readFileSync(path.join(managedAgyCliRoot(home), "install.json"), "utf8")),
+      recordBefore,
+      "the old record and payload must remain intact after a failed commit",
+    );
+
+    const second = await updateManagedAgyCli(undefined, optionsFor(home, fetchB));
+    assert.equal(second.changed, true);
+    assert.notEqual(second.binary, first.binary);
+    assert.equal(fs.readFileSync(second.binary, "utf8"), "#!/bin/sh\necho new\n");
+    assert.notEqual(
+      JSON.parse(fs.readFileSync(path.join(managedAgyCliRoot(home), "install.json"), "utf8")).payloadDir,
+      recordBefore.payloadDir,
+    );
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
@@ -434,7 +492,9 @@ test("ensure respects runtimeUpdates, installs on demand, repairs damage, and sc
     const repaired = await ensureManagedAgyCli(undefined, optionsFor(manualHome, repairFetch, { configPath: manualConfig }));
     assert.equal(repaired.version, "1.6.2");
     assert.deepEqual(repairCalls, [manifestUrl(key), url]);
-    assert.equal(fs.readFileSync(binary, "utf8"), "#!/bin/sh\necho 1.6.2\n");
+    const repairedBinary = resolveManagedAgyCli({ home: manualHome, platform: "darwin", arch: "arm64", musl: false })!.binary;
+    assert.notEqual(repairedBinary, binary);
+    assert.equal(fs.readFileSync(repairedBinary, "utf8"), "#!/bin/sh\necho 1.6.2\n");
 
     // Automatic mode schedules one background update check per 24 hours after a valid install.
     let fakeNow = Date.now() + 30 * DAY_MS;

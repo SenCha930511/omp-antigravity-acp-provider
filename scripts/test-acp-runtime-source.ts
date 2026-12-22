@@ -489,6 +489,50 @@ esac`);
   assert.equal(env.AGY_ACP_BIN, undefined);
 }
 
+// A pinned managed source keeps existing users working by falling back to the
+// legacy managed .par when the managed CLI is not installed.
+{
+  stubAgy("echo 9.9.9");
+  removeManagedCli();
+  setManagedVersion("1.4.5");
+  const env = freshEnv();
+  const stateDir = freshStateDir();
+  setRuntimeSource(stateDir, "managed");
+  const plan = await planFor(stateDir, { env });
+  assert.equal(plan.source, "managed-acp");
+  assert.equal(plan.installManaged, false);
+  assert.equal(plan.managedVersion, "1.4.5");
+  assert.deepEqual(plan.target, { kind: "direct", value: { command: managedBinary(), args: [] } });
+}
+
+// A tampered managed CLI is rejected by its recorded SHA-512 before any probe
+// executes it, in both pinned and auto modes.
+{
+  removeAgy();
+  const marker = path.join(work, "tampered-managed-ran");
+  setManagedCliVersion("1.6.2", `echo 1.6.2\n${"#".repeat(512)}`);
+  const binary = managedCliBinary("1.6.2");
+  const original = fs.readFileSync(binary, "utf8");
+  const tamperedPrefix = `#!/bin/sh\ntouch ${JSON.stringify(marker)}\n`;
+  const tampered = tamperedPrefix + "#".repeat(Buffer.byteLength(original) - Buffer.byteLength(tamperedPrefix) - 1) + "\n";
+  assert.equal(Buffer.byteLength(tampered), Buffer.byteLength(original));
+  fs.writeFileSync(binary, tampered);
+  fs.chmodSync(binary, 0o755);
+
+  const env = freshEnv();
+  const pinnedState = freshStateDir();
+  setRuntimeSource(pinnedState, "managed");
+  await assert.rejects(planFor(pinnedState, { env }), /managed agy CLI failed integrity verification/);
+  assert.equal(fs.existsSync(marker), false, "a pinned managed plan must not execute an unverified binary");
+
+  const autoState = freshStateDir();
+  const autoPlan = await planFor(autoState, { env });
+  assert.equal(autoPlan.source, "managed");
+  assert.equal(autoPlan.installManaged, true);
+  assert.equal(autoPlan.target, undefined);
+  assert.equal(fs.existsSync(marker), false, "an auto plan must not execute an unverified binary before repair");
+}
+
 // A pinned managed source rejects an installed but unusable managed CLI.
 {
   stubAgy("echo 9.9.9");

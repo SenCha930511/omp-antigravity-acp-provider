@@ -16,6 +16,27 @@ import {
 export type LegacyPrimaryMigrationResult = "profile-present" | "migrated" | "logged-out" | "none";
 
 const MAX_LEGACY_PROFILE_FILE_BYTES = 1024 * 1024;
+const PRIMARY_MIGRATION_FILE = ".legacy-primary-migration.json";
+
+type PrimaryMigrationState = "in-progress" | "complete" | undefined;
+
+function readPrimaryMigrationState(profileHome: string): PrimaryMigrationState {
+	try {
+		const parsed = JSON.parse(fs.readFileSync(path.join(profileHome, PRIMARY_MIGRATION_FILE), "utf8")) as { status?: unknown } | null;
+		return parsed?.status === "in-progress" || parsed?.status === "complete" ? parsed.status : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function writePrimaryMigrationState(profileHome: string, status: Exclude<PrimaryMigrationState, undefined>): void {
+	fs.mkdirSync(profileHome, { recursive: true, mode: 0o700 });
+	writeFileAtomic(path.join(profileHome, PRIMARY_MIGRATION_FILE), JSON.stringify({ status, updatedAt: new Date().toISOString() }) + "\n");
+}
+
+function clearPrimaryMigrationState(profileHome: string): void {
+	try { fs.rmSync(path.join(profileHome, PRIMARY_MIGRATION_FILE), { force: true }); } catch { /* Best effort. */ }
+}
 
 function readBoundedFile(file: string, maxBytes = MAX_LEGACY_PROFILE_FILE_BYTES): Buffer | undefined {
 	try {
@@ -190,7 +211,12 @@ export class AccountStore {
 			path.join(profileHome, "antigravity-acp"),
 			resolveAntigravityAccountAcpDirectory(profileHome),
 		];
-		if (acpDirs.some(directory => isAntigravityLoggedOut(directory))) return "logged-out";
+		const loggedOut = () => acpDirs.some(directory => isAntigravityLoggedOut(directory));
+		const state = readPrimaryMigrationState(profileHome);
+		if (loggedOut()) {
+			if (state === "in-progress") clearPrimaryMigrationState(profileHome);
+			return "logged-out";
+		}
 
 		const fileEnv = { ...this.primaryProfileEnv() };
 		delete fileEnv.GEMINI_API_KEY;
@@ -198,40 +224,76 @@ export class AccountStore {
 			const status = inspectAntigravityAuth(directory, fileEnv).status;
 			return status === "oauth-refreshable" || status === "gcp-adc";
 		});
-		if (profileReady) return "profile-present";
+		if (state === "complete") return profileReady ? "profile-present" : "none";
+		if (profileReady && state !== "in-progress") return "profile-present";
 
 		const legacyHome = this.legacyGlobalHome();
-		let migrated = false;
+		const writes: Array<{ target: string; contents: Buffer }> = [];
 		const legacyCliPath = path.join(legacyHome, "antigravity-cli", "antigravity-oauth-token");
 		const legacyAcpCliPath = path.join(legacyHome, "antigravity-acp", "antigravity-oauth-token");
 		const cliToken = readRefreshableToken(legacyCliPath, "cli");
 		const acpCliToken = readRefreshableToken(legacyAcpCliPath, "either");
 		if (cliToken) {
-			writeFileAtomic(resolveAntigravityAccountCliTokenPath(profileHome), cliToken);
-			migrated = true;
+			writes.push({ target: resolveAntigravityAccountCliTokenPath(profileHome), contents: cliToken });
 		}
 		const oauthToken = cliToken && acpCliToken
 			? (mtimeMs(legacyAcpCliPath) > mtimeMs(legacyCliPath) ? acpCliToken : cliToken)
 			: cliToken ?? acpCliToken;
 		if (oauthToken) {
-			for (const directory of acpDirs) writeFileAtomic(path.join(directory, "antigravity-oauth-token"), oauthToken);
-			migrated = true;
+			for (const directory of acpDirs) {
+				writes.push({ target: path.join(directory, "antigravity-oauth-token"), contents: oauthToken });
+			}
 		}
 		const acpToken = readRefreshableToken(path.join(legacyHome, "antigravity-acp", "acp_token.json"), "acp");
 		if (acpToken) {
-			for (const directory of acpDirs) writeFileAtomic(path.join(directory, "acp_token.json"), acpToken);
-			migrated = true;
+			for (const directory of acpDirs) {
+				writes.push({ target: path.join(directory, "acp_token.json"), contents: acpToken });
+			}
 		}
 		const gcpSettings = readGcpSettings(path.join(legacyHome, "antigravity-acp", "settings.json"));
 		if (gcpSettings) {
 			for (const directory of acpDirs) {
-				const target = path.join(directory, "settings.json");
-				if (fs.existsSync(target)) continue;
-				writeFileAtomic(target, gcpSettings);
-				migrated = true;
+				writes.push({ target: path.join(directory, "settings.json"), contents: gcpSettings });
 			}
 		}
-		return migrated ? "migrated" : "none";
+		if (writes.length === 0 && state !== "in-progress") return "none";
+
+		// Only fill missing targets. A previous migration or a newer profile
+		// login keeps its files, so resuming after a crash never overwrites it.
+		const pending = writes.filter(({ target }) => !fs.existsSync(target));
+		if (pending.length === 0 && state !== "in-progress") return "none";
+
+		writePrimaryMigrationState(profileHome, "in-progress");
+		const written: string[] = [];
+		const removeWritten = () => {
+			for (const target of written) {
+				try { fs.rmSync(target, { force: true }); } catch { /* Best effort. */ }
+			}
+			written.length = 0;
+		};
+		let migrated = false;
+		for (const { target, contents } of pending) {
+			if (loggedOut()) {
+				removeWritten();
+				clearPrimaryMigrationState(profileHome);
+				return "logged-out";
+			}
+			writeFileAtomic(target, contents);
+			written.push(target);
+			migrated = true;
+			if (loggedOut()) {
+				removeWritten();
+				clearPrimaryMigrationState(profileHome);
+				return "logged-out";
+			}
+		}
+		if (loggedOut()) {
+			removeWritten();
+			clearPrimaryMigrationState(profileHome);
+			return "logged-out";
+		}
+		writePrimaryMigrationState(profileHome, "complete");
+		return migrated || state === "in-progress" ? "migrated" : "profile-present";
 	}
 
 	parsed(): AccountStoreConfig & { accounts: AccountRecord[] } {

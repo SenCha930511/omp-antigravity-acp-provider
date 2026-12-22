@@ -168,15 +168,15 @@ The installation runbook is in [AGENT_INSTALL.md](AGENT_INSTALL.md). Hand that f
 The adapter chooses one ACP server at every OMP startup from three sources.
 
 - **`agy` CLI on `PATH`.** Preferred in `auto` whenever `agy` or `agy.exe` is on `PATH` and `agy acp --version` returns a semantic version. The adapter writes `agy-acp-cli.sh` or `agy-acp-cli.cmd` and points `AGY_ACP_BIN` at that wrapper. On Windows, a native `agy.exe` launches directly.
-- **Managed `agy` CLI.** Installed from Google's manifest into `~/.local/opt/agy-cli/versions/<version>/`. Each download is SHA-512 verified against the manifest, and old versions are pruned. In `auto`, this is the managed runtime when no usable `PATH` CLI exists. If it is missing or unusable, `auto` installs it before use. In `runtimeUpdates: automatic`, a working managed CLI checks for a newer release in the background at most once per day.
-- **Legacy managed ACP `.par`.** The registry-signed release in `~/.local/opt/agy-acp/current/`. In `auto`, it is used only when managed CLI installation or probing fails and a legacy `.par` is already installed. `runtimeSource: managed-acp` selects it directly. It is never downloaded on its own.
+- **Managed `agy` CLI.** Installed from Google's manifest into `~/.local/opt/agy-cli/versions/<version>-<hash>-<id>/`. Each download is SHA-512 verified against the manifest, the installed binary is verified before launch, and old versions are pruned. In `auto`, this is the managed runtime when no usable `PATH` CLI exists. If it is missing or unusable, `auto` installs it before use. In `runtimeUpdates: automatic`, a working managed CLI checks for a newer release in the background at most once per day.
+- **Legacy managed ACP `.par`.** The registry-signed release in `~/.local/opt/agy-acp/current/`. In `auto`, it is used only when managed CLI installation or probing fails and a legacy `.par` is already installed. `runtimeSource: managed-acp` selects it directly. A pinned `runtimeSource: managed` also falls back to it when the managed `agy` CLI is missing. It is never downloaded on its own.
   The bundled signed manifest may select 1.3.0 until Google's newer release is approved. System-append routing and the default `native-tools disabled` require 1.4.1 or newer; on 1.3.0, upgrade or run `/antigravity-acp native-tools prefer`.
 
 Selection order:
 
 1. An explicit non-wrapper `AGY_ACP_BIN` wins. The adapter's generated wrapper is not a user override.
 2. `runtimeSource: cli` requires a usable `agy` CLI on `PATH`. A missing or unusable CLI fails the first ACP use and downloads nothing.
-3. `runtimeSource: managed` requires an installed managed `agy` CLI. A missing or unusable CLI fails the first ACP use and does not download on its own. `/antigravity-acp update` installs or repairs it.
+3. `runtimeSource: managed` uses the installed managed `agy` CLI. If the managed CLI is missing and a legacy managed ACP `.par` is installed, it falls back to the legacy `.par`. If neither is available, the first ACP use fails and nothing is downloaded on its own. `/antigravity-acp update` installs or repairs the managed CLI.
 4. `runtimeSource: managed-acp` requires an installed legacy managed ACP `.par` in `~/.local/opt/agy-acp/current/`. A missing runtime fails the first ACP use and does not download on its own.
 5. In `auto`, a usable `agy` CLI on `PATH` wins, even when its version is older than the managed CLI. If writing the CLI wrapper or runtime record fails, selection falls through.
 6. In `auto`, the adapter uses the managed `agy` CLI when it is installed and usable. When it is missing or unusable, the adapter installs it from Google's manifest. If installation or probing fails and a legacy managed ACP `.par` is installed, the adapter uses the legacy `.par`.
@@ -220,10 +220,10 @@ Slash commands write the command-backed fields and keep the legacy setting files
 
 - `auto` uses a usable `agy` CLI on `PATH` first, then the managed `agy` CLI. If the managed CLI is missing or unusable, it installs it from Google's manifest. If that fails and a legacy managed ACP `.par` is installed, it uses the legacy `.par`.
 - `cli` requires a usable `agy` CLI on `PATH`. If the CLI is missing or unusable, the first ACP use fails and nothing is downloaded.
-- `managed` requires an installed managed `agy` CLI. If it is missing or unusable, the first ACP use fails and nothing is downloaded on its own. `/antigravity-acp update` installs or repairs it.
+- `managed` uses the installed managed `agy` CLI. If the managed CLI is missing and a legacy managed ACP `.par` is installed, it falls back to the legacy `.par`. If neither is available, the first ACP use fails and nothing is downloaded on its own. `/antigravity-acp update` installs or repairs the managed CLI.
 - `managed-acp` requires an installed legacy managed ACP `.par` in `~/.local/opt/agy-acp/current/`. If it is missing, the first ACP use fails and nothing is downloaded.
 
-A pinned source never falls back to another channel on its own and never downloads on its own. An explicit non-wrapper `AGY_ACP_BIN` still wins over this setting. If `PI_CODING_AGENT_DIR` is set, use its actual path for `config.json`. Other `runtimeSource` values fail provider startup.
+A pinned source never downloads on its own. `managed` may fall back to an already-installed legacy `.par` when the managed CLI is missing; `cli` and `managed-acp` never fall back. An explicit non-wrapper `AGY_ACP_BIN` still wins over this setting. If `PI_CODING_AGENT_DIR` is set, use its actual path for `config.json`. Other `runtimeSource` values fail provider startup.
 
 With `runtimeUpdates: "automatic"`, a working managed `agy` CLI checks Google's manifest for a newer release in the background at most once per day and installs a SHA-512 verified update; it never waits on the network before a turn. The legacy managed ACP `.par` keeps its signed-manifest update path: recorded payload hashes are verified before it can start, a damaged payload is repaired inline, and a damaged newer-than-approved payload fails readiness without a downgrade. Background update failures are reported in the runtime setup status. `/antigravity-acp update` forces an immediate check and install or repair for the managed channel selected by `runtimeSource`.
 
@@ -296,7 +296,7 @@ Use the `/antigravity-acp ` prefix once, followed by a row below. For example, `
 | `use` `<account-id>` | Make a registered account active for requests without an account marker. |
 | `logout` `[account-id\|--global]` | Local logout clears adapter-owned profiles, accounts, saved sessions and the OMP marker. Pass an account ID to remove one registered account. `--global` also clears legacy global keychain, keyring, CLI token and ACP tree entries. OMP `/logout` runs the same local cleanup. |
 | `refresh` | Discover and cache advertised models, then list the refreshed IDs. |
-| `update` `[check]` | Check for or install/repair the managed runtime selected by `runtimeSource`. `auto` and `managed` use the managed `agy` CLI and its Google manifest. `managed-acp` uses the legacy signed ACP `.par`. Externally managed `cli` and `env` runtimes are reported and left unchanged; a pinned `cli` source with no usable CLI fails. |
+| `update` `[check]` | Check for or install/repair the managed runtime selected by `runtimeSource`. `auto` and `managed` use the managed `agy` CLI and its Google manifest; `managed-acp` uses the legacy signed ACP `.par`. Externally managed `cli` and `env` runtimes are reported and left unchanged; a pinned `cli` source with no usable CLI fails. |
 | `doctor` | Read-only diagnostic report covering runtime source/version, auth readiness, legacy login hint, policies, shared daemon, tool omission audit, cleanup, and optional `diagnostics` stats without spawning ACP. |
 | `usage` | Show configured → effective supplemental-query mode (`OMP_ACP_USAGE=off` forces `off`) and only populated per-connection context, compaction and accounting details. |
 | `usage auto` | Query supplemental usage after each reply. Context occupancy updates remain enabled. |

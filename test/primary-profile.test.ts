@@ -7,7 +7,7 @@ import test from "node:test";
 import { AccountStore } from "../extension/account-store.ts";
 import { authReady, keychain, secretService } from "../extension/auth-sync.ts";
 import { registerOmpAdapter } from "../extension/index.ts";
-import { AntigravityRuntime, clearAntigravityLegacyGlobalCredentials, type TierConnection } from "../extension/runtime.mjs";
+import { AntigravityRuntime, clearAntigravityLegacyGlobalCredentials, syncAntigravityAccountCliToken, type TierConnection } from "../extension/runtime.mjs";
 import { createLoginStub } from "./fixtures/login-stub.ts";
 
 const MODEL_ID = "gemini-3.8-flash";
@@ -210,6 +210,89 @@ test("an already-present profile login skips migration", () => withIsolatedEnv(a
   assert.equal(fs.readFileSync(path.join(legacyHome, "antigravity-cli", "antigravity-oauth-token"), "utf8"), legacyToken);
 }));
 
+test("a partially completed primary migration resumes and fills missing targets", () => withIsolatedEnv(async root => {
+  const legacyHome = path.join(root, "legacy");
+  const stateDir = path.join(root, "state");
+  const store = new AccountStore(stateDir, { legacyGeminiHome: legacyHome, legacyEnv: { HOME: path.join(root, "home") } });
+  const legacyToken = cliToken("legacy-refresh", "legacy@example.com");
+  writeJson(path.join(legacyHome, "antigravity-cli", "antigravity-oauth-token"), JSON.parse(legacyToken));
+  const profileHome = store.primaryProfileHome();
+  const newerProfileToken = cliToken("newer-profile-refresh", "profile@example.com");
+  writeJson(path.join(profileHome, "antigravity-acp", "antigravity-oauth-token"), JSON.parse(newerProfileToken));
+  writeJson(path.join(profileHome, ".legacy-primary-migration.json"), { status: "in-progress" });
+
+  assert.equal(store.migrateLegacyPrimaryLogin(), "migrated");
+  assert.equal(
+    fs.readFileSync(path.join(profileHome, "antigravity-acp", "antigravity-oauth-token"), "utf8"),
+    newerProfileToken,
+    "resume must not overwrite a newer profile credential",
+  );
+  assert.equal(
+    fs.readFileSync(path.join(profileHome, ".gemini", "antigravity-acp", "antigravity-oauth-token"), "utf8"),
+    legacyToken,
+  );
+  assert.equal(
+    fs.readFileSync(path.join(profileHome, ".gemini", "antigravity-cli", "antigravity-oauth-token"), "utf8"),
+    legacyToken,
+  );
+  assert.equal(store.primaryHealth().status, "oauth-refreshable");
+  assert.equal(store.migrateLegacyPrimaryLogin(), "profile-present");
+}));
+
+test("a logout marker written during migration removes the files that migration installed", () => withIsolatedEnv(async root => {
+  const legacyHome = path.join(root, "legacy");
+  const stateDir = path.join(root, "state");
+  const store = new AccountStore(stateDir, { legacyGeminiHome: legacyHome, legacyEnv: { HOME: path.join(root, "home") } });
+  writeJson(path.join(legacyHome, "antigravity-cli", "antigravity-oauth-token"), JSON.parse(cliToken("legacy-refresh")));
+  const profileHome = store.primaryProfileHome();
+  const marker = path.join(profileHome, "antigravity-acp", "logged-out");
+  const originalRename = fs.renameSync;
+  let injected = false;
+  fs.renameSync = ((from: fs.PathLike, to: fs.PathLike) => {
+    if (!injected && String(to).endsWith("antigravity-oauth-token")) {
+      writeJson(marker, { loggedOutAt: new Date().toISOString() });
+      injected = true;
+    }
+    return originalRename(from, to);
+  }) as typeof fs.renameSync;
+  try {
+    assert.equal(store.migrateLegacyPrimaryLogin(), "logged-out");
+    assert.equal(injected, true);
+    assert.equal(fs.existsSync(path.join(profileHome, "antigravity-acp", "antigravity-oauth-token")), false);
+    assert.equal(fs.existsSync(path.join(profileHome, ".gemini", "antigravity-acp", "antigravity-oauth-token")), false);
+    assert.equal(store.primaryHealth().status, "missing");
+  } finally {
+    fs.renameSync = originalRename;
+  }
+}));
+
+test("account token sync removes copied files when a logout marker lands during rename", () => withIsolatedEnv(async root => {
+  const home = path.join(root, "profile");
+  const source = path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token");
+  writeJson(source, JSON.parse(cliToken("profile-refresh")));
+  const acpDir = path.join(home, "antigravity-acp");
+  const target = path.join(acpDir, "antigravity-oauth-token");
+  const marker = path.join(acpDir, "logged-out");
+  const originalRename = fs.renameSync;
+  let injected = false;
+  fs.renameSync = ((from: fs.PathLike, to: fs.PathLike) => {
+    if (!injected && String(to).endsWith("antigravity-oauth-token")) {
+      fs.mkdirSync(acpDir, { recursive: true });
+      fs.writeFileSync(marker, "{}\n");
+      injected = true;
+    }
+    return originalRename(from, to);
+  }) as typeof fs.renameSync;
+  try {
+    assert.equal(syncAntigravityAccountCliToken(home, { respectLogoutMarker: true }), false);
+    assert.equal(injected, true);
+    assert.equal(fs.existsSync(target), false);
+    assert.equal(fs.existsSync(path.join(home, ".gemini", "antigravity-acp", "antigravity-oauth-token")), false);
+  } finally {
+    fs.renameSync = originalRename;
+  }
+}));
+
 test("primary login isolates HOME, USERPROFILE and GEMINI_HOME and writes only under the profile", () => withIsolatedEnv(async root => {
   const legacyHome = path.join(root, "legacy");
   const stateDir = path.join(root, "state");
@@ -289,6 +372,14 @@ test("anyAccountReady reads the primary profile and ignores the legacy global lo
   writeJson(path.join(legacyHome, "antigravity-acp", "acp_token.json"), JSON.parse(acpToken()));
   assert.equal(runtime.anyAccountReady(), false, "a legacy global login must not count as account readiness");
   writeJson(path.join(store.primaryProfileHome(), "antigravity-acp", "acp_token.json"), JSON.parse(acpToken()));
+  assert.equal(runtime.anyAccountReady(), true);
+  await runtime.close().catch(() => undefined);
+}));
+
+test("store-less runtime anyAccountReady reads the legacy global login", () => withIsolatedEnv(async root => {
+  const legacyHome = path.join(root, "legacy-gemini");
+  writeJson(path.join(legacyHome, "antigravity-acp", "acp_token.json"), JSON.parse(acpToken()));
+  const runtime = new AntigravityRuntime(() => { throw new Error("no spawn"); }, "yolo");
   assert.equal(runtime.anyAccountReady(), true);
   await runtime.close().catch(() => undefined);
 }));

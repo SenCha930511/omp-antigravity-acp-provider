@@ -29,6 +29,13 @@ export function parseAccountAuthMarker(apiKey: string | undefined): string | und
   return isMarkerAccountId(accountId) ? accountId : undefined;
 }
 
+/** True when the value claims to be an account marker but carries an invalid id.
+ * Callers must reject this instead of treating it like the generic marker. */
+export function isInvalidAccountAuthMarker(apiKey: string | undefined): boolean {
+  const trimmed = apiKey?.trim();
+  return Boolean(trimmed?.startsWith(ACCOUNT_AUTH_MARKER_PREFIX)) && parseAccountAuthMarker(trimmed) === undefined;
+}
+
 // Managed markers (the generic fallback and every account marker) are
 // OMP-local placeholders that keep the provider visible after logout; they are
 // not secrets and must never authorize a request by themselves.

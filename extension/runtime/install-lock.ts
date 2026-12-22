@@ -158,13 +158,19 @@ export async function withInstallLock<T>(root: string, operation: () => Promise<
 	const ownerToken = randomUUID();
 	const deadline = Date.now() + INSTALL_LOCK_TIMEOUT_MS;
 	for (;;) {
+		let created = false;
 		try {
 			fs.mkdirSync(lock, { mode: 0o700 });
+			created = true;
 			fs.writeFileSync(path.join(lock, LOCK_OWNER_FILE), JSON.stringify({ pid: process.pid, createdAt: Date.now(), token: ownerToken }), {
 				mode: 0o600,
 			});
 			break;
 		} catch (error) {
+			if (created) {
+				try { fs.rmSync(lock, { recursive: true, force: true }); } catch { /* Best effort. */ }
+				throw error;
+			}
 			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
 			if (isStaleLock(lock) && tryClaimStaleLock(lock, ownerToken)) {
 				if (ownsTakeoverClaim(lock, ownerToken) && isStaleLock(lock)) {

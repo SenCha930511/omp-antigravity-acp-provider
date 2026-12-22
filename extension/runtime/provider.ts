@@ -8,7 +8,7 @@ import type {
 	StreamOptions,
 } from "@earendil-works/pi-ai";
 
-import { usableApiKey } from "./constants.ts";
+import { isInvalidAccountAuthMarker, isManagedAuthMarker, usableApiKey } from "./constants.ts";
 import { type AntigravityModel, FALLBACK_MODELS, projectModels, PROVIDER_ID } from "./models.ts";
 import { AntigravityRuntime, MANAGED_AUTH_MARKER, type OmpStreamOptions } from "./runtime.ts";
 
@@ -146,11 +146,15 @@ export function createAntigravityProvider(runtime = new AntigravityRuntime()): A
 		getModels: () => models,
 		async refreshModels(context: RefreshModelsContext) {
 			if (!context.allowNetwork) return;
+			const oauthAccess = context.credential?.type === "oauth" ? context.credential.access : undefined;
+			const oauthMarker = typeof oauthAccess === "string" && isManagedAuthMarker(oauthAccess) && !isInvalidAccountAuthMarker(oauthAccess)
+				? oauthAccess
+				: MANAGED_AUTH_MARKER;
 			const key =
 				context.credential?.type === "api_key"
 					? context.credential.key
 					: context.credential?.type === "oauth"
-						? MANAGED_AUTH_MARKER
+						? oauthMarker
 						: undefined;
 			let discovered;
 			try {

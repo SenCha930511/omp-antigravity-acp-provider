@@ -15,6 +15,7 @@ import {
 	isMuslLinux,
 	managedAgyCliPlatformKey,
 	resolveManagedAgyCli,
+	verifyManagedAgyCli,
 } from "./agy-cli.ts";
 import { loadConfig, resolveConfigPath, type RuntimeUpdateMode } from "./config.ts";
 import { usableApiKey } from "./constants.ts";
@@ -37,7 +38,9 @@ export {
 	managedAgyCliPlatformKey,
 	managedAgyCliRoot,
 	resolveManagedAgyCli,
+	resolveVerifiedManagedAgyCli,
 	updateManagedAgyCli,
+	verifyManagedAgyCli,
 	type ManagedAgyCliInstallRecord,
 	type ManagedAgyCliOptions,
 	type ManagedAgyCliSetupStatus,
@@ -337,7 +340,7 @@ export async function prepareManagedRuntime(
 	plan: RuntimeLaunchPlan,
 	options: PrepareManagedRuntimeOptions = {},
 ): Promise<RuntimeLaunchPlan> {
-	if (plan.source !== "managed" || !plan.installManaged) return plan;
+	if (plan.source !== "managed") return plan;
 	const env = options.env ?? process.env;
 	const managedOptions = {
 		...(options.configPath !== undefined ? { configPath: options.configPath } : {}),
@@ -346,6 +349,13 @@ export async function prepareManagedRuntime(
 		...(options.arch !== undefined ? { arch: options.arch } : {}),
 		...(options.musl !== undefined ? { musl: options.musl } : {}),
 	};
+	if (!plan.installManaged) {
+		const managed = resolveManagedAgyCli(managedOptions);
+		if (!managed || !(await verifyManagedAgyCli(managed))) {
+			throw new Error('The managed agy CLI failed integrity verification. Run /antigravity-acp update to repair it, or set runtimeSource to "auto".');
+		}
+		return plan;
+	}
 	const install = options.install
 		?? ((onProgress?: (message: string) => void) => ensureManagedAgyCli(onProgress, managedOptions).then(() => undefined));
 	let failure: unknown;
@@ -354,6 +364,9 @@ export async function prepareManagedRuntime(
 		const managed = resolveManagedAgyCli(managedOptions);
 		if (!managed) {
 			throw new Error('The managed agy CLI is still missing after installation. Run /antigravity-acp update to install it, or set runtimeSource to "auto".');
+		}
+		if (!(await verifyManagedAgyCli(managed))) {
+			throw new Error('The managed agy CLI failed integrity verification after installation. Run /antigravity-acp update to repair it, or set runtimeSource to "auto".');
 		}
 		const probed = await probeAgyCli(managed.binary, env, options.signal);
 		if (!probed) {

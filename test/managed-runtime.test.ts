@@ -272,6 +272,32 @@ test("stale takeover claim is exclusive and recovers a dead taker", () => {
   }
 });
 
+test("install lock removes its own directory when the owner file cannot be written", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "omp-managed-lock-write-failure-"));
+  const lock = path.join(root, ".update-lock");
+  const originalWrite = fs.writeFileSync;
+  let failOwnerWrite = true;
+  t.mock.method(fs, "writeFileSync", (file: fs.PathOrFileDescriptor, data: string | NodeJS.ArrayBufferView, options?: fs.WriteFileOptions) => {
+    if (failOwnerWrite && String(file).endsWith("owner.json")) {
+      throw new Error("synthetic owner write failure");
+    }
+    return originalWrite(file, data, options);
+  });
+  try {
+    await assert.rejects(
+      withInstallLock(root, async () => {}),
+      /synthetic owner write failure/,
+    );
+    assert.equal(fs.existsSync(lock), false, "a failed creator must remove the lock directory");
+    failOwnerWrite = false;
+    let ran = false;
+    await withInstallLock(root, async () => { ran = true; });
+    assert.equal(ran, true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("managed lock takes over a dead owner and releases only its own token", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "omp-managed-lock-owner-"));
   try {

@@ -15,7 +15,7 @@ import { promisify } from "node:util";
 
 import { loadRuntimeSourcePreference } from "../adapter-config.ts";
 import { writeJsonAtomic } from "../fs-atomic.ts";
-import { resolveManagedAgyCli } from "./agy-cli.ts";
+import { resolveManagedAgyCli, verifyManagedAgyCli } from "./agy-cli.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -227,7 +227,12 @@ async function buildLaunchPlan(
   if (runtimeSource === "managed") {
     const managed = resolveManagedAgyCli(managedOptions);
     if (!managed) {
+      const legacy = resolveManagedAcpCommand(home, platform);
+      if (legacy) return managedAcpPlan(legacy, readLegacyManagedVersion(home));
       throw new Error('runtimeSource is "managed" in config.json, but the managed agy CLI is missing. Run /antigravity-acp update to install it, or set runtimeSource to "auto".');
+    }
+    if (!(await verifyManagedAgyCli(managed))) {
+      throw new Error('runtimeSource is "managed" in config.json, but the managed agy CLI failed integrity verification. Run /antigravity-acp update to repair it, or set runtimeSource to "auto".');
     }
     const probed = await probeAgyCli(managed.binary, env, options.signal);
     if (!probed) {
@@ -261,7 +266,7 @@ async function buildLaunchPlan(
     }
   }
   const managedCli = resolveManagedAgyCli(managedOptions);
-  if (managedCli) {
+  if (managedCli && await verifyManagedAgyCli(managedCli)) {
     const probed = await probeAgyCli(managedCli.binary, env, options.signal);
     if (probed) return managedCliPlan(managedCli.binary, probed.version, managedCli.version, true);
   }

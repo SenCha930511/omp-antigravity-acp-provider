@@ -56,7 +56,7 @@ import {
 } from "@earendil-works/pi-ai";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -84,11 +84,12 @@ import {
 	MANAGED_AUTH_MARKER,
 	PERMISSION_RESULT_KIND,
 	PERMISSION_TOOL_NAME,
+	isInvalidAccountAuthMarker,
 	parseAccountAuthMarker,
 	sharedDaemonCredentialFingerprint,
 	usableApiKey,
 } from "./constants.ts";
-export { MANAGED_AUTH_MARKER, PERMISSION_RESULT_KIND, PERMISSION_TOOL_NAME, accountAuthMarker, isManagedAuthMarker, parseAccountAuthMarker, usableApiKey } from "./constants.ts";
+export { MANAGED_AUTH_MARKER, PERMISSION_RESULT_KIND, PERMISSION_TOOL_NAME, accountAuthMarker, isInvalidAccountAuthMarker, isManagedAuthMarker, parseAccountAuthMarker, usableApiKey } from "./constants.ts";
 import { mapSessionUpdate } from "./acp/events.ts";
 import { AgyAuthUrlParser, agyAuthorizationCode } from "./acp/login.ts";
 import { resolveManagedAgyCli } from "./agy-cli.ts";
@@ -115,8 +116,8 @@ import { usageFromPrompt, type PromptUsageResult } from "../usage.ts";
 import { RuntimeMetrics } from "./status.ts";
 
 function createQuotaWorkingDirectory(): string {
-	const dir = mkdtempSync(join(tmpdir(), "omp-antigravity-acp-quota-"));
-	try { chmodSync(dir, 0o700); } catch { /* Best effort on Windows. */ }
+	const dir = fs.mkdtempSync(join(tmpdir(), "omp-antigravity-acp-quota-"));
+	try { fs.chmodSync(dir, 0o700); } catch { /* Best effort on Windows. */ }
 	return dir;
 }
 
@@ -643,35 +644,60 @@ function wantsManualLogin(): boolean {
  * overwritten by a stale CLI copy. */
 export function syncAntigravityAccountCliToken(geminiHome: string, options: { respectLogoutMarker?: boolean } = {}): boolean {
 	const directories = [join(geminiHome, "antigravity-acp"), resolveAntigravityAccountAcpDirectory(geminiHome)];
-	if (options.respectLogoutMarker && directories.some(directory => isAntigravityLoggedOut(directory))) return false;
+	const respectLogoutMarker = options.respectLogoutMarker === true;
+	const loggedOut = () => respectLogoutMarker && directories.some(directory => isAntigravityLoggedOut(directory));
+	if (loggedOut()) return false;
 	const source = resolveAntigravityAccountCliTokenPath(geminiHome);
 	let sourceMtimeMs: number;
 	let token: Buffer;
 	try {
-		const stat = statSync(source);
+		const stat = fs.statSync(source);
 		if (!stat.isFile()) return false;
 		sourceMtimeMs = stat.mtimeMs;
-		token = readFileSync(source);
+		token = fs.readFileSync(source);
 	} catch {
 		return false;
 	}
 	let copied = false;
+	const installed: string[] = [];
+	const removeInstalled = () => {
+		for (const installedTarget of installed) {
+			try { fs.rmSync(installedTarget, { force: true }); } catch { /* Best effort. */ }
+		}
+		installed.length = 0;
+	};
 	for (const directory of directories) {
+		if (loggedOut()) {
+			removeInstalled();
+			return false;
+		}
 		const target = join(directory, "antigravity-oauth-token");
 		try {
-			if (statSync(target).mtimeMs >= sourceMtimeMs) continue;
+			if (fs.statSync(target).mtimeMs >= sourceMtimeMs) continue;
 		} catch { /* A missing target is always replaced. */ }
 		try {
-			mkdirSync(directory, { recursive: true, mode: 0o700 });
+			fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
 			const temporary = `${target}.${randomUUID()}.tmp`;
 			try {
-				writeFileSync(temporary, token, { mode: 0o600 });
-				renameSync(temporary, target);
+				fs.writeFileSync(temporary, token, { mode: 0o600 });
+				fs.renameSync(temporary, target);
+				installed.push(target);
 				copied = true;
+				// Logout writes its marker before deleting credentials. If it
+				// landed while this copy was in flight, the marker wins and every
+				// file installed by this sync is removed.
+				if (loggedOut()) {
+					removeInstalled();
+					return false;
+				}
 			} finally {
-				rmSync(temporary, { force: true });
+				fs.rmSync(temporary, { force: true });
 			}
 		} catch { /* Verification below reports a missing login. */ }
+	}
+	if (loggedOut()) {
+		removeInstalled();
+		return false;
 	}
 	return copied;
 }
@@ -687,16 +713,16 @@ function syncCliTokenToAcp(env: NodeJS.ProcessEnv, accountHome?: string): void {
 	const source = resolveAntigravityCliTokenPath(env);
 	const directories = [resolveAntigravityAcpDirectory(env)];
 	try {
-		const token = readFileSync(source);
+		const token = fs.readFileSync(source);
 		for (const directory of directories) {
-			mkdirSync(directory, { recursive: true, mode: 0o700 });
+			fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
 			const target = join(directory, "antigravity-oauth-token");
 			const temporary = `${target}.${randomUUID()}.tmp`;
 			try {
-				writeFileSync(temporary, token, { mode: 0o600 });
-				renameSync(temporary, target);
+				fs.writeFileSync(temporary, token, { mode: 0o600 });
+				fs.renameSync(temporary, target);
 			} finally {
-				rmSync(temporary, { force: true });
+				fs.rmSync(temporary, { force: true });
 			}
 		}
 	} catch { /* Verification below reports a missing login. */ }
@@ -893,8 +919,8 @@ export class AntigravityRuntime {
 	setLoginCliPath(resolve: () => string | undefined): void { this.loginCliPath = resolve; }
 
 	anyAccountReady(): boolean {
-		if (!this.accountStore) return false;
 		const ready = (status: string) => status === "oauth-refreshable" || status === "gcp-adc";
+		if (!this.accountStore) return ready(inspectAntigravityAuth().status);
 		if (ready(this.accountStore.primaryHealth().status)) return true;
 		return this.accountStore.list().some(a => ready(this.accountStore!.healthOf(a.id).status));
 	}
@@ -1028,6 +1054,9 @@ export class AntigravityRuntime {
 			// The fingerprint hint depends on the routed instruction channel, so
 			// each run path sets it once the binding's routing is known.
 			const rotationTried = new Set<string>();
+			if (isInvalidAccountAuthMarker(options.apiKey)) {
+				throw new AntigravityAcpError("auth", "Antigravity account marker is invalid");
+			}
 			const rotationHint = parseAccountAuthMarker(options.apiKey) ?? options.accountId ?? this.currentAccountId;
 			const requestedAccountId = this.selectAccountForRequest(rotationHint, rotationTried);
 			const requestOptions: OmpStreamOptions = { ...options, accountId: requestedAccountId };
@@ -1075,12 +1104,13 @@ export class AntigravityRuntime {
 
 	async discoverModels(apiKey: string | undefined, signal?: AbortSignal, accountId?: string, tried?: ReadonlySet<string>): Promise<AcpModelInfo[]> {
 		this.assertActive();
+		if (isInvalidAccountAuthMarker(apiKey)) throw new AntigravityAcpError("auth", "Antigravity account marker is invalid");
 		const epoch = this.bindingEpoch;
 		if (signal?.aborted) throw abortError();
 		if (this.ensureAgent) await ensureAntigravityAcpReady();
 		if (signal?.aborted) throw abortError();
 		this.assertEpoch(epoch);
-		const resolvedAccountId = this.selectAccountForRequest(accountId, tried);
+		const resolvedAccountId = this.selectAccountForRequest(parseAccountAuthMarker(apiKey) ?? accountId, tried);
 		const connection = this.createConnection({
 			cwd: process.cwd(),
 			accountGeminiHome: this.accountGeminiHomeFor(resolvedAccountId),
@@ -1100,7 +1130,9 @@ export class AntigravityRuntime {
 
 	async quota(apiKey: string | undefined, signal?: AbortSignal): Promise<AntigravityQuotaSnapshot> {
 		this.assertActive();
+		if (isInvalidAccountAuthMarker(apiKey)) throw new AntigravityAcpError("auth", "Antigravity account marker is invalid");
 		if (signal?.aborted) throw abortError();
+		const accountId = this.selectAccountForRequest(parseAccountAuthMarker(apiKey) ?? this.currentAccountId);
 		const owner = sharedDaemonCredentialFingerprint(apiKey);
 		if (this.quotaCacheOwner === owner && this.quotaCache && Date.now() - this.quotaCache.at < 60_000) return this.quotaCache;
 		const epoch = this.bindingEpoch;
@@ -1108,7 +1140,7 @@ export class AntigravityRuntime {
 		if (!request) {
 			const controller = new AbortController();
 			let created!: OmpQuotaRequest;
-			const snapshot = this.ompFetchQuota(apiKey, controller.signal).then(value => {
+			const snapshot = this.ompFetchQuota(apiKey, accountId, controller.signal).then(value => {
 				if (this.bindingEpoch === epoch && !this.disposed && !controller.signal.aborted) {
 					this.quotaCache = value;
 					this.quotaCacheOwner = owner;
@@ -1139,7 +1171,7 @@ export class AntigravityRuntime {
 	}
 
 	// A separate short-lived process never races a user's warm ACP session.
-	private async ompFetchQuota(apiKey: string | undefined, signal: AbortSignal): Promise<AntigravityQuotaSnapshot> {
+	private async ompFetchQuota(apiKey: string | undefined, accountId: string | undefined, signal: AbortSignal): Promise<AntigravityQuotaSnapshot> {
 		this.assertActive();
 		const epoch = this.bindingEpoch;
 		if (this.ensureAgent) await ensureAntigravityAcpReady();
@@ -1153,7 +1185,7 @@ export class AntigravityRuntime {
 		try {
 			connection = this.createConnection({
 				...quotaOptions,
-				accountGeminiHome: this.accountGeminiHomeFor(this.currentAccountId),
+				accountGeminiHome: this.accountGeminiHomeFor(accountId),
 				sharedDaemonCredential: sharedDaemonCredentialFingerprint(apiKey),
 				promptIdleTimeoutMs: 30_000,
 				handlers: {
@@ -1162,9 +1194,9 @@ export class AntigravityRuntime {
 					},
 					onPermission: async () => ({ outcome: { outcome: "cancelled" } }),
 				},
-			}, this.currentAccountId);
+			}, accountId);
 		} catch (error) {
-			try { rmSync(quotaCwd, { recursive: true, force: true }); } catch {}
+			try { fs.rmSync(quotaCwd, { recursive: true, force: true }); } catch {}
 			throw error;
 		}
 		try {
@@ -1208,7 +1240,7 @@ export class AntigravityRuntime {
 					try {
 						await connection.close();
 					} finally {
-						try { rmSync(quotaCwd, { recursive: true, force: true }); } catch {}
+						try { fs.rmSync(quotaCwd, { recursive: true, force: true }); } catch {}
 					}
 				}
 			}

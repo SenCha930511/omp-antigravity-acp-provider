@@ -83,6 +83,7 @@ import {
   clearAntigravityLogoutMarker,
   createAntigravityProvider,
   isAntigravityLoggedOut,
+  isInvalidAccountAuthMarker,
   inspectRuntimeSetup,
   inspectSharedDaemons,
   loadConfig,
@@ -401,13 +402,45 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
   };
   migratePrimaryLogin();
   let currentAccountId: string | undefined;
+  const selectedAccountId = (): string => {
+    if (currentAccountId === "primary") return "primary";
+    try {
+      return currentAccountId ?? accountStore.selectAccount() ?? "primary";
+    } catch {
+      return "primary";
+    }
+  };
+  const accountHomeForId = (accountId: string): string =>
+    accountId === "primary" ? accountStore.primaryProfileHome() : accountStore.homeOf(accountId);
   const currentAccountGeminiHome = (): string => {
     try {
-      const selected = currentAccountId === "primary" ? undefined : (currentAccountId ?? accountStore.selectAccount());
-      return selected ? accountStore.homeOf(selected) : accountStore.primaryProfileHome();
+      return accountHomeForId(selectedAccountId());
     } catch {
       return accountStore.primaryProfileHome();
     }
+  };
+  const accountIdForCredential = (apiKey: string | undefined): string => {
+    if (isInvalidAccountAuthMarker(apiKey)) throw new Error("Antigravity account marker is invalid");
+    const marked = parseAccountAuthMarker(apiKey);
+    if (marked) {
+      if (marked !== "primary" && !accountStore.get(marked)) {
+        throw new Error(`Antigravity account is not registered: ${marked}`);
+      }
+      return marked;
+    }
+    return selectedAccountId();
+  };
+  const credentialScope = (apiKey: string | undefined): string => {
+    if (isInvalidAccountAuthMarker(apiKey)) throw new Error("Antigravity account marker is invalid");
+    const marked = parseAccountAuthMarker(apiKey);
+    if (marked) {
+      if (marked !== "primary" && !accountStore.get(marked)) {
+        throw new Error(`Antigravity account is not registered: ${marked}`);
+      }
+      return `account:${marked}`;
+    }
+    const realKey = usableApiKey(apiKey);
+    return realKey ? sharedDaemonCredentialFingerprint(realKey) : `account:${selectedAccountId()}`;
   };
   const profileEnvFor = (home: string): NodeJS.ProcessEnv =>
     home === accountStore.primaryProfileHome() ? accountStore.primaryProfileEnv() : withAccountEnv(process.env, home);
@@ -1040,7 +1073,15 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     prepareRuntime,
     offlineFallbackModels,
     requireAcpAuth,
-    opts => spawnConnection({ ...opts, accountGeminiHome: currentAccountGeminiHome(), ompNativeTools: toolPolicy.nativeTools }),
+    opts => spawnConnection({
+      ...opts,
+      accountGeminiHome: opts.accountGeminiHome ?? currentAccountGeminiHome(),
+      ompNativeTools: toolPolicy.nativeTools,
+    }),
+    {
+      scope: credentialScope,
+      accountHome: apiKey => accountHomeForId(accountIdForCredential(apiKey)),
+    },
   );
   let initialModels: ConfiguredCatalogModel[];
   try {
@@ -1259,6 +1300,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       currentAccountId = id;
       invalidateWarmup();
       invalidateQuota();
+      invalidateCatalog();
       for (const b of runtimes.values()) b.runtime.setCurrentAccount(id);
     },
     getCurrentAccount: () => currentAccountId,
@@ -1300,7 +1342,9 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
         };
       }
       const channel: "managed" | "managed-acp" =
-        runtimeSource === "managed-acp" || plan?.source === "managed-acp" ? "managed-acp" : "managed";
+        runtimeSource === "managed-acp" || (runtimeSource === "auto" && plan?.source === "managed-acp")
+          ? "managed-acp"
+          : "managed";
       if (checkOnly) {
         if (channel === "managed-acp") {
           const status = await checkAntigravityAcpUpdate(true, { configPath, mode: "managed" });
@@ -1445,6 +1489,12 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
         deferred.fail(classifyAcpFailure(new Error("Antigravity ACP runtime update is in progress. Retry when it finishes.")), false);
         return deferred.stream;
       }
+      try {
+        accountIdForCredential(options?.apiKey);
+      } catch (error) {
+        deferred.fail(classifyAcpFailure(error), false);
+        return deferred.stream;
+      }
       const routingId = options?.sessionId;
       const route = resolveSessionRoute(routingId, options?.parentSessionId);
       const ownerId = route.kind === "shadow" ? route.parentRoutingId : route.routingId || undefined;
@@ -1462,6 +1512,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
           if (options?.signal?.aborted) throw new Error("ACP request cancelled before startup");
           await lifecycle.ready(ticket);
           if (ompNavigation && !ompNavigation.isCurrent()) throw new Error("OMP request superseded by navigation before ACP startup");
+          catalogStore.useCredential(options?.apiKey);
           await requireAcpAuth(options?.apiKey);
           await diagnostics.measure("runtime.prepare", prepareRuntime);
           if (options?.signal?.aborted) throw new Error("ACP request cancelled during startup");

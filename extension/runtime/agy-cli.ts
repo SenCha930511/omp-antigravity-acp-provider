@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -37,6 +37,7 @@ export interface ManagedAgyCliInstallRecord {
 	sha512: string;
 	binaryBytes: number;
 	binarySha512: string;
+	payloadDir?: string;
 	installedAt: string;
 	checkedAt: string;
 }
@@ -186,10 +187,16 @@ function parseManifest(text: string, platformKey: string): ManagedAgyCliManifest
 	return { version: record.version, url, sha512: record.sha512 };
 }
 
+function isSafePayloadDir(value: unknown): value is string {
+	return typeof value === "string" && value.length > 0 && value !== "." && value !== ".." &&
+		!value.startsWith(".") && !value.includes("\0") && !value.includes("/") && !value.includes("\\") &&
+		path.posix.basename(value) === value && path.win32.basename(value) === value;
+}
+
 function parseInstallRecord(value: unknown): ManagedAgyCliInstallRecord | undefined {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
 	const record = value as Record<string, unknown>;
-	const { version, platform, url, sha512, binaryBytes, binarySha512, installedAt, checkedAt } = record;
+	const { version, platform, url, sha512, binaryBytes, binarySha512, payloadDir, installedAt, checkedAt } = record;
 	if (!isValidVersion(version)) return undefined;
 	if (typeof platform !== "string" || !/^[a-z0-9_]+$/u.test(platform)) return undefined;
 	if (typeof url !== "string") return undefined;
@@ -200,9 +207,14 @@ function parseInstallRecord(value: unknown): ManagedAgyCliInstallRecord | undefi
 	}
 	if (!isSha512Hex(sha512) || !isSha512Hex(binarySha512)) return undefined;
 	if (typeof binaryBytes !== "number" || !Number.isSafeInteger(binaryBytes) || binaryBytes <= 0) return undefined;
+	if (payloadDir !== undefined && !isSafePayloadDir(payloadDir)) return undefined;
 	if (typeof installedAt !== "string" || Number.isNaN(Date.parse(installedAt))) return undefined;
 	if (typeof checkedAt !== "string" || Number.isNaN(Date.parse(checkedAt))) return undefined;
-	return { version, platform, url, sha512, binaryBytes, binarySha512, installedAt, checkedAt };
+	return {
+		version, platform, url, sha512, binaryBytes, binarySha512,
+		...(payloadDir !== undefined ? { payloadDir } : {}),
+		installedAt, checkedAt,
+	};
 }
 
 function readInstallRecord(root: string): ManagedAgyCliInstallRecord | undefined {
@@ -243,6 +255,15 @@ async function verifyInstallIntegrity(resolved: ResolvedManagedAgyCli): Promise<
 	return (await fileSha512(resolved.binary)) === resolved.record.binarySha512;
 }
 
+export async function verifyManagedAgyCli(resolved: ResolvedManagedAgyCli): Promise<boolean> {
+	return verifyInstallIntegrity(resolved);
+}
+
+export async function resolveVerifiedManagedAgyCli(options: ManagedAgyCliOptions = {}): Promise<ResolvedManagedAgyCli | undefined> {
+	const resolved = resolveManagedAgyCli(options);
+	return resolved && await verifyInstallIntegrity(resolved) ? resolved : undefined;
+}
+
 export function resolveManagedAgyCli(options: ManagedAgyCliOptions = {}): ResolvedManagedAgyCli | undefined {
 	const root = managedAgyCliRoot(optionsHome(options));
 	const record = readInstallRecord(root);
@@ -255,7 +276,7 @@ export function resolveManagedAgyCli(options: ManagedAgyCliOptions = {}): Resolv
 		return undefined;
 	}
 	if (record.platform !== key) return undefined;
-	const binary = path.join(root, "versions", record.version, binaryName(platform));
+	const binary = path.join(root, "versions", record.payloadDir ?? record.version, binaryName(platform));
 	if (!validBinaryFile(binary, record.binaryBytes)) return undefined;
 	return { version: record.version, binary, record };
 }
@@ -556,7 +577,7 @@ async function removeQuarantine(file: string): Promise<void> {
 	await execFileAsync("xattr", ["-d", "com.apple.quarantine", file]).catch(() => undefined);
 }
 
-function pruneVersions(root: string, currentVersion: string, previousVersion: string | undefined): void {
+function pruneVersions(root: string, current: ManagedAgyCliInstallRecord, previous: ManagedAgyCliInstallRecord | undefined): void {
 	const versionsDir = path.join(root, "versions");
 	let entries: fs.Dirent[];
 	try {
@@ -567,15 +588,21 @@ function pruneVersions(root: string, currentVersion: string, previousVersion: st
 	const directories = entries
 		.filter((entry) => entry.isDirectory() && !entry.name.startsWith("."))
 		.map((entry) => entry.name);
-	const keep = new Set<string>([currentVersion]);
-	if (previousVersion && previousVersion !== currentVersion && directories.includes(previousVersion)) {
-		keep.add(previousVersion);
+	const currentDir = current.payloadDir ?? current.version;
+	const keep = new Set<string>([currentDir]);
+	if (previous) {
+		const previousDir = previous.payloadDir ?? previous.version;
+		if (previousDir !== currentDir && previous.version !== current.version) keep.add(previousDir);
 	}
+	const versionOf = (name: string): string | undefined => /^(\d+\.\d+\.\d+)(?:-|$)/u.exec(name)?.[1];
 	if (keep.size < 2) {
-		const previous = directories
-			.filter((name) => !keep.has(name) && isValidVersion(name))
-			.sort((left, right) => compareRuntimeVersions(right, left))[0];
-		if (previous) keep.add(previous);
+		const previousDir = directories
+			.filter((name) => {
+				const version = versionOf(name);
+				return !keep.has(name) && version !== undefined && version !== current.version;
+			})
+			.sort((left, right) => compareRuntimeVersions(versionOf(right)!, versionOf(left)!))[0];
+		if (previousDir) keep.add(previousDir);
 	}
 	for (const name of directories) {
 		if (keep.has(name)) continue;
@@ -614,13 +641,13 @@ async function installManifestVersion(
 				current.record.platform === key;
 			if (sameArtifact && await verifyInstallIntegrity(current)) {
 				writeInstallRecord(root, { ...current.record, checkedAt: nowIso });
-				pruneVersions(root, manifest.version, previousRecord?.version);
+				pruneVersions(root, current.record, previousRecord);
 				return { version: manifest.version, changed: false, binary: current.binary };
 			}
 			if (comparison > 0) {
 				if (await verifyInstallIntegrity(current)) {
 					writeInstallRecord(root, { ...current.record, checkedAt: nowIso });
-					pruneVersions(root, current.record.version, previousRecord?.version);
+					pruneVersions(root, current.record, previousRecord);
 					return { version: current.record.version, changed: false, binary: current.binary };
 				}
 				throw new Error(
@@ -666,8 +693,11 @@ async function installManifestVersion(
 				if (process.platform !== "win32") fs.chmodSync(stagedBinary, 0o755);
 				if (platform === "darwin") await removeQuarantine(stagedBinary);
 			}
-			const destination = path.join(versionsDir, manifest.version);
-			fs.rmSync(destination, { recursive: true, force: true });
+			// A unique payload directory keeps the previous install intact until
+			// the new install record is committed atomically. A crash or record
+			// write failure cannot point the old record at the new payload.
+			const payloadDir = `${manifest.version}-${binarySha512.slice(0, 16)}-${randomUUID().slice(0, 8)}`;
+			const destination = path.join(versionsDir, payloadDir);
 			fs.renameSync(staging, destination);
 			const binary = path.join(destination, executableName);
 			const record: ManagedAgyCliInstallRecord = {
@@ -677,11 +707,17 @@ async function installManifestVersion(
 				sha512: manifest.sha512,
 				binaryBytes,
 				binarySha512,
+				payloadDir,
 				installedAt: nowIso,
 				checkedAt: nowIso,
 			};
-			writeInstallRecord(root, record);
-			pruneVersions(root, manifest.version, previousRecord?.version);
+			try {
+				writeInstallRecord(root, record);
+			} catch (error) {
+				try { fs.rmSync(destination, { recursive: true, force: true }); } catch { /* Best effort. */ }
+				throw error;
+			}
+			pruneVersions(root, record, previousRecord);
 			return { version: manifest.version, changed: true, binary };
 		} finally {
 			fs.rmSync(staging, { recursive: true, force: true });
@@ -742,9 +778,11 @@ export async function ensureManagedAgyCli(
 	}
 	const manifest = await fetchManifest(options, true);
 	await installManifestVersion(manifest, options, onProgress);
-	const installed = resolveManagedAgyCli(options);
+	const installed = await resolveVerifiedManagedAgyCli(options);
 	if (!installed) {
-		throw new Error('The managed agy CLI is still missing after installation. Run /antigravity-acp update to install it, or set runtimeSource to "auto".');
+		throw new Error(resolveManagedAgyCli(options)
+			? "The managed agy CLI failed integrity verification after installation. Run /antigravity-acp update to repair it."
+			: 'The managed agy CLI is still missing after installation. Run /antigravity-acp update to install it, or set runtimeSource to "auto".');
 	}
 	onProgress?.(`Antigravity CLI ${installed.version} is ready.`);
 	return installed;
