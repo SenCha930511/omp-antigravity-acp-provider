@@ -1,14 +1,5 @@
 # Changelog
 
-## 0.4.6 — 2026-12-22
-
-- Manage the `agy` CLI as the primary managed runtime. The adapter installs the managed CLI from Google's manifest into `~/.local/opt/agy-cli/`, verifies SHA-512, keeps versioned binaries, and updates in the background once per day. `runtimeSource` accepts `auto`, `cli`, `managed` or `managed-acp`. In `auto`, selection prefers an explicit `AGY_ACP_BIN`, then a usable `PATH` CLI, then the managed CLI, then an installed legacy managed ACP `.par` when managed CLI installation fails.
-- Isolate the primary Google login under `<stateDir>/profiles/primary` and registered accounts under `<stateDir>/accounts/<id>`. Profiles use file-only storage. Health checks and inference keep the real `HOME`, so gcloud Application Default Credentials still resolve. Legacy global file tokens and GCP ADC settings migrate non-destructively on startup. A logout marker blocks migration, and keychain-only legacy logins prompt for `/login`.
-- Make Google login fail fast with actionable guidance when no login binary is usable. Validate the authorization URL and pasted code or callback URL, read stdout and stderr with a 64 KiB bound per stream, enforce a 60-second URL start timeout, and mask the prompt where the host supports secret input.
-- Make logout adapter-local by default. `/antigravity-acp logout` and the OMP `/logout` follow-up clear only adapter-owned profiles, accounts, sessions and the OMP marker. `/antigravity-acp logout --global` also clears legacy global keychain, keyring, CLI token and ACP tree entries.
-- Lend ready primary and registered accounts to OMP 19.4.11+ through `ProviderConfig.credentials`. Marker API keys route requests to the selected account, the generic marker or a real API key keeps the current-account fallback, and unknown account markers fail closed. Older OMP hosts ignore the field.
-- Correct the documented OMP built-in provider id to `antigravity-cli` in OMP 19.8.9, with `antigravity-acp` as its API name.
-
 ## 0.4.5 — 2026-12-21
 
 - Support multiple Antigravity accounts in one OMP process. Each registered account keeps its own `GEMINI_HOME` under the adapter state directory, with `/antigravity-acp add [id]`, `login [id]`, `use <id>`, `accounts`, and `logout [id]` commands, per-account readiness and quota cooldown, and automatic rotation to another available account when one hits quota exhaustion without producing output. Account-scoped login cleanup preserves other accounts, switching or logging out closes the old account's bindings and processes, and single-account installs keep the legacy profile. Fixes [#102](https://github.com/SenCha930511/omp-antigravity-acp-provider/issues/102). Added in [#80](https://github.com/SenCha930511/omp-antigravity-acp-provider/pull/80).
