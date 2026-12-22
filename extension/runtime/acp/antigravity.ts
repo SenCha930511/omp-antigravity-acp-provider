@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { resolveManagedAgyCli } from "../agy-cli.ts";
+import { resolveManagedAgyCli, verifyManagedAgyCliSync } from "../agy-cli.ts";
 import { AntigravityAcpError } from "./errors.ts";
 import { usableApiKey } from "../constants.ts";
 
@@ -23,7 +23,7 @@ export function resolveAntigravityAcpLaunch(): AntigravityLaunch {
 	// The manifest-managed agy CLI is the primary managed runtime; the legacy
 	// .par stays available as a fallback.
 	const managedCli = resolveManagedAgyCli();
-	if (managedCli) {
+	if (managedCli && verifyManagedAgyCliSync(managedCli)) {
 		return {
 			command: managedCli.binary,
 			args: ["acp", "--app_data_dir=antigravity-acp"],

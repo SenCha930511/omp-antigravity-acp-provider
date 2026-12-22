@@ -1133,7 +1133,7 @@ export class AntigravityRuntime {
 		if (isInvalidAccountAuthMarker(apiKey)) throw new AntigravityAcpError("auth", "Antigravity account marker is invalid");
 		if (signal?.aborted) throw abortError();
 		const accountId = this.selectAccountForRequest(parseAccountAuthMarker(apiKey) ?? this.currentAccountId);
-		const owner = sharedDaemonCredentialFingerprint(apiKey);
+		const owner = `${sharedDaemonCredentialFingerprint(apiKey)}\u0000${accountId ?? "primary"}`;
 		if (this.quotaCacheOwner === owner && this.quotaCache && Date.now() - this.quotaCache.at < 60_000) return this.quotaCache;
 		const epoch = this.bindingEpoch;
 		let request = [...this.quotaInFlights].find(candidate => candidate.epoch === epoch && candidate.owner === owner && !candidate.controller.signal.aborted);

@@ -147,7 +147,8 @@ export function createAntigravityProvider(runtime = new AntigravityRuntime()): A
 		async refreshModels(context: RefreshModelsContext) {
 			if (!context.allowNetwork) return;
 			const oauthAccess = context.credential?.type === "oauth" ? context.credential.access : undefined;
-			const oauthMarker = typeof oauthAccess === "string" && isManagedAuthMarker(oauthAccess) && !isInvalidAccountAuthMarker(oauthAccess)
+			if (typeof oauthAccess === "string" && isInvalidAccountAuthMarker(oauthAccess)) return;
+			const oauthMarker = typeof oauthAccess === "string" && isManagedAuthMarker(oauthAccess)
 				? oauthAccess
 				: MANAGED_AUTH_MARKER;
 			const key =

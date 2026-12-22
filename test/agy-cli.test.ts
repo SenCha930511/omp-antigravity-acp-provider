@@ -18,6 +18,7 @@ import {
   type ManagedAgyCliOptions,
 } from "../extension/runtime/agy-cli.ts";
 import { withBridgeAgent } from "../extension/runtime/bridge-agent.ts";
+import { resolveAntigravityAcpLaunch } from "../extension/runtime/acp/antigravity.ts";
 import {
   resolveAcpPermissionProfile,
   resolveLaunchSpawn,
@@ -712,6 +713,38 @@ test("auto falls back to an installed legacy .par when managed CLI preparation f
       /synthetic managed CLI failure/,
     );
   } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("default sync launch resolution refuses an unverified managed CLI", (t) => {
+  const home = tempHome();
+  const previous = {
+    HOME: process.env.HOME,
+    USERPROFILE: process.env.USERPROFILE,
+    AGY_ACP_BIN: process.env.AGY_ACP_BIN,
+    PATH: process.env.PATH,
+  };
+  try {
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    delete process.env.AGY_ACP_BIN;
+    process.env.PATH = "";
+    if (os.homedir() !== home) {
+      t.skip("os.homedir() does not follow HOME in this runtime");
+      return;
+    }
+    const fixture = installManagedCliFixture(home, "1.6.2");
+    const launch = resolveAntigravityAcpLaunch();
+    assert.equal(launch.source, "managed");
+    assert.equal(launch.command, fixture.binary);
+    fs.writeFileSync(fixture.binary, fixture.body.replace("1.6.2", "9.9.9"));
+    assert.throws(() => resolveAntigravityAcpLaunch(), /not installed/i);
+  } finally {
+    if (previous.HOME === undefined) delete process.env.HOME; else process.env.HOME = previous.HOME;
+    if (previous.USERPROFILE === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = previous.USERPROFILE;
+    if (previous.AGY_ACP_BIN === undefined) delete process.env.AGY_ACP_BIN; else process.env.AGY_ACP_BIN = previous.AGY_ACP_BIN;
+    if (previous.PATH === undefined) delete process.env.PATH; else process.env.PATH = previous.PATH;
     fs.rmSync(home, { recursive: true, force: true });
   }
 });

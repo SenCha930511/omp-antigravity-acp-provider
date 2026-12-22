@@ -45,6 +45,7 @@ export {
   resolveVerifiedManagedAgyCli,
   updateManagedAgyCli,
   verifyManagedAgyCli,
+  verifyManagedAgyCliSync,
   type ManagedAgyCliInstallRecord,
   type ManagedAgyCliUpdateStatus,
   type ResolvedManagedAgyCli,

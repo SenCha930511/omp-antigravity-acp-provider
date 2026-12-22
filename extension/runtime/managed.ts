@@ -41,6 +41,7 @@ export {
 	resolveVerifiedManagedAgyCli,
 	updateManagedAgyCli,
 	verifyManagedAgyCli,
+	verifyManagedAgyCliSync,
 	type ManagedAgyCliInstallRecord,
 	type ManagedAgyCliOptions,
 	type ManagedAgyCliSetupStatus,
@@ -287,6 +288,21 @@ export function ensureAntigravityAcpReady(onProgress?: (message: string) => void
 async function ensureStandaloneReady(onProgress?: (message: string) => void): Promise<void> {
 	const envOverride = process.env.AGY_ACP_BIN?.trim();
 	if (envOverride && isExecutableFile(expandHomePath(envOverride))) return;
+	const managed = resolveManagedAgyCli();
+	if (managed) {
+		if (await verifyManagedAgyCli(managed)) return;
+		try {
+			await ensureManagedAgyCli(onProgress);
+			return;
+		} catch (error) {
+			try {
+				resolveAntigravityAcpLaunch();
+				return;
+			} catch {
+				throw error;
+			}
+		}
+	}
 	if (await findAgyCli(process.env)) return;
 	await ensureManagedAgyCli(onProgress);
 }

@@ -228,6 +228,26 @@ test("malformed account markers fail closed before any ACP spawn", async () => {
   }
 });
 
+test("provider model refresh fails closed on malformed OAuth account markers", async () => {
+  let discoveries = 0;
+  const runtime = {
+    discoverModels: async () => {
+      discoveries += 1;
+      return [];
+    },
+    currentAccount: () => "primary",
+    anyAccountReady: () => true,
+  } as unknown as AntigravityRuntime;
+  const { provider } = createAntigravityProvider(runtime);
+  await provider.refreshModels({
+    allowNetwork: true,
+    credential: { type: "oauth", access: "pi-antigravity-acp:account:../evil", refresh: "synthetic", expires: 0 },
+    signal: new AbortController().signal,
+    publish: async () => true,
+  });
+  assert.equal(discoveries, 0);
+});
+
 test("an OMP-stored key authenticates inference with no local ACP auth", async () => {
   const requests: AuthRequest[] = [];
   const harness = await adapterHarness(requests, () => inferenceConnection(requests));

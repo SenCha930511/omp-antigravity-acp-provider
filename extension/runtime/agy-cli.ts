@@ -250,13 +250,56 @@ async function fileSha512(file: string): Promise<string> {
 	return hash.digest("hex");
 }
 
+let verifiedBinaryCache: { binary: string; stamp: string; binarySha512: string } | undefined;
+
+function binaryIdentity(file: string): string | undefined {
+	try {
+		const stat = fs.statSync(file);
+		if (!stat.isFile()) return undefined;
+		return `${stat.dev}:${stat.ino}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}`;
+	} catch {
+		return undefined;
+	}
+}
+
+function rememberVerifiedBinary(resolved: ResolvedManagedAgyCli): void {
+	const stamp = binaryIdentity(resolved.binary);
+	if (stamp) {
+		verifiedBinaryCache = { binary: resolved.binary, stamp, binarySha512: resolved.record.binarySha512 };
+	}
+}
+
 async function verifyInstallIntegrity(resolved: ResolvedManagedAgyCli): Promise<boolean> {
 	if (!validBinaryFile(resolved.binary, resolved.record.binaryBytes)) return false;
-	return (await fileSha512(resolved.binary)) === resolved.record.binarySha512;
+	if ((await fileSha512(resolved.binary)) !== resolved.record.binarySha512) return false;
+	rememberVerifiedBinary(resolved);
+	return true;
 }
 
 export async function verifyManagedAgyCli(resolved: ResolvedManagedAgyCli): Promise<boolean> {
 	return verifyInstallIntegrity(resolved);
+}
+
+/** Synchronous check for legacy sync launch resolution. Uses the identity cache
+ * populated by async readiness, and hashes once when no cache entry exists. */
+export function verifyManagedAgyCliSync(resolved: ResolvedManagedAgyCli): boolean {
+	if (!validBinaryFile(resolved.binary, resolved.record.binaryBytes)) return false;
+	const stamp = binaryIdentity(resolved.binary);
+	if (!stamp) return false;
+	if (
+		verifiedBinaryCache?.binary === resolved.binary &&
+		verifiedBinaryCache.stamp === stamp &&
+		verifiedBinaryCache.binarySha512 === resolved.record.binarySha512
+	) return true;
+	try {
+		if (createHash("sha512").update(fs.readFileSync(resolved.binary)).digest("hex") !== resolved.record.binarySha512) {
+			return false;
+		}
+		verifiedBinaryCache = { binary: resolved.binary, stamp, binarySha512: resolved.record.binarySha512 };
+		return true;
+	} catch {
+		return false;
+	}
 }
 
 export async function resolveVerifiedManagedAgyCli(options: ManagedAgyCliOptions = {}): Promise<ResolvedManagedAgyCli | undefined> {
