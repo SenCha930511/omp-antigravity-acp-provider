@@ -7,6 +7,9 @@ export interface LoginStubOptions {
   loginExit?: number;
   startedPath?: string;
   releasePath?: string;
+  tokenPath?: string;
+  tokenContent?: string;
+  envLogPath?: string;
 }
 
 export interface LoginStub {
@@ -25,7 +28,7 @@ export function createLoginStub(options: LoginStubOptions): LoginStub {
   const loginExit = options.loginExit ?? 0;
   const quote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
   const bin = path.join(dir, process.platform === "win32" ? "agy-login-stub.cmd" : "agy-login-stub");
-  if (!options.startedPath && !options.releasePath) {
+  if (!options.startedPath && !options.releasePath && !options.tokenPath && !options.envLogPath) {
     if (process.platform === "win32") {
       fs.writeFileSync(bin, [
         "@echo off",
@@ -47,16 +50,23 @@ export function createLoginStub(options: LoginStubOptions): LoginStub {
   }
   const lines = [
     'import fs from "node:fs";',
+    'import path from "node:path";',
     "const args = process.argv.slice(2);",
     `fs.appendFileSync(${JSON.stringify(log)}, args.join(" ") + "\\n");`,
     'const status = args[0] === "login" && args.includes("--status");',
     'const login = args[0] === "login" && !status;',
   ];
+  if (options.envLogPath) {
+    lines.push(`fs.writeFileSync(${JSON.stringify(options.envLogPath)}, JSON.stringify({ HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, GEMINI_HOME: process.env.GEMINI_HOME, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE }));`);
+  }
   if (options.startedPath) {
     lines.push(`if (login) fs.writeFileSync(${JSON.stringify(options.startedPath)}, "started");`);
   }
   if (options.releasePath) {
     lines.push(`while (login && !fs.existsSync(${JSON.stringify(options.releasePath)})) await new Promise(resolve => setTimeout(resolve, 10));`);
+  }
+  if (options.tokenPath) {
+    lines.push(`if (login) { fs.mkdirSync(path.dirname(${JSON.stringify(options.tokenPath)}), { recursive: true }); fs.writeFileSync(${JSON.stringify(options.tokenPath)}, ${JSON.stringify(options.tokenContent ?? "")}); }`);
   }
   lines.push(`process.exit(status ? ${statusExit} : ${loginExit});`);
   fs.writeFileSync(script, lines.join("\n") + "\n");

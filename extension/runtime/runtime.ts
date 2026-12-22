@@ -58,14 +58,17 @@ import {
 	type ToolResultMessage,
 } from "@earendil-works/pi-ai";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { createHash } from "node:crypto";
-import { chmodSync, mkdtempSync, rmSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
 	clearAntigravityCredentials,
 	inspectAntigravityAuth,
+	resolveAntigravityAccountCliTokenPath,
+	resolveAntigravityAcpDirectory,
+	resolveAntigravityCliTokenPath,
 	type AntigravityAuthHealth,
 } from "./acp/antigravity.ts";
 import { AcpForkSetupError, AntigravityAcpConnection, classifyRecoveryFailure, type AntigravityConnectionOptions } from "./acp/connection.ts";
@@ -518,6 +521,7 @@ function runAgy(args: string[], options: {
 			...(login.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
 		});
 		const prompt = new AbortController();
+		child.stdin?.on("error", () => { child.kill(); });
 		let announced = false;
 		let buffer = "";
 		child.stdout?.on("data", (chunk: Buffer) => {
@@ -545,6 +549,26 @@ function wantsManualLogin(): boolean {
 	if (mode === "browser") return false;
 	if (process.env.SSH_CONNECTION || process.env.SSH_CLIENT || process.env.SSH_TTY) return true;
 	return process.platform === "linux" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY;
+}
+
+// `agy login` writes its CLI token under HOME. The ACP server, health
+// inspection and account email read the token under `<accountHome>/antigravity-acp`,
+// so copy it there before verification.
+function syncCliTokenToAcp(env: NodeJS.ProcessEnv, accountHome?: string): void {
+	const directory = accountHome ? join(accountHome, "antigravity-acp") : resolveAntigravityAcpDirectory(env);
+	const source = accountHome ? resolveAntigravityAccountCliTokenPath(accountHome) : resolveAntigravityCliTokenPath(env);
+	const target = join(directory, "antigravity-oauth-token");
+	try {
+		const token = readFileSync(source);
+		mkdirSync(directory, { recursive: true, mode: 0o700 });
+		const temporary = `${target}.${randomUUID()}.tmp`;
+		try {
+			writeFileSync(temporary, token, { mode: 0o600 });
+			renameSync(temporary, target);
+		} finally {
+			rmSync(temporary, { force: true });
+		}
+	} catch { /* Verification below reports a missing login. */ }
 }
 
 export class AntigravityRuntime {
@@ -1059,10 +1083,20 @@ export class AntigravityRuntime {
 			throw new AntigravityAcpError("auth", "Antigravity account " + accountId + " was already tried in this login");
 		}
 		const resolvedAccountId = accountId ?? this.currentAccountId;
-		const geminiHome = this.accountGeminiHomeFor(resolvedAccountId);
-		const loginEnv = geminiHome
-			? { ...process.env, GEMINI_HOME: geminiHome, AGY_ACP_FORCE_FILE_STORAGE: "1" }
+		const accountHome = resolvedAccountId && resolvedAccountId !== "primary"
+			? this.accountStore?.homeOf(resolvedAccountId)
 			: undefined;
+		const geminiHome = accountHome ?? this.accountGeminiHomeFor(resolvedAccountId);
+		const loginEnv = accountHome
+			? {
+					...process.env,
+					HOME: accountHome,
+					USERPROFILE: accountHome,
+					GEMINI_HOME: accountHome,
+					AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
+					AGY_ACP_FORCE_FILE_STORAGE: "1",
+				}
+			: geminiHome ? { ...process.env, GEMINI_HOME: geminiHome } : undefined;
 		const loginBin = process.env.OMP_ACP_LOGIN_BIN?.trim() || this.loginCliPath?.();
 		const args = (extra: string[]) => ["login", ...extra];
 		const status = await runAgy(args(["--status"]), {
@@ -1072,7 +1106,8 @@ export class AntigravityRuntime {
 			timeoutMs: 15_000,
 		});
 		this.assertEpoch(epoch);
-		if (status === 0) {
+		const freshLogin = manualInteraction !== undefined;
+		if (status === 0 && !freshLogin) {
 			onProgress?.("Antigravity CLI is already signed in.");
 		} else {
 			const manual = manualInteraction !== undefined && wantsManualLogin();
@@ -1092,6 +1127,8 @@ export class AntigravityRuntime {
 			this.assertEpoch(epoch);
 			if (code !== 0) throw new AntigravityAcpError("auth", `\`agy login\` did not complete (exit ${code})`);
 		}
+		if (accountHome) syncCliTokenToAcp(loginEnv ?? process.env, accountHome);
+		else if (status !== 0 || freshLogin) syncCliTokenToAcp(loginEnv ?? process.env);
 		let connection: AntigravityAcpConnection | undefined;
 		try {
 			connection = this.createConnection({

@@ -134,9 +134,13 @@ await assert.rejects(run("login a b", ctx), /Usage:/, "extra words are refused")
     const loginCtx: any = { ui: { notify() {}, input: async () => "x" }, sessionManager: { getSessionId: () => "fixture" } };
     const loginStore = new AccountStore(loginState, { legacyGeminiHome: loginHome, legacyEnv: { HOME: loginHome } as NodeJS.ProcessEnv });
     const tokenOf = (id: string) => path.join(loginStore.homeOf(id), "antigravity-acp", "acp_token.json");
+    const staleCliToken = path.join(loginStore.homeOf("acct-a"), ".gemini", "antigravity-cli", "antigravity-oauth-token");
+    await fs.mkdir(path.dirname(staleCliToken), { recursive: true });
+    await fs.writeFile(staleCliToken, JSON.stringify({ token: { refresh_token: "stale" } }));
 
     await command.handler("login acct-a", loginCtx);
     assert.ok(loginStore.get("acct-a"), "login registers the requested account");
+    assert.equal(existsSync(staleCliToken), false, "fresh account login clears the account CLI token");
     assert.equal(existsSync(tokenOf("acct-a")), true, "login stores the account token");
     assert.equal(existsSync(path.join(loginStore.homeOf("acct-a"), "antigravity-acp", "logged-out")), false,
       "successful account login clears its logout marker");

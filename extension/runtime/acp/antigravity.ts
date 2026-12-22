@@ -88,6 +88,12 @@ export function resolveAntigravityCliTokenPath(env: NodeJS.ProcessEnv = process.
 	return path.join(base, "antigravity-cli", "antigravity-oauth-token");
 }
 
+/** The CLI file token store under an isolated account HOME. `agy login`
+ * resolves this path from HOME rather than GEMINI_HOME. */
+export function resolveAntigravityAccountCliTokenPath(geminiHome: string): string {
+	return path.join(geminiHome, ".gemini", "antigravity-cli", "antigravity-oauth-token");
+}
+
 export function isAntigravityLoggedOut(directory = resolveAntigravityAcpDirectory()): boolean {
 	return regularFile(path.join(directory, ANTIGRAVITY_LOGOUT_MARKER));
 }

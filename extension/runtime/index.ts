@@ -14,6 +14,7 @@ export {
   clearAntigravityLogoutMarker,
   isAntigravityLoggedOut,
   resolveAntigravityAcpDirectory,
+  resolveAntigravityAccountCliTokenPath,
   resolveAntigravityCliTokenPath,
 } from "./acp/antigravity.ts";
 export { sessionModes } from "./acp/session-state.ts";
