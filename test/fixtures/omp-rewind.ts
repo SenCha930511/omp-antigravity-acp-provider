@@ -23,9 +23,6 @@ export async function exerciseRewind(source: string | undefined, scenario: "tree
     await fs.writeFile(path.join(state, "context.json"), JSON.stringify({ defaults: {
       contextWindow: 1_000_000, maxTokens: 32_000, usageMode: "off",
     }, models: {} }));
-    await fs.writeFile(path.join(state, "warm-rewind-verified.json"), JSON.stringify({
-      version: 1, agentName: "Antigravity ACP Server", agentVersion: "1.5.32",
-    }));
     await fs.writeFile(path.join(home, "config.json"), JSON.stringify({ compaction: {
       enabled: true, methodOrder: ["soft"], keepRecentTokens: 128, reserveTokens: 8_192,
       asyncEnabled: false, autoContinue: true,

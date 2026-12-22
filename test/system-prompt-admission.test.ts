@@ -54,18 +54,11 @@ interface ServerSession {
 
 // Substitute only the ACP server/transport. Runtime admission, the session
 // store (including atomic replacement), and the MCP tool bridge are real.
-async function fixture(t: TestContext, { relay = false, relayThresholdMs, verified = false }: {
-  relay?: boolean; relayThresholdMs?: number; verified?: boolean;
+async function fixture(t: TestContext, { relay = false, relayThresholdMs }: {
+  relay?: boolean; relayThresholdMs?: number;
 } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-system-prompt-admission-"));
   const store = new AcpSessionStore(path.join(root, "sessions.json"));
-  const handshake = verified ? {
-    ...initialize, agentInfo: { name: "Antigravity ACP Server", version: "1.5.32" },
-    agentCapabilities: { ...initialize.agentCapabilities, sessionCapabilities: { resume: {}, fork: {} } },
-  } : initialize;
-  if (verified) await fs.writeFile(path.join(root, "warm-rewind-verified.json"), JSON.stringify({
-    version: 1, agentName: handshake.agentInfo!.name, agentVersion: handshake.agentInfo!.version,
-  }));
   const diagnostics = new Diagnostics(path.join(root, "diagnostics.json"), true);
   const sessions = new Map<string, ServerSession>();
   const created: string[] = [];
@@ -124,7 +117,7 @@ async function fixture(t: TestContext, { relay = false, relayThresholdMs, verifi
       process: { alive: true, exited: exit.promise },
       get closing() { return !peer.process.alive; },
       toolRouting: { channel: "system-append", nativeTools: "prefer" },
-      initialize: async () => handshake,
+      initialize: async () => initialize,
       setOmpSystemInstructions(text: string) { instructions = text; },
       setOmpDeferSystemPromptToResume() {}, // Slot 1 is covered by the wire suite.
       getSessionState: sessionState,
@@ -583,7 +576,7 @@ for (const cause of ["process exit", "runtime shutdown"] as const) {
 }
 
 async function parkRelay(t: TestContext) {
-  const f = await fixture(t, { relay: true, relayThresholdMs: 10, verified: true });
+  const f = await fixture(t, { relay: true, relayThresholdMs: 10 });
   f.control.readOnPrompt = true;
   f.control.permissionAfterNotice = true;
   const options = { tools: true };

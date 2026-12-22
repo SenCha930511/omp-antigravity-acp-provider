@@ -21,11 +21,8 @@ export type MainRebuildReason = keyof typeof MAIN_REASONS;
 export const FORK_FALLBACK_REASONS = {
   "unsupported": true,
   "no-checkpoint": true,
-  "had-output": true,
   "compaction-pending": true,
-  "open-delivery": true,
   "policy-incompatible": true,
-  "suffix-mismatch": true,
   "assistant-mismatch": true,
   "prefix-mismatch": true,
   "mode-failed": true,

@@ -93,58 +93,18 @@ test("historic and replaceable checkpoint records read without migration", async
   assert.equal(await fs.readFile(file, "utf8"), original);
 }));
 
-const base = {
-  messageCount: 2, acpModelId: "flash", historyFingerprint: "a".repeat(64), conversationFingerprint: "b".repeat(64),
-  expectedAssistantFingerprint: "c".repeat(64), expectedAssistantNormalized: "d".repeat(64),
-};
-const cancelled = () => ({
-  ...record("chat"), messageCount: 4, ompCheckpointVersion: 2 as const, ompInFlight: false, ompExpectedAssistantHasOutput: false,
-  ompCancelledHadOutput: false, ompForkUnconfirmed: true as const,
-  ompForkEvidence: { kind: "cancelled-base" as const, messageId: "step-12", base: { ...base } },
-});
-
-test("fork checkpoints snapshot nested history at enqueue and preserve unconfirmed replacements independently", async () => fixture(async file => {
+test("an unconfirmed fork marker survives checkpoint updates and requires a versioned foreground route", async () => fixture(async file => {
   const store = new sourceStore.AcpSessionStore(file);
-  const row = cancelled();
-  const pending = store.save(row);
-  row.ompForkEvidence.base.messageCount = 77;
-  row.ompForkEvidence.messageId = "step-42";
-  await pending;
-  assert.deepEqual((await store.get("chat"))?.ompForkEvidence, cancelled().ompForkEvidence);
+  const row = { ...record("chat"), ompCheckpointVersion: 2 as const, ompForkUnconfirmed: true as const };
   for (const ompInFlight of [true, false]) {
-    await store.save({ ...row, ompInFlight, ompForkEvidence: undefined });
+    await store.save({ ...row, ompInFlight });
     assert.equal((await store.get("chat"))?.ompForkUnconfirmed, true);
   }
-}));
-
-test("inconsistent fork proofs make a registry unreadable rather than authorizing a fork", async () => fixture(async file => {
-  const store = new sourceStore.AcpSessionStore(file);
-  const row = cancelled();
-  const completed = {
-    ...row, ompCheckpointVersion: 1, ompCancelledCheckpoint: false, ompExpectedAssistantHasOutput: true,
-    historyFingerprint: base.historyFingerprint, ompConversationFingerprint: base.conversationFingerprint,
-    expectedAssistantFingerprint: base.expectedAssistantFingerprint, ompExpectedAssistantNormalized: base.expectedAssistantNormalized,
-    ompForkEvidence: { kind: "completed", messageId: "step-0" },
-  };
-  await fs.writeFile(file, JSON.stringify([completed]));
-  assert.deepEqual(await store.get("chat"), completed);
-  for (const invalid of [
-    ...[{ ompForkUnconfirmed: false }, { ompForkEvidence: null }, { ompInFlight: true }, { ompCancelledCheckpoint: false },
-      { ompCheckpointVersion: undefined }, { ompCancelledHadOutput: true }, { ompExpectedAssistantHasOutput: true },
-      { piSessionId: "chat:side:mixed:compact:summary" }].map(change => ({ ...row, ...change })),
-    ...[{ messageCount: 1 }, { acpModelId: " " }, { extra: true }, { historyFingerprint: "A".repeat(64) },
-      { expectedAssistantNormalized: null }, { conversationFingerprint: "" }, { expectedAssistantFingerprint: 1 }]
-      .map(change => ({ ...row, ompForkEvidence: { ...row.ompForkEvidence, base: { ...base, ...change } } })),
-    ...[{ messageId: "step-01" }, { extra: 1 }, { kind: "other" }, { base: undefined }]
-      .map(change => ({ ...row, ompForkEvidence: { ...row.ompForkEvidence, ...change } })),
-    ...[{ ompCancelledCheckpoint: true }, { ompExpectedAssistantHasOutput: false }, { ompExpectedAssistantNormalized: "" },
-      { messageCount: 0 }, { acpModelId: "" }, { ompForkEvidence: { ...completed.ompForkEvidence, base } }]
-      .map(change => ({ ...completed, ...change })),
-    { ...row, ompForkEvidence: undefined, piSessionId: "chat:side:mixed:compact:summary" },
-    { ...row, ompForkEvidence: undefined, ompCheckpointVersion: undefined },
+  for (const change of [
+    { ompForkUnconfirmed: false }, { ompCheckpointVersion: undefined }, { piSessionId: "chat:side:mixed:compact:summary" },
   ]) {
-    await fs.writeFile(file, JSON.stringify([invalid]));
-    await assert.rejects(store.list(), /unsupported ACP session registry record/, JSON.stringify(invalid));
+    await fs.writeFile(file, JSON.stringify([{ ...row, ...change }]));
+    await assert.rejects(store.list(), /unsupported ACP session registry record/);
   }
 }));
 
@@ -176,25 +136,27 @@ test("unknown directories and malformed delivery obligations cannot be erased by
   }
 }));
 
-test("legacy revision covers the complete old record and the first commit migrates the restricted proof only once", async () => fixture(async file => {
+test("old single-head records ignore obsolete fork metadata but still detect concurrent checkpoint changes", async () => fixture(async file => {
   const store = new sourceStore.AcpSessionStore(file);
-  const row = cancelled();
-  const raw = JSON.stringify([row]);
+  const row = { ...record("chat"), ompCheckpointVersion: 2 as const, ompCancelledHadOutput: false };
+  const old = { ...row, ompForkEvidence: { kind: "cancelled-base", messageId: "step-12" } };
+  const raw = JSON.stringify([old]);
   await fs.writeFile(file, raw);
-  const legacy = (await store.readDirectory("chat"))!;
-  const revision = legacy.ompDirectory!.revision;
-  assert.deepEqual(legacy.ompDirectory!.active.legacy, row.ompForkEvidence);
-  assert.deepEqual(legacy.ompDirectory!.active.anchors, []);
+  assert.deepEqual(await store.get("chat"), row);
+  const previous = (await store.readDirectory("chat"))!;
+  const revision = previous.ompDirectory!.revision;
+  assert.deepEqual(previous.ompDirectory!.active.anchors, []);
   assert.equal(await fs.readFile(file, "utf8"), raw);
-  await fs.writeFile(file, JSON.stringify([{ ...row, lastActive: row.lastActive + 1 }]));
-  const next = sourceStore.nextDirectory(legacy, row);
+
+  await fs.writeFile(file, JSON.stringify([{ ...old, lastActive: row.lastActive + 1 }]));
+  const next = sourceStore.nextDirectory(previous, row);
   assert.equal(await store.commitDirectory("chat", revision, next), "conflict");
   const changed = (await store.readDirectory("chat"))!;
-  assert.equal(await store.commitDirectory("chat", changed.ompDirectory!.revision, sourceStore.nextDirectory(changed, row)), "committed");
+  assert.equal(await store.commitDirectory("chat", changed.ompDirectory!.revision, sourceStore.nextDirectory(changed, changed)), "committed");
   const [migrated] = JSON.parse(await fs.readFile(file, "utf8"));
+  assert.equal(migrated.lastActive, row.lastActive + 1);
   assert.equal(migrated.ompForkEvidence, undefined);
-  assert.deepEqual(migrated.ompDirectory.active.legacy, row.ompForkEvidence);
-  assert.deepEqual((await store.get("chat"))?.ompForkEvidence, row.ompForkEvidence);
+  assert.equal(migrated.ompDirectory.active.legacy, undefined);
 }));
 
 test("a second writer cannot publish or remove from a stale snapshot, including across a save wrapper", async () => fixture(async file => {

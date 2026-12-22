@@ -27,10 +27,6 @@ export interface SavedForkBase {
   readonly acpModelId: string;
 }
 
-export type SavedForkEvidence =
-  | { readonly kind: "completed"; readonly messageId: string }
-  | { readonly kind: "cancelled-base"; readonly messageId: string; readonly base: SavedForkBase };
-
 export interface PendingDeliveryProof {
   readonly callId: string;
   readonly toolName: string;
@@ -53,7 +49,6 @@ export interface SavedBranchCheckpoint {
 export interface SavedSessionRecord extends SavedBranchCheckpoint {
   piSessionId: string;
   cwd: string;
-  ompForkEvidence?: SavedForkEvidence;
   ompDirectory?: SavedDirectory;
 }
 
@@ -76,7 +71,6 @@ export interface SavedBranchHistory {
   readonly anchors: readonly TurnAnchor[];
   readonly pruned?: PrunedHistoryCheckpoint;
   readonly images?: ImageHistoryCheckpoint;
-  readonly legacy?: SavedForkEvidence;
 }
 
 export interface BranchMapping {
@@ -105,7 +99,7 @@ function revision(row: SavedSessionRecord): string {
 function logicalDirectory(row: SavedSessionRecord): SavedDirectory {
   return row.ompDirectory ?? {
     version: 1, revision: revision(row), parked: [],
-    active: { generation: 0, lastUsed: row.lastActive, anchors: [], ...(row.ompForkEvidence && { legacy: row.ompForkEvidence }) },
+    active: { generation: 0, lastUsed: row.lastActive, anchors: [] },
   };
 }
 
@@ -124,37 +118,34 @@ export function nextDirectory(previous: SavedSessionRecord | undefined, checkpoi
   if (prior && previous && !same) {
     parked = parked.filter(b => b.acpSessionId !== checkpoint.acpSessionId);
     if ((!prior.active.unavailable && !previous.ompInFlight) || previous.ompPendingDeliveries?.length) {
-      const { piSessionId, cwd, ompDirectory, ompForkEvidence, ...old } = previous;
+      const { piSessionId, cwd, ompDirectory, ...old } = previous;
       parked = [...parked, { ...old, history: prior.active }];
     }
   }
   const anchors = history?.anchors ?? source?.anchors ?? [];
-  const { ompForkEvidence, ...head } = checkpoint;
   const active: SavedBranchHistory = {
     generation: source?.generation ?? 0, lastUsed: checkpoint.lastActive,
     ...(source?.unavailable && { unavailable: true }),
     ...(unchanged && source?.boundaryId && { boundaryId: source.boundaryId }),
     ...(unchanged && source?.pruned && { pruned: source.pruned }),
     ...(unchanged && source?.images && { images: source.images }),
-    ...(ompForkEvidence && { legacy: ompForkEvidence }), ...history,
+    ...history,
     anchors: anchors.length > ANCHOR_CAPACITY ? anchors.slice(-ANCHOR_CAPACITY) : anchors,
   };
-  const next: DirectoryRecord = { ...head, ompDirectory: { version: 1, revision: randomUUID(), active, parked } };
+  const next: DirectoryRecord = { ...checkpoint, ompDirectory: { version: 1, revision: randomUUID(), active, parked } };
   proposals.set(next, { expectedRevision: directory?.revision });
   return next;
 }
 
 export function invalidateHistory(history: SavedBranchHistory): SavedBranchHistory {
-  const { legacy, ...retained } = history;
-  return { ...retained, generation: history.generation + 1, anchors: [] };
+  return { ...history, generation: history.generation + 1, anchors: [] };
 }
 
 export function invalidateBranch(record: SavedSessionRecord, acpSessionId: string): DirectoryRecord | undefined {
   const directory = logicalDirectory(record);
   const current = record.acpSessionId === acpSessionId;
   if (!current && !directory.parked.some(b => b.acpSessionId === acpSessionId)) return;
-  const { ompForkEvidence, ...head } = record;
-  const next: DirectoryRecord = { ...head, ompDirectory: {
+  const next: DirectoryRecord = { ...record, ompDirectory: {
     version: 1, revision: randomUUID(),
     active: current ? invalidateHistory(directory.active) : directory.active,
     parked: current ? directory.parked : directory.parked.map(b =>
@@ -162,26 +153,6 @@ export function invalidateBranch(record: SavedSessionRecord, acpSessionId: strin
   } };
   proposals.set(next, { expectedRevision: directory.revision });
   return next;
-}
-
-function validForkFields(row: SavedSessionRecord): boolean {
-  const evidence = row.ompForkEvidence;
-  if (evidence === undefined && row.ompForkUnconfirmed === undefined) return true;
-  if (!row.ompCheckpointVersion || isCompactionSummaryRoutingId(row.piSessionId) ||
-      (row.ompForkUnconfirmed !== undefined && row.ompForkUnconfirmed !== true)) return false;
-  if (evidence === undefined) return true;
-  if (!evidence || row.ompInFlight !== false || !isCanonicalForkMessageId(evidence.messageId)) return false;
-  if (evidence.kind === "completed") {
-    return Object.keys(evidence).length === 2 && !row.ompCancelledCheckpoint && row.ompExpectedAssistantHasOutput === true &&
-      row.messageCount > 0 && row.acpModelId.trim() !== "" && digest(row.historyFingerprint) &&
-      digest(row.ompConversationFingerprint) && digest(row.expectedAssistantFingerprint) && digest(row.ompExpectedAssistantNormalized);
-  }
-  if (evidence.kind !== "cancelled-base" || Object.keys(evidence).length !== 3 ||
-      row.ompCancelledCheckpoint !== true || row.ompCancelledHadOutput !== false || row.ompExpectedAssistantHasOutput !== false) return false;
-  const base = evidence.base;
-  return !!base && Object.keys(base).length === 6 && base.messageCount === row.messageCount - 2 && base.messageCount > 0 &&
-    typeof base.acpModelId === "string" && base.acpModelId.trim() !== "" && digest(base.historyFingerprint) &&
-    digest(base.conversationFingerprint) && digest(base.expectedAssistantFingerprint) && digest(base.expectedAssistantNormalized);
 }
 
 function validCheckpoint(row: SavedBranchCheckpoint): boolean {
@@ -193,6 +164,7 @@ function validCheckpoint(row: SavedBranchCheckpoint): boolean {
   if (![row.ompInFlight, row.ompExpectedAssistantHasOutput, row.ompCancelledCheckpoint, row.ompCancelledHadOutput]
     .every(value => value === undefined || typeof value === "boolean")) return false;
   if (row.ompCheckpointVersion !== undefined && row.ompCheckpointVersion !== 1 && row.ompCheckpointVersion !== 2) return false;
+  if (row.ompForkUnconfirmed !== undefined && (row.ompForkUnconfirmed !== true || row.ompCheckpointVersion === undefined)) return false;
   const pending = row.ompPendingDeliveries;
   if (pending === undefined) return true;
   return Array.isArray(pending) && pending.every(entry => entry && Object.keys(entry).length === 3 &&
@@ -200,12 +172,11 @@ function validCheckpoint(row: SavedBranchCheckpoint): boolean {
     digest(entry.resultFingerprint)) && new Set(pending.map(entry => entry.callId)).size === pending.length;
 }
 
-function validHistory(history: SavedBranchHistory, row: SavedBranchCheckpoint, owner: SavedSessionRecord): boolean {
+function validHistory(history: SavedBranchHistory): boolean {
   if (!history || !Number.isSafeInteger(history.generation) || history.generation < 0 || !Number.isFinite(history.lastUsed) ||
       (history.unavailable !== undefined && history.unavailable !== true) || history.images !== undefined || history.pruned !== undefined ||
       (history.boundaryId !== undefined && (typeof history.boundaryId !== "string" || !UUID.test(history.boundaryId))) ||
       !Array.isArray(history.anchors) || history.anchors.length > ANCHOR_CAPACITY) return false;
-  if (!validForkFields({ ...row, piSessionId: owner.piSessionId, cwd: owner.cwd, ompForkEvidence: history.legacy })) return false;
   return history.anchors.every(anchor => anchor && isCanonicalForkMessageId(anchor.messageId) &&
     Number.isSafeInteger(anchor.messageCount) && anchor.messageCount > 0 && typeof anchor.acpModelId === "string" &&
     !!anchor.acpModelId.trim() && digest(anchor.historyFingerprint) && digest(anchor.conversationFingerprint) &&
@@ -218,18 +189,17 @@ function validHistory(history: SavedBranchHistory, row: SavedBranchCheckpoint, o
 function validRecord(row: SavedSessionRecord): boolean {
   if (!validCheckpoint(row) || typeof row.piSessionId !== "string" || typeof row.cwd !== "string") return false;
   const dir = row.ompDirectory;
-  if (dir === undefined) return validForkFields(row);
+  if (dir === undefined) return row.ompForkUnconfirmed === undefined || !isCompactionSummaryRoutingId(row.piSessionId);
   return !!dir && dir.version === 1 && typeof dir.revision === "string" && UUID.test(dir.revision) &&
-    !isCompactionSummaryRoutingId(row.piSessionId) && row.ompForkEvidence === undefined &&
-    validHistory(dir.active, row, row) && Array.isArray(dir.parked) && dir.parked.length <= PARKED_CAPACITY &&
-    dir.parked.every(branch => validCheckpoint(branch) && validHistory(branch.history, branch, row));
+    !isCompactionSummaryRoutingId(row.piSessionId) &&
+    validHistory(dir.active) && Array.isArray(dir.parked) && dir.parked.length <= PARKED_CAPACITY &&
+    dir.parked.every(branch => validCheckpoint(branch) && validHistory(branch.history));
 }
 
 function mapHistory(row: SavedSessionRecord, transform: (history: SavedBranchHistory, count: number) => SavedBranchHistory): SavedSessionRecord {
   const dir = row.ompDirectory;
   if (!dir) return row;
-  const { ompForkEvidence, ...head } = row;
-  return { ...head, ompDirectory: { ...dir, active: transform(dir.active, row.messageCount),
+  return { ...row, ompDirectory: { ...dir, active: transform(dir.active, row.messageCount),
     parked: dir.parked.map(b => ({ ...b, history: transform(b.history, b.messageCount) })) } };
 }
 
@@ -366,12 +336,10 @@ export class AcpSessionStore {
         if (expired(dir.active)) this.notifyRemoved(id);
         return;
       }
-      const logical = mapHistory({ ...row, ompDirectory: dir }, (history, count) => {
+      return mapHistory({ ...row, ompDirectory: dir }, (history, count) => {
         const decoded = decodeHistory(history, count);
         return expired(history) ? { ...decoded, unavailable: true } : decoded;
       });
-      if (!migrate && dir.active.legacy) logical.ompForkEvidence = dir.active.legacy;
-      return logical;
     });
   }
   get(id: string): Promise<SavedSessionRecord | undefined> { return this.lookup(id, false); }
@@ -401,7 +369,6 @@ export class AcpSessionStore {
     // Preserve the save interception point without relying on wrappers to pass
     // any new positional arguments through. Concurrent attempts are isolated.
     const snapshot = { ...next };
-    if (snapshot.ompDirectory?.active.legacy) snapshot.ompForkEvidence = snapshot.ompDirectory.active.legacy;
     const proposal: Proposal = { expectedRevision, snapshot: structuredClone(mapHistory(next, encodeHistory)) };
     proposals.set(snapshot, proposal);
     if (!await this.save(snapshot)) return proposal.conflict ? "conflict" : "not-retained";
@@ -647,7 +614,15 @@ export class AcpSessionStore {
       throw new Error("Invalid ACP session registry; refusing to overwrite it");
     }
     if (!Array.isArray(parsed)) throw new Error("Invalid ACP session registry; refusing to overwrite it");
-    if (!parsed.every(validRecord)) throw new Error("Invalid or unsupported ACP session registry record; refusing to overwrite it");
+    for (const row of parsed as SavedSessionRecord[]) {
+      if (!validRecord(row)) throw new Error("Invalid or unsupported ACP session registry record; refusing to overwrite it");
+      // Ignore retired fork metadata without letting a later write copy it forward.
+      Reflect.deleteProperty(row, "ompForkEvidence");
+      const directory = row.ompDirectory;
+      if (!directory) continue;
+      Reflect.deleteProperty(directory.active, "legacy");
+      for (const branch of directory.parked) Reflect.deleteProperty(branch.history, "legacy");
+    }
     return parsed;
   }
   private async write(records: SavedSessionRecord[]): Promise<void> {

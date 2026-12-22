@@ -701,15 +701,15 @@ test("diagnostics projects only whitelisted main fork fallbacks and never cold s
   const main = { routeKind: "main", reason: "history-shortened", previousCount: 5, incomingCount: 4 } as const;
   const shadow = { routeKind: "shadow", reason: "rewind", previousCount: 5, incomingCount: 4 } as const;
 
-  d.recordRebuild({ ...main, forkFallback: "suffix-mismatch" });
+  d.recordRebuild({ ...main, forkFallback: "no-checkpoint" });
   for (const forkFallback of ["/private/project", "constructor", { sessionId: "private-session" }]) {
     d.recordRebuild({ ...main, forkFallback } as RebuildDiagnosticEvent);
   }
-  d.recordRebuild({ ...shadow, forkFallback: "suffix-mismatch" });
+  d.recordRebuild({ ...shadow, forkFallback: "no-checkpoint" });
   d.recordRebuild({ ...main, reason: "no-saved-session" } as unknown as RebuildDiagnosticEvent);
 
   assert.deepEqual(d.status().rebuilds.recent, [
-    { ...main, forkFallback: "suffix-mismatch" }, main, main, main, shadow,
+    { ...main, forkFallback: "no-checkpoint" }, main, main, main, shadow,
   ]);
 });
 

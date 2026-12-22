@@ -18,7 +18,7 @@ import {
 	type SessionNotification,
 } from "@agentclientprotocol/sdk/unstable";
 
-import { isCanonicalForkMessageId, supportsTargetedSessionFork, targetedForkMeta } from "../../tool-routing.ts";
+import { isCanonicalForkMessageId, targetedForkMeta } from "../../tool-routing.ts";
 import { PACKAGE_VERSION } from "../constants.ts";
 import { boundedNdjsonStream, DEFAULT_MAX_FRAME_BYTES, validateMaxFrameBytes } from "./bounded-stream.ts";
 import { abortError, AcpOperationTimeoutError, AntigravityAcpError, redact } from "./errors.ts";
@@ -337,9 +337,6 @@ export class AntigravityAcpConnection {
 
 	async forkSession(input: TargetedForkInput, signal?: AbortSignal): Promise<AcpNewSessionResponse> {
 		if (signal?.aborted) throw abortError();
-		if (!supportsTargetedSessionFork(await this.initialize())) {
-			throw new AntigravityAcpError("protocol", "ACP peer does not support targeted session forks");
-		}
 		const { sessionId, cwd, mcpServers, messageId } = input;
 		if (!isCanonicalForkMessageId(messageId)) {
 			throw new AntigravityAcpError("invalid_input", "Invalid ACP fork message ID");

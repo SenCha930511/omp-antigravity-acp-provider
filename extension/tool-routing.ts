@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-import path from "node:path";
 import type { InitializeResponse } from "@agentclientprotocol/sdk";
 
 import { cloakText } from "./prompt-cloak.ts";
@@ -125,12 +123,13 @@ export interface SessionRoutingOptions {
   readonly includeSystemPrompt?: boolean;
 }
 
-function isOfficialAgentAtLeast(initialize: InitializeMetadata | undefined, minor: number, patch: number): boolean {
+function isOfficialAgentAtLeast(initialize: InitializeMetadata | undefined, minor: number, patch: number, laterMajors = false): boolean {
   const name = initialize?.agentInfo?.name;
   const version = initialize?.agentInfo?.version?.match(/^(\d+)\.(\d+)\.(\d+)$/);
-  return typeof name === "string" && OFFICIAL_AGENT_NAMES.has(name) &&
-    !!version && Number(version[1]) === 1 &&
-    (Number(version[2]) > minor || (Number(version[2]) === minor && Number(version[3]) >= patch));
+  if (!version || typeof name !== "string" || !OFFICIAL_AGENT_NAMES.has(name)) return false;
+  const major = Number(version[1]);
+  if (major !== 1) return laterMajors && major > 1 && name === "Antigravity ACP Server";
+  return Number(version[2]) > minor || (Number(version[2]) === minor && Number(version[3]) >= patch);
 }
 
 export const CANONICAL_FORK_MESSAGE_ID_RE = /^step-(?:0|[1-9][0-9]*)$/;
@@ -140,43 +139,12 @@ export function isCanonicalForkMessageId(value: unknown): value is string {
     CANONICAL_FORK_MESSAGE_ID_RE.test(value) && Number.isSafeInteger(Number(value.slice(5)));
 }
 
-export function supportsTargetedSessionFork(initialize: InitializeMetadata | undefined): boolean {
-  const agent = initialize?.agentInfo;
-  if (agent?.name !== "Antigravity ACP Server" || typeof agent.version !== "string") return false;
-  const fork = initialize?.agentCapabilities?.sessionCapabilities?.fork;
-  if (!fork || typeof fork !== "object") return false;
-  const prototype = Object.getPrototypeOf(fork);
-  if (prototype !== Object.prototype && prototype !== null) return false;
-  const version = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(agent.version);
-  if (!version) return false;
-  const [, major, minor, patch] = version;
-  return Number(major) > 1 || (major === "1" && (Number(minor) > 5 || (minor === "5" && Number(patch) >= 31)));
-}
-
-export const WARM_REWIND_EVIDENCE = "warm-rewind-verified.json";
-
-// A fork declaration alone does not prove transcript truncation or inherited
-// step IDs. Only the explicit live gate establishes these for a server build.
-export function supportsVerifiedRewind(initialize: InitializeMetadata, stateDir: string): boolean {
-  if (!supportsTargetedSessionFork(initialize)) return false;
-  try {
-    const evidence = JSON.parse(readFileSync(path.join(stateDir, WARM_REWIND_EVIDENCE), "utf8"));
-    return evidence?.version === 1 && evidence.agentName === initialize.agentInfo?.name &&
-      evidence.agentVersion === initialize.agentInfo?.version && Object.keys(evidence).length === 3;
-  } catch {
-    // Missing, unreadable, or partially written evidence is not verification.
-    return false;
-  }
-}
-
 export function targetedForkMeta(messageId: string): TargetedForkMeta {
   return { jetbrains: { air: { fork: { messageId } } } };
 }
 
 export function supportsSessionRouting(initialize: InitializeMetadata | undefined): boolean {
-  // Later majors must establish the exact official identity and targeted
-  // fork capability. They still need the explicit append declaration below.
-  if (!isOfficialAgentAtLeast(initialize, 4, 1) && !supportsTargetedSessionFork(initialize)) return false;
+  if (!isOfficialAgentAtLeast(initialize, 4, 1, true)) return false;
   const meta = initialize?.agentCapabilities?._meta;
   const antigravity = meta && typeof meta === "object" ? Reflect.get(meta, "antigravity") : undefined;
   const systemPrompt = antigravity && typeof antigravity === "object" ? Reflect.get(antigravity, "systemPrompt") : undefined;

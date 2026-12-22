@@ -7,15 +7,15 @@ test("a server cancellation writes one terminal row; unchanged retry preserves t
   f.start({ onPrompt: [answer, cancel, cancel, answer] });
   const history = await f.begin();
   const completed = await f.checkpoint();
-  assert.deepEqual(completed.ompForkEvidence, { kind: "completed", messageId: "step-12" });
+  const anchors = completed.ompDirectory!.active.anchors;
+  assert.deepEqual(anchors.map(a => a.messageId), ["step-12"]);
   const saved = t.mock.method(f.store, "save");
   await f.cancelled(history);
   const row = await f.checkpoint();
-  assert.equal(row.ompForkEvidence?.kind, "cancelled-base");
-  assert.equal(row.ompForkEvidence.base.messageCount, completed.messageCount);
-  assert.equal(row.ompForkEvidence.base.historyFingerprint, completed.historyFingerprint);
+  assert.equal(row.ompCancelledCheckpoint, true);
+  assert.deepEqual(row.ompDirectory?.active.anchors, anchors);
   await f.cancelled(history);
-  assert.deepEqual((await f.checkpoint()).ompForkEvidence, row.ompForkEvidence);
+  assert.deepEqual((await f.checkpoint()).ompDirectory?.active.anchors, anchors);
   assert.deepEqual(saved.mock.calls.map(({ arguments: [record] }) => record.ompInFlight), [true, false, true, false]);
   assert.equal(f.methods("fork").length, 0);
   assert.equal((await f.turn([...history, user("new")])).stopReason, "stop");
@@ -38,7 +38,7 @@ for (const when of ["idle", "complete", "cancel", "confirm", "rewrite failure"])
     const compact = (id: string) => { compacted = true; f.compact(id); };
     f.store.save = async row => {
       const result = await save(row);
-      if (row.ompForkEvidence && !compacted && (when === "complete" || when === "rewrite failure" ||
+      if (!row.ompInFlight && row.ompDirectory?.active.anchors.length && !compacted && (when === "complete" || when === "rewrite failure" ||
         (when === "cancel" && row.ompCancelledCheckpoint))) compact(row.acpSessionId);
       return result;
     };
@@ -52,7 +52,7 @@ for (const when of ["idle", "complete", "cancel", "confirm", "rewrite failure"])
       assert.equal(await f.store.get(chat), undefined);
     } else {
       const row = await f.checkpoint();
-      assert.equal(row.ompForkEvidence, undefined);
+      assert.deepEqual(row.ompDirectory?.active.anchors, []);
       assert.equal(row.ompCancelledCheckpoint, when === "cancel");
     }
   });
@@ -100,7 +100,7 @@ test("unconfirmed replacements survive cancellation, compaction and max-turn bou
   f.compact(child.acpSessionId);
   await runtime.close();
   assert.equal(confirm.mock.callCount(), 0);
-  assert.equal((await f.checkpoint()).ompForkEvidence, undefined);
+  assert.deepEqual((await f.checkpoint()).ompDirectory?.active.anchors, []);
   const confirmations: string[] = [];
   const limit = process.env.OMP_ACP_MAX_CONTINUATIONS;
   process.env.OMP_ACP_MAX_CONTINUATIONS = "0";

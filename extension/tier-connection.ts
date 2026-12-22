@@ -848,7 +848,6 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
     for (let count = 0; count < this.maxContinuations && !signal?.aborted && !userSignal?.aborted && !this.steerMuted?.has(request.sessionId); count++) {
       if (response.stopReason !== "max_tokens" && response.stopReason !== "max_turn_requests") break;
       if (this.noticeFilter.consumeOutputLimitNotice(request.sessionId)) break;
-      if (evidence) evidence.continuedPhysicalPrompt = true;
       const continued = await this.promptForModel({ sessionId: request.sessionId, prompt: [{ type: "text", text: CONTINUATION_PROMPT }] }, signal, evidence);
       response = mergeContinuationResponse(response, continued);
     }
