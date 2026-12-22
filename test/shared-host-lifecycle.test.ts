@@ -529,7 +529,7 @@ test("a child's explicit logout drains both runtimes and updates all hosts witho
   assert.equal(newcomer.registrations.at(-1)?.apiKey, undefined, "attach must reuse the logged-out engine state");
 
   await child.command("login", childContext);
-  assert.deepEqual((await fs.readFile(f.loginLog, "utf8")).trim().split("\n"), ["login --status", "login"]);
+  assert.deepEqual((await fs.readFile(f.loginLog, "utf8")).replace(/\r\n?/g, "\n").trim().split("\n"), ["login --status", "login"]);
   const loginConnection = f.connections.at(-1)!;
   assert.equal(loginConnection.authentications.length, 0);
   assert.equal(loginConnection.newSessions, 1);
