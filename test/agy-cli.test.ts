@@ -11,6 +11,7 @@ import {
   checkManagedAgyCliUpdate,
   ensureManagedAgyCli,
   inspectManagedAgyCli,
+  isMuslLinux,
   managedAgyCliPlatformKey,
   managedAgyCliRoot,
   resolveManagedAgyCli,
@@ -248,7 +249,9 @@ test("tar.gz extraction installs the antigravity executable and raw exe installs
     const binary = path.join(root, "versions", record.payloadDir, "agy");
     assert.deepEqual(result, { version: "1.6.2", changed: true, binary });
     assert.equal(fs.readFileSync(binary, "utf8"), script);
-    assert.notEqual(fs.statSync(binary).mode & 0o111, 0);
+    if (process.platform !== "win32") {
+      assert.notEqual(fs.statSync(binary).mode & 0o111, 0);
+    }
     assert.deepEqual(record, {
       version: "1.6.2",
       platform: "darwin_arm64",
@@ -600,7 +603,7 @@ test("a stalled download aborts after the stall timeout", async () => {
   }
 });
 
-test("managed CLI plans launch directly without a wrapper and share CLI permission and bridge behavior", async () => {
+test("managed CLI plans launch directly without a wrapper and share CLI permission and bridge behavior", { skip: process.platform === "win32" }, async () => {
   const home = tempHome();
   const gemini = path.join(home, "gemini");
   try {
@@ -734,7 +737,11 @@ test("default sync launch resolution refuses an unverified managed CLI", (t) => 
       t.skip("os.homedir() does not follow HOME in this runtime");
       return;
     }
-    const fixture = installManagedCliFixture(home, "1.6.2");
+    const fixture = installManagedCliFixture(home, "1.6.2", {
+      platform: process.platform,
+      arch: process.arch,
+      musl: process.platform === "linux" ? isMuslLinux(process.platform) : false,
+    });
     const launch = resolveAntigravityAcpLaunch();
     assert.equal(launch.source, "managed");
     assert.equal(launch.command, fixture.binary);
