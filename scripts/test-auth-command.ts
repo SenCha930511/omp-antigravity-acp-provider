@@ -61,11 +61,11 @@ try {
   assert.deepEqual(registrations, [true]);
 
   const notices: string[] = [];
-  const inputs: { message: string; placeholder?: string }[] = [];
+  const inputs: { message: string; placeholder?: string; secret?: boolean }[] = [];
   const ompCredentials = new Map<string, any>();
   let refreshCalls = 0;
   const baseContext = {
-    ui: { notify: (text: string) => notices.push(text), input: async (message: string, placeholder?: string) => { inputs.push({ message, placeholder }); return "http://127.0.0.1:45678/?state=abc&code=xyz"; } },
+    ui: { notify: (text: string) => notices.push(text), input: async (message: string, placeholder?: string, options?: { secret?: boolean }) => { inputs.push({ message, placeholder, secret: options?.secret }); return "http://127.0.0.1:45678/?state=abc&code=xyz"; } },
     sessionManager: { getSessionId: () => "fixture" },
   };
   const context = { ...baseContext, modelRegistry: {
@@ -131,6 +131,7 @@ try {
   assert.equal(inputs.length, 1);
   assert.equal(inputs[0].message, "Paste the final localhost callback URL (or authorization code):");
   assert.equal(inputs[0].placeholder, "http://127.0.0.1:PORT/?state=…&code=…");
+  assert.equal(inputs[0].secret, true);
   assert.equal(loginSeen.pasted, "http://127.0.0.1:45678/?state=abc&code=xyz");
   const loginNotice = notices.join("\n");
   assert.ok(loginNotice.includes("Stub login progress"));

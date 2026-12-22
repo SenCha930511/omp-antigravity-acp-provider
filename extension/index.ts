@@ -1472,7 +1472,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
         signal?: AbortSignal;
         onAuth: (info: { url: string; instructions?: string }) => void;
         onProgress?: (message?: string) => void;
-        onPrompt: (prompt: { message: string; placeholder?: string }) => Promise<string>;
+        onPrompt: (prompt: { message: string; placeholder?: string; secret?: boolean }) => Promise<string>;
       }) {
         if (managedUpdateActive) throw new Error("Antigravity ACP runtime update is in progress. Retry when it finishes.");
         await prepareRuntime();
@@ -1495,7 +1495,12 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
                   for (const link of event.links) callbacks.onAuth({ url: link.url, instructions: event.message });
                 } else callbacks.onProgress?.(event.message);
               },
-              prompt: (request: { message: string; placeholder?: string }) => callbacks.onPrompt({ message: request.message, placeholder: request.placeholder }),
+              prompt: (request: { message: string; placeholder?: string; secret?: boolean }) =>
+                callbacks.onPrompt({
+                  message: request.message,
+                  placeholder: request.placeholder,
+                  ...(request.secret ? { secret: true } : {}),
+                }),
             });
             noteLoginSucceeded(loginAttempt);
             // Record the signed-in account on the marker credential so OMP's

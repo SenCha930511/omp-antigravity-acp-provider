@@ -86,8 +86,10 @@ import {
 } from "./constants.ts";
 export { MANAGED_AUTH_MARKER, PERMISSION_RESULT_KIND, PERMISSION_TOOL_NAME, usableApiKey } from "./constants.ts";
 import { mapSessionUpdate } from "./acp/events.ts";
+import { AgyAuthUrlParser, agyAuthorizationCode } from "./acp/login.ts";
+import { resolveManagedAgyCli } from "./agy-cli.ts";
 import { ensureAntigravityAcpReady } from "./managed.ts";
-import { resolveLoginCommand } from "./launch.ts";
+import { resolveLoginBinary, resolveLoginCommand } from "./launch.ts";
 import {
 	PiMcpBridge,
 	piToolFingerprint,
@@ -475,49 +477,150 @@ function defaultQuotaRefreshDelay(signal: AbortSignal, delayMs: number): Promise
 	});
 }
 
-/** Official sign-in: the agy CLI's own `agy login` (credentials are shared with
- * `agy acp` through the system keyring). `--status` exits 0 when signed in.
- * With `--no-browser` the CLI prints the Google URL and reads the pasted
- * authorization code (or callback URL) from stdin. */
-function runAgy(args: string[], options: {
+const LOGIN_URL_START_TIMEOUT_MS = 60_000;
+
+interface AgyInteractiveLogin {
+	onUrl: (url: string) => void;
+	promptForCode: (signal: AbortSignal) => Promise<string>;
+}
+
+export interface RunAgyOptions {
 	env?: NodeJS.ProcessEnv;
 	signal?: AbortSignal;
 	timeoutMs: number;
 	bin?: string;
-	interactive?: { onUrl: (url: string) => void; promptForCode: (signal: AbortSignal) => Promise<string> };
-}): Promise<number> {
+	interactive?: AgyInteractiveLogin;
+	urlStartTimeoutMs?: number;
+}
+
+/** Official sign-in: the agy CLI's own `agy login` (credentials are shared with
+ * `agy acp` through the system keyring). `--status` exits 0 when signed in.
+ * With `--no-browser` the CLI prints the Google URL and reads the pasted
+ * authorization code (or callback URL) from stdin. */
+export function runAgy(args: string[], options: RunAgyOptions): Promise<number> {
 	return new Promise((resolve, reject) => {
-		const signals = [AbortSignal.timeout(options.timeoutMs), ...(options.signal ? [options.signal] : [])];
+		const deadline = AbortSignal.any([
+			AbortSignal.timeout(options.timeoutMs),
+			...(options.signal ? [options.signal] : []),
+		]);
 		const piped = options.interactive !== undefined;
 		const env = options.env ?? process.env;
 		const login = resolveLoginCommand(args, env, process.platform, options.bin);
 		const child = spawn(login.command, [...login.args], {
-			stdio: piped ? ["pipe", "pipe", "ignore"] : "ignore",
+			stdio: piped ? ["pipe", "pipe", "pipe"] : "ignore",
 			env,
-			signal: AbortSignal.any(signals),
+			signal: deadline,
 			windowsHide: true,
 			...(login.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
 		});
 		const prompt = new AbortController();
-		child.stdin?.on("error", () => { child.kill(); });
+		let settled = false;
 		let announced = false;
-		let buffer = "";
-		child.stdout?.on("data", (chunk: Buffer) => {
-			buffer = (buffer + chunk.toString("utf8")).slice(-64 * 1024);
-			const url = /https:\/\/accounts\.google\.com\/\S+/u.exec(buffer)?.[0];
-			if (!announced && url && options.interactive) {
-				announced = true;
-				options.interactive.onUrl(url);
-				options.interactive.promptForCode(prompt.signal)
-					.then((code) => { child.stdin?.write(`${code.trim()}\n`); child.stdin?.end(); })
-					.catch(() => child.kill());
+		let urlTimer: ReturnType<typeof setTimeout> | undefined;
+
+		const clearUrlTimer = () => {
+			if (urlTimer !== undefined) {
+				clearTimeout(urlTimer);
+				urlTimer = undefined;
 			}
-		});
-		child.on("error", (error) => {
+		};
+		const finish = (settle: () => void, kill = false) => {
+			if (settled) return;
+			settled = true;
+			clearUrlTimer();
 			prompt.abort();
-			reject(options.signal?.aborted ? abortError() : new AntigravityAcpError("auth", `Unable to run \`agy ${args.join(" ")}\`: ${(error as Error).message}`));
+			settle();
+			if (kill) {
+				try { child.kill(); } catch { /* Already exited. */ }
+			}
+		};
+		const fail = (error: AntigravityAcpError) => finish(() => reject(error), true);
+
+		child.stdin?.on("error", () => { child.kill(); });
+
+		const startPrompt = (url: string) => {
+			if (!options.interactive || announced) return;
+			announced = true;
+			clearUrlTimer();
+			try {
+				options.interactive.onUrl(url);
+			} catch {
+				fail(new AntigravityAcpError("auth", "Unable to display the Google sign-in URL."));
+				return;
+			}
+			let pending: Promise<string>;
+			try {
+				pending = options.interactive.promptForCode(prompt.signal);
+			} catch {
+				fail(new AntigravityAcpError("auth", "Antigravity login was cancelled before an authorization code was provided."));
+				return;
+			}
+			void pending
+				.then((input) => {
+					if (settled) return;
+					let code: string;
+					try {
+						code = agyAuthorizationCode(input);
+					} catch (error) {
+						fail(error instanceof AntigravityAcpError
+							? error
+							: new AntigravityAcpError("auth", "The pasted authorization code is invalid."));
+						return;
+					}
+					const stdin = child.stdin;
+					if (!stdin || stdin.destroyed || stdin.writableEnded) {
+						fail(new AntigravityAcpError("auth", "The Antigravity CLI closed its input before the authorization code was submitted."));
+						return;
+					}
+					try {
+						stdin.write(`${code}\n`);
+						stdin.end();
+					} catch {
+						fail(new AntigravityAcpError("auth", "The Antigravity CLI closed its input before the authorization code was submitted."));
+					}
+				})
+				.catch(() => {
+					fail(new AntigravityAcpError("auth", "Antigravity login was cancelled before an authorization code was provided."));
+				});
+		};
+
+		if (piped && options.interactive) {
+			const stdoutParser = new AgyAuthUrlParser();
+			const stderrParser = new AgyAuthUrlParser();
+			const consume = (parser: AgyAuthUrlParser, chunk: Buffer | string, end = false) => {
+				if (settled || announced) return;
+				try {
+					const url = parser.push(chunk, end);
+					if (url) startPrompt(url);
+				} catch (error) {
+					fail(error instanceof AntigravityAcpError
+						? error
+						: new AntigravityAcpError("auth", "Antigravity CLI output could not be parsed."));
+				}
+			};
+			child.stdout?.on("data", (chunk: Buffer) => consume(stdoutParser, chunk));
+			child.stderr?.on("data", (chunk: Buffer) => consume(stderrParser, chunk));
+			child.stdout?.on("end", () => consume(stdoutParser, "", true));
+			child.stderr?.on("end", () => consume(stderrParser, "", true));
+			urlTimer = setTimeout(() => {
+				fail(new AntigravityAcpError("auth", "Timed out waiting for the Antigravity CLI to print a Google sign-in URL."));
+			}, options.urlStartTimeoutMs ?? LOGIN_URL_START_TIMEOUT_MS);
+		}
+
+		child.on("error", (error) => {
+			if (options.signal?.aborted) {
+				finish(() => reject(abortError()));
+				return;
+			}
+			finish(() => reject(new AntigravityAcpError("auth", `Unable to run \`agy ${args.join(" ")}\`: ${(error as Error).message}`)));
 		});
-		child.on("exit", (code) => { prompt.abort(); resolve(code ?? 1); });
+		child.on("exit", (code) => {
+			if (options.signal?.aborted) {
+				finish(() => reject(abortError()));
+				return;
+			}
+			finish(() => resolve(code ?? 1));
+		});
 	});
 }
 
@@ -1058,11 +1161,33 @@ export class AntigravityRuntime {
 		this.assertActive();
 		const epoch = this.bindingEpoch;
 		if (signal?.aborted) throw abortError();
-		if (this.ensureAgent) await ensureAntigravityAcpReady(onProgress);
-		if (signal?.aborted) throw abortError();
-		this.assertEpoch(epoch);
 		if (accountId && tried?.has(accountId)) {
 			throw new AntigravityAcpError("auth", "Antigravity account " + accountId + " was already tried in this login");
+		}
+		const resolution = process.env.OMP_ACP_LOGIN_BIN?.trim()
+			? resolveLoginBinary()
+			: resolveLoginBinary({ preferred: this.loginCliPath?.() });
+		if (resolution.kind === "invalid-explicit") {
+			throw new AntigravityAcpError("auth", `OMP_ACP_LOGIN_BIN is missing or not executable: ${resolution.configured}`);
+		}
+		let loginBin = resolution.kind === "found" ? resolution.binary : undefined;
+		if (!loginBin && this.ensureAgent) {
+			try {
+				await ensureAntigravityAcpReady(onProgress);
+			} catch (error) {
+				if (signal?.aborted) throw abortError();
+				throw new AntigravityAcpError(
+					"auth",
+					"Google login needs the agy CLI, OMP_ACP_LOGIN_BIN, or runtimeSource auto/managed.",
+					{ cause: error },
+				);
+			}
+			loginBin = resolveManagedAgyCli()?.binary;
+		}
+		if (signal?.aborted) throw abortError();
+		this.assertEpoch(epoch);
+		if (!loginBin) {
+			throw new AntigravityAcpError("auth", "Google login needs the agy CLI, OMP_ACP_LOGIN_BIN, or runtimeSource auto/managed.");
 		}
 		const resolvedAccountId = accountId ?? this.currentAccountId;
 		const accountHome = resolvedAccountId && resolvedAccountId !== "primary"
@@ -1079,12 +1204,11 @@ export class AntigravityRuntime {
 					AGY_ACP_FORCE_FILE_STORAGE: "1",
 				}
 			: geminiHome ? { ...process.env, GEMINI_HOME: geminiHome } : undefined;
-		const loginBin = process.env.OMP_ACP_LOGIN_BIN?.trim() || this.loginCliPath?.();
 		const args = (extra: string[]) => ["login", ...extra];
 		const status = await runAgy(args(["--status"]), {
 			...(loginEnv ? { env: loginEnv } : {}),
 			...(signal ? { signal } : {}),
-			...(loginBin ? { bin: loginBin } : {}),
+			bin: loginBin,
 			timeoutMs: 15_000,
 		});
 		this.assertEpoch(epoch);
@@ -1097,7 +1221,7 @@ export class AntigravityRuntime {
 			const code = await runAgy(args(manual ? ["--no-browser"] : []), {
 				...(loginEnv ? { env: loginEnv } : {}),
 				...(signal ? { signal } : {}),
-				...(loginBin ? { bin: loginBin } : {}),
+				bin: loginBin,
 				timeoutMs: 10 * 60_000,
 				...(manual && manualInteraction ? {
 					interactive: {

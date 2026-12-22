@@ -284,7 +284,7 @@ export interface OmpTreeEntry {
 export interface OmpCommandContext {
   ui: {
     notify: (text: string, level?: string) => void;
-    input?: (message: string, placeholder?: string) => Promise<string | undefined>;
+    input?: (message: string, placeholder?: string, options?: { secret?: boolean }) => Promise<string | undefined>;
     select?: (title: string, options: string[]) => Promise<string>;
   };
   sessionManager?: {

@@ -608,6 +608,61 @@ export interface LoginCommand extends DirectCommand {
   windowsVerbatimArguments: boolean;
 }
 
+export type LoginBinaryResolution =
+  | { kind: "found"; binary: string }
+  | { kind: "invalid-explicit"; configured: string }
+  | { kind: "none" };
+
+function expandUserPath(value: string, home: string, platform: NodeJS.Platform): string {
+  if (value === "~") return home;
+  if (value.startsWith("~/") || (platform === "win32" && value.startsWith("~\\"))) {
+    return path.join(home, value.slice(2));
+  }
+  return value;
+}
+
+function resolveConfiguredLoginBinary(
+  configured: string,
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+  home: string,
+): string | undefined {
+  const expanded = expandUserPath(configured, home, platform);
+  if (expanded.includes("/") || expanded.includes("\\") || path.isAbsolute(expanded)) {
+    return isExecutableFile(expanded) ? expanded : undefined;
+  }
+  return findExecutableOnPath(expanded, env);
+}
+
+// Resolve the `agy login` executable before runtime preparation. An explicit
+// OMP_ACP_LOGIN_BIN must be usable instead of silently falling back.
+export function resolveLoginBinary(options: {
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  home?: string;
+  preferred?: string;
+} = {}): LoginBinaryResolution {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const home = options.home ?? os.homedir();
+  const configured = env.OMP_ACP_LOGIN_BIN?.trim();
+  if (configured) {
+    const binary = resolveConfiguredLoginBinary(configured, env, platform, home);
+    return binary ? { kind: "found", binary } : { kind: "invalid-explicit", configured };
+  }
+  const preferred = options.preferred?.trim();
+  if (preferred) {
+    const expanded = expandUserPath(preferred, home, platform);
+    if (isExecutableFile(expanded)) return { kind: "found", binary: expanded };
+  }
+  const names = platform === "win32" ? ["agy.exe", "agy.cmd", "agy.bat", "agy"] : ["agy", "agy.exe"];
+  for (const name of names) {
+    const binary = findExecutableOnPath(name, env);
+    if (binary) return { kind: "found", binary };
+  }
+  return { kind: "none" };
+}
+
 // Resolve the `agy login` executable with the same PATH preference as CLI
 // selection. Windows batch shims go through cmd.exe so spawn() never invokes a
 // .cmd file directly.

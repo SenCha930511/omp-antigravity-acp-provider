@@ -74,7 +74,7 @@ export interface RuntimeBundleView {
           accountId?: string;
           tried?: ReadonlySet<string>;
           notify: (event: { message?: string; links?: Array<{ url: string }> }) => void;
-          prompt: (request: { message: string; placeholder?: string }) => Promise<string>;
+          prompt: (request: { message: string; placeholder?: string; secret?: boolean }) => Promise<string>;
         }) => Promise<Record<string, unknown>>;
         refresh: (credentials: unknown) => Promise<unknown>;
       };
@@ -575,7 +575,7 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
               else if (event.message) ctx.ui.notify(event.message, "info");
             },
             prompt: async (request) => {
-              const answer = await ctx.ui.input?.(request.message, request.placeholder);
+              const answer = await ctx.ui.input?.(request.message, request.placeholder, request.secret ? { secret: true } : undefined);
               if (!answer?.trim()) throw new Error("Antigravity OAuth login cancelled");
               return answer;
             },

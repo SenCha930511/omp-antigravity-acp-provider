@@ -23,7 +23,7 @@ export interface AntigravityProvider extends Omit<Provider<"antigravity-acp-prov
 				accountId?: string;
 				tried?: ReadonlySet<string>;
 				notify: (event: { type?: "progress" | "info"; message?: string; links?: Array<{ url: string; label?: string }> }) => void;
-				prompt: (prompt: { type?: "secret" | "text" | "manual_code"; message: string; placeholder?: string; signal?: AbortSignal }) => Promise<string>;
+				prompt: (prompt: { type?: "secret" | "text" | "manual_code"; message: string; placeholder?: string; secret?: boolean; signal?: AbortSignal }) => Promise<string>;
 			}): Promise<{
 				type: "oauth";
 				refresh: string;
@@ -74,6 +74,7 @@ export function createAntigravityProvider(runtime = new AntigravityRuntime()): A
 									type: "manual_code",
 									message: "Paste the final localhost callback URL (or authorization code):",
 									placeholder: "http://127.0.0.1:PORT/?state=…&code=…",
+									secret: true,
 									signal,
 								}),
 						},
