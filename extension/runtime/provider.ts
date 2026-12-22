@@ -57,6 +57,12 @@ export function createAntigravityProvider(runtime = new AntigravityRuntime()): A
 				loginLabel: "Sign in with Google",
 				async login(interaction) {
 					interaction.notify({ type: "progress", message: "Starting Antigravity Google login…" });
+					const rawAccountId: unknown = Reflect.get(interaction, "accountId");
+					const requestedAccountId = typeof rawAccountId === "string" && rawAccountId.trim()
+						? rawAccountId.trim()
+						: undefined;
+					const loginAccountId = requestedAccountId ?? runtime.currentAccount() ?? "primary";
+					const rawTried: unknown = Reflect.get(interaction, "tried");
 					await runtime.loginGoogle(
 						interaction.signal,
 						(message) => interaction.notify({ type: "progress", message }),
@@ -77,8 +83,8 @@ export function createAntigravityProvider(runtime = new AntigravityRuntime()): A
 									signal,
 								}),
 						},
-						(interaction as { accountId?: string }).accountId ?? runtime.currentAccount(),
-						(interaction as { tried?: ReadonlySet<string> }).tried,
+						requestedAccountId ?? runtime.currentAccount(),
+						rawTried instanceof Set ? rawTried : undefined,
 					);
 					return {
 						type: "oauth",
@@ -87,6 +93,7 @@ export function createAntigravityProvider(runtime = new AntigravityRuntime()): A
 						refresh: MANAGED_AUTH_MARKER,
 						access: MANAGED_AUTH_MARKER,
 						expires: Number.MAX_SAFE_INTEGER,
+						accountId: loginAccountId,
 					};
 				},
 				async refresh<T>(credential: T) {

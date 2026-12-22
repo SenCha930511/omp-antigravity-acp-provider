@@ -5,7 +5,7 @@
 export { createAntigravityProvider } from "./provider.ts";
 export { AntigravityRuntime, PERMISSION_TOOL_NAME, PERMISSION_RESULT_KIND, authenticateForCredential, syncAntigravityAccountCliToken } from "./runtime.ts";
 export type { OmpSessionContinuity, OmpStreamOptions } from "./runtime.ts";
-export { MANAGED_AUTH_MARKER, sharedDaemonCredentialFingerprint, usableApiKey } from "./constants.ts";
+export { MANAGED_AUTH_MARKER, accountAuthMarker, isManagedAuthMarker, parseAccountAuthMarker, sharedDaemonCredentialFingerprint, usableApiKey } from "./constants.ts";
 export { loadConfig, migrateLegacyConfig, savePermissionMode } from "./config.ts";
 export {
   inspectAntigravityAuth,

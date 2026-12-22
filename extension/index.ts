@@ -30,6 +30,7 @@ import {
 } from "./adapter-config.ts";
 import { SessionRuntimePool } from "./runtime-pool.ts";
 import { AccountStore } from "./account-store.ts";
+import { createAccountCredentialSource } from "./account-credential-source.ts";
 import { isCompactionSummaryRoutingId, ownerRoutingId, resolveSessionRoute } from "./runtime/routing.ts";
 import { createStructuredFingerprintMemo } from "./runtime/binding.ts";
 import { Diagnostics, instrumentRuntime } from "./diagnostics.ts";
@@ -67,12 +68,14 @@ import {
   AcpSessionStore,
   AntigravityRuntime,
   FALLBACK_MODELS,
+  MANAGED_AUTH_MARKER,
   PERMISSION_RESULT_KIND,
   PERMISSION_TOOL_NAME,
   PiEventWriter,
   SessionCleanup,
   TierConnection,
   Type,
+  accountAuthMarker,
   checkAntigravityAcpUpdate,
   checkManagedAgyCliUpdate,
   clearAntigravityAccountCredentials,
@@ -84,6 +87,7 @@ import {
   inspectSharedDaemons,
   loadConfig,
   migrateLegacyConfig,
+  parseAccountAuthMarker,
   planToolProjection,
   prepareManagedRuntime,
   registerSessionStoreMutationObserver,
@@ -391,6 +395,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
   const currentPermissionProfile = () => resolveAcpPermissionProfile(selectedLaunchPlan, permissionMode);
 
   const accountStore = new AccountStore(stateDir);
+  const accountCredentialSource = createAccountCredentialSource(accountStore);
   const migratePrimaryLogin = () => {
     try { return accountStore.migrateLegacyPrimaryLogin(); } catch { return "none" as const; }
   };
@@ -1480,7 +1485,9 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
             lifecycle.attach(ticket, lease.value);
             await runtime.setPermissionMode(currentPermissionProfile().wireMode);
             const stream = provider.streamSimple(selectRuntimeModel(original, options?.reasoning), routedContext, {
-              ...options, sessionId: routingId, accountId: currentAccountId, ompSessionContinuity, ompNavigation,
+              ...options, sessionId: routingId,
+              accountId: parseAccountAuthMarker(options?.apiKey) ?? currentAccountId,
+              ompSessionContinuity, ompNavigation,
             });
             for await (const event of stream) {
               const message = "message" in event ? event.message : "partial" in event ? event.partial : undefined;
@@ -1550,7 +1557,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
               ? accountStore.homeOf(loginAccountId)
               : accountStore.primaryProfileHome();
             const email = await antigravityAccountEmail(undefined, home);
-            return email ? { ...result, email } : result;
+            return { ...result, accountId: loginAccountId ?? "primary", ...(email ? { email } : {}) };
           } finally {
             lease.release();
           }
@@ -1571,7 +1578,13 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
           lease.release();
         }
       },
-      getApiKey: () => MARKER,
+      getApiKey: (credentials?: unknown) => {
+        const accountId: unknown = credentials && typeof credentials === "object"
+          ? Reflect.get(credentials, "accountId")
+          : undefined;
+        const normalized = typeof accountId === "string" ? accountId.trim() : "";
+        return normalized ? accountAuthMarker(normalized) : MANAGED_AUTH_MARKER;
+      },
     },
   };
 
@@ -1603,7 +1616,12 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     noteLoginSucceeded, syncFollowedPermissions,
     commandDeps, permissionTool, notifyAcpCompactions, isAntigravitySelection, refreshModelsOnStartup,
     requestWarmup, warmupEpoch: () => warmupEpoch, invalidateWarmup, stopWarmup, closePool,
-    providerConfig: () => ({ ...provider, models: withRoleModels(initialModels), apiKey: auth.apiKeyFallback ? MARKER : undefined }),
+    providerConfig: () => ({
+      ...provider,
+      credentials: accountCredentialSource,
+      models: withRoleModels(initialModels),
+      apiKey: auth.apiKeyFallback ? MARKER : undefined,
+    }),
     async evict() {
       if (engine.disposed) return closeRoleTurns();
       engine.disposed = true;

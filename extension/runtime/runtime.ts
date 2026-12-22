@@ -84,10 +84,11 @@ import {
 	MANAGED_AUTH_MARKER,
 	PERMISSION_RESULT_KIND,
 	PERMISSION_TOOL_NAME,
+	parseAccountAuthMarker,
 	sharedDaemonCredentialFingerprint,
 	usableApiKey,
 } from "./constants.ts";
-export { MANAGED_AUTH_MARKER, PERMISSION_RESULT_KIND, PERMISSION_TOOL_NAME, usableApiKey } from "./constants.ts";
+export { MANAGED_AUTH_MARKER, PERMISSION_RESULT_KIND, PERMISSION_TOOL_NAME, accountAuthMarker, isManagedAuthMarker, parseAccountAuthMarker, usableApiKey } from "./constants.ts";
 import { mapSessionUpdate } from "./acp/events.ts";
 import { AgyAuthUrlParser, agyAuthorizationCode } from "./acp/login.ts";
 import { resolveManagedAgyCli } from "./agy-cli.ts";
@@ -922,9 +923,20 @@ export class AntigravityRuntime {
 		}
 	}
 
+	private requireKnownAccount(accountId: string): string {
+		if (!this.accountStore || accountId === "primary") return accountId;
+		if (!this.accountStore.get(accountId)) {
+			throw new AntigravityAcpError("auth", `Antigravity account is not registered: ${accountId}`);
+		}
+		return accountId;
+	}
+
 	private selectAccountForRequest(explicit?: string, tried?: ReadonlySet<string>): string | undefined {
+		if (explicit) this.requireKnownAccount(explicit);
 		if (explicit && !(tried?.has(explicit)) && !(this.accountStore?.isCoolingDown(explicit))) return explicit;
-		if (this.currentAccountId && !(tried?.has(this.currentAccountId)) && this.accountStore && !this.accountStore.isCoolingDown(this.currentAccountId)) return this.currentAccountId;
+		if (this.currentAccountId && !(tried?.has(this.currentAccountId)) && this.accountStore && !this.accountStore.isCoolingDown(this.currentAccountId)) {
+			return this.requireKnownAccount(this.currentAccountId);
+		}
 		const excluded = tried ? [...tried] : [];
 		const next = this.accountStore?.selectAccount(excluded);
 		if (next) return next;
@@ -964,6 +976,9 @@ export class AntigravityRuntime {
 	private accountGeminiHomeFor(accountId: string | undefined): string | undefined {
 		if (!this.accountStore) return undefined;
 		if (!accountId || accountId === "primary") return this.accountStore.primaryProfileHome();
+		if (!this.accountStore.get(accountId)) {
+			throw new AntigravityAcpError("auth", `Antigravity account is not registered: ${accountId}`);
+		}
 		return this.accountStore.homeOf(accountId);
 	}
 	private readonly ensureAgent: boolean;
@@ -1012,7 +1027,7 @@ export class AntigravityRuntime {
 			// The fingerprint hint depends on the routed instruction channel, so
 			// each run path sets it once the binding's routing is known.
 			const rotationTried = new Set<string>();
-			const rotationHint = options.accountId ?? this.currentAccountId;
+			const rotationHint = parseAccountAuthMarker(options.apiKey) ?? options.accountId ?? this.currentAccountId;
 			const requestedAccountId = this.selectAccountForRequest(rotationHint, rotationTried);
 			const requestOptions: OmpStreamOptions = { ...options, accountId: requestedAccountId };
 			const route = resolveSessionRoute(options.sessionId, options.parentSessionId);

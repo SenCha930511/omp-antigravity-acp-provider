@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { AntigravityRuntime } from "../extension/runtime.mjs";
+import { AntigravityRuntime, MANAGED_AUTH_MARKER, accountAuthMarker } from "../extension/runtime.mjs";
 import { AccountStore } from "../extension/account-store.ts";
 
 const model = { id: "gemini-3.8-flash", name: "Flash", api: "antigravity-acp-provider", provider: "antigravity-acp-provider",
@@ -25,7 +25,7 @@ async function scenario(exhausted: Set<string>, accountIds: string[]) {
     spawnedHomes.push(used);
     const c: any = { process: { alive: true, exited: exit.promise },
       initialize: async () => ({ protocolVersion: 1, agentCapabilities: { promptCapabilities: { embeddedContext: true }, sessionCapabilities: { resume: {} } },
-        authMethods: [{ id: "oauth-personal", name: "Log in with Google" }] }),
+        authMethods: [{ id: "oauth-personal", name: "Log in with Google" }, { id: "api-key", name: "API key", _meta: { "api-key": true } }] }),
       authenticate: async () => ({}),
       async newSession() { c.id = randomUUID(); return { sessionId: c.id, modes, models }; },
       async resumeSession(id: string) { c.id = id; return { modes, models }; },
@@ -48,10 +48,10 @@ async function scenario(exhausted: Set<string>, accountIds: string[]) {
   return { runtime, store, spawnedHomes, spawned };
 }
 
-async function run(runtime: any, sessionId: string) {
+async function run(runtime: any, sessionId: string, options: Record<string, unknown> = {}) {
   const events: any[] = [];
   try {
-    for await (const event of runtime.stream(model, { messages: [{ role: "user", content: "hi", timestamp: 1 }], tools: [] }, { sessionId }).stream) events.push(event);
+    for await (const event of runtime.stream(model, { messages: [{ role: "user", content: "hi", timestamp: 1 }], tools: [] }, { sessionId, ...options }).stream) events.push(event);
   } catch (error) { events.push({ type: "thrown", error }); }
   return events;
 }
@@ -128,4 +128,62 @@ async function run(runtime: any, sessionId: string) {
   await runtime.close();
 }
 
-console.log("Account quota rotation, cooldown, account switching and logout close: PASS");
+{
+  const { runtime, spawnedHomes } = await scenario(new Set(), ["acct-a", "acct-b"]);
+  runtime.setCurrentAccount("acct-a");
+  const events = await run(runtime, "marker-1", { apiKey: accountAuthMarker("acct-b") });
+  assert.match(JSON.stringify(events), /OK from acct-b/, "an account marker routes to the marked account");
+  assert.equal(spawnedHomes.at(-1), "acct-b", "the marked account's home is spawned instead of the current account");
+  await runtime.close();
+}
+
+{
+  const { runtime, spawnedHomes } = await scenario(new Set(), ["acct-a", "acct-b"]);
+  runtime.setCurrentAccount("acct-a");
+  const events = await run(runtime, "marker-generic", { apiKey: MANAGED_AUTH_MARKER });
+  assert.match(JSON.stringify(events), /OK from acct-a/, "the generic managed marker keeps using the current account");
+  assert.equal(spawnedHomes.at(-1), "acct-a");
+  await runtime.close();
+}
+
+{
+  const { runtime, spawnedHomes } = await scenario(new Set(), ["acct-a", "acct-b"]);
+  runtime.setCurrentAccount("acct-a");
+  const events = await run(runtime, "marker-real-key", { apiKey: "AIza-synthetic-real-key" });
+  assert.match(JSON.stringify(events), /OK from acct-a/, "a real API key keeps the current-account fallback");
+  assert.equal(spawnedHomes.at(-1), "acct-a");
+  await runtime.close();
+}
+
+{
+  const { runtime, spawnedHomes } = await scenario(new Set(), ["acct-a"]);
+  runtime.setCurrentAccount("acct-a");
+  const events = await run(runtime, "marker-primary", { apiKey: accountAuthMarker("primary") });
+  assert.match(JSON.stringify(events), /OK from primary/, "the primary marker routes to the primary profile");
+  assert.equal(spawnedHomes.at(-1), "primary");
+  await runtime.close();
+}
+
+{
+  const { runtime, spawnedHomes } = await scenario(new Set(), ["acct-a", "acct-b"]);
+  runtime.setCurrentAccount("acct-a");
+  const events = await run(runtime, "marker-unknown", { apiKey: accountAuthMarker("ghost") });
+  const failure = events.find(event => event.type === "error");
+  assert.ok(failure, "an unknown account marker fails closed");
+  assert.match(failure.error.errorMessage, /not registered/i);
+  assert.equal(spawnedHomes.length, 0, "an unknown marker never spawns a connection");
+  await runtime.close();
+}
+
+{
+  const { runtime, store, spawnedHomes } = await scenario(new Set(["acct-b"]), ["acct-a", "acct-b"]);
+  runtime.setCurrentAccount("acct-a");
+  const events = await run(runtime, "marker-rotate", { apiKey: accountAuthMarker("acct-b") });
+  assert.match(JSON.stringify(events), /OK from acct-a/, "quota rotation from a marker-selected account uses the next account home");
+  assert.deepEqual(spawnedHomes, ["acct-b", "acct-a"]);
+  assert.equal(store.isCoolingDown("acct-b"), true);
+  assert.equal(store.isCoolingDown("acct-a"), false);
+  await runtime.close();
+}
+
+console.log("Account quota rotation, cooldown, account switching, marker routing and logout close: PASS");
