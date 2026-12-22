@@ -497,10 +497,11 @@ export interface RunAgyOptions {
 	urlStartTimeoutMs?: number;
 }
 
-/** Official sign-in: the agy CLI's own `agy login` (credentials are shared with
- * `agy acp` through the system keyring). `--status` exits 0 when signed in.
- * With `--no-browser` the CLI prints the Google URL and reads the pasted
- * authorization code (or callback URL) from stdin. */
+/** Official sign-in: the agy CLI's own `agy login`. The CLI and `agy acp`
+ * share the credential store selected by the login environment (the system
+ * keyring by default, or the isolated profile's file store). `--status` exits
+ * 0 when signed in. With `--no-browser` the CLI prints the Google URL and
+ * reads the pasted authorization code (or callback URL) from stdin. */
 export function runAgy(args: string[], options: RunAgyOptions): Promise<number> {
 	return new Promise((resolve, reject) => {
 		const deadline = AbortSignal.any([

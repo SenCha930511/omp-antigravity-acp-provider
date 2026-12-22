@@ -21,7 +21,7 @@ export function resolveAntigravityAcpLaunch(): AntigravityLaunch {
 	}
 
 	// The manifest-managed agy CLI is the primary managed runtime; the legacy
-	// .par stays available as an explicit fallback.
+	// .par stays available as a fallback.
 	const managedCli = resolveManagedAgyCli();
 	if (managedCli) {
 		return {

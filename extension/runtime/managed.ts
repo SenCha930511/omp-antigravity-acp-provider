@@ -149,7 +149,8 @@ export interface RuntimeUpdateStatus {
 export interface ManagedConfigOptions {
 	/** Explicit adapter config.json path (e.g. OMP's stateDir/config.json). */
 	configPath?: string;
-	/** "managed" forces the legacy managed ACP runtime for the legacy helpers. */
+	/** "managed" and "managed-acp" force the legacy managed ACP runtime for the
+	 * legacy helpers. */
 	mode?: ManagedEnsureMode;
 	home?: string;
 	platform?: NodeJS.Platform;

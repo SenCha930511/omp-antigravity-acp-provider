@@ -308,8 +308,8 @@ export async function authReady(
   return (await keychain.present(KEYCHAIN_ACCOUNT)) === true;
 }
 
-/** Attribute-only detection of a legacy global login (file tokens, GCP ADC,
- * keychain or Secret Service presence). Secret values are never read. */
+/** Local detection of a legacy global login (file tokens, GCP ADC, keychain or
+ * Secret Service presence). Secret values are never returned or logged. */
 export async function legacyGlobalLoginDetected(accountStore?: AccountStore): Promise<boolean> {
   const fileLogin = accountStore
     ? accountStore.legacyFileLoginPresent()
