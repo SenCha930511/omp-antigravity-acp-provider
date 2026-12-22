@@ -18,6 +18,7 @@ import { cleanOmpSystemInstructions } from "../extension/tool-routing.ts";
 import { TranscriptRouting } from "../extension/transcript-routing.ts";
 import { steerTimings } from "../extension/turn-cancellation.ts";
 import { TierConnection } from "../extension/tier-connection.ts";
+import { createLoginStub } from "./fixtures/login-stub.ts";
 import { AgentNoticeFilter } from "../extension/agent-notices.ts";
 import { registerOmpAdapter } from "../extension/index.ts";
 import type { Tool } from "@earendil-works/pi-ai";
@@ -350,11 +351,9 @@ test("awaitContinuation honors queue-mode steer after tool return and cleans up 
 
 test("loginGoogle honors pre-aborted signals and uses `agy login`, not ACP authenticate", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-login-stub-"));
-  const log = path.join(dir, "calls.log");
-  const stub = path.join(dir, "agy");
-  fs.writeFileSync(stub, `#!/bin/sh\necho "$@" >> "${log}"\nexit 0\n`, { mode: 0o755 });
+  const stub = createLoginStub({ dir, statusExit: 0 });
   const prevBin = process.env.OMP_ACP_LOGIN_BIN;
-  process.env.OMP_ACP_LOGIN_BIN = stub;
+  process.env.OMP_ACP_LOGIN_BIN = stub.bin;
   try {
     let spawns = 0;
     const runtime = new AntigravityRuntime(() => {
@@ -368,7 +367,7 @@ test("loginGoogle honors pre-aborted signals and uses `agy login`, not ACP authe
     assert.equal(spawns, 0);
 
     await assert.rejects(runtime.loginGoogle(), /sync spawn boom/);
-    assert.equal(fs.readFileSync(log, "utf8").trim(), "login --status");
+    assert.equal(fs.readFileSync(stub.log, "utf8").trim(), "login --status");
   } finally {
     if (prevBin === undefined) delete process.env.OMP_ACP_LOGIN_BIN;
     else process.env.OMP_ACP_LOGIN_BIN = prevBin;

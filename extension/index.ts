@@ -803,6 +803,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     instrumentRuntime(runtime, diagnostics);
     runtime.setAccountStore(accountStore);
     runtime.setCurrentAccount(currentAccountId);
+    runtime.setLoginCliPath(() => selectedLaunchPlan?.cliPath);
     return {
       runtime,
       autoApproveProcess: bundleAutoApprove,

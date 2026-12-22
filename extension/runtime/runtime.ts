@@ -86,6 +86,7 @@ import {
 export { MANAGED_AUTH_MARKER, PERMISSION_RESULT_KIND, PERMISSION_TOOL_NAME, usableApiKey } from "./constants.ts";
 import { mapSessionUpdate } from "./acp/events.ts";
 import { ensureAntigravityAcpReady } from "./managed.ts";
+import { resolveLoginCommand } from "./launch.ts";
 import {
 	PiMcpBridge,
 	piToolFingerprint,
@@ -501,15 +502,20 @@ function runAgy(args: string[], options: {
 	env?: NodeJS.ProcessEnv;
 	signal?: AbortSignal;
 	timeoutMs: number;
+	bin?: string;
 	interactive?: { onUrl: (url: string) => void; promptForCode: (signal: AbortSignal) => Promise<string> };
 }): Promise<number> {
 	return new Promise((resolve, reject) => {
 		const signals = [AbortSignal.timeout(options.timeoutMs), ...(options.signal ? [options.signal] : [])];
 		const piped = options.interactive !== undefined;
-		const child = spawn(process.env.OMP_ACP_LOGIN_BIN?.trim() || "agy", args, {
+		const env = options.env ?? process.env;
+		const login = resolveLoginCommand(args, env, process.platform, options.bin);
+		const child = spawn(login.command, [...login.args], {
 			stdio: piped ? ["pipe", "pipe", "ignore"] : "ignore",
-			env: options.env ?? process.env,
+			env,
 			signal: AbortSignal.any(signals),
+			windowsHide: true,
+			...(login.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
 		});
 		const prompt = new AbortController();
 		let announced = false;
@@ -729,6 +735,8 @@ export class AntigravityRuntime {
 
 	setAccountStore(store: AccountStore | undefined): void { this.accountStore = store; }
 
+	setLoginCliPath(resolve: () => string | undefined): void { this.loginCliPath = resolve; }
+
 	anyAccountReady(): boolean {
 		if (!this.accountStore) return false;
 		const ready = (status: string) => status === "oauth-refreshable" || status === "gcp-adc";
@@ -802,6 +810,7 @@ export class AntigravityRuntime {
 		return accountId === "primary" ? this.accountStore.primaryHome() : this.accountStore.homeOf(accountId);
 	}
 	private readonly ensureAgent: boolean;
+	private loginCliPath: (() => string | undefined) | undefined;
 	private readonly sessionStore: AcpSessionStore | undefined;
 	private readonly metrics = new RuntimeMetrics();
 	private permissionMode: PermissionMode;
@@ -1051,9 +1060,17 @@ export class AntigravityRuntime {
 		}
 		const resolvedAccountId = accountId ?? this.currentAccountId;
 		const geminiHome = this.accountGeminiHomeFor(resolvedAccountId);
-		const loginEnv = geminiHome ? { ...process.env, GEMINI_HOME: geminiHome } : undefined;
+		const loginEnv = geminiHome
+			? { ...process.env, GEMINI_HOME: geminiHome, AGY_ACP_FORCE_FILE_STORAGE: "1" }
+			: undefined;
+		const loginBin = process.env.OMP_ACP_LOGIN_BIN?.trim() || this.loginCliPath?.();
 		const args = (extra: string[]) => ["login", ...extra];
-		const status = await runAgy(args(["--status"]), { ...(loginEnv ? { env: loginEnv } : {}), ...(signal ? { signal } : {}), timeoutMs: 15_000 });
+		const status = await runAgy(args(["--status"]), {
+			...(loginEnv ? { env: loginEnv } : {}),
+			...(signal ? { signal } : {}),
+			...(loginBin ? { bin: loginBin } : {}),
+			timeoutMs: 15_000,
+		});
 		this.assertEpoch(epoch);
 		if (status === 0) {
 			onProgress?.("Antigravity CLI is already signed in.");
@@ -1063,6 +1080,7 @@ export class AntigravityRuntime {
 			const code = await runAgy(args(manual ? ["--no-browser"] : []), {
 				...(loginEnv ? { env: loginEnv } : {}),
 				...(signal ? { signal } : {}),
+				...(loginBin ? { bin: loginBin } : {}),
 				timeoutMs: 10 * 60_000,
 				...(manual && manualInteraction ? {
 					interactive: {

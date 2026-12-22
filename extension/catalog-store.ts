@@ -193,26 +193,31 @@ export class CatalogStore {
       const modern = choices(selector(session, "model"));
       if (modern.length) {
         const usageMap = connection.contextUsage instanceof Map ? connection.contextUsage : undefined;
-        // agy acp emits usage_update.size asynchronously after session/new and
-        // whenever switching to a model with a different context window.
-        if (usageMap && !usageMap.get(session.sessionId)?.size) {
-          const deadline = Date.now() + 500;
-          while (!usageMap.get(session.sessionId)?.size && Date.now() < deadline) {
+        const sessionId = session.sessionId;
+        const waitForUsageSize = async (timeoutMs: number): Promise<void> => {
+          if (!usageMap || usageMap.get(sessionId)?.size) return;
+          const deadline = Date.now() + timeoutMs;
+          while (!usageMap.get(sessionId)?.size && Date.now() < deadline) {
             await new Promise<void>(resolve => setTimeout(resolve, 25));
           }
-        }
+        };
+        // agy acp emits usage_update.size asynchronously after session/new and
+        // whenever switching to a model with a different context window.
+        await waitForUsageSize(500);
+        const currentModel = selector(session, "model")?.currentValue;
         const models: AdvertisedModel[] = [];
         for (const option of modern) {
           // Model changes can alter reasoning choices; inspect each model's
           // confirmed configuration rather than sharing one global tier list.
           try {
-            await connection.setModel(session.sessionId, option.value);
-            if (usageMap) {
-              await new Promise<void>(resolve => setTimeout(resolve, 150));
-            }
-            const contextWindow = usageMap?.get(session.sessionId)?.size;
+            // A stale size from the previous model must not be attributed to
+            // the next model when the server emits no new usage_update.
+            if (usageMap && option.value !== currentModel) usageMap.delete(sessionId);
+            await connection.setModel(sessionId, option.value);
+            await waitForUsageSize(500);
+            const contextWindow = usageMap?.get(sessionId)?.size;
             models.push(advertisedRecord(
-              connection.getSessionState(session.sessionId),
+              connection.getSessionState(sessionId),
               option.value,
               option.name,
               contextWindow !== undefined ? { contextWindow } : undefined,

@@ -8,7 +8,7 @@ import test from "node:test";
 import type { TestContext } from "node:test";
 import { registerOmpAdapter } from "../extension/index.ts";
 import { keychain, secretService } from "../extension/auth-sync.ts";
-import type { TierConnection } from "../extension/runtime.mjs";
+import { AntigravityRuntime, type TierConnection } from "../extension/runtime.mjs";
 const realSetTimeout = globalThis.setTimeout;
 
 const MODEL_ID = "gemini-3.8-flash";
@@ -574,6 +574,7 @@ test("session_start returns while startup discovery is still waiting on ACP", as
 });
 
 test("account invalidation prevents an in-flight startup refresh from publishing", async t => {
+  t.mock.method(AntigravityRuntime.prototype, "loginGoogle", async () => {});
   const gate = Promise.withResolvers<void>();
   const handle = await startAdapter(t, {
     seedCache: false,

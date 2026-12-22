@@ -239,6 +239,41 @@ test("ACP-discovered contextWindow and maxTokens override static limits and vali
   assert.equal(readModels([{ modelId: "bad-float", name: "Bad", contextWindow: 8192.5 }]).length, 0);
 });
 
+test("CatalogStore does not attribute a previous model's usage size to a model without a new usage_update", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-catalog-stale-usage-"));
+  const contextUsage = new Map<string, { used: number; size: number; rev: number; promptStartRev: number }>();
+  try {
+    const store = new CatalogStore(
+      path.join(dir, "models-cache.json"),
+      {} as SessionCleanup,
+      async () => {},
+      () => [],
+      async () => {},
+      () => ({
+        contextUsage,
+        async initialize() { return { protocolVersion: 1, agentCapabilities: {}, authMethods: [] }; },
+        async authenticate() {},
+        async newSession() {
+          contextUsage.set("disc-stale", { used: 0, size: 1_048_576, rev: 1, promptStartRev: 0 });
+          return { sessionId: "disc-stale", ...state(["model-a", "model-b"]) };
+        },
+        async setModel() {},
+        getSessionState() { return state(["model-a", "model-b"]); },
+        async closeSession() { return true; },
+        async discardSession() {},
+        async close() {},
+      }) as unknown as TierConnection,
+    );
+    const models = projectCatalog(await store.discoverModels());
+    assert.deepEqual(models.map(m => [m.id, m.contextWindow]), [
+      ["model-a", 1_048_576],
+      ["model-b", 32_768],
+    ]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("CatalogStore captures dynamic contextWindow from usage_update during model discovery", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-catalog-usage-"));
   const contextUsage = new Map<string, { used: number; size: number; rev: number; promptStartRev: number }>();
