@@ -16,12 +16,16 @@ This is an independent adaptation, **NOT** an official Google or OMP integration
 
 > **Warning.** Use this adapter at your own risk. It is an independent, unofficial integration, not affiliated with or endorsed by Google or OMP. It can change or lose data, consume account quota, and break when upstream services change. Review the code and your account policies before using it in production.
 
-This plugin registers the OMP provider and API name `antigravity-acp-provider`. OMP 18.20+ reserves `antigravity-acp` for its built-in Antigravity provider, so the two can be installed side by side. Select this adapter's models as `antigravity-acp-provider/<model-id>`.
+This plugin registers the OMP provider and API name `antigravity-acp-provider`. OMP 19.8.9 includes a built-in Antigravity provider with the provider id `antigravity-cli` and API name `antigravity-acp`, so the two can be installed side by side. Select this adapter's models as `antigravity-acp-provider/<model-id>`.
 
 ## Features
 
 - All server-advertised models, including Claude, GPT-OSS and future IDs when the ACP endpoint advertises them.
-- CLI-first selection. When a usable `agy` CLI is on `PATH`, the adapter launches it through a generated `AGY_ACP_BIN` wrapper. The managed runtime is the fallback. An explicit `AGY_ACP_BIN` always wins.
+- Managed `agy` CLI as the primary managed runtime. The adapter installs the managed CLI from Google's manifest into `~/.local/opt/agy-cli/`, verifies the SHA-512, keeps versioned binaries, and updates in the background once per day. In `runtimeSource: auto`, an explicit `AGY_ACP_BIN` wins, then a usable `agy` CLI on `PATH`, then the managed CLI, then an installed legacy managed ACP `.par` runtime when managed CLI installation fails.
+- Primary Google login in an isolated profile. The adapter stores the primary login under `<stateDir>/profiles/primary` and registered accounts under `<stateDir>/accounts/<id>`. Legacy global file tokens and GCP ADC settings migrate non-destructively on startup. A logout marker blocks migration, and keychain-only legacy logins prompt for `/login`.
+- Google login validation and fail-fast guidance. The adapter resolves the login binary before runtime preparation, validates the authorization URL against `accounts.google.com` and the agy OAuth client id, validates pasted codes and callback URLs, bounds stdout and stderr to 64 KiB per stream, enforces a 60-second URL start timeout, and masks the prompt where the host supports secret input.
+- Local logout by default. `/antigravity-acp logout` and the OMP `/logout` follow-up clear only adapter-owned profiles, accounts, sessions and the OMP marker. `/antigravity-acp logout --global` also clears legacy global keychain, keyring, CLI token and ACP tree entries.
+- OMP 19.4.11+ account integration. The provider config includes `ProviderConfig.credentials` (a `CredentialSource`) that lends ready primary and registered accounts as non-secret marker logins, so OMP account selectors, pinning and rotation can see them while real tokens stay in adapter-owned files.
 - Per-model thinking levels, exposed only when the server confirms them. The offline catalog includes Gemini 3.x fallback models, Gemini 4 Hydrogen through `xhigh`, Helium, Argon, and known partner models; the first inference after an empty cache attempts real server discovery.
 - Opt-in OMP `@image` role for generating and editing images from any chat provider through Antigravity ACP.
 - OMP tools through an authenticated loopback MCP bridge, exposed to ACP as `omp_*` names.
@@ -29,7 +33,7 @@ This plugin registers the OMP provider and API name `antigravity-acp-provider`. 
 - ACP-native tools are disabled by default for strict OMP-only sessions; `/antigravity-acp native-tools prefer` restores them, and `native-tools search` keeps only native web search.
 - Native Antigravity searches through OMP's `@web` role, independent of the active chat model.
 - Standby ACP initialization coordinated with discovery, plus warm session reuse and guarded oldest-image history continuity.
-- `/login` plus `/antigravity-acp` account, usage and cleanup commands.
+- `/login` plus `/antigravity-acp` account, multi-account, usage and cleanup commands.
 - API-equivalent cost estimates from a model-ID rate table, not subscription billing. Native response usage takes precedence, with a read-only SQLite fallback for completed model steps when no supplemental usage query runs.
 - Long-running OMP tools survive the MCP request window through a relay. The model resumes the same result with `omp_await_result`; the control tool is a separate MCP server and never appears in OMP's tool list.
 - Permission requests are tied to the originating session, turn and tool call. Forged, conflicting or previous-turn identities fail closed, while normal requests still use OMP's human review.
@@ -45,20 +49,26 @@ The adapter is a Node.js OMP plugin. The table lists the configuration each plat
 
 | Platform | Configuration | Validation |
 | --- | --- | --- |
-| macOS on arm64 | `agy` on `PATH`, an explicit `AGY_ACP_BIN`, or the managed runtime in `~/.local/opt/agy-acp/`. Keychain lookups use `/usr/bin/security`. | Live: Gemini inference, MCP tools, steering, cancellation and continuation, local plugin linking. |
-| Linux | `agy` on `PATH`, an explicit `AGY_ACP_BIN`, or the managed runtime. Secret Service items (`antigravity-unified`, `antigravity`, `antigravity-acp`) are inspected and removed with `secret-tool` when libsecret is installed; otherwise the token file is authoritative. | Offline tests with synthetic fixtures. No live Linux plugin run in this environment. |
-| Windows | `agy.exe` on `PATH`, an explicit `AGY_ACP_BIN` pointing at your ACP command, or the generated `.cmd` wrapper. | Offline tests with synthetic `cmdkey` output. The supervisor wrapper and the full managed-runtime download have not been run on Windows. |
+| macOS on arm64 | `agy` on `PATH`, an explicit `AGY_ACP_BIN`, the managed `agy` CLI in `~/.local/opt/agy-cli/`, or the legacy managed ACP `.par` in `~/.local/opt/agy-acp/current/`. Legacy keychain entries are checked with `/usr/bin/security` only for detection, diagnostics and `logout --global`. | Live: Gemini inference, MCP tools, steering, cancellation and continuation, local plugin linking. |
+| Linux | `agy` on `PATH`, an explicit `AGY_ACP_BIN`, the managed `agy` CLI in `~/.local/opt/agy-cli/`, or the legacy managed ACP `.par` in `~/.local/opt/agy-acp/current/`. Legacy Secret Service items (`antigravity-unified`, `antigravity`, `antigravity-acp`) are detected and removed with `secret-tool` when libsecret is installed. Isolated profiles store credentials in files. | Offline tests with synthetic fixtures. No live Linux plugin run in this environment. |
+| Windows | `agy.exe` on `PATH`, an explicit `AGY_ACP_BIN` pointing at your ACP command, the managed `agy` CLI in `%USERPROFILE%\.local\opt\agy-cli\`, the legacy managed ACP `.exe` in `%USERPROFILE%\.local\opt\agy-acp\current\`, or the generated `.cmd` wrapper. | Offline tests with synthetic `cmdkey` output. The supervisor wrapper and the full managed-runtime download have not been run on Windows. |
 
 ### Credentials and keyrings
 
-Google browser consent works on every platform. The ACP server stores the result in its own credential store, and the adapter checks the same store for login readiness and logout.
+Google browser consent works on every platform. The adapter keeps the primary Google login in an isolated profile at `<stateDir>/profiles/primary` and each registered account in `<stateDir>/accounts/<id>`. `<stateDir>` is `~/.omp/agent/antigravity-acp-provider` unless OMP sets a different agent directory.
 
-- **macOS.** For a managed runtime using personal Google sign-in, the adapter checks the `gemini` / `antigravity-acp` keychain item. The `agy` CLI can also use `gemini` / `antigravity` or its unified `gemini` / `antigravity-unified` account. These attribute-only lookups do not prompt for the keychain password. Logout clears all three entries. If you select file storage for the managed runtime (`AGY_ACP_FORCE_FILE_STORAGE=1`), complete sign-in with that setting in effect so the runtime can write its own credential file. `account` can show an email address when a token file contains it.
-- **Linux.** Secret Service can hold the `service=gemini` items `antigravity-unified` (agy 1.6+), `antigravity`, and `antigravity-acp`. When `secret-tool` from libsecret is available, the adapter checks these entries and logout clears all three. `secret-tool` is not required: without it, or when the Secret Service cannot be reached, the adapter treats the keyring as absent instead of refusing to sign in. Login readiness then falls back to the token files under `~/.gemini/antigravity-acp/` and to `GEMINI_API_KEY`. Two shapes count as a login: `antigravity-oauth-token` (written by the CLI and copied by token sync) and `acp_token.json`. A login that exists only in Secret Service is not detected in that state; token-file and API-key inference still work. Because an unreachable keyring cannot hold a credential the server can read, `/login` proceeds rather than failing with an unconfirmed-removal error. A reachable item that survives removal still refuses the login.
-- **Windows.** The adapter checks the Credential Manager entries `LegacyGeneric:target=gemini:antigravity-acp`, `LegacyGeneric:target=gemini:antigravity-unified`, and `LegacyGeneric:target=gemini:antigravity` with `cmdkey`. This existence-only lookup does not read the secret. Logout removes these entries. The token file and `GEMINI_API_KEY` are also supported credential sources.
-- **Google Cloud (Application Default Credentials).** When `agy` is configured for a GCP project (`gcp.project` in `~/.gemini/antigravity-acp/settings.json`, or `GOOGLE_CLOUD_PROJECT`), the ACP server signs in with gcloud Application Default Credentials and stores nothing in the keychain or token files. On every platform, the adapter treats that as a ready login when the ADC file exists: `GOOGLE_APPLICATION_CREDENTIALS` when set, otherwise `application_default_credentials.json` under `CLOUDSDK_CONFIG` or the default gcloud config directory. Only file presence is checked; the server validates the credential. A recorded logout still masks this login.
+Health checks and inference run with `GEMINI_HOME` set to the selected profile and `AGY_ACP_FORCE_FILE_STORAGE=1`, so the ACP server writes token files in the profile. They keep the real `HOME`, so gcloud Application Default Credentials resolve the user's gcloud config. `agy login` runs with `HOME`, `USERPROFILE` and `GEMINI_HOME` pinned to the profile and with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` and `AGY_ACP_FORCE_FILE_STORAGE=1`.
 
-On Windows, CLI discovery searches for `agy.exe`, `agy.cmd`, `agy.bat`, and `agy`. Set `AGY_ACP_BIN` explicitly for an npm-generated `.cmd` shim. The `.cmd` supervisor wrapper has not been exercised on Windows.
+On startup, the adapter copies legacy global file tokens and GCP ADC settings into the primary profile without deleting the originals. A logout marker blocks this migration. A legacy login that exists only in a platform keychain, Secret Service or Credential Manager is not copied, so the adapter reports it and asks you to run `/login`. Platform stores are used only for legacy detection, diagnostics and explicit `logout --global` cleanup.
+
+- **macOS.** Legacy entries are `gemini` / `antigravity-acp`, `gemini` / `antigravity-unified` and `gemini` / `antigravity`. Attribute-only lookups with `/usr/bin/security` do not prompt for the keychain password. `logout --global` removes all three entries. `account` can show an email address when a token file contains it.
+- **Linux.** Legacy entries are the `service=gemini` Secret Service items `antigravity-unified`, `antigravity` and `antigravity-acp`. When `secret-tool` from libsecret is installed, the adapter checks them for legacy detection and `logout --global` removes them. `secret-tool` is not required. Without it, or when the Secret Service is unreachable, legacy keyring detection is skipped instead of blocking sign-in.
+- **Windows.** Legacy entries are the Credential Manager targets `LegacyGeneric:target=gemini:antigravity-acp`, `gemini:antigravity-unified` and `gemini:antigravity`. Existence-only lookups with `cmdkey` do not read the secret. `logout --global` removes these entries.
+- **Google Cloud (Application Default Credentials).** When `agy` is configured for a GCP project (`gcp.project` in the profile's `antigravity-acp/settings.json`, or `GOOGLE_CLOUD_PROJECT`), the ACP server signs in with gcloud Application Default Credentials and stores no token file. On every platform, the adapter treats that as a ready login when the ADC file exists: `GOOGLE_APPLICATION_CREDENTIALS` when set, otherwise `application_default_credentials.json` under `CLOUDSDK_CONFIG` or the default gcloud config directory. Only file presence is checked; the server validates the credential. A recorded logout still masks this login.
+
+`GEMINI_API_KEY` and a Gemini API key saved in OMP's auth store remain supported on every platform.
+
+On Windows, CLI discovery searches for `agy.exe`, `agy.cmd`, `agy.bat` and `agy`. Set `AGY_ACP_BIN` explicitly for an npm-generated `.cmd` shim. The `.cmd` supervisor wrapper has not been exercised on Windows.
 
 ## Install: for human
 
@@ -69,7 +79,7 @@ Follow these steps in order. The whole flow takes a few minutes, plus Google's s
 - OMP is installed and `omp --version` works.
 - Node.js 22.19 or newer (`node --version`) and npm are on `PATH`; the marketplace launcher uses them on first load.
 - A supported platform: macOS, Linux or Windows. [Supported platforms](#supported-platforms) lists what each one accepts and what has been validated.
-- Internet access when no usable `agy` CLI is installed. The managed fallback downloads separately (about 383 MiB on macOS) into `~/.local/opt/agy-acp/`.
+- Internet access when the adapter needs to download the managed `agy` CLI into `~/.local/opt/agy-cli/` or, when configured, the legacy managed ACP runtime. In `runtimeSource: auto`, you do not need to install the `agy` CLI manually.
 
 ### 2. Install exactly one adapter
 
@@ -96,7 +106,13 @@ The provider registers at startup. Restart every running OMP process so they agr
 
 ### 4. Sign in
 
-Run `/login`, choose **Google Antigravity (ACP)**, and complete Google's consent in the browser. The adapter runs `agy login`, so the `agy` CLI must be installed. On a headless or SSH session it runs `agy login --no-browser` and prompts for the authorization code or callback URL. Set `OMP_ACP_LOGIN_MODE` to `manual` or `browser` to override the automatic choice. Alternatively, add the **Antigravity Gemini API key** method in `/login` and paste a Gemini API key, or export `GEMINI_API_KEY` before starting OMP. On Linux, keyring requirements are covered under [Supported platforms](#supported-platforms).
+Run `/login`, choose **Google Antigravity (ACP)**, and complete Google's consent in the browser. The adapter resolves the login binary first and fails with guidance when none is usable. In `runtimeSource: auto`, it uses `agy` from `PATH` or the managed CLI at `~/.local/opt/agy-cli/`, and downloads the managed CLI if needed. `runtimeSource: managed` requires the installed managed CLI, and `runtimeSource: cli` requires `agy` on `PATH`. Set `OMP_ACP_LOGIN_BIN` to point at a specific `agy` executable.
+
+On a headless or SSH session the adapter runs `agy login --no-browser`, shows the validated Google authorization URL, and prompts for the authorization code or callback URL with masked input where the host supports it. Set `OMP_ACP_LOGIN_MODE` to `manual` or `browser` to override the automatic choice.
+
+The primary login is stored in `<stateDir>/profiles/primary` with file storage. On OMP 19.4.11 or newer, ready primary and registered accounts appear in OMP's account selector and can be pinned or rotated. Default `/antigravity-acp logout` clears only adapter-owned profiles, accounts, sessions and the OMP marker. Use `/antigravity-acp logout --global` to also remove legacy global keychain, keyring, CLI token and ACP tree entries.
+
+Alternatively, add the **Antigravity Gemini API key** method in `/login` and paste a Gemini API key, or export `GEMINI_API_KEY` before starting OMP. On Linux, legacy keyring requirements are covered under [Supported platforms](#supported-platforms).
 
 ### 5. Load models and pick one
 
@@ -134,11 +150,13 @@ To remove the installed plugin, use `omp plugin uninstall omp-antigravity-acp-pr
 | Symptom | Check |
 | --- | --- |
 | `omp: command not found` | This is an OMP plugin. Install OMP first; there is no standalone CLI. |
-| No models after `/antigravity-acp refresh` | Run `/antigravity-acp account` to confirm both sides are signed in, then retry with internet access. ACP can advertise fewer models than the Antigravity app. If OMP has an `enabledModels` whitelist, refresh adds `antigravity-acp-provider/*` to it; restart OMP or reopen `/model` when the picker was already open. |
-| Two Antigravity providers appear | That is expected on OMP 18.20+: the built-in `antigravity-acp` provider and this plugin's `antigravity-acp-provider` coexist. Remove only a second copy of this adapter (`antigravity-acp-omp`, the upstream Pi extension, or a duplicate npm install), then restart OMP. |
+| No models after `/antigravity-acp refresh` | Run `/antigravity-acp account` to confirm the isolated profile or a registered account is signed in. If it reports a legacy global login, run `/login` to move it into the isolated profile. Then retry with internet access. ACP can advertise fewer models than the Antigravity app. If OMP has an `enabledModels` whitelist, refresh adds `antigravity-acp-provider/*` to it; restart OMP or reopen `/model` when the picker was already open. |
+| Login fails with no usable binary | Install `agy` on `PATH`, run `/antigravity-acp update` to install the managed `agy` CLI, or set `runtimeSource` to `auto` or `managed`. Set `OMP_ACP_LOGIN_BIN` only to override the login executable. |
+| `account`, `accounts`, `status` or `doctor` reports a legacy login | The adapter found a legacy global file token, keychain, Secret Service or Credential Manager entry. Run `/login` to move file logins into the isolated profile. Keychain-only logins require a fresh `/login`. Run `/antigravity-acp logout --global` to remove legacy entries. |
+| Two Antigravity providers appear | That is expected. In OMP 19.8.9 the built-in Antigravity provider id is `antigravity-cli` and its API name is `antigravity-acp`. This plugin registers `antigravity-acp-provider`. Remove only a second copy of this adapter (`antigravity-acp-omp`, the upstream Pi extension, or a duplicate npm install), then restart OMP. |
 | Login opens the wrong Google account | Both login paths always start a fresh sign-in. Choose the intended account (or "Use another account") on Google's consent screen. |
 | Default `disabled` native-tool mode rejects the session | The official runtime must advertise system-append support (1.4.1+). Upgrade the runtime or run `/antigravity-acp native-tools prefer`. |
-| The first request is slow | Runtime download and cold ACP start happen once; later turns reuse the warm session. |
+| The first request is slow | Managed CLI or runtime download and cold ACP start happen once; later turns reuse the warm session. |
 | A tool call returns a relay notice | The model should call `omp_await_result` with the notice's `call_id`. Lower `OMP_ACP_TOOL_RELAY_MS` or set it to `0` to disable relay. |
 
 ## Install: for agents
@@ -147,23 +165,25 @@ The installation runbook is in [AGENT_INSTALL.md](AGENT_INSTALL.md). Hand that f
 
 ## ACP server channels and selection
 
-Google ships the same ACP server through two channels. The adapter chooses one at every OMP startup.
+The adapter chooses one ACP server at every OMP startup from three sources.
 
-- **`agy` CLI.** Preferred whenever `agy` or `agy.exe` is on `PATH` and `agy acp --version` returns a semantic version. The adapter writes `agy-acp-cli.sh` or `agy-acp-cli.cmd` and points `AGY_ACP_BIN` at that wrapper.
-- **Managed runtime.** The registry-signed release in `~/.local/opt/agy-acp/`. It is the fallback when the CLI is missing or unusable.
+- **`agy` CLI on `PATH`.** Preferred in `auto` whenever `agy` or `agy.exe` is on `PATH` and `agy acp --version` returns a semantic version. The adapter writes `agy-acp-cli.sh` or `agy-acp-cli.cmd` and points `AGY_ACP_BIN` at that wrapper. On Windows, a native `agy.exe` launches directly.
+- **Managed `agy` CLI.** Installed from Google's manifest into `~/.local/opt/agy-cli/versions/<version>-<hash>-<id>/`. Each download is SHA-512 verified against the manifest, the installed binary is verified before launch, and old versions are pruned. In `auto`, this is the managed runtime when no usable `PATH` CLI exists. If it is missing or unusable, `auto` installs it before use. In `runtimeUpdates: automatic`, a working managed CLI checks for a newer release in the background at most once per day.
+- **Legacy managed ACP `.par`.** The registry-signed release in `~/.local/opt/agy-acp/current/`. In `auto`, it is used only when managed CLI installation or probing fails and a legacy `.par` is already installed. `runtimeSource: managed-acp` selects it directly. A pinned `runtimeSource: managed` also falls back to it when the managed `agy` CLI is missing. It is never downloaded on its own.
   The bundled signed manifest may select 1.3.0 until Google's newer release is approved. System-append routing and the default `native-tools disabled` require 1.4.1 or newer; on 1.3.0, upgrade or run `/antigravity-acp native-tools prefer`.
 
 Selection order:
 
 1. An explicit non-wrapper `AGY_ACP_BIN` wins. The adapter's generated wrapper is not a user override.
-2. If `runtimeSource` is `cli` or `managed`, the adapter uses that source exclusively. A missing pinned source fails the first ACP use and is not downloaded.
-3. If `runtimeSource` is `auto`, a usable CLI wins, even when its version is older than the managed runtime.
-4. In `auto`, if the CLI is missing or unusable, the adapter uses the managed runtime. If the managed runtime is missing, it downloads it from Google's registry.
-5. In `auto`, if writing the CLI wrapper or runtime record fails, the adapter falls back to the managed runtime.
+2. `runtimeSource: cli` requires a usable `agy` CLI on `PATH`. A missing or unusable CLI fails the first ACP use and downloads nothing.
+3. `runtimeSource: managed` uses the installed managed `agy` CLI. If the managed CLI is missing and a legacy managed ACP `.par` is installed, it falls back to the legacy `.par`. If neither is available, the first ACP use fails and nothing is downloaded on its own. `/antigravity-acp update` installs or repairs the managed CLI.
+4. `runtimeSource: managed-acp` requires an installed legacy managed ACP `.par` in `~/.local/opt/agy-acp/current/`. A missing runtime fails the first ACP use and does not download on its own.
+5. In `auto`, a usable `agy` CLI on `PATH` wins, even when its version is older than the managed CLI. If writing the CLI wrapper or runtime record fails, selection falls through.
+6. In `auto`, the adapter uses the managed `agy` CLI when it is installed and usable. When it is missing or unusable, the adapter installs it from Google's manifest. If installation or probing fails and a legacy managed ACP `.par` is installed, the adapter uses the legacy `.par`.
 
-The adapter never installs the `agy` CLI. It downloads the managed runtime only in `auto` when no usable CLI is selected. Inference and quota use the same selection.
+Inference and quota use the same selection.
 
-`OMP_ACP_AGENT` sets a process-wide default agent for new CLI-launched ACP sessions. Set it before creating a new OMP session. Unset or empty preserves the default agy agent. Changing it requires a new OMP session. Restarting OMP and resuming an old conversation is not enough because agy retains the original agent on resumed conversations. The variable does not provide per-subagent dynamic selection. When set, it takes precedence over the generated `omp-acp-bridge` agent used by `nativeTools: disabled`, so the selected agent's own tool configuration applies instead of the tool-less bridge. For custom agents, agy controls command availability. An explicit non-wrapper `AGY_ACP_BIN` override and the managed runtime do not consume this variable.
+`OMP_ACP_AGENT` sets a process-wide default agent for new CLI-launched ACP sessions. Set it before creating a new OMP session. Unset or empty preserves the default agy agent. Changing it requires a new OMP session. Restarting OMP and resuming an old conversation is not enough because agy retains the original agent on resumed conversations. The variable does not provide per-subagent dynamic selection. When set, it takes precedence over the generated `omp-acp-bridge` agent used by `nativeTools: disabled`, so the selected agent's own tool configuration applies instead of the tool-less bridge. For custom agents, agy controls command availability. An explicit non-wrapper `AGY_ACP_BIN` override and the legacy managed ACP `.par` runtime do not consume this variable.
 
 On the first session start after OMP launches, the adapter attempts one background model refresh. A successful refresh re-registers the provider so newly advertised models and their API-equivalent rates become available. If login or ACP startup fails, the cached catalog remains usable and `/antigravity-acp refresh` still forces a refresh. Before a cache exists, the offline catalog advertises Gemini 3.x fallback models, Hydrogen (`low`, `medium`, `high`, `xhigh`), Argon and known partner models rather than treating those unverified entries as a completed server discovery. The first real inference then attempts discovery and updates the registered catalog.
 
@@ -192,19 +212,20 @@ Create or edit `~/.omp/agent/antigravity-acp-provider/config.json`:
 }
 ```
 
-`permissions` accepts `default`, `auto_edit`, `yolo`, or `follow`. `runtimeUpdates` accepts `automatic`, `notify`, or `manual` (`off` is accepted as `manual`). `runtimeSource` accepts `auto`, `cli`, or `managed`. `nativeTools` accepts `prefer`, `disabled`, or `search`. `usageMode` accepts `auto` or `off`. `debugToolUpdates` and `diagnostics` are config-only booleans (`diagnostics` stage latencies and rebuild reasons appear in `/antigravity-acp doctor`); `sharedDaemon` is a boolean configured here or via `/antigravity-acp shared-daemon on|off` (and overridden by `OMP_ACP_SHARED_DAEMON`). Missing fields use these defaults: `permissions: "follow"`, `runtimeUpdates: "automatic"`, `runtimeSource: "auto"`, `nativeTools: "disabled"`, `debugToolUpdates: false`, `usageMode: "off"`, `diagnostics: false`, and `sharedDaemon: false`.
+`permissions` accepts `default`, `auto_edit`, `yolo`, or `follow`. `runtimeUpdates` accepts `automatic`, `notify`, or `manual` (`off` is accepted as `manual`). `runtimeSource` accepts `auto`, `cli`, `managed`, or `managed-acp`. `nativeTools` accepts `prefer`, `disabled`, or `search`. `usageMode` accepts `auto` or `off`. `debugToolUpdates` and `diagnostics` are config-only booleans (`diagnostics` stage latencies and rebuild reasons appear in `/antigravity-acp doctor`); `sharedDaemon` is a boolean configured here or via `/antigravity-acp shared-daemon on|off` (and overridden by `OMP_ACP_SHARED_DAEMON`). Missing fields use these defaults: `permissions: "follow"`, `runtimeUpdates: "automatic"`, `runtimeSource: "auto"`, `nativeTools: "disabled"`, `debugToolUpdates: false`, `usageMode: "off"`, `diagnostics: false`, and `sharedDaemon: false`.
 
 `follow` re-evaluates OMP's effective approval mode during turns, session switches, permission prompts, and the `status`, `doctor`, `login`, `refresh`, `account`, and `permissions follow` commands. Explicit OMP CLI `--approval-mode` and `--auto-approve` flags take precedence, followed by `--config` overlays (last one wins), project `.omp` settings, and the active agent config. The adapter maps `yolo` to `yolo`, `write` to `auto_edit`, and both ask modes to `default`.
 
 Slash commands write the command-backed fields and keep the legacy setting files in sync. Context budgets remain in `context.json`; cleanup policy remains in `cleanup.json`.
 
-- `auto` uses the CLI first and falls back to the managed runtime. If no usable CLI exists, it downloads the managed runtime.
-- `cli` requires a usable `agy` CLI. If the CLI is missing or unusable, the first ACP use fails and nothing is downloaded.
-- `managed` requires the managed runtime. If it is missing, the first ACP use fails and nothing is downloaded.
+- `auto` uses a usable `agy` CLI on `PATH` first, then the managed `agy` CLI. If the managed CLI is missing or unusable, it installs it from Google's manifest. If that fails and a legacy managed ACP `.par` is installed, it uses the legacy `.par`.
+- `cli` requires a usable `agy` CLI on `PATH`. If the CLI is missing or unusable, the first ACP use fails and nothing is downloaded.
+- `managed` uses the installed managed `agy` CLI. If the managed CLI is missing and a legacy managed ACP `.par` is installed, it falls back to the legacy `.par`. If neither is available, the first ACP use fails and nothing is downloaded on its own. `/antigravity-acp update` installs or repairs the managed CLI.
+- `managed-acp` requires an installed legacy managed ACP `.par` in `~/.local/opt/agy-acp/current/`. If it is missing, the first ACP use fails and nothing is downloaded.
 
-A pinned source never falls back to the other channel and never downloads it. An explicit non-wrapper `AGY_ACP_BIN` still wins over this setting. If `PI_CODING_AGENT_DIR` is set, use its actual path for `config.json`. Other `runtimeSource` values fail provider startup.
+A pinned source never downloads on its own. `managed` may fall back to an already-installed legacy `.par` when the managed CLI is missing; `cli` and `managed-acp` never fall back. An explicit non-wrapper `AGY_ACP_BIN` still wins over this setting. If `PI_CODING_AGENT_DIR` is set, use its actual path for `config.json`. Other `runtimeSource` values fail provider startup.
 
-With `runtimeUpdates: "automatic"`, a working managed runtime checks for a newer signed release in the background at most once per day; it never waits on the network before a turn. The recorded payload hashes are verified before the runtime can start, a damaged payload is repaired inline, and a damaged newer-than-approved payload fails readiness without a downgrade. Background update failures are reported in the runtime setup status. `/antigravity-acp update` forces an immediate check and repair.
+With `runtimeUpdates: "automatic"`, a working managed `agy` CLI checks Google's manifest for a newer release in the background at most once per day and installs a SHA-512 verified update; it never waits on the network before a turn. The legacy managed ACP `.par` keeps its signed-manifest update path: recorded payload hashes are verified before it can start, a damaged payload is repaired inline, and a damaged newer-than-approved payload fails readiness without a downgrade. Background update failures are reported in the runtime setup status. `/antigravity-acp update` forces an immediate check and install or repair for the managed channel selected by `runtimeSource`.
 
 ### Shared ACP daemon (opt-in)
 
@@ -216,11 +237,11 @@ By default, each OMP process spawns its own supervised ACP server process. When 
 - **Recovery and logout.** If the daemon crashes, the next connection checks for a surviving upstream process and stops its tree before starting a replacement. Logout and fresh `/login` confirm both processes have exited before removing credentials. If the OS cannot verify ownership of a process that needs a forced stop, close it manually and retry.
 - **Status.** `/antigravity-acp status` reports active shared daemon PID, client count, and session count when enabled.
 
-Session storage follows the server's own `--app_data_dir`. The generated wrapper pins `antigravity-acp` — the managed runtime's own default — so CLI-launched ACP sessions land in `~/.gemini/antigravity-acp/`, where `/antigravity-acp cleanup` and session ownership tracking operate. Personal `agy` CLI chats stay in `~/.gemini/antigravity-cli/` and are never read or deleted by the adapter. `GEMINI_HOME` relocates the adapter's ACP tree and the token-sync source. An isolated account profile uses its own home for `HOME` and `GEMINI_HOME`, so its CLI token stays under `<accountHome>/.gemini/antigravity-cli/` and is copied into that profile's ACP stores. A logout marker blocks later CLI-token sync until a fresh sign-in.
+Session storage follows the server's own `--app_data_dir`. Generated CLI wrappers and managed `agy` CLI launches pin `antigravity-acp`, so adapter ACP sessions land in the selected profile's `antigravity-acp` tree, where `/antigravity-acp cleanup` and session ownership tracking operate. The primary profile uses `GEMINI_HOME=<stateDir>/profiles/primary`; registered accounts use `<stateDir>/accounts/<id>`. Personal `agy` CLI chats under the real home stay in `~/.gemini/antigravity-cli/` and are never read or deleted by the adapter. Legacy global trees are read only for migration and removed only by `logout --global`. An isolated profile pins `HOME` and `GEMINI_HOME` for `agy login`, so its CLI token stays under `<profileHome>/.gemini/antigravity-cli/` and is copied into that profile's ACP stores. A logout marker blocks later CLI-token sync until a fresh sign-in.
 
 The active channel and its versions are recorded in `~/.omp/agent/antigravity-acp-provider/acp-runtime-source.json` whenever the CLI is chosen.
 
-Permission IDs differ between the channels. Managed ACP 1.4.5 supports `default`, `auto_edit`, and `yolo` directly. CLI ACP 1.5.3 advertises `default`, `accept-edits`, and `plan` instead. The adapter maps `auto-edit` to `accept-edits`. For `yolo`, it selects wire mode `default` and passes the CLI's official `--dangerously-skip-permissions` flag. This preserves auto-approval instead of substituting `accept-edits`. A change to explicit or followed permissions that affects process-level auto-approval prevents a mismatched process from serving requests under the new policy. An explicit `AGY_ACP_BIN` is left unchanged.
+Permission IDs differ between the channels. The legacy managed ACP 1.4.5 supports `default`, `auto_edit`, and `yolo` directly. CLI ACP 1.5.3 advertises `default`, `accept-edits`, and `plan` instead. The adapter maps `auto-edit` to `accept-edits`. For `yolo`, it selects wire mode `default` and passes the CLI's official `--dangerously-skip-permissions` flag. This preserves auto-approval instead of substituting `accept-edits`. A change to explicit or followed permissions that affects process-level auto-approval prevents a mismatched process from serving requests under the new policy. An explicit `AGY_ACP_BIN` is left unchanged.
 
 CLI ACP 1.5.3 omits `mcpCapabilities` from its initialization response, but it still discovers HTTP MCP servers and calls `tools/list`. The adapter normalizes this capability for that server identity so OMP tools remain available. CLI 1.5.3 reports no audio input, while the adapter's model catalog already limits input to text and images.
 
@@ -230,7 +251,7 @@ ACP may report live occupancy with `usage_update`. On a warm session, OMP can us
 
 Use an OMP build that supports isolated compaction summaries and provider-directed recovery for these continuity guarantees. Local `/compact` summaries get a separate ACP session and do not replace the warm conversation. After a clean server-side ACP compaction completes, OMP instructions are re-applied on the next warm turn (via in-place `resumeSession` when supported, or via an embedded instructions resource fallback) without forcing a cold history rebuild.
 
-The estimate is a heuristic, not a server measurement. To use managed ACP when exact occupancy matters, set `AGY_ACP_BIN` to the managed binary. CLI-first selection does not switch automatically. In this source checkout, `scripts/with-managed-context.sh` starts OMP with the installed managed binary while preserving an explicit `AGY_ACP_BIN`. Run `/antigravity-acp refresh` afterward to inspect the models that runtime actually advertises.
+The estimate is a heuristic, not a server measurement. To use the managed runtime when exact occupancy matters, set `AGY_ACP_BIN` to the managed binary or set `runtimeSource: "managed"`. `auto` prefers a usable `PATH` CLI even when the managed CLI is newer. In this source checkout, `scripts/with-managed-context.sh` starts OMP with the installed legacy managed ACP binary while preserving an explicit `AGY_ACP_BIN`. Run `/antigravity-acp refresh` afterward to inspect the models that runtime actually advertises.
 
 Keep `compaction.autoContinue` enabled for normal long-running work. The false context rollover was fixed at the occupancy signal, not by disabling automatic continuation.
 
@@ -268,20 +289,22 @@ Use the `/antigravity-acp ` prefix once, followed by a row below. For example, `
 
 | Subcommand | Purpose |
 | --- | --- |
-| *(none)* or `status` | Show login readiness, negotiated runtime/native channel when available, permission policy, native tools, non-empty usage records and active sessions. Requested and wire permissions share one row when they differ. Empty process details are omitted; runtime/API warnings remain visible. |
-| `account` | Show the signed-in account, ACP authentication and non-secret OMP marker. Token ownership, logout behavior and account/store inconsistencies are not hidden. |
-| `login` | Start a fresh Google authorization. |
-| `logout` | Clear Antigravity credentials, saved sessions and the OMP marker. |
+| *(none)* or `status` | Show login readiness, negotiated runtime/native channel when available, permission policy, native tools, non-empty usage records and active sessions. Reports a legacy global login when the isolated profile is not ready. Requested and wire permissions share one row when they differ. Empty process details are omitted; runtime/API warnings remain visible. |
+| `account` | Show the signed-in account, ACP authentication, credential storage, non-secret OMP marker and logout scope. Reports a legacy global login with the `/login` and `logout --global` options. Token ownership, logout behavior and account/store inconsistencies are not hidden. |
+| `accounts` | List the selector strategy, cooldown, primary profile, legacy login hint, and each registered account with readiness and quota cooldown. |
+| `add` `[account-id]` or `login [account-id]` | Start a fresh Google authorization. Pass an account ID to target a registered account. Manual login validates the authorization URL and pasted code or callback URL, and masks the prompt where the host supports secret input. |
+| `use` `<account-id>` | Make a registered account active for requests without an account marker. |
+| `logout` `[account-id\|--global]` | Local logout clears adapter-owned profiles, accounts, saved sessions and the OMP marker. Pass an account ID to remove one registered account. `--global` also clears legacy global keychain, keyring, CLI token and ACP tree entries. OMP `/logout` runs the same local cleanup. |
 | `refresh` | Discover and cache advertised models, then list the refreshed IDs. |
-| `update` `[check]` | Check for or install/repair the signed managed ACP runtime (no-op for externally managed `cli`/`env` runtimes). |
-| `doctor` | Read-only diagnostic report covering runtime source/version, auth readiness, policies, shared daemon, tool omission audit, cleanup, and optional `diagnostics` stats without spawning ACP. |
+| `update` `[check]` | Check for or install/repair the managed runtime selected by `runtimeSource`. `auto` and `managed` use the managed `agy` CLI and its Google manifest; `managed-acp` uses the legacy signed ACP `.par`. Externally managed `cli` and `env` runtimes are reported and left unchanged; a pinned `cli` source with no usable CLI fails. |
+| `doctor` | Read-only diagnostic report covering runtime source/version, auth readiness, legacy login hint, policies, shared daemon, tool omission audit, cleanup, and optional `diagnostics` stats without spawning ACP. |
 | `usage` | Show configured → effective supplemental-query mode (`OMP_ACP_USAGE=off` forces `off`) and only populated per-connection context, compaction and accounting details. |
 | `usage auto` | Query supplemental usage after each reply. Context occupancy updates remain enabled. |
 | `usage off` | Skip supplemental queries without disabling context occupancy updates. |
 
-Quota results use a 60-second cache. When the adapter selects the CLI, the automatic quota query runs the CLI's print-mode `/usage` command with the same `--app_data_dir` as the CLI ACP wrapper. When it selects managed ACP, the query uses a short-lived ACP session. An explicit `AGY_ACP_BIN` remains authoritative. If an ACP runtime does not advertise `usage`, the adapter reports the limitation without sending a model prompt. Usage counters from temporary ACP sessions are excluded.
+Quota results use a 60-second cache. When the adapter selects the `PATH` CLI or managed `agy` CLI, the automatic quota query runs the CLI's print-mode `/usage` command with the same `--app_data_dir` as the ACP launch. When it selects the legacy managed ACP `.par`, the query uses a short-lived ACP session. An explicit `AGY_ACP_BIN` remains authoritative. If an ACP runtime does not advertise `usage`, the adapter reports the limitation without sending a model prompt. Usage counters from temporary ACP sessions are excluded.
 
-OMP's built-in `omp usage`, interactive `/usage`, and the statusline `usage` segment read the same quota through the provider's registered usage source. The adapter uses the CLI `/usage` command first and queries an installed managed runtime only when the user is signed in. A usage probe never downloads a runtime. Statusline selects the active model's limit group when that group maps to one model. Multi-model groups remain visible in `/usage`.
+OMP's built-in `omp usage`, interactive `/usage`, and the statusline `usage` segment read the same quota through the provider's registered usage source. The adapter uses the CLI `/usage` command first and queries an installed legacy managed ACP runtime only when the user is signed in. A usage probe never downloads a runtime. Statusline selects the active model's limit group when that group maps to one model. Multi-model groups remain visible in `/usage`.
 
 ### Advanced maintenance
 
@@ -362,7 +385,7 @@ A `refusal` stop reason is reported as an explicit provider refusal. An empty `e
 ## Limitations vs direct OAuth
 
 - No direct model API endpoint or reverse-proxy mode.
-- Credentials come from the ACP server's own stores: Google browser consent, `GEMINI_API_KEY`, or a Gemini API key saved in OMP's auth store. Raw OAuth tokens supplied by hand and service accounts are not accepted. Keyring access is limited to what the adapter can inspect; see [Supported platforms](#supported-platforms).
+- Credentials come from adapter-owned isolated profile files (Google browser consent and legacy file-token migration), gcloud Application Default Credentials, `GEMINI_API_KEY`, or a Gemini API key saved in OMP's auth store. Raw OAuth tokens supplied by hand and service accounts are not accepted. Legacy platform keychain, Secret Service and Credential Manager entries are inspected only for legacy detection and `logout --global` cleanup; see [Supported platforms](#supported-platforms).
 - Usage and quota through a key saved in OMP's auth store can be incomplete, because the host usage provider is not passed that credential.
 - Only models advertised by the ACP server are available.
 - Only thinking levels confirmed by the ACP server are selectable.
@@ -371,7 +394,7 @@ A `refusal` stop reason is reported as an explicit provider refusal. An empty `e
 - No guaranteed prompt-cache hits, cache discounts, or identical tokenization.
 - No full native history or hidden reasoning across a cold rebuild; server-side compaction is outside adapter control.
 - No configurable per-tool native allowlist; `native-tools` supports `prefer`, `disabled`, and a fixed `search` allowlist for native web search, and global MCP servers remain.
-- No standalone client; a usable ACP server, either the `agy` CLI or the managed runtime, is required.
+- No standalone client; a usable ACP server, either the `agy` CLI (from `PATH` or the managed CLI) or the legacy managed ACP runtime, is required.
 
 Detailed behavior, advanced settings and limitations: [CHANGELOG.md](CHANGELOG.md).
 

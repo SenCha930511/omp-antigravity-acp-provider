@@ -243,11 +243,13 @@ test("account, status and login read keyring health instead of a Promise", async
     const account = fixture.notices.at(-1)!;
     assert.match(account, /Google account:\s+signed in[^\n]*system keyring/);
     assert.match(account, /ACP authentication:\s+oauth-refreshable · oauth-personal/);
+    assert.match(account, /Logout:.*--global also clears the legacy global agy keychain, keyring and CLI token/);
     assert.doesNotMatch(account, /undefined|\[object Promise\]/);
 
     await fixture.handler("status", fixture.ctx);
     const status = fixture.notices.at(-1)!;
     assert.match(status, /Login:\s+ready/);
+    assert.match(status, /Logout:.*--global also clears the legacy global agy keychain, keyring and CLI token/);
     assert.doesNotMatch(status, /not ready|undefined|\[object Promise\]/);
 
     let freshLogins = 0;
@@ -266,15 +268,35 @@ test("account, status and login read keyring health instead of a Promise", async
     assert.match(login, /ACP auth: oauth-refreshable \(oauth-personal\)/);
     assert.doesNotMatch(login, /undefined|\[object Promise\]/);
 
+    let logoutCalls = 0;
+    let logoutOptions: { global?: boolean } | undefined;
     fixture.deps.auth = {
       watchOmpCredentials() {},
-      performCommandLogout: async () => ({ keychainRemoved: false, keyringRemoved: true, ompMarker: "removed" }),
+      performCommandLogout: async (_ctx: unknown, options?: { global?: boolean }) => {
+        logoutCalls++;
+        logoutOptions = options;
+        return options?.global
+          ? { keychainRemoved: false, keyringRemoved: true, ompMarker: "removed" }
+          : { keychainRemoved: undefined, keyringRemoved: undefined, ompMarker: "removed" };
+      },
     } as unknown as CommandControllerDeps["auth"];
     await fixture.handler("logout", fixture.ctx);
+    assert.equal(logoutCalls, 1);
+    assert.equal(logoutOptions, undefined, "bare logout stays local");
     const logout = fixture.notices.at(-1)!;
-    assert.match(logout,
+    assert.equal(logout,
+      "Antigravity ACP: logged out — Google credentials, saved ACP sessions and the OMP marker record cleared.");
+    assert.doesNotMatch(logout, /keychain|keyring|synthetic|refresh_token|token=/);
+    await fixture.handler("logout --global", fixture.ctx);
+    assert.equal(logoutCalls, 2);
+    assert.deepEqual(logoutOptions, { global: true });
+    const globalLogout = fixture.notices.at(-1)!;
+    assert.match(globalLogout,
       /logged out — Google credentials, saved ACP sessions, the system keyring entry and the OMP marker record cleared/);
-    assert.doesNotMatch(logout, /synthetic|refresh_token|token=/);
+    assert.doesNotMatch(globalLogout, /synthetic|refresh_token|token=/);
+    for (const bad of ["logout --global acct-a", "logout acct-a --global", "logout --global extra"]) {
+      await assert.rejects(fixture.handler(bad, fixture.ctx), /Usage: \/antigravity-acp logout \[account-id\|--global\]/);
+    }
     await assert.rejects(fixture.handler("quota", fixture.ctx), /Usage:/,
       "the removed quota subcommand must stay removed next to the auth commands");
   } finally {
@@ -697,6 +719,10 @@ test("argument completions filter by prefix, ignore case, and chain fixed values
   assert.equal(complete("status x"), null);
   assert.equal(complete("refresh "), null);
   assert.equal(complete("login x"), null);
+  assert.deepEqual(items("logout ").map(item => item.label), ["--global"]);
+  assert.equal(items("logout ")[0]!.value, "logout --global ");
+  assert.deepEqual(items("logout --g").map(item => item.label), ["--global"]);
+  assert.equal(complete("logout x"), null);
   for (const removed of ["quota", "tools", "diagnostics", "debug"]) {
     assert.equal(complete(removed), null, `${removed} is no longer a subcommand`);
   }
@@ -845,7 +871,22 @@ test("update and update check report status and reject invalid arguments", async
   await fixture.handler("update", fixture.ctx);
   assert.ok(fixture.notices.some(n => n.includes("Verified signed runtime manifest.")));
   assert.match(fixture.notices.at(-1)!, /Antigravity ACP runtime update/);
+  assert.match(fixture.notices.at(-1)!, /Channel:\s+managed/);
   assert.match(fixture.notices.at(-1)!, /Changed:\s+yes/);
+
+  fixture.deps.updateManagedRuntime = async ({ checkOnly }) => ({
+    mode: checkOnly ? "check" : "update",
+    channel: "managed-acp",
+    installedVersion: "1.4.5",
+    approvedVersion: "1.4.5",
+    latestVersion: "1.4.5",
+    updateAvailable: false,
+    approvalPending: false,
+    changed: false,
+    message: "Managed ACP runtime is up to date with the signed manifest.",
+  });
+  await fixture.handler("update check", fixture.ctx);
+  assert.match(fixture.notices.at(-1)!, /Channel:\s+managed-acp/);
 
   await assert.rejects(fixture.handler("update force", fixture.ctx), /Usage: \/antigravity-acp update \[check\]/);
   await assert.rejects(fixture.handler("update check extra", fixture.ctx), /Usage: \/antigravity-acp update \[check\]/);
@@ -885,6 +926,7 @@ test("doctor produces a read-only diagnostic report without starting a runtime",
   assert.match(report, /^Antigravity ACP doctor \(read-only\)/);
   assert.match(report, /Channel:\s+cli/);
   assert.match(report, /CLI version:\s+1\.5\.30/);
+  assert.match(report, /Logout:.*--global also clears the legacy global agy keychain, keyring and CLI token/);
   assert.match(report, /Omitted broken_tool:\s+schema omitted \(unsupported\)/);
   assert.match(report, /runtime\.prepare:\s+2 calls · median 12\.5 ms · max 20 ms/);
   assert.match(report, /Rebuilds:\s+main:prefix-mismatch=1/);
@@ -910,7 +952,7 @@ test("doctor resolves followed permissions without mutating, shows launchPlan ta
   });
   fixture.deps.getRuntimeSetup = () => ({
     installed: true,
-    launch: { command: "/unused/managed/agy_acp_server.par", args: [], source: "managed" },
+    launch: { command: "/unused/managed/agy_acp_server.par", args: [], source: "managed-acp" },
     installedVersion: "1.3.0",
     approvedVersion: "1.4.5",
     updateAvailable: true,
@@ -937,6 +979,31 @@ test("doctor resolves followed permissions without mutating, shows launchPlan ta
   });
   await fixture.handler("doctor", fixture.ctx);
   assert.match(fixture.notices.at(-1)!, /Update available:\s+yes/);
+
+  fixture.deps.inspectLaunchPlan = async () => ({
+    source: "managed-acp",
+    target: { kind: "direct", value: { command: "/managed/agy_acp_server.par", args: [] } },
+    quota: { kind: "acp", value: { command: "/managed/agy_acp_server.par", args: [] } },
+    installManaged: false,
+    managedVersion: "1.3.0",
+  });
+  fixture.deps.getRuntimeSetup = () => ({
+    installed: true,
+    launch: { command: "/managed/agy_acp_server.par", args: [], source: "managed-acp" },
+    installedVersion: "1.3.0",
+    approvedVersion: "1.4.5",
+    updateAvailable: true,
+    updateMode: "automatic",
+    platform: "darwin-aarch64",
+    musl: false,
+    channel: "managed-acp",
+  });
+  await fixture.handler("doctor", fixture.ctx);
+  const legacyReport = fixture.notices.at(-1)!;
+  assert.match(legacyReport, /Channel:\s+managed-acp/);
+  assert.match(legacyReport, /Managed version:\s+1\.3\.0/);
+  assert.match(legacyReport, /Approved version:\s+1\.4\.5/);
+  assert.match(legacyReport, /Update available:\s+yes/);
 });
 
 test("cleanup budget handles fractional MiB and rejects invalid numeric inputs with usage error", async t => {

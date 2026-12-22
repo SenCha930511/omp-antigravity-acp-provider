@@ -56,6 +56,10 @@ function defaultKeychainLookup(service: string, account: string): boolean {
  * Google consent, and can exceed the session-setup deadline. Pin the server to
  * the backend this provider inspects only in that specific mismatch.
  *
+ * The keychain probe is legacy-only diagnostics for hosts without an isolated
+ * profile. Isolated profiles set AGY_ACP_FORCE_FILE_STORAGE=1, which returns
+ * before the probe, so login, inference and logout never touch the keychain.
+ *
  * `options.env` is the environment of the child the decision applies to, which
  * can differ from this process's; the token file and API key are read from it. */
 export function resolveCredentialStorageDecision(

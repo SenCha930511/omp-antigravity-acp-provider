@@ -56,13 +56,15 @@ import {
 } from "@earendil-works/pi-ai";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
+	clearAntigravityAccountCredentials,
 	clearAntigravityCredentials,
 	inspectAntigravityAuth,
+	isAntigravityLoggedOut,
 	resolveAntigravityAccountAcpDirectory,
 	resolveAntigravityAccountCliTokenPath,
 	resolveAntigravityAcpDirectory,
@@ -71,6 +73,7 @@ import {
 } from "./acp/antigravity.ts";
 import { AcpForkSetupError, AntigravityAcpConnection, classifyRecoveryFailure, type AntigravityConnectionOptions } from "./acp/connection.ts";
 import { AccountStore } from "../account-store.ts";
+import { isolatedLoginEnv } from "../account-env.ts";
 import { abortError, AntigravityAcpError, errorMessage } from "./acp/errors.ts";
 import { contextOverflow, parseUsageQuota, quotaExhaustion, type AntigravityQuotaSnapshot } from "../usage-accounting.ts";
 import { AcpSessionStore, invalidateHistory, nextDirectory, type SavedBranchCheckpoint, type SavedBranchHistory,
@@ -81,13 +84,17 @@ import {
 	MANAGED_AUTH_MARKER,
 	PERMISSION_RESULT_KIND,
 	PERMISSION_TOOL_NAME,
+	isInvalidAccountAuthMarker,
+	parseAccountAuthMarker,
 	sharedDaemonCredentialFingerprint,
 	usableApiKey,
 } from "./constants.ts";
-export { MANAGED_AUTH_MARKER, PERMISSION_RESULT_KIND, PERMISSION_TOOL_NAME, usableApiKey } from "./constants.ts";
+export { MANAGED_AUTH_MARKER, PERMISSION_RESULT_KIND, PERMISSION_TOOL_NAME, accountAuthMarker, isInvalidAccountAuthMarker, isManagedAuthMarker, parseAccountAuthMarker, usableApiKey } from "./constants.ts";
 import { mapSessionUpdate } from "./acp/events.ts";
+import { AgyAuthUrlParser, agyAuthorizationCode } from "./acp/login.ts";
+import { resolveManagedAgyCli, verifyManagedAgyCli } from "./agy-cli.ts";
 import { ensureAntigravityAcpReady } from "./managed.ts";
-import { resolveLoginCommand } from "./launch.ts";
+import { resolveLoginBinary, resolveLoginCommand } from "./launch.ts";
 import {
 	PiMcpBridge,
 	piToolFingerprint,
@@ -109,8 +116,8 @@ import { usageFromPrompt, type PromptUsageResult } from "../usage.ts";
 import { RuntimeMetrics } from "./status.ts";
 
 function createQuotaWorkingDirectory(): string {
-	const dir = mkdtempSync(join(tmpdir(), "omp-antigravity-acp-quota-"));
-	try { chmodSync(dir, 0o700); } catch { /* Best effort on Windows. */ }
+	const dir = fs.mkdtempSync(join(tmpdir(), "omp-antigravity-acp-quota-"));
+	try { fs.chmodSync(dir, 0o700); } catch { /* Best effort on Windows. */ }
 	return dir;
 }
 
@@ -475,49 +482,151 @@ function defaultQuotaRefreshDelay(signal: AbortSignal, delayMs: number): Promise
 	});
 }
 
-/** Official sign-in: the agy CLI's own `agy login` (credentials are shared with
- * `agy acp` through the system keyring). `--status` exits 0 when signed in.
- * With `--no-browser` the CLI prints the Google URL and reads the pasted
- * authorization code (or callback URL) from stdin. */
-function runAgy(args: string[], options: {
+const LOGIN_URL_START_TIMEOUT_MS = 60_000;
+
+interface AgyInteractiveLogin {
+	onUrl: (url: string) => void;
+	promptForCode: (signal: AbortSignal) => Promise<string>;
+}
+
+export interface RunAgyOptions {
 	env?: NodeJS.ProcessEnv;
 	signal?: AbortSignal;
 	timeoutMs: number;
 	bin?: string;
-	interactive?: { onUrl: (url: string) => void; promptForCode: (signal: AbortSignal) => Promise<string> };
-}): Promise<number> {
+	interactive?: AgyInteractiveLogin;
+	urlStartTimeoutMs?: number;
+}
+
+/** Official sign-in: the agy CLI's own `agy login`. The CLI and `agy acp`
+ * share the credential store selected by the login environment (the system
+ * keyring by default, or the isolated profile's file store). `--status` exits
+ * 0 when signed in. With `--no-browser` the CLI prints the Google URL and
+ * reads the pasted authorization code (or callback URL) from stdin. */
+export function runAgy(args: string[], options: RunAgyOptions): Promise<number> {
 	return new Promise((resolve, reject) => {
-		const signals = [AbortSignal.timeout(options.timeoutMs), ...(options.signal ? [options.signal] : [])];
+		const deadline = AbortSignal.any([
+			AbortSignal.timeout(options.timeoutMs),
+			...(options.signal ? [options.signal] : []),
+		]);
 		const piped = options.interactive !== undefined;
 		const env = options.env ?? process.env;
 		const login = resolveLoginCommand(args, env, process.platform, options.bin);
 		const child = spawn(login.command, [...login.args], {
-			stdio: piped ? ["pipe", "pipe", "ignore"] : "ignore",
+			stdio: piped ? ["pipe", "pipe", "pipe"] : "ignore",
 			env,
-			signal: AbortSignal.any(signals),
+			signal: deadline,
 			windowsHide: true,
 			...(login.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
 		});
 		const prompt = new AbortController();
-		child.stdin?.on("error", () => { child.kill(); });
+		let settled = false;
 		let announced = false;
-		let buffer = "";
-		child.stdout?.on("data", (chunk: Buffer) => {
-			buffer = (buffer + chunk.toString("utf8")).slice(-64 * 1024);
-			const url = /https:\/\/accounts\.google\.com\/\S+/u.exec(buffer)?.[0];
-			if (!announced && url && options.interactive) {
-				announced = true;
-				options.interactive.onUrl(url);
-				options.interactive.promptForCode(prompt.signal)
-					.then((code) => { child.stdin?.write(`${code.trim()}\n`); child.stdin?.end(); })
-					.catch(() => child.kill());
+		let urlTimer: ReturnType<typeof setTimeout> | undefined;
+
+		const clearUrlTimer = () => {
+			if (urlTimer !== undefined) {
+				clearTimeout(urlTimer);
+				urlTimer = undefined;
 			}
-		});
-		child.on("error", (error) => {
+		};
+		const finish = (settle: () => void, kill = false) => {
+			if (settled) return;
+			settled = true;
+			clearUrlTimer();
 			prompt.abort();
-			reject(options.signal?.aborted ? abortError() : new AntigravityAcpError("auth", `Unable to run \`agy ${args.join(" ")}\`: ${(error as Error).message}`));
+			settle();
+			if (kill) {
+				try { child.kill(); } catch { /* Already exited. */ }
+			}
+		};
+		const fail = (error: AntigravityAcpError) => finish(() => reject(error), true);
+
+		child.stdin?.on("error", () => { child.kill(); });
+
+		const startPrompt = (url: string) => {
+			if (!options.interactive || announced) return;
+			announced = true;
+			clearUrlTimer();
+			try {
+				options.interactive.onUrl(url);
+			} catch {
+				fail(new AntigravityAcpError("auth", "Unable to display the Google sign-in URL."));
+				return;
+			}
+			let pending: Promise<string>;
+			try {
+				pending = options.interactive.promptForCode(prompt.signal);
+			} catch {
+				fail(new AntigravityAcpError("auth", "Antigravity login was cancelled before an authorization code was provided."));
+				return;
+			}
+			void pending
+				.then((input) => {
+					if (settled) return;
+					let code: string;
+					try {
+						code = agyAuthorizationCode(input);
+					} catch (error) {
+						fail(error instanceof AntigravityAcpError
+							? error
+							: new AntigravityAcpError("auth", "The pasted authorization code is invalid."));
+						return;
+					}
+					const stdin = child.stdin;
+					if (!stdin || stdin.destroyed || stdin.writableEnded) {
+						fail(new AntigravityAcpError("auth", "The Antigravity CLI closed its input before the authorization code was submitted."));
+						return;
+					}
+					try {
+						stdin.write(`${code}\n`);
+						stdin.end();
+					} catch {
+						fail(new AntigravityAcpError("auth", "The Antigravity CLI closed its input before the authorization code was submitted."));
+					}
+				})
+				.catch(() => {
+					fail(new AntigravityAcpError("auth", "Antigravity login was cancelled before an authorization code was provided."));
+				});
+		};
+
+		if (piped && options.interactive) {
+			const stdoutParser = new AgyAuthUrlParser();
+			const stderrParser = new AgyAuthUrlParser();
+			const consume = (parser: AgyAuthUrlParser, chunk: Buffer | string, end = false) => {
+				if (settled || announced) return;
+				try {
+					const url = parser.push(chunk, end);
+					if (url) startPrompt(url);
+				} catch (error) {
+					fail(error instanceof AntigravityAcpError
+						? error
+						: new AntigravityAcpError("auth", "Antigravity CLI output could not be parsed."));
+				}
+			};
+			child.stdout?.on("data", (chunk: Buffer) => consume(stdoutParser, chunk));
+			child.stderr?.on("data", (chunk: Buffer) => consume(stderrParser, chunk));
+			child.stdout?.on("end", () => consume(stdoutParser, "", true));
+			child.stderr?.on("end", () => consume(stderrParser, "", true));
+			urlTimer = setTimeout(() => {
+				fail(new AntigravityAcpError("auth", "Timed out waiting for the Antigravity CLI to print a Google sign-in URL."));
+			}, options.urlStartTimeoutMs ?? LOGIN_URL_START_TIMEOUT_MS);
+		}
+
+		child.on("error", (error) => {
+			if (options.signal?.aborted) {
+				finish(() => reject(abortError()));
+				return;
+			}
+			finish(() => reject(new AntigravityAcpError("auth", `Unable to run \`agy ${args.join(" ")}\`: ${(error as Error).message}`)));
 		});
-		child.on("exit", (code) => { prompt.abort(); resolve(code ?? 1); });
+		child.on("exit", (code) => {
+			if (options.signal?.aborted) {
+				finish(() => reject(abortError()));
+				return;
+			}
+			finish(() => resolve(code ?? 1));
+		});
 	});
 }
 
@@ -529,25 +638,91 @@ function wantsManualLogin(): boolean {
 	return process.platform === "linux" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY;
 }
 
+/** Copies an isolated profile/account CLI token into both ACP app-data trees
+ * (the legacy `<home>/antigravity-acp` and agy 1.6+ `<home>/.gemini/antigravity-acp`).
+ * Skips targets newer than the source so a refresh written by the server is not
+ * overwritten by a stale CLI copy. */
+export function syncAntigravityAccountCliToken(geminiHome: string, options: { respectLogoutMarker?: boolean } = {}): boolean {
+	const directories = [join(geminiHome, "antigravity-acp"), resolveAntigravityAccountAcpDirectory(geminiHome)];
+	const respectLogoutMarker = options.respectLogoutMarker === true;
+	const loggedOut = () => respectLogoutMarker && directories.some(directory => isAntigravityLoggedOut(directory));
+	if (loggedOut()) return false;
+	const source = resolveAntigravityAccountCliTokenPath(geminiHome);
+	let sourceMtimeMs: number;
+	let token: Buffer;
+	try {
+		const stat = fs.statSync(source);
+		if (!stat.isFile()) return false;
+		sourceMtimeMs = stat.mtimeMs;
+		token = fs.readFileSync(source);
+	} catch {
+		return false;
+	}
+	let copied = false;
+	const installed: string[] = [];
+	const removeInstalled = () => {
+		for (const installedTarget of installed) {
+			try { fs.rmSync(installedTarget, { force: true }); } catch { /* Best effort. */ }
+		}
+		installed.length = 0;
+	};
+	for (const directory of directories) {
+		if (loggedOut()) {
+			removeInstalled();
+			return false;
+		}
+		const target = join(directory, "antigravity-oauth-token");
+		try {
+			if (fs.statSync(target).mtimeMs >= sourceMtimeMs) continue;
+		} catch { /* A missing target is always replaced. */ }
+		try {
+			fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+			const temporary = `${target}.${randomUUID()}.tmp`;
+			try {
+				fs.writeFileSync(temporary, token, { mode: 0o600 });
+				fs.renameSync(temporary, target);
+				installed.push(target);
+				copied = true;
+				// Logout writes its marker before deleting credentials. If it
+				// landed while this copy was in flight, the marker wins and every
+				// file installed by this sync is removed.
+				if (loggedOut()) {
+					removeInstalled();
+					return false;
+				}
+			} finally {
+				fs.rmSync(temporary, { force: true });
+			}
+		} catch { /* Verification below reports a missing login. */ }
+	}
+	if (loggedOut()) {
+		removeInstalled();
+		return false;
+	}
+	return copied;
+}
+
 // `agy login` writes its CLI token under HOME. The ACP server, health
 // inspection and account email read the token under `<accountHome>/antigravity-acp`,
 // so copy it there before verification.
 function syncCliTokenToAcp(env: NodeJS.ProcessEnv, accountHome?: string): void {
-	const source = accountHome ? resolveAntigravityAccountCliTokenPath(accountHome) : resolveAntigravityCliTokenPath(env);
-	const directories = accountHome
-		? [join(accountHome, "antigravity-acp"), resolveAntigravityAccountAcpDirectory(accountHome)]
-		: [resolveAntigravityAcpDirectory(env)];
+	if (accountHome) {
+		syncAntigravityAccountCliToken(accountHome);
+		return;
+	}
+	const source = resolveAntigravityCliTokenPath(env);
+	const directories = [resolveAntigravityAcpDirectory(env)];
 	try {
-		const token = readFileSync(source);
+		const token = fs.readFileSync(source);
 		for (const directory of directories) {
-			mkdirSync(directory, { recursive: true, mode: 0o700 });
+			fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
 			const target = join(directory, "antigravity-oauth-token");
 			const temporary = `${target}.${randomUUID()}.tmp`;
 			try {
-				writeFileSync(temporary, token, { mode: 0o600 });
-				renameSync(temporary, target);
+				fs.writeFileSync(temporary, token, { mode: 0o600 });
+				fs.renameSync(temporary, target);
 			} finally {
-				rmSync(temporary, { force: true });
+				fs.rmSync(temporary, { force: true });
 			}
 		}
 	} catch { /* Verification below reports a missing login. */ }
@@ -744,9 +919,9 @@ export class AntigravityRuntime {
 	setLoginCliPath(resolve: () => string | undefined): void { this.loginCliPath = resolve; }
 
 	anyAccountReady(): boolean {
-		if (!this.accountStore) return false;
 		const ready = (status: string) => status === "oauth-refreshable" || status === "gcp-adc";
-		if (ready(this.accountStore.legacyHealth().status)) return true;
+		if (!this.accountStore) return ready(inspectAntigravityAuth().status);
+		if (ready(this.accountStore.primaryHealth().status)) return true;
 		return this.accountStore.list().some(a => ready(this.accountStore!.healthOf(a.id).status));
 	}
 
@@ -762,9 +937,10 @@ export class AntigravityRuntime {
 	currentAccount(): string | undefined { return this.currentAccountId; }
 
 	async closeAccount(accountId: string): Promise<void> {
-		const bindings = [...this.resolvedBindings].filter(binding => binding.accountId === accountId);
+		const matches = (id: string | undefined) => id === accountId || (accountId === "primary" && id === undefined);
+		const bindings = [...this.resolvedBindings].filter(binding => matches(binding.accountId));
 		await Promise.allSettled(bindings.map(binding => this.invalidateBinding(binding)));
-		const connections = [...this.activeConnections].filter(connection => this.connectionAccounts.get(connection) === accountId);
+		const connections = [...this.activeConnections].filter(connection => matches(this.connectionAccounts.get(connection)));
 		await Promise.allSettled(connections.map(connection => connection.close()));
 		if (connections.some(connection => connection.process.alive)) {
 			throw new AntigravityAcpError(
@@ -774,9 +950,20 @@ export class AntigravityRuntime {
 		}
 	}
 
+	private requireKnownAccount(accountId: string): string {
+		if (!this.accountStore || accountId === "primary") return accountId;
+		if (!this.accountStore.get(accountId)) {
+			throw new AntigravityAcpError("auth", `Antigravity account is not registered: ${accountId}`);
+		}
+		return accountId;
+	}
+
 	private selectAccountForRequest(explicit?: string, tried?: ReadonlySet<string>): string | undefined {
+		if (explicit) this.requireKnownAccount(explicit);
 		if (explicit && !(tried?.has(explicit)) && !(this.accountStore?.isCoolingDown(explicit))) return explicit;
-		if (this.currentAccountId && !(tried?.has(this.currentAccountId)) && this.accountStore && !this.accountStore.isCoolingDown(this.currentAccountId)) return this.currentAccountId;
+		if (this.currentAccountId && !(tried?.has(this.currentAccountId)) && this.accountStore && !this.accountStore.isCoolingDown(this.currentAccountId)) {
+			return this.requireKnownAccount(this.currentAccountId);
+		}
 		const excluded = tried ? [...tried] : [];
 		const next = this.accountStore?.selectAccount(excluded);
 		if (next) return next;
@@ -790,7 +977,7 @@ export class AntigravityRuntime {
 		if (!this.accountStore) return false;
 		const current = options.accountId;
 		if (!current) return false;
-		this.accountStore.markQuotaExhausted(current);
+		if (current !== "primary") this.accountStore.markQuotaExhausted(current);
 		tried.add(current);
 		const next = this.accountStore.selectAccount([...tried]);
 		if (!next) return false;
@@ -801,19 +988,25 @@ export class AntigravityRuntime {
 
 	private noteQuotaExhausted(options: OmpStreamOptions): void {
 		const current = options.accountId;
-		if (!this.accountStore || !current || this.accountStore.isCoolingDown(current)) return;
+		if (!this.accountStore || !current || current === "primary" || this.accountStore.isCoolingDown(current)) return;
 		try { this.accountStore.markQuotaExhausted(current); } catch { /* a registry write failure must not mask the quota error */ }
 	}
 
 	private hasRotationCandidate(options: OmpStreamOptions): boolean {
-		if (!this.accountStore || this.accountStore.list().length < 2) return false;
+		if (!this.accountStore) return false;
 		const current = options.accountId ?? this.currentAccountId;
+		if (current === "primary") return this.accountStore.selectAccount([]) !== undefined;
+		if (this.accountStore.list().length < 2) return false;
 		return this.accountStore.selectAccount(current ? [current] : []) !== undefined;
 	}
 
 	private accountGeminiHomeFor(accountId: string | undefined): string | undefined {
-		if (!accountId || !this.accountStore) return undefined;
-		return accountId === "primary" ? this.accountStore.primaryHome() : this.accountStore.homeOf(accountId);
+		if (!this.accountStore) return undefined;
+		if (!accountId || accountId === "primary") return this.accountStore.primaryProfileHome();
+		if (!this.accountStore.get(accountId)) {
+			throw new AntigravityAcpError("auth", `Antigravity account is not registered: ${accountId}`);
+		}
+		return this.accountStore.homeOf(accountId);
 	}
 	private readonly ensureAgent: boolean;
 	private loginCliPath: (() => string | undefined) | undefined;
@@ -861,7 +1054,10 @@ export class AntigravityRuntime {
 			// The fingerprint hint depends on the routed instruction channel, so
 			// each run path sets it once the binding's routing is known.
 			const rotationTried = new Set<string>();
-			const rotationHint = options.accountId ?? this.currentAccountId;
+			if (isInvalidAccountAuthMarker(options.apiKey)) {
+				throw new AntigravityAcpError("auth", "Antigravity account marker is invalid");
+			}
+			const rotationHint = parseAccountAuthMarker(options.apiKey) ?? options.accountId ?? this.currentAccountId;
 			const requestedAccountId = this.selectAccountForRequest(rotationHint, rotationTried);
 			const requestOptions: OmpStreamOptions = { ...options, accountId: requestedAccountId };
 			const route = resolveSessionRoute(options.sessionId, options.parentSessionId);
@@ -908,12 +1104,13 @@ export class AntigravityRuntime {
 
 	async discoverModels(apiKey: string | undefined, signal?: AbortSignal, accountId?: string, tried?: ReadonlySet<string>): Promise<AcpModelInfo[]> {
 		this.assertActive();
+		if (isInvalidAccountAuthMarker(apiKey)) throw new AntigravityAcpError("auth", "Antigravity account marker is invalid");
 		const epoch = this.bindingEpoch;
 		if (signal?.aborted) throw abortError();
 		if (this.ensureAgent) await ensureAntigravityAcpReady();
 		if (signal?.aborted) throw abortError();
 		this.assertEpoch(epoch);
-		const resolvedAccountId = this.selectAccountForRequest(accountId, tried);
+		const resolvedAccountId = this.selectAccountForRequest(parseAccountAuthMarker(apiKey) ?? accountId, tried);
 		const connection = this.createConnection({
 			cwd: process.cwd(),
 			accountGeminiHome: this.accountGeminiHomeFor(resolvedAccountId),
@@ -933,15 +1130,17 @@ export class AntigravityRuntime {
 
 	async quota(apiKey: string | undefined, signal?: AbortSignal): Promise<AntigravityQuotaSnapshot> {
 		this.assertActive();
+		if (isInvalidAccountAuthMarker(apiKey)) throw new AntigravityAcpError("auth", "Antigravity account marker is invalid");
 		if (signal?.aborted) throw abortError();
-		const owner = sharedDaemonCredentialFingerprint(apiKey);
+		const accountId = this.selectAccountForRequest(parseAccountAuthMarker(apiKey) ?? this.currentAccountId);
+		const owner = `${sharedDaemonCredentialFingerprint(apiKey)}\u0000${accountId ?? "primary"}`;
 		if (this.quotaCacheOwner === owner && this.quotaCache && Date.now() - this.quotaCache.at < 60_000) return this.quotaCache;
 		const epoch = this.bindingEpoch;
 		let request = [...this.quotaInFlights].find(candidate => candidate.epoch === epoch && candidate.owner === owner && !candidate.controller.signal.aborted);
 		if (!request) {
 			const controller = new AbortController();
 			let created!: OmpQuotaRequest;
-			const snapshot = this.ompFetchQuota(apiKey, controller.signal).then(value => {
+			const snapshot = this.ompFetchQuota(apiKey, accountId, controller.signal).then(value => {
 				if (this.bindingEpoch === epoch && !this.disposed && !controller.signal.aborted) {
 					this.quotaCache = value;
 					this.quotaCacheOwner = owner;
@@ -972,7 +1171,7 @@ export class AntigravityRuntime {
 	}
 
 	// A separate short-lived process never races a user's warm ACP session.
-	private async ompFetchQuota(apiKey: string | undefined, signal: AbortSignal): Promise<AntigravityQuotaSnapshot> {
+	private async ompFetchQuota(apiKey: string | undefined, accountId: string | undefined, signal: AbortSignal): Promise<AntigravityQuotaSnapshot> {
 		this.assertActive();
 		const epoch = this.bindingEpoch;
 		if (this.ensureAgent) await ensureAntigravityAcpReady();
@@ -986,7 +1185,7 @@ export class AntigravityRuntime {
 		try {
 			connection = this.createConnection({
 				...quotaOptions,
-				accountGeminiHome: this.accountGeminiHomeFor(this.currentAccountId),
+				accountGeminiHome: this.accountGeminiHomeFor(accountId),
 				sharedDaemonCredential: sharedDaemonCredentialFingerprint(apiKey),
 				promptIdleTimeoutMs: 30_000,
 				handlers: {
@@ -995,9 +1194,9 @@ export class AntigravityRuntime {
 					},
 					onPermission: async () => ({ outcome: { outcome: "cancelled" } }),
 				},
-			}, this.currentAccountId);
+			}, accountId);
 		} catch (error) {
-			try { rmSync(quotaCwd, { recursive: true, force: true }); } catch {}
+			try { fs.rmSync(quotaCwd, { recursive: true, force: true }); } catch {}
 			throw error;
 		}
 		try {
@@ -1041,7 +1240,7 @@ export class AntigravityRuntime {
 					try {
 						await connection.close();
 					} finally {
-						try { rmSync(quotaCwd, { recursive: true, force: true }); } catch {}
+						try { fs.rmSync(quotaCwd, { recursive: true, force: true }); } catch {}
 					}
 				}
 			}
@@ -1058,33 +1257,50 @@ export class AntigravityRuntime {
 		this.assertActive();
 		const epoch = this.bindingEpoch;
 		if (signal?.aborted) throw abortError();
-		if (this.ensureAgent) await ensureAntigravityAcpReady(onProgress);
-		if (signal?.aborted) throw abortError();
-		this.assertEpoch(epoch);
 		if (accountId && tried?.has(accountId)) {
 			throw new AntigravityAcpError("auth", "Antigravity account " + accountId + " was already tried in this login");
 		}
+		const resolution = process.env.OMP_ACP_LOGIN_BIN?.trim()
+			? resolveLoginBinary()
+			: resolveLoginBinary({ preferred: this.loginCliPath?.() });
+		if (resolution.kind === "invalid-explicit") {
+			throw new AntigravityAcpError("auth", `OMP_ACP_LOGIN_BIN is missing or not executable: ${resolution.configured}`);
+		}
+		let loginBin = resolution.kind === "found" ? resolution.binary : undefined;
+		if (!loginBin && this.ensureAgent) {
+			try {
+				await ensureAntigravityAcpReady(onProgress);
+			} catch (error) {
+				if (signal?.aborted) throw abortError();
+				throw new AntigravityAcpError(
+					"auth",
+					"Google login needs the agy CLI, OMP_ACP_LOGIN_BIN, or runtimeSource auto/managed.",
+					{ cause: error },
+				);
+			}
+			const managed = resolveManagedAgyCli();
+			if (managed && await verifyManagedAgyCli(managed)) loginBin = managed.binary;
+		}
+		if (signal?.aborted) throw abortError();
+		this.assertEpoch(epoch);
+		if (!loginBin) {
+			throw new AntigravityAcpError("auth", "Google login needs the agy CLI, OMP_ACP_LOGIN_BIN, or runtimeSource auto/managed.");
+		}
 		const resolvedAccountId = accountId ?? this.currentAccountId;
-		const accountHome = resolvedAccountId && resolvedAccountId !== "primary"
-			? this.accountStore?.homeOf(resolvedAccountId)
+		const home = this.accountStore
+			? resolvedAccountId && resolvedAccountId !== "primary"
+				? this.accountStore.homeOf(resolvedAccountId)
+				: this.accountStore.primaryProfileHome()
 			: undefined;
-		const geminiHome = accountHome ?? this.accountGeminiHomeFor(resolvedAccountId);
-		const loginEnv = accountHome
-			? {
-					...process.env,
-					HOME: accountHome,
-					USERPROFILE: accountHome,
-					GEMINI_HOME: accountHome,
-					AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
-					AGY_ACP_FORCE_FILE_STORAGE: "1",
-				}
+		const geminiHome = home ?? this.accountGeminiHomeFor(resolvedAccountId);
+		const loginEnv = home
+			? isolatedLoginEnv(home, process.env)
 			: geminiHome ? { ...process.env, GEMINI_HOME: geminiHome } : undefined;
-		const loginBin = process.env.OMP_ACP_LOGIN_BIN?.trim() || this.loginCliPath?.();
 		const args = (extra: string[]) => ["login", ...extra];
 		const status = await runAgy(args(["--status"]), {
 			...(loginEnv ? { env: loginEnv } : {}),
 			...(signal ? { signal } : {}),
-			...(loginBin ? { bin: loginBin } : {}),
+			bin: loginBin,
 			timeoutMs: 15_000,
 		});
 		this.assertEpoch(epoch);
@@ -1097,7 +1313,7 @@ export class AntigravityRuntime {
 			const code = await runAgy(args(manual ? ["--no-browser"] : []), {
 				...(loginEnv ? { env: loginEnv } : {}),
 				...(signal ? { signal } : {}),
-				...(loginBin ? { bin: loginBin } : {}),
+				bin: loginBin,
 				timeoutMs: 10 * 60_000,
 				...(manual && manualInteraction ? {
 					interactive: {
@@ -1109,7 +1325,7 @@ export class AntigravityRuntime {
 			this.assertEpoch(epoch);
 			if (code !== 0) throw new AntigravityAcpError("auth", `\`agy login\` did not complete (exit ${code})`);
 		}
-		if (accountHome) syncCliTokenToAcp(loginEnv ?? process.env, accountHome);
+		if (home) syncCliTokenToAcp(loginEnv ?? process.env, home);
 		else if (status !== 0 || freshLogin) syncCliTokenToAcp(loginEnv ?? process.env);
 		let connection: AntigravityAcpConnection | undefined;
 		try {
@@ -1161,7 +1377,9 @@ export class AntigravityRuntime {
 	}
 
 	async authHealth(apiKey?: string): Promise<AntigravityAuthHealth & { networkValid?: boolean; error?: string }> {
-		const local = inspectAntigravityAuth();
+		const local = this.accountStore
+			? inspectAntigravityAuth(join(this.accountStore.primaryProfileHome(), "antigravity-acp"), this.accountStore.primaryProfileEnv())
+			: inspectAntigravityAuth();
 		try {
 			await this.discoverModels(apiKey ?? (hasUsableLocalAuth(local) ? MANAGED_AUTH_MARKER : undefined));
 			return { ...local, networkValid: true };
@@ -1185,7 +1403,8 @@ export class AntigravityRuntime {
 		}
 		if (options.clearSharedState === false) return;
 		await this.sessionStore?.clear();
-		clearAntigravityCredentials();
+		if (this.accountStore) clearAntigravityAccountCredentials(this.accountStore.primaryProfileHome());
+		else clearAntigravityCredentials();
 	}
 
 	setPermissionMode(mode: PermissionMode): Promise<void> {

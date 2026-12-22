@@ -8,8 +8,7 @@ import type {
 	StreamOptions,
 } from "@earendil-works/pi-ai";
 
-import { hasAntigravityAuth } from "./acp/antigravity.ts";
-import { usableApiKey } from "./constants.ts";
+import { isInvalidAccountAuthMarker, isManagedAuthMarker, usableApiKey } from "./constants.ts";
 import { type AntigravityModel, FALLBACK_MODELS, projectModels, PROVIDER_ID } from "./models.ts";
 import { AntigravityRuntime, MANAGED_AUTH_MARKER, type OmpStreamOptions } from "./runtime.ts";
 
@@ -23,7 +22,7 @@ export interface AntigravityProvider extends Omit<Provider<"antigravity-acp-prov
 				accountId?: string;
 				tried?: ReadonlySet<string>;
 				notify: (event: { type?: "progress" | "info"; message?: string; links?: Array<{ url: string; label?: string }> }) => void;
-				prompt: (prompt: { type?: "secret" | "text" | "manual_code"; message: string; placeholder?: string; signal?: AbortSignal }) => Promise<string>;
+				prompt: (prompt: { type?: "secret" | "text" | "manual_code"; message: string; placeholder?: string; secret?: boolean; signal?: AbortSignal }) => Promise<string>;
 			}): Promise<{
 				type: "oauth";
 				refresh: string;
@@ -58,6 +57,12 @@ export function createAntigravityProvider(runtime = new AntigravityRuntime()): A
 				loginLabel: "Sign in with Google",
 				async login(interaction) {
 					interaction.notify({ type: "progress", message: "Starting Antigravity Google login…" });
+					const rawAccountId: unknown = Reflect.get(interaction, "accountId");
+					const requestedAccountId = typeof rawAccountId === "string" && rawAccountId.trim()
+						? rawAccountId.trim()
+						: undefined;
+					const loginAccountId = requestedAccountId ?? runtime.currentAccount() ?? "primary";
+					const rawTried: unknown = Reflect.get(interaction, "tried");
 					await runtime.loginGoogle(
 						interaction.signal,
 						(message) => interaction.notify({ type: "progress", message }),
@@ -74,11 +79,12 @@ export function createAntigravityProvider(runtime = new AntigravityRuntime()): A
 									type: "manual_code",
 									message: "Paste the final localhost callback URL (or authorization code):",
 									placeholder: "http://127.0.0.1:PORT/?state=…&code=…",
+									secret: true,
 									signal,
 								}),
 						},
-						(interaction as { accountId?: string }).accountId ?? runtime.currentAccount(),
-						(interaction as { tried?: ReadonlySet<string> }).tried,
+						requestedAccountId ?? runtime.currentAccount(),
+						rawTried instanceof Set ? rawTried : undefined,
 					);
 					return {
 						type: "oauth",
@@ -87,6 +93,7 @@ export function createAntigravityProvider(runtime = new AntigravityRuntime()): A
 						refresh: MANAGED_AUTH_MARKER,
 						access: MANAGED_AUTH_MARKER,
 						expires: Number.MAX_SAFE_INTEGER,
+						accountId: loginAccountId,
 					};
 				},
 				async refresh<T>(credential: T) {
@@ -114,7 +121,7 @@ export function createAntigravityProvider(runtime = new AntigravityRuntime()): A
 				async check({ ctx, credential }) {
 					if (usableApiKey(credential?.key)) return { type: "api_key", source: "Pi auth store" };
 					if (usableApiKey(await ctx.env("GEMINI_API_KEY"))) return { type: "api_key", source: "GEMINI_API_KEY" };
-					if (hasAntigravityAuth() || runtime.anyAccountReady()) {
+					if (runtime.anyAccountReady()) {
 						return { type: "api_key", source: "Antigravity OAuth refresh token" };
 					}
 					return undefined;
@@ -129,7 +136,7 @@ export function createAntigravityProvider(runtime = new AntigravityRuntime()): A
 							source: stored ? "Pi auth store" : "GEMINI_API_KEY",
 						};
 					}
-					if (hasAntigravityAuth() || runtime.anyAccountReady()) {
+					if (runtime.anyAccountReady()) {
 						return { auth: { apiKey: MANAGED_AUTH_MARKER }, source: "Antigravity OAuth refresh token" };
 					}
 					return undefined;
@@ -139,11 +146,16 @@ export function createAntigravityProvider(runtime = new AntigravityRuntime()): A
 		getModels: () => models,
 		async refreshModels(context: RefreshModelsContext) {
 			if (!context.allowNetwork) return;
+			const oauthAccess = context.credential?.type === "oauth" ? context.credential.access : undefined;
+			if (typeof oauthAccess === "string" && isInvalidAccountAuthMarker(oauthAccess)) return;
+			const oauthMarker = typeof oauthAccess === "string" && isManagedAuthMarker(oauthAccess)
+				? oauthAccess
+				: MANAGED_AUTH_MARKER;
 			const key =
 				context.credential?.type === "api_key"
 					? context.credential.key
 					: context.credential?.type === "oauth"
-						? MANAGED_AUTH_MARKER
+						? oauthMarker
 						: undefined;
 			let discovered;
 			try {

@@ -42,9 +42,9 @@ test("CLI 1.5.3 maps requested modes to its real wire and process policies", () 
   });
 });
 
-test("managed 1.4.5, older CLI, and explicit env runtimes preserve requested mode IDs", () => {
+test("managed-acp 1.4.5, older CLI, and explicit env runtimes preserve requested mode IDs", () => {
   const preferences = [
-    { source: "managed", managedVersion: "1.4.5" },
+    { source: "managed-acp", managedVersion: "1.4.5" },
     { source: "cli", cliPath: "/synthetic/old-agy", cliVersion: "1.5.2" },
     { source: "cli", cliPath: "/synthetic/old-agy", cliVersion: "1.4.5" },
     { source: "env", cliPath: "/synthetic/custom-agy", cliVersion: "9.9.9" },
@@ -54,7 +54,7 @@ test("managed 1.4.5, older CLI, and explicit env runtimes preserve requested mod
     for (const requested of ["default", "auto_edit", "yolo"] as const) {
       assert.deepEqual(resolveAcpPermissionProfile(preference, requested), {
         requestedMode: requested, wireMode: requested, autoApproveProcess: false,
-      }, `${preference.source} ${preference.source === "managed" ? preference.managedVersion : preference.cliVersion} ${requested}`);
+      }, `${preference.source} ${"managedVersion" in preference ? preference.managedVersion : preference.cliVersion} ${requested}`);
     }
   }
 });
@@ -81,7 +81,7 @@ for (const fixture of [
 interface WireCase {
   name: string;
   requested: RequestedMode;
-  preference: { source: "cli"; cliPath: string; cliVersion: string } | { source: "managed"; managedVersion: string };
+  preference: { source: "cli"; cliPath: string; cliVersion: string } | { source: "managed-acp"; managedVersion: string };
   modern: boolean;
   expectedWireMode: string;
   autoApproveMarker: string;
@@ -101,8 +101,8 @@ for (const fixture of [
     preference: { source: "cli", cliPath: "/synthetic/agy", cliVersion: "1.5.3" },
   },
   {
-    name: "managed yolo", requested: "yolo", modern: false, expectedWireMode: "yolo", autoApproveMarker: "",
-    preference: { source: "managed", managedVersion: "1.4.5" },
+    name: "managed-acp yolo", requested: "yolo", modern: false, expectedWireMode: "yolo", autoApproveMarker: "",
+    preference: { source: "managed-acp", managedVersion: "1.4.5" },
   },
 ] satisfies WireCase[]) {
   test(`${fixture.name} negotiates its wire mode and executes a synthetic MCP read`, async t => {

@@ -1,6 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
 
+export interface LoginStubOutput {
+  stream: "stdout" | "stderr";
+  text: string;
+  delayMs?: number;
+}
+
 export interface LoginStubOptions {
   dir: string;
   statusExit?: number;
@@ -10,6 +16,8 @@ export interface LoginStubOptions {
   tokenPath?: string;
   tokenContent?: string;
   envLogPath?: string;
+  outputs?: LoginStubOutput[];
+  codePath?: string;
 }
 
 export interface LoginStub {
@@ -28,7 +36,7 @@ export function createLoginStub(options: LoginStubOptions): LoginStub {
   const loginExit = options.loginExit ?? 0;
   const quote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
   const bin = path.join(dir, process.platform === "win32" ? "agy-login-stub.cmd" : "agy-login-stub");
-  if (!options.startedPath && !options.releasePath && !options.tokenPath && !options.envLogPath) {
+  if (!options.startedPath && !options.releasePath && !options.tokenPath && !options.envLogPath && !options.outputs?.length && !options.codePath) {
     if (process.platform === "win32") {
       fs.writeFileSync(bin, [
         "@echo off",
@@ -57,10 +65,27 @@ export function createLoginStub(options: LoginStubOptions): LoginStub {
     'const login = args[0] === "login" && !status;',
   ];
   if (options.envLogPath) {
-    lines.push(`fs.writeFileSync(${JSON.stringify(options.envLogPath)}, JSON.stringify({ HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, GEMINI_HOME: process.env.GEMINI_HOME, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE }));`);
+    lines.push(`fs.writeFileSync(${JSON.stringify(options.envLogPath)}, JSON.stringify({ HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, GEMINI_HOME: process.env.GEMINI_HOME, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE, AGY_ACP_FORCE_FILE_STORAGE: process.env.AGY_ACP_FORCE_FILE_STORAGE }));`);
   }
   if (options.startedPath) {
     lines.push(`if (login) fs.writeFileSync(${JSON.stringify(options.startedPath)}, "started");`);
+  }
+  for (const output of options.outputs ?? []) {
+    if (output.delayMs) {
+      lines.push(`if (login) await new Promise(resolve => setTimeout(resolve, ${output.delayMs}));`);
+    }
+    lines.push(`if (login) process.${output.stream}.write(${JSON.stringify(output.text)});`);
+  }
+  if (options.codePath) {
+    lines.push("if (login) {");
+    lines.push('  let input = "";');
+    lines.push('  process.stdin.setEncoding("utf8");');
+    lines.push("  for await (const chunk of process.stdin) {");
+    lines.push("    input += chunk;");
+    lines.push('    if (input.includes("\\n")) break;');
+    lines.push("  }");
+    lines.push(`  fs.writeFileSync(${JSON.stringify(options.codePath)}, input);`);
+    lines.push("}");
   }
   if (options.releasePath) {
     lines.push(`while (login && !fs.existsSync(${JSON.stringify(options.releasePath)})) await new Promise(resolve => setTimeout(resolve, 10));`);

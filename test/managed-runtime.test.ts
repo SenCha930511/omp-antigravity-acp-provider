@@ -48,6 +48,9 @@ test("automatic readiness repairs same-size payload corruption instead of trusti
       t.skip("os.homedir() does not follow HOME in this runtime");
       return;
     }
+    const configPath = path.join(work, "pi-agent", "antigravity-acp-provider", "config.json");
+    fs.mkdirSync(path.dirname(configPath), { recursive: true });
+    fs.writeFileSync(configPath, JSON.stringify({ runtimeSource: "managed-acp" }));
 
     const managedRoot = path.join(home, ".local", "opt", "agy-acp", "current");
     fs.mkdirSync(managedRoot, { recursive: true });
@@ -144,6 +147,9 @@ test("hashless legacy records are not trusted or adopted", async (t) => {
       t.skip("os.homedir() does not follow HOME in this runtime");
       return;
     }
+    const configPath = path.join(work, "pi-agent", "antigravity-acp-provider", "config.json");
+    fs.mkdirSync(path.dirname(configPath), { recursive: true });
+    fs.writeFileSync(configPath, JSON.stringify({ runtimeSource: "managed-acp" }));
 
     const managedRoot = path.join(home, ".local", "opt", "agy-acp", "current");
     fs.mkdirSync(managedRoot, { recursive: true });
@@ -266,6 +272,32 @@ test("stale takeover claim is exclusive and recovers a dead taker", () => {
   }
 });
 
+test("install lock removes its own directory when the owner file cannot be written", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "omp-managed-lock-write-failure-"));
+  const lock = path.join(root, ".update-lock");
+  const originalWrite = fs.writeFileSync;
+  let failOwnerWrite = true;
+  t.mock.method(fs, "writeFileSync", (file: fs.PathOrFileDescriptor, data: string | NodeJS.ArrayBufferView, options?: fs.WriteFileOptions) => {
+    if (failOwnerWrite && String(file).endsWith("owner.json")) {
+      throw new Error("synthetic owner write failure");
+    }
+    return originalWrite(file, data, options);
+  });
+  try {
+    await assert.rejects(
+      withInstallLock(root, async () => {}),
+      /synthetic owner write failure/,
+    );
+    assert.equal(fs.existsSync(lock), false, "a failed creator must remove the lock directory");
+    failOwnerWrite = false;
+    let ran = false;
+    await withInstallLock(root, async () => { ran = true; });
+    assert.equal(ran, true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("managed lock takes over a dead owner and releases only its own token", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "omp-managed-lock-owner-"));
   try {
@@ -366,7 +398,7 @@ test("ensureManagedRuntime honors explicit configPath and is not blinded by stal
 
     const ompConfigPath = path.join(work, "omp-agent", "config.json");
     fs.mkdirSync(path.dirname(ompConfigPath), { recursive: true });
-    fs.writeFileSync(ompConfigPath, JSON.stringify({ runtimeUpdates: "manual" }));
+    fs.writeFileSync(ompConfigPath, JSON.stringify({ runtimeUpdates: "manual", runtimeSource: "managed-acp" }));
 
     const managedRoot = path.join(home, ".local", "opt", "agy-acp", "current");
     fs.mkdirSync(managedRoot, { recursive: true });
@@ -472,9 +504,9 @@ test("ensureManagedRuntime repairs lost execute bit on agy_acp_server.par before
       installedAt: new Date().toISOString(),
     }));
 
-    fs.writeFileSync(ompConfigPath, JSON.stringify({ runtimeUpdates: "manual" }));
+    fs.writeFileSync(ompConfigPath, JSON.stringify({ runtimeUpdates: "manual", runtimeSource: "managed-acp" }));
     process.env.AGY_ACP_BIN = process.execPath;
-    const managedSetup = inspectRuntimeSetup({ configPath: ompConfigPath, mode: "managed" });
+    const managedSetup = inspectRuntimeSetup({ configPath: ompConfigPath });
     assert.equal(managedSetup.installedVersion, "1.4.5");
     delete process.env.AGY_ACP_BIN;
 
@@ -494,7 +526,7 @@ test("ensureManagedRuntime repairs lost execute bit on agy_acp_server.par before
     assert.notEqual(fs.statSync(binary).mode & 0o111, 0);
     assert.notEqual(fs.statSync(harness).mode & 0o111, 0);
 
-    fs.writeFileSync(ompConfigPath, JSON.stringify({ runtimeUpdates: "automatic" }));
+    fs.writeFileSync(ompConfigPath, JSON.stringify({ runtimeUpdates: "automatic", runtimeSource: "managed-acp" }));
     fs.chmodSync(binary, 0o644);
     await ensureManagedRuntime(undefined, { ...seams, now: () => 0 });
     assert.notEqual(fs.statSync(binary).mode & 0o111, 0);
@@ -537,7 +569,7 @@ test("configureDefaultAuth preserves GCP ADC, corrupt settings.json, and logged-
 
     const ompConfigPath = path.join(work, "omp-agent", "config.json");
     fs.mkdirSync(path.dirname(ompConfigPath), { recursive: true });
-    fs.writeFileSync(ompConfigPath, JSON.stringify({ runtimeUpdates: "manual" }));
+    fs.writeFileSync(ompConfigPath, JSON.stringify({ runtimeUpdates: "manual", runtimeSource: "managed-acp" }));
     const managedRoot = path.join(home, ".local", "opt", "agy-acp", "current");
     fs.mkdirSync(managedRoot, { recursive: true });
     const binaryName = process.platform === "win32" ? "agy_acp_server.exe" : "agy_acp_server.par";

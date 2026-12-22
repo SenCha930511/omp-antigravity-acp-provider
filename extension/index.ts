@@ -30,6 +30,7 @@ import {
 } from "./adapter-config.ts";
 import { SessionRuntimePool } from "./runtime-pool.ts";
 import { AccountStore } from "./account-store.ts";
+import { createAccountCredentialSource } from "./account-credential-source.ts";
 import { isCompactionSummaryRoutingId, ownerRoutingId, resolveSessionRoute } from "./runtime/routing.ts";
 import { createStructuredFingerprintMemo } from "./runtime/binding.ts";
 import { Diagnostics, instrumentRuntime } from "./diagnostics.ts";
@@ -52,9 +53,11 @@ import {
   antigravityAccountEmail,
   authReady,
   keychain,
+  legacyGlobalLoginDetected,
   logoutFollow,
   type OmpCommandContext,
 } from "./auth-sync.ts";
+import { withAccountEnv } from "./account-env.ts";
 import { CatalogStore, type ConfiguredCatalogModel } from "./catalog-store.ts";
 import type { CommandControllerDeps, ToolAuditSummary } from "./commands.ts";
 import { formatCompactionNotice } from "./acp-compaction.ts";
@@ -65,22 +68,27 @@ import {
   AcpSessionStore,
   AntigravityRuntime,
   FALLBACK_MODELS,
+  MANAGED_AUTH_MARKER,
   PERMISSION_RESULT_KIND,
   PERMISSION_TOOL_NAME,
   PiEventWriter,
   SessionCleanup,
   TierConnection,
   Type,
+  accountAuthMarker,
   checkAntigravityAcpUpdate,
+  checkManagedAgyCliUpdate,
   clearAntigravityAccountCredentials,
-  clearAntigravityCredentials,
+  clearAntigravityLegacyGlobalCredentials,
   clearAntigravityLogoutMarker,
   createAntigravityProvider,
   isAntigravityLoggedOut,
+  isInvalidAccountAuthMarker,
   inspectRuntimeSetup,
   inspectSharedDaemons,
   loadConfig,
   migrateLegacyConfig,
+  parseAccountAuthMarker,
   planToolProjection,
   prepareManagedRuntime,
   registerSessionStoreMutationObserver,
@@ -88,7 +96,9 @@ import {
   resolveAntigravityCliTokenPath,
   sharedDaemonCredentialFingerprint,
   stopSharedDaemons,
+  syncAntigravityAccountCliToken,
   updateAntigravityAcpRuntime,
+  updateManagedAgyCli,
   usableApiKey,
   type OmpStreamOptions,
 } from "./runtime.mjs";
@@ -385,8 +395,63 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
   let selectedLaunchPlan: RuntimeLaunchPlan | undefined;
   const currentPermissionProfile = () => resolveAcpPermissionProfile(selectedLaunchPlan, permissionMode);
 
+  const accountStore = new AccountStore(stateDir);
+  const accountCredentialSource = createAccountCredentialSource(accountStore);
+  const migratePrimaryLogin = () => {
+    try { return accountStore.migrateLegacyPrimaryLogin(); } catch { return "none" as const; }
+  };
+  migratePrimaryLogin();
+  let currentAccountId: string | undefined;
+  const selectedAccountId = (): string => {
+    if (currentAccountId === "primary") return "primary";
+    try {
+      return currentAccountId ?? accountStore.selectAccount() ?? "primary";
+    } catch {
+      return "primary";
+    }
+  };
+  const accountHomeForId = (accountId: string): string =>
+    accountId === "primary" ? accountStore.primaryProfileHome() : accountStore.homeOf(accountId);
+  const currentAccountGeminiHome = (): string => {
+    try {
+      return accountHomeForId(selectedAccountId());
+    } catch {
+      return accountStore.primaryProfileHome();
+    }
+  };
+  const accountIdForCredential = (apiKey: string | undefined): string => {
+    if (isInvalidAccountAuthMarker(apiKey)) throw new Error("Antigravity account marker is invalid");
+    const marked = parseAccountAuthMarker(apiKey);
+    if (marked) {
+      if (marked !== "primary" && !accountStore.get(marked)) {
+        throw new Error(`Antigravity account is not registered: ${marked}`);
+      }
+      return marked;
+    }
+    return selectedAccountId();
+  };
+  const credentialScope = (apiKey: string | undefined): string => {
+    if (isInvalidAccountAuthMarker(apiKey)) throw new Error("Antigravity account marker is invalid");
+    const marked = parseAccountAuthMarker(apiKey);
+    if (marked) {
+      if (marked !== "primary" && !accountStore.get(marked)) {
+        throw new Error(`Antigravity account is not registered: ${marked}`);
+      }
+      return `account:${marked}`;
+    }
+    const realKey = usableApiKey(apiKey);
+    return realKey ? sharedDaemonCredentialFingerprint(realKey) : `account:${selectedAccountId()}`;
+  };
+  const profileEnvFor = (home: string): NodeJS.ProcessEnv =>
+    home === accountStore.primaryProfileHome() ? accountStore.primaryProfileEnv() : withAccountEnv(process.env, home);
+
   function prepareRuntime() {
-    if (syncAntigravityOAuthToken()) {
+    migratePrimaryLogin();
+    let synced = false;
+    try {
+      if (syncAntigravityAccountCliToken(currentAccountGeminiHome(), { respectLogoutMarker: true })) synced = true;
+    } catch { /* Profile token sync is best effort. */ }
+    if (synced) {
       invalidateWarmup();
       invalidateQuota();
     }
@@ -416,26 +481,22 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
   // OMP-stored API key is not guessed at here: the ACP server's advertised
   // api-key method validates the actual secret during session setup. The
   // managed marker is an OMP placeholder, never a substitute credential.
-  const accountStore = new AccountStore(stateDir);
   async function requireAcpAuth(apiKey?: string): Promise<void> {
     if (usableApiKey(apiKey)) return;
-    if (await authReady(authRuntimeSource)) return;
+    migratePrimaryLogin();
+    if (await authReady(authRuntimeSource, {
+      primaryHome: accountStore.primaryProfileHome(),
+      env: accountStore.primaryProfileEnv(),
+    })) return;
     if (accountStore.list().some(a => {
       const status = accountStore.healthOf(a.id).status;
       return status === "oauth-refreshable" || status === "gcp-adc";
     })) return;
+    if (await legacyGlobalLoginDetected(accountStore)) {
+      throw new Error("Antigravity ACP is not signed in to the isolated profile. A legacy global Antigravity login was found; run /login to move it into the adapter profile.");
+    }
     throw new Error("Antigravity ACP is not signed in. Run /login (or /antigravity-acp login) before sending a message.");
   }
-
-  let currentAccountId: string | undefined;
-  const currentAccountGeminiHome = (): string | undefined => {
-    try {
-      const id = currentAccountId ?? accountStore.selectAccount();
-      return id ? accountStore.homeOf(id) : undefined;
-    } catch {
-      return undefined;
-    }
-  };
   const currentRoleCredentialKey = (apiKey?: string): string => roleCredentialKey(apiKey, currentAccountGeminiHome());
   const roleTurns = new Map<AbortController, Promise<unknown>>();
   let managedUpdateActive = false;
@@ -489,6 +550,10 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     const env = ensureLoopbackBypass({
       ...(options.env ?? process.env),
     });
+    if (options.accountGeminiHome) {
+      env.GEMINI_HOME = options.accountGeminiHome;
+      env.AGY_ACP_FORCE_FILE_STORAGE = "1";
+    }
     if (autoApproveProcess) env.OMP_ACP_DANGEROUSLY_SKIP_PERMISSIONS = "1";
     else delete env.OMP_ACP_DANGEROUSLY_SKIP_PERMISSIONS;
     const identity = {
@@ -500,8 +565,9 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       credential: options.sharedDaemonCredential ?? "managed",
       account: options.accountGeminiHome ?? "",
     } as const;
+    const sharedDaemonAllowed = !options.accountGeminiHome || options.accountGeminiHome === accountStore.primaryProfileHome();
     const sharedDaemonEnabled = !isolated && resolveSharedDaemonEnabled(adapterConfig.sharedDaemon, env);
-    const sharedDaemon = options.accountGeminiHome ? undefined : (options.sharedDaemon
+    const sharedDaemon = !sharedDaemonAllowed ? undefined : (options.sharedDaemon
       ?? (sharedDaemonEnabled && options.command === undefined && options.entryPath === undefined
         ? { stateDir, idleTimeoutMs: sharedDaemonIdleMs }
         : undefined));
@@ -628,7 +694,10 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     const stale = () => controller.signal.aborted || generation !== warmupGeneration;
     try {
       // A missing login is a user action; warmup must not surface it.
-      if (!(await authReady(authRuntimeSource))) return;
+      if (!(await authReady(authRuntimeSource, {
+        primaryHome: accountStore.primaryProfileHome(),
+        env: accountStore.primaryProfileEnv(),
+      }))) return;
       if (stale()) return;
       // Serialized behind the same preparation every request uses, so warmup
       // never duplicates a discovery or install already in flight.
@@ -922,15 +991,19 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       if (request?.kind === "login") {
         // Only the profile being signed in loses its stored login; every
         // other registered account and its token files stay intact.
-        if (request.accountId) {
+        if (request.accountId && request.accountId !== "primary") {
           clearAntigravityAccountCredentials(accountStore.homeOf(request.accountId));
         } else {
-          clearAntigravityCredentials();
+          clearAntigravityAccountCredentials(accountStore.primaryProfileHome());
         }
         return;
       }
+      // Local logout clears only adapter-owned profiles and accounts. The
+      // legacy global ACP tree and agy CLI token belong to pre-profile logins
+      // and are removed only by an explicit `logout --global`.
       for (const a of accountStore.list()) clearAntigravityAccountCredentials(accountStore.homeOf(a.id));
-      clearAntigravityCredentials();
+      clearAntigravityAccountCredentials(accountStore.primaryProfileHome());
+      if (request?.kind === "logout" && request.global === true) clearAntigravityLegacyGlobalCredentials();
       try {
         for (const name of fs.readdirSync(accountStore.accountsRoot)) {
           if (accountStore.list().some(a => a.id === name)) continue;
@@ -942,7 +1015,14 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       for (const b of runtimes.values()) b.runtime.setCurrentAccount(undefined);
     },
     clearAccountLogoutMarker: accountId => {
-      try { clearAntigravityLogoutMarker(path.join(accountStore.homeOf(accountId), "antigravity-acp")); } catch {}
+      const home = accountStore.homeOf(accountId);
+      try { clearAntigravityLogoutMarker(path.join(home, "antigravity-acp")); } catch {}
+      try { clearAntigravityLogoutMarker(path.join(home, ".gemini", "antigravity-acp")); } catch {}
+    },
+    clearPrimaryLogoutMarker: () => {
+      const home = accountStore.primaryProfileHome();
+      try { clearAntigravityLogoutMarker(path.join(home, "antigravity-acp")); } catch {}
+      try { clearAntigravityLogoutMarker(path.join(home, ".gemini", "antigravity-acp")); } catch {}
     },
     closeAllRuntimes: closePool,
     stopSharedDaemons: async () => { await stopSharedDaemons(stateDir); },
@@ -993,7 +1073,15 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     prepareRuntime,
     offlineFallbackModels,
     requireAcpAuth,
-    opts => spawnConnection({ ...opts, accountGeminiHome: currentAccountGeminiHome(), ompNativeTools: toolPolicy.nativeTools }),
+    opts => spawnConnection({
+      ...opts,
+      accountGeminiHome: opts.accountGeminiHome ?? currentAccountGeminiHome(),
+      ompNativeTools: toolPolicy.nativeTools,
+    }),
+    {
+      scope: credentialScope,
+      accountHome: apiKey => accountHomeForId(accountIdForCredential(apiKey)),
+    },
   );
   let initialModels: ConfiguredCatalogModel[];
   try {
@@ -1075,12 +1163,12 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
   // the caller from waiting, not kill the managed runtime mid-unpack, or every
   // poll would repeat the same cold start and timeout.
   async function refreshManagedQuota(
-    state: ManagedQuota, launch: DirectCommand, signal: AbortSignal, email: string | undefined,
+    state: ManagedQuota, launch: DirectCommand, signal: AbortSignal, email: string | undefined, home: string,
   ): Promise<void> {
     let runtime: AntigravityRuntime | undefined;
     try {
       runtime = new AntigravityRuntime(
-        options => spawnConnection({ ...options, launch, ompCleanup: cleanup }, true),
+        options => spawnConnection({ ...options, launch, accountGeminiHome: home, ompCleanup: cleanup }, true),
         currentPermissionProfile().wireMode,
       );
       const snapshot = await runtime.quota(undefined, signal);
@@ -1107,6 +1195,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
 
   async function loadQuotaSnapshot(signal?: AbortSignal): Promise<QuotaSnapshotWithIdentity | undefined> {
     const usingApiKey = Boolean(usableApiKey(process.env.GEMINI_API_KEY));
+    const home = currentAccountGeminiHome();
     const cacheKey = quotaCacheKey();
     if (managedQuota && managedQuota.cacheKey !== cacheKey) {
       const stale = managedQuota;
@@ -1127,24 +1216,24 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       // reporting quota.
       // This read already bypassed the report cache and will query the new
       // account. Do not abort its own signal when importing the CLI login.
-      if (syncAntigravityOAuthToken()) invalidateWarmup();
-      const email = usingApiKey ? undefined : await antigravityAccountEmail("cli").catch(() => undefined);
+      if (syncAntigravityAccountCliToken(home, { respectLogoutMarker: true })) invalidateWarmup();
+      const email = usingApiKey ? undefined : await antigravityAccountEmail("cli", home).catch(() => undefined);
       if (signal?.aborted || cacheKey !== quotaCacheKey()) return undefined;
-      return { snapshot: await fetchCliQuota(source.cliPath, signal), email };
+      return { snapshot: await fetchCliQuota(source.cliPath, signal, profileEnvFor(home)), email };
     }
     // Quota keeps the local-login credential route: OMP's usage provider has no
     // credential parameter, so an OMP-stored API key is not forwarded here.
-    if (!(await authReady(() => plan.source))) return undefined;
+    if (!(await authReady(() => plan.source, { primaryHome: home, env: profileEnvFor(home) }))) return undefined;
     if (signal?.aborted || cacheKey !== quotaCacheKey()) return undefined;
     const state: ManagedQuota = managedQuota ??= { cacheKey };
     if (state.cached && Date.now() - state.cached.at < MANAGED_QUOTA_CACHE_TTL_MS) return state.cached;
     if (!state.probe && (!state.failedAt || Date.now() - state.failedAt >= MANAGED_QUOTA_RETRY_MS)) {
-      const email = usingApiKey ? undefined : await antigravityAccountEmail("managed").catch(() => undefined);
+      const email = usingApiKey ? undefined : await antigravityAccountEmail("managed-acp", home).catch(() => undefined);
       if (signal?.aborted || cacheKey !== quotaCacheKey()) return undefined;
       // The short-lived ACP session uses the exact verified launch record from
       // the same plan as inference, never a direct fixture-style command.
       const controller = new AbortController();
-      const probe = { promise: refreshManagedQuota(state, resolveLaunchTarget(plan), controller.signal, email), controller };
+      const probe = { promise: refreshManagedQuota(state, resolveLaunchTarget(plan), controller.signal, email, home), controller };
       state.probe = probe;
       void probe.promise.finally(() => {
         state.probe = undefined;
@@ -1211,11 +1300,12 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       currentAccountId = id;
       invalidateWarmup();
       invalidateQuota();
+      invalidateCatalog();
       for (const b of runtimes.values()) b.runtime.setCurrentAccount(id);
     },
     getCurrentAccount: () => currentAccountId,
     closeAccountProcesses: async accountId => {
-      const home = accountStore.homeOf(accountId);
+      const home = accountId === "primary" ? accountStore.primaryProfileHome() : accountStore.homeOf(accountId);
       const results = await Promise.allSettled(
         runtimes.values().map(bundle => bundle.runtime.closeAccount?.(accountId) ?? Promise.resolve()),
       );
@@ -1243,7 +1333,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       } catch (error) {
         if (runtimeSource === "cli") throw error;
       }
-      if (plan && plan.source !== "managed") {
+      if (plan && (plan.source === "env" || plan.source === "cli")) {
         return {
           mode: checkOnly ? "check" : "update",
           channel: plan.source,
@@ -1251,19 +1341,38 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
           message: `The active runtime is managed externally (${plan.source}). Update it with its own installer; no managed runtime was downloaded.`,
         };
       }
+      const channel: "managed" | "managed-acp" =
+        runtimeSource === "managed-acp" || (runtimeSource === "auto" && plan?.source === "managed-acp")
+          ? "managed-acp"
+          : "managed";
       if (checkOnly) {
-        const status = await checkAntigravityAcpUpdate(true, { configPath, mode: "managed" });
+        if (channel === "managed-acp") {
+          const status = await checkAntigravityAcpUpdate(true, { configPath, mode: "managed" });
+          return {
+            mode: "check",
+            channel: "managed-acp",
+            ...(status.installedVersion ? { installedVersion: status.installedVersion } : {}),
+            approvedVersion: status.approvedVersion,
+            latestVersion: status.latestVersion,
+            updateAvailable: status.updateAvailable,
+            approvalPending: status.approvalPending,
+            message: status.updateAvailable
+              ? `Managed ACP runtime ${status.approvedVersion} is available. Run /antigravity-acp update to install it.`
+              : "Managed ACP runtime is up to date with the signed manifest.",
+          };
+        }
+        const status = await checkManagedAgyCliUpdate(true, { configPath });
         return {
           mode: "check",
-          channel: status.managed ? "managed" : (status.launch?.source ?? "missing"),
+          channel: "managed",
           ...(status.installedVersion ? { installedVersion: status.installedVersion } : {}),
           approvedVersion: status.approvedVersion,
           latestVersion: status.latestVersion,
           updateAvailable: status.updateAvailable,
           approvalPending: status.approvalPending,
           message: status.updateAvailable
-            ? `Managed runtime ${status.approvedVersion} is available. Run /antigravity-acp update to install it.`
-            : "Managed runtime is up to date with the signed manifest.",
+            ? `Managed agy CLI ${status.approvedVersion} is available. Run /antigravity-acp update to install it.`
+            : "Managed agy CLI is up to date with the Google manifest.",
         };
       }
       if (managedUpdateActive) throw new Error("An Antigravity ACP runtime update is already in progress.");
@@ -1272,7 +1381,9 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
         if (roleTurns.size > 0 || activeStreams > 0 || runtimes.values().some(bundle => bundle.isBusy())) {
           throw new Error("Wait for active Antigravity requests to finish before updating the managed runtime.");
         }
-        const updated = await updateAntigravityAcpRuntime(onProgress, { configPath, mode: "managed" });
+        const updated = channel === "managed"
+          ? await updateManagedAgyCli(onProgress, { configPath })
+          : await updateAntigravityAcpRuntime(onProgress, { configPath, mode: "managed" });
         if (updated.changed) {
           await closePool();
           await stopSharedDaemons(stateDir);
@@ -1284,12 +1395,16 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
         }
         return {
           mode: "update",
-          channel: "managed",
+          channel,
           installedVersion: updated.version,
           changed: updated.changed,
-          message: updated.changed
-            ? `Managed Antigravity ACP runtime updated to ${updated.version}. Subsequent turns will launch the updated binary.`
-            : `Managed Antigravity ACP runtime ${updated.version} is already installed and verified.`,
+          message: channel === "managed"
+            ? updated.changed
+              ? `Managed agy CLI updated to ${updated.version}. Subsequent turns will launch the updated binary.`
+              : `Managed agy CLI ${updated.version} is already installed and verified.`
+            : updated.changed
+              ? `Managed Antigravity ACP runtime updated to ${updated.version}. Subsequent turns will launch the updated binary.`
+              : `Managed Antigravity ACP runtime ${updated.version} is already installed and verified.`,
         };
       } finally {
         managedUpdateActive = false;
@@ -1374,6 +1489,12 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
         deferred.fail(classifyAcpFailure(new Error("Antigravity ACP runtime update is in progress. Retry when it finishes.")), false);
         return deferred.stream;
       }
+      try {
+        accountIdForCredential(options?.apiKey);
+      } catch (error) {
+        deferred.fail(classifyAcpFailure(error), false);
+        return deferred.stream;
+      }
       const routingId = options?.sessionId;
       const route = resolveSessionRoute(routingId, options?.parentSessionId);
       const ownerId = route.kind === "shadow" ? route.parentRoutingId : route.routingId || undefined;
@@ -1391,6 +1512,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
           if (options?.signal?.aborted) throw new Error("ACP request cancelled before startup");
           await lifecycle.ready(ticket);
           if (ompNavigation && !ompNavigation.isCurrent()) throw new Error("OMP request superseded by navigation before ACP startup");
+          catalogStore.useCredential(options?.apiKey);
           await requireAcpAuth(options?.apiKey);
           await diagnostics.measure("runtime.prepare", prepareRuntime);
           if (options?.signal?.aborted) throw new Error("ACP request cancelled during startup");
@@ -1414,7 +1536,9 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
             lifecycle.attach(ticket, lease.value);
             await runtime.setPermissionMode(currentPermissionProfile().wireMode);
             const stream = provider.streamSimple(selectRuntimeModel(original, options?.reasoning), routedContext, {
-              ...options, sessionId: routingId, accountId: currentAccountId, ompSessionContinuity, ompNavigation,
+              ...options, sessionId: routingId,
+              accountId: parseAccountAuthMarker(options?.apiKey) ?? currentAccountId,
+              ompSessionContinuity, ompNavigation,
             });
             for await (const event of stream) {
               const message = "message" in event ? event.message : "partial" in event ? event.partial : undefined;
@@ -1447,7 +1571,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
         signal?: AbortSignal;
         onAuth: (info: { url: string; instructions?: string }) => void;
         onProgress?: (message?: string) => void;
-        onPrompt: (prompt: { message: string; placeholder?: string }) => Promise<string>;
+        onPrompt: (prompt: { message: string; placeholder?: string; secret?: boolean }) => Promise<string>;
       }) {
         if (managedUpdateActive) throw new Error("Antigravity ACP runtime update is in progress. Retry when it finishes.");
         await prepareRuntime();
@@ -1470,13 +1594,21 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
                   for (const link of event.links) callbacks.onAuth({ url: link.url, instructions: event.message });
                 } else callbacks.onProgress?.(event.message);
               },
-              prompt: (request: { message: string; placeholder?: string }) => callbacks.onPrompt({ message: request.message, placeholder: request.placeholder }),
+              prompt: (request: { message: string; placeholder?: string; secret?: boolean }) =>
+                callbacks.onPrompt({
+                  message: request.message,
+                  placeholder: request.placeholder,
+                  ...(request.secret ? { secret: true } : {}),
+                }),
             });
             noteLoginSucceeded(loginAttempt);
             // Record the signed-in account on the marker credential so OMP's
             // account list can label it; the email is identity data, not a secret.
-            const email = await antigravityAccountEmail();
-            return email ? { ...result, email } : result;
+            const home = loginAccountId && loginAccountId !== "primary"
+              ? accountStore.homeOf(loginAccountId)
+              : accountStore.primaryProfileHome();
+            const email = await antigravityAccountEmail(undefined, home);
+            return { ...result, accountId: loginAccountId ?? "primary", ...(email ? { email } : {}) };
           } finally {
             lease.release();
           }
@@ -1497,7 +1629,13 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
           lease.release();
         }
       },
-      getApiKey: () => MARKER,
+      getApiKey: (credentials?: unknown) => {
+        const accountId: unknown = credentials && typeof credentials === "object"
+          ? Reflect.get(credentials, "accountId")
+          : undefined;
+        const normalized = typeof accountId === "string" ? accountId.trim() : "";
+        return normalized ? accountAuthMarker(normalized) : MANAGED_AUTH_MARKER;
+      },
     },
   };
 
@@ -1529,7 +1667,12 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     noteLoginSucceeded, syncFollowedPermissions,
     commandDeps, permissionTool, notifyAcpCompactions, isAntigravitySelection, refreshModelsOnStartup,
     requestWarmup, warmupEpoch: () => warmupEpoch, invalidateWarmup, stopWarmup, closePool,
-    providerConfig: () => ({ ...provider, models: withRoleModels(initialModels), apiKey: auth.apiKeyFallback ? MARKER : undefined }),
+    providerConfig: () => ({
+      ...provider,
+      credentials: accountCredentialSource,
+      models: withRoleModels(initialModels),
+      apiKey: auth.apiKeyFallback ? MARKER : undefined,
+    }),
     async evict() {
       if (engine.disposed) return closeRoleTurns();
       engine.disposed = true;

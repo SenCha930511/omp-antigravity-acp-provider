@@ -7,7 +7,7 @@ export type AdapterPermissionMode = "default" | "auto_edit" | "yolo" | "follow";
 export type EffectivePermissionMode = Exclude<AdapterPermissionMode, "follow">;
 export type OmpApprovalMode = "always-ask" | "always-ask-cached" | "write" | "yolo";
 export type AdapterRuntimeUpdateMode = "automatic" | "notify" | "manual";
-export type RuntimeSourcePreference = "auto" | "cli" | "managed";
+export type RuntimeSourcePreference = "auto" | "cli" | "managed" | "managed-acp";
 export type AdapterUsageMode = "auto" | "off";
 export type AdapterNativeToolMode = "prefer" | "disabled" | "search";
 
@@ -66,8 +66,14 @@ function parseAdapterConfig(parsed: unknown, seed: AdapterConfigSeed): AdapterCo
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return seeded(seed);
   const record = parsed as Record<string, unknown>;
   const runtimeSource = record.runtimeSource;
-  if (runtimeSource !== undefined && runtimeSource !== "auto" && runtimeSource !== "cli" && runtimeSource !== "managed") {
-    throw new Error('runtimeSource must be "auto", "cli", or "managed"');
+  if (
+    runtimeSource !== undefined &&
+    runtimeSource !== "auto" &&
+    runtimeSource !== "cli" &&
+    runtimeSource !== "managed" &&
+    runtimeSource !== "managed-acp"
+  ) {
+    throw new Error('runtimeSource must be "auto", "cli", "managed", or "managed-acp"');
   }
   if (record.nativeTools !== undefined && record.nativeTools !== "prefer" && record.nativeTools !== "disabled" && record.nativeTools !== "search") {
     throw new Error("nativeTools must be prefer, disabled, or search");

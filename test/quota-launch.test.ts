@@ -121,13 +121,17 @@ async function cliQuotaFixture(options: { loggedOut: boolean }): Promise<CliQuot
   const state = path.join(root, "state");
   const bin = path.join(root, "bin");
   const geminiHome = path.join(root, "gemini");
+  const profileAcp = path.join(state, "profiles", "primary", "antigravity-acp");
   await fs.mkdir(state, { recursive: true });
   await fs.mkdir(bin, { recursive: true });
   await fs.mkdir(path.join(geminiHome, "antigravity-cli"), { recursive: true });
-  await fs.writeFile(path.join(geminiHome, "antigravity-cli", "antigravity-oauth-token"), "cli-fixture-token");
+  await fs.writeFile(path.join(geminiHome, "antigravity-cli", "antigravity-oauth-token"),
+    JSON.stringify({ auth_method: "consumer", token: { refresh_token: "cli-fixture-refresh" } }));
   if (options.loggedOut) {
     await fs.mkdir(path.join(geminiHome, "antigravity-acp"), { recursive: true });
     await fs.writeFile(path.join(geminiHome, "antigravity-acp", "logged-out"), "{}\n");
+    await fs.mkdir(profileAcp, { recursive: true });
+    await fs.writeFile(path.join(profileAcp, "logged-out"), "{}\n");
   }
   await fs.writeFile(path.join(bin, "agy"), [
     "#!/bin/sh",
@@ -179,9 +183,10 @@ test("CLI quota syncs the CLI login into the isolated profile before probing", {
   try {
     const report = await cliQuotaReport(fixture);
     assert.ok(report && report.limits.length > 0, "a CLI-only login must still produce a quota report");
+    const expected = JSON.stringify({ auth_method: "consumer", token: { refresh_token: "cli-fixture-refresh" } });
     assert.equal(
-      await fs.readFile(path.join(fixture.geminiHome, "antigravity-acp", "antigravity-oauth-token"), "utf8"),
-      "cli-fixture-token",
+      await fs.readFile(path.join(fixture.state, "profiles", "primary", "antigravity-acp", "antigravity-oauth-token"), "utf8"),
+      expected,
     );
   } finally {
     await fs.rm(fixture.root, { recursive: true, force: true });
@@ -192,7 +197,7 @@ test("CLI quota does not revive a login after an explicit logout", { skip: proce
   const fixture = await cliQuotaFixture({ loggedOut: true });
   try {
     assert.equal(await cliQuotaReport(fixture), null, "a logged-out profile reports no quota");
-    await assert.rejects(fs.access(path.join(fixture.geminiHome, "antigravity-acp", "antigravity-oauth-token")));
+    await assert.rejects(fs.access(path.join(fixture.state, "profiles", "primary", "antigravity-acp", "antigravity-oauth-token")));
   } finally {
     await fs.rm(fixture.root, { recursive: true, force: true });
   }

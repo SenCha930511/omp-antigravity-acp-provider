@@ -23,6 +23,9 @@ function isolate(t: TestContext, work: string, home: string): boolean {
   process.env.PI_CODING_AGENT_DIR = path.join(work, "pi-agent");
   process.env.PATH = "";
   delete process.env.AGY_ACP_BIN;
+  const configPath = path.join(work, "pi-agent", "antigravity-acp-provider", "config.json");
+  fs.mkdirSync(path.dirname(configPath), { recursive: true });
+  fs.writeFileSync(configPath, JSON.stringify({ runtimeSource: "managed-acp" }));
   t.after(() => {
     for (const key of ENV_KEYS) {
       const value = previous[key];

@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import type { PromptRequest, SessionNotification } from "@agentclientprotocol/sdk";
+import { AccountStore } from "../extension/account-store.ts";
 import { AntigravityRuntime } from "../extension/runtime/runtime.ts";
+import { MANAGED_AUTH_MARKER } from "../extension/runtime/constants.ts";
 import { abortError } from "../extension/runtime/acp/errors.ts";
 import type { TierConnection } from "../extension/tier-connection.ts";
 
@@ -178,5 +183,86 @@ test("abort during refresh completes cancellation and still closes", async () =>
     assert.deepEqual(probe.order.slice(-3), ["discard", "grace:1500", "close"]);
   } finally {
     await runtime.close();
+  }
+});
+
+test("generic-marker quota probes do not share cache or in-flight work across accounts", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "omp-quota-account-scope-"));
+  const store = new AccountStore(path.join(root, "state"), {
+    legacyGeminiHome: path.join(root, "legacy"),
+    legacyEnv: { HOME: path.join(root, "home") } as NodeJS.ProcessEnv,
+  });
+  store.register("acct-a");
+  store.register("acct-b");
+  const promptStarted = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  const homes: Array<string | undefined> = [];
+  let probes = 0;
+  const runtime = new AntigravityRuntime(options => {
+    const index = probes++;
+    homes.push(options.accountGeminiHome);
+    const exited = Promise.withResolvers<void>();
+    const connection = {
+      process: { alive: true, pid: 4242, generation: 1, exited: exited.promise },
+      activePrompts: 0,
+      async initialize() {
+        return {
+          protocolVersion: 1,
+          authMethods: [{ id: "api-key", name: "Gemini API key", _meta: { "api-key": {} } }],
+          agentCapabilities: {},
+        };
+      },
+      async authenticate() {},
+      async newSession() {
+        return {
+          sessionId: `quota-account-${index}`,
+          models: {
+            currentModelId: "gemini-3.8-flash",
+            availableModels: [{ modelId: "gemini-3.8-flash", name: "Flash" }],
+          },
+        };
+      },
+      async setModel() {},
+      async waitForUsageCommand() { return true; },
+      async promptWithoutUsageDeltas(request: PromptRequest) {
+        if (index === 0) {
+          promptStarted.resolve();
+          await gate.promise;
+        }
+        const remaining = index === 0 ? 40 : 80;
+        await options.handlers?.onUpdate?.({
+          sessionId: request.sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: `### Quota Limits\n- **Gemini Models**\n  - **weekly:** ${remaining}% remaining (resets Nov 14, 2026, 13:50 UTC)` },
+          },
+        });
+        return { stopReason: "end_turn" };
+      },
+      async discardSession() {},
+      async close() {
+        connection.process.alive = false;
+        exited.resolve();
+      },
+    };
+    return connection as unknown as TierConnection;
+  }, "default", undefined, undefined, 0);
+  try {
+    runtime.setAccountStore(store);
+    runtime.setCurrentAccount("acct-a");
+    const first = runtime.quota(MANAGED_AUTH_MARKER);
+    await promptStarted.promise;
+    runtime.setCurrentAccount("acct-b");
+    gate.resolve();
+    const firstResult = await first;
+    const secondResult = await runtime.quota(MANAGED_AUTH_MARKER);
+    assert.equal(probes, 2, "account B must not reuse account A's in-flight probe");
+    assert.equal(homes[0], store.homeOf("acct-a"));
+    assert.equal(homes[1], store.homeOf("acct-b"));
+    assert.equal(firstResult.groups[0]?.buckets[0]?.remainingFraction, 0.4);
+    assert.equal(secondResult.groups[0]?.buckets[0]?.remainingFraction, 0.8);
+  } finally {
+    await runtime.close();
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

@@ -6,7 +6,9 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { canonicalJson, readBundledRuntimeManifest } from "../extension/runtime/acp/runtime-manifest.ts";
+import { canonicalJson, latestManifestRelease, readBundledRuntimeManifest } from "../extension/runtime/acp/runtime-manifest.ts";
+import { AGY_CLI_MANIFEST_BASE_URL, isMuslLinux, managedAgyCliPlatformKey } from "../extension/runtime/agy-cli.ts";
+import { platformKey } from "../extension/runtime/managed.ts";
 import { SharedDaemonTransport } from "../extension/runtime/acp/shared-daemon-client.ts";
 import { AcpMuxServer } from "../extension/runtime/acp/shared-daemon-mux.ts";
 import { computeSharedDaemonKey } from "../extension/runtime/acp/shared-daemon-protocol.ts";
@@ -490,6 +492,189 @@ test("/antigravity-acp update fails closed when runtimeSource is pinned to cli a
     await hooks.get("session_shutdown")?.({}, { ui: { notify() {} } });
     if (prevPath === undefined) delete process.env.PATH; else process.env.PATH = prevPath;
     if (prevBin === undefined) delete process.env.AGY_ACP_BIN; else process.env.AGY_ACP_BIN = prevBin;
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test("/antigravity-acp update reports an external env channel without downloading", async () => {
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "omp-update-env-"));
+  const state = path.join(work, "state");
+  const binary = path.join(work, "custom-agy");
+  fs.mkdirSync(state, { recursive: true });
+  fs.writeFileSync(path.join(state, "config.json"), JSON.stringify({ runtimeSource: "auto" }));
+  fs.writeFileSync(binary, "#!/bin/sh\nexit 0\n");
+  fs.chmodSync(binary, 0o755);
+  const prevBin = process.env.AGY_ACP_BIN;
+  process.env.AGY_ACP_BIN = binary;
+  const hooks = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+  let command: ((args: string, ctx: unknown) => Promise<void>) | undefined;
+  const notices: string[] = [];
+  try {
+    await registerOmpAdapter({
+      on(name, handler) { hooks.set(name, handler); },
+      registerTool() {},
+      registerProvider() {},
+      registerCommand(_name, value) { command = value.handler; },
+    }, state);
+    assert.ok(command);
+    await command("update", { ui: { notify: (text: string) => { notices.push(text); } } });
+    const report = notices.at(-1) ?? "";
+    assert.match(report, /Channel:\s+env/);
+    assert.match(report, /managed externally \(env\)/);
+  } finally {
+    await hooks.get("session_shutdown")?.({}, { ui: { notify() {} } });
+    if (prevBin === undefined) delete process.env.AGY_ACP_BIN; else process.env.AGY_ACP_BIN = prevBin;
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test("/antigravity-acp update check routes managed runtimeSource to the Google CLI manifest", async (t) => {
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "omp-update-managed-cli-"));
+  const home = path.join(work, "home");
+  const state = path.join(work, "state");
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(state, { recursive: true });
+  fs.writeFileSync(path.join(state, "config.json"), JSON.stringify({ runtimeSource: "managed" }));
+  const previous = {
+    HOME: process.env.HOME,
+    USERPROFILE: process.env.USERPROFILE,
+    PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
+    AGY_ACP_BIN: process.env.AGY_ACP_BIN,
+    PATH: process.env.PATH,
+    fetch: globalThis.fetch,
+  };
+  process.env.HOME = home;
+  process.env.USERPROFILE = home;
+  process.env.PI_CODING_AGENT_DIR = path.join(work, "pi-agent");
+  process.env.PATH = "";
+  delete process.env.AGY_ACP_BIN;
+  if (os.homedir() !== home) {
+    for (const [key, value] of Object.entries(previous)) {
+      if (key === "fetch") globalThis.fetch = value as typeof fetch;
+      else if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    fs.rmSync(work, { recursive: true, force: true });
+    t.skip("os.homedir() does not follow HOME in this runtime");
+    return;
+  }
+  const key = managedAgyCliPlatformKey(process.platform, process.arch, isMuslLinux());
+  const suffix = process.platform === "win32" ? ".exe" : ".tar.gz";
+  const manifestUrl = `${AGY_CLI_MANIFEST_BASE_URL}/${key}.json`;
+  const manifest = JSON.stringify({
+    version: "9.9.9",
+    url: `https://storage.googleapis.com/antigravity-public/antigravity-cli/9.9.9/cli${suffix}`,
+    sha512: "a".repeat(128),
+  });
+  const requested: string[] = [];
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    requested.push(url);
+    if (url === manifestUrl) return new Response(manifest, { status: 200 });
+    return new Response("not found", { status: 404 });
+  }) as typeof fetch;
+  const hooks = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+  let command: ((args: string, ctx: unknown) => Promise<void>) | undefined;
+  const notices: string[] = [];
+  try {
+    await registerOmpAdapter({
+      on(name, handler) { hooks.set(name, handler); },
+      registerTool() {},
+      registerProvider() {},
+      registerCommand(_name, value) { command = value.handler; },
+    }, state);
+    assert.ok(command);
+    await command("update check", { ui: { notify: (text: string) => { notices.push(text); } } });
+    const report = notices.at(-1) ?? "";
+    assert.match(report, /Channel:\s+managed/);
+    assert.match(report, /Approved:\s+9\.9\.9/);
+    assert.match(report, /Update available:\s+yes/);
+    assert.match(report, /Managed agy CLI 9\.9\.9 is available/);
+    assert.deepEqual(requested, [manifestUrl]);
+    assert.equal(fs.existsSync(path.join(home, ".local", "opt", "agy-cli", "install.json")), false);
+  } finally {
+    await hooks.get("session_shutdown")?.({}, { ui: { notify() {} } });
+    globalThis.fetch = previous.fetch;
+    for (const key of ["HOME", "USERPROFILE", "PI_CODING_AGENT_DIR", "AGY_ACP_BIN", "PATH"] as const) {
+      const value = previous[key];
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test("/antigravity-acp update check routes managed-acp runtimeSource to the legacy signed manifest", async (t) => {
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "omp-update-managed-acp-"));
+  const home = path.join(work, "home");
+  const state = path.join(work, "state");
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(state, { recursive: true });
+  fs.writeFileSync(path.join(state, "config.json"), JSON.stringify({ runtimeSource: "managed-acp" }));
+  const previous = {
+    HOME: process.env.HOME,
+    USERPROFILE: process.env.USERPROFILE,
+    PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
+    AGY_ACP_BIN: process.env.AGY_ACP_BIN,
+    PATH: process.env.PATH,
+    fetch: globalThis.fetch,
+  };
+  process.env.HOME = home;
+  process.env.USERPROFILE = home;
+  process.env.PI_CODING_AGENT_DIR = path.join(work, "pi-agent");
+  process.env.PATH = "";
+  delete process.env.AGY_ACP_BIN;
+  if (os.homedir() !== home) {
+    globalThis.fetch = previous.fetch;
+    for (const key of ["HOME", "USERPROFILE", "PI_CODING_AGENT_DIR", "AGY_ACP_BIN", "PATH"] as const) {
+      const value = previous[key];
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    fs.rmSync(work, { recursive: true, force: true });
+    t.skip("os.homedir() does not follow HOME in this runtime");
+    return;
+  }
+  const approvedVersion = latestManifestRelease(readBundledRuntimeManifest()).version;
+  const key = platformKey();
+  const requested: string[] = [];
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    requested.push(url);
+    if (url.endsWith("/antigravity-acp/agent.json")) {
+      return new Response(JSON.stringify({
+        version: "99.0.0",
+        distribution: { binary: { [key]: { archive: "https://example.test/fixture.zip" } } },
+      }), { status: 200 });
+    }
+    return new Response("not found", { status: 404 });
+  }) as typeof fetch;
+  const hooks = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+  let command: ((args: string, ctx: unknown) => Promise<void>) | undefined;
+  const notices: string[] = [];
+  try {
+    await registerOmpAdapter({
+      on(name, handler) { hooks.set(name, handler); },
+      registerTool() {},
+      registerProvider() {},
+      registerCommand(_name, value) { command = value.handler; },
+    }, state);
+    assert.ok(command);
+    await command("update check", { ui: { notify: (text: string) => { notices.push(text); } } });
+    const report = notices.at(-1) ?? "";
+    assert.match(report, /Channel:\s+managed-acp/);
+    assert.match(report, new RegExp(`Approved:\\s+${approvedVersion.replaceAll(".", "\\.")}`));
+    assert.match(report, /Latest:\s+99\.0\.0/);
+    assert.match(report, /Approval pending:\s+yes/);
+    assert.ok(requested.some(url => url.endsWith("/antigravity-acp/agent.json")));
+  } finally {
+    await hooks.get("session_shutdown")?.({}, { ui: { notify() {} } });
+    globalThis.fetch = previous.fetch;
+    for (const key of ["HOME", "USERPROFILE", "PI_CODING_AGENT_DIR", "AGY_ACP_BIN", "PATH"] as const) {
+      const value = previous[key];
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
     fs.rmSync(work, { recursive: true, force: true });
   }
 });

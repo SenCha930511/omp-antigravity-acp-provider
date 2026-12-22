@@ -4,11 +4,18 @@ import { resolveContextOptions, type ContextSettings, type ResolvedContextOption
 import { EFFORTS, projectCatalog, readModels, type AdvertisedModel, type PublicCatalogModel } from "./model-catalog.ts";
 import { officialApiCost } from "./pricing.ts";
 import { advertisedRecord, choices, selector } from "./selectors.ts";
-import { TierConnection, authenticateForCredential, sharedDaemonCredentialFingerprint, usableApiKey } from "./runtime.mjs";
+import { TierConnection, authenticateForCredential, sharedDaemonCredentialFingerprint } from "./runtime.mjs";
 import type { SessionCleanup } from "./session-cleanup.ts";
 
 export interface ConfiguredCatalogModel extends PublicCatalogModel {
   ompContextPolicy: ResolvedContextOptions;
+}
+
+export interface CatalogCredentialRouting {
+  /** Stable identity for the account or API key a request uses. */
+  scope(apiKey?: string): string;
+  /** Isolated GEMINI_HOME for the account a request uses, if any. */
+  accountHome(apiKey?: string): string | undefined;
 }
 
 export class CatalogStore {
@@ -29,6 +36,8 @@ export class CatalogStore {
   // stale cache must not resurrect the previous account's models; only a
   // successful discovery write proves the file belongs to the new account.
   private cacheQuarantined = false;
+  private activeScope: string | undefined;
+  private legacyCacheScope: string | undefined;
 
   constructor(
     private readonly cachePath: string,
@@ -38,10 +47,40 @@ export class CatalogStore {
     private readonly requireAuth: (apiKey?: string) => Promise<void> = async () => {},
     private readonly createConnection: (options: ConstructorParameters<typeof TierConnection>[0]) => TierConnection =
       options => new TierConnection(options),
+    private readonly credentialRouting?: CatalogCredentialRouting,
   ) {}
 
   get hasUpstreamCatalog(): boolean {
     return this.upstreamKnown;
+  }
+
+  private scopeFor(apiKey?: string): string {
+    return this.credentialRouting?.scope(apiKey) ?? sharedDaemonCredentialFingerprint(apiKey);
+  }
+
+  private activateScope(apiKey?: string): string {
+    const scope = this.scopeFor(apiKey);
+    if (this.activeScope === scope) return scope;
+    const hadScope = this.activeScope !== undefined;
+    this.activeScope = scope;
+    if (hadScope && this.credentialRouting) {
+      this.generation++;
+      this.upstreamKnown = false;
+      this.upstreamModels.clear();
+      this.currentModels = [];
+      this.sourceModels = [];
+      this.dynamicCache = undefined;
+      this.discoveries.clear();
+      this.refreshes.clear();
+    }
+    return scope;
+  }
+
+  /** Switch the in-memory catalog to the credential the request selected. */
+  useCredential(apiKey?: string): boolean {
+    const previous = this.activeScope;
+    this.activateScope(apiKey);
+    return this.activeScope !== previous;
   }
 
   /** Drop every account-scoped catalog artifact. Credentials may have changed
@@ -50,6 +89,7 @@ export class CatalogStore {
   invalidate(): void {
     this.generation++;
     this.cacheQuarantined = true;
+    this.legacyCacheScope = undefined;
     this.upstreamKnown = false;
     this.upstreamModels.clear();
     this.currentModels = [];
@@ -121,21 +161,36 @@ export class CatalogStore {
       && cache.discoveredAt !== undefined && Date.now() - cache.discoveredAt < maxAgeMs;
   }
 
-  private readCacheFile(): { models: unknown; discoveredAt?: number } | undefined {
+  private readCacheFile(): { models: unknown; discoveredAt?: number; account?: string } | undefined {
+    if (this.credentialRouting && this.activeScope === undefined) this.activateScope();
     if (this.cacheQuarantined) return undefined;
     try {
       const cache = JSON.parse(fs.readFileSync(this.cachePath, "utf8")) as {
         schemaVersion?: unknown;
         models?: unknown;
         discoveredAt?: unknown;
+        account?: unknown;
       };
       if (cache.schemaVersion !== 1 && cache.schemaVersion !== 2) return undefined;
+      if (this.credentialRouting) {
+        if (cache.account === undefined) {
+          this.legacyCacheScope ??= this.activeScope;
+          if (this.legacyCacheScope !== this.activeScope) return undefined;
+        } else if (cache.account !== this.activeScope) {
+          return undefined;
+        }
+      }
       const discoveredAt = typeof cache.discoveredAt === "string" ? Date.parse(cache.discoveredAt) : Number.NaN;
-      return { models: cache.models, ...(Number.isFinite(discoveredAt) ? { discoveredAt } : {}) };
+      return {
+        models: cache.models,
+        ...(Number.isFinite(discoveredAt) ? { discoveredAt } : {}),
+        ...(typeof cache.account === "string" ? { account: cache.account } : {}),
+      };
     } catch { return undefined; }
   }
 
   loadInitialOrCached(settings: ContextSettings): ConfiguredCatalogModel[] {
+    this.activateScope();
     const cached = this.readCachedCatalog();
     const base = cached.length ? projectCatalog(cached) : this.fallbackModels();
     this.currentModels = this.projectWithSettings(base, settings, cached.length > 0);
@@ -166,21 +221,23 @@ export class CatalogStore {
   }
 
   async discoverModels(apiKey?: string): Promise<AdvertisedModel[]> {
-    const key = usableApiKey(apiKey) ?? "";
-    const existing = this.discoveries.get(key);
+    const scope = this.activateScope(apiKey);
+    const existing = this.discoveries.get(scope);
     if (existing) return existing;
     const pending = this.discoverOnce(apiKey);
-    this.discoveries.set(key, pending);
+    this.discoveries.set(scope, pending);
     try { return await pending; }
-    finally { if (this.discoveries.get(key) === pending) this.discoveries.delete(key); }
+    finally { if (this.discoveries.get(scope) === pending) this.discoveries.delete(scope); }
   }
   private async discoverOnce(apiKey?: string): Promise<AdvertisedModel[]> {
     await this.requireAuth(apiKey);
     await this.prepareRuntime();
+    const accountGeminiHome = this.credentialRouting?.accountHome(apiKey);
     const connection = this.createConnection({
       cwd: process.cwd(),
       ompCleanup: this.cleanup,
       sharedDaemonCredential: sharedDaemonCredentialFingerprint(apiKey),
+      ...(accountGeminiHome ? { accountGeminiHome } : {}),
     });
     let discoveredSession: string | undefined;
     try {
@@ -260,13 +317,13 @@ export class CatalogStore {
 
   async refresh(settings: ContextSettings, apiKey?: string): Promise<ConfiguredCatalogModel[]> {
     this.latestSettings = settings;
-    const key = usableApiKey(apiKey) ?? "";
-    const existing = this.refreshes.get(key);
+    const scope = this.activateScope(apiKey);
+    const existing = this.refreshes.get(scope);
     if (existing) return existing;
     const pending = this.refreshOnce(apiKey);
-    this.refreshes.set(key, pending);
+    this.refreshes.set(scope, pending);
     try { return await pending; }
-    finally { if (this.refreshes.get(key) === pending) this.refreshes.delete(key); }
+    finally { if (this.refreshes.get(scope) === pending) this.refreshes.delete(scope); }
   }
   private async refreshOnce(apiKey?: string): Promise<ConfiguredCatalogModel[]> {
     const generation = this.generation;
@@ -278,10 +335,12 @@ export class CatalogStore {
     writeJsonAtomic(this.cachePath, {
       schemaVersion: 2,
       discoveredAt: new Date().toISOString(),
+      ...(this.credentialRouting && this.activeScope ? { account: this.activeScope } : {}),
       models,
     });
     // The cache now belongs to the current account, so a later read may use it.
     this.cacheQuarantined = false;
+    this.legacyCacheScope = undefined;
     // Discovery succeeded, so this catalog is now upstream-verified even when
     // the cache write above is the only persistence step.
     this.install(registered, sources, settings, true);

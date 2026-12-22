@@ -221,6 +221,7 @@ class FakeConnection {
 
 interface AdapterHandle {
   created: FakeConnection[];
+  stateDir: string;
   hooks: Map<string, (event: unknown, ctx: unknown) => unknown>;
   commands: Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>;
   provider: { models: Array<{ id: string }>; streamSimple: (model: unknown, context: unknown, options: unknown) => AsyncIterable<unknown>; usage?: { fetchUsage: (params: { signal?: AbortSignal }) => Promise<{ limits: unknown[] } | null> } };
@@ -324,6 +325,7 @@ async function startAdapter(context: TestContext, config: {
   let restored = false;
   return {
     created,
+    stateDir: state,
     hooks,
     commands,
     provider: provider!,
@@ -460,11 +462,11 @@ test("no warmup when no local login is ready", async t => {
   }
 });
 
-test("managed catalog and turns use the same keychain account before and after startup", async t => {
+test("managed catalog and turns use the isolated primary profile before and after startup", async t => {
   const handle = await startAdapter(t, {
     isolateHome: true,
     seedCache: false,
-    configJson: { runtimeSource: "managed" },
+    configJson: { runtimeSource: "managed-acp" },
     env: { AGY_ACP_BIN: undefined, GEMINI_API_KEY: undefined, AGY_ACP_FORCE_FILE_STORAGE: undefined },
   });
   try {
@@ -472,19 +474,21 @@ test("managed catalog and turns use the same keychain account before and after s
     await fs.mkdir(runtimeDir, { recursive: true });
     // Only target resolution sees this file. FakeConnection owns the transport.
     await fs.writeFile(path.join(runtimeDir, "agy_acp_server.exe"), "", { mode: 0o700 });
-    const profile = path.join(process.env.GEMINI_HOME!, "antigravity-acp");
+    const profileHome = path.join(handle.stateDir, "profiles", "primary");
+    const profile = path.join(profileHome, "antigravity-acp");
     await fs.mkdir(profile, { recursive: true });
     await fs.writeFile(path.join(profile, "settings.json"), JSON.stringify({ auth: { type: "oauth-personal" } }));
 
-    let managedItem = false;
-    keychain.present = async macAccount => macAccount === "antigravity-acp" ? managedItem : true;
+    // The legacy keychain entry must not satisfy the isolated profile.
+    keychain.present = async macAccount => macAccount === "antigravity-acp";
     const command = handle.commands.get("antigravity-acp")!;
     const notices: string[] = [];
     const ctx = { ui: { notify: (text: string) => { notices.push(text); } } };
     await assert.rejects(command.handler("refresh", ctx), /not signed in/);
     assert.equal(handle.created.length, 0, "a CLI-only login must not open a managed session on cold start");
 
-    managedItem = true;
+    await fs.writeFile(path.join(profile, "antigravity-oauth-token"),
+      JSON.stringify({ auth_method: "consumer", token: { refresh_token: "fixture-refresh" } }));
     await command.handler("refresh", ctx);
     await command.handler("refresh", ctx);
     assert.ok(notices.at(-1)?.includes(MODEL_ID));
@@ -861,7 +865,8 @@ test("native tools disabled launches the agy CLI with the tool-less bridge agent
     const launch = inference.options.launch;
     assert.ok(isLaunchCommand(launch), "the inference connection must carry a launch command");
     assert.deepEqual(launch.args.slice(-2), ["--agent", "omp-acp-bridge"]);
-    const definition = await fs.readFile(path.join(fixture.gemini, "config", "agents", "omp-acp-bridge.md"), "utf8");
+    const profileHome = path.join(handle.stateDir, "profiles", "primary");
+    const definition = await fs.readFile(path.join(profileHome, "config", "agents", "omp-acp-bridge.md"), "utf8");
     assert.match(definition, /^tools: \[\]$/m);
     assert.match(definition, /^inheritMcp: true$/m);
     assert.match(definition, /^excludeDefaultComponents: true$/m);

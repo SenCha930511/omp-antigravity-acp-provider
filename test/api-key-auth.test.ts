@@ -11,7 +11,7 @@ import type { OmpCommandContext } from "../extension/auth-sync.ts";
 import { registerOmpAdapter } from "../extension/index.ts";
 import { createAntigravityProvider } from "../extension/runtime/provider.ts";
 import type { AntigravityRuntime } from "../extension/runtime/runtime.ts";
-import { MANAGED_AUTH_MARKER, TierConnection, sharedDaemonCredentialFingerprint, usableApiKey } from "../extension/runtime.mjs";
+import { MANAGED_AUTH_MARKER, TierConnection, accountAuthMarker, sharedDaemonCredentialFingerprint, usableApiKey } from "../extension/runtime.mjs";
 import type { SessionCleanup } from "../extension/session-cleanup.ts";
 
 type AuthRequest = { methodId: string; _meta?: Record<string, unknown> };
@@ -172,6 +172,80 @@ test("catalog discovery and refresh authenticate with the request key instead of
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
+});
+
+test("catalog discovery routes account markers to their account home and scopes cache", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-catalog-account-scope-"));
+  const cache = path.join(root, "models.json");
+  const requests: AuthRequest[] = [];
+  const homes: Array<string | undefined> = [];
+  const fingerprints: Array<string | undefined> = [];
+  const markerA = accountAuthMarker("acct-a");
+  const markerB = accountAuthMarker("acct-b");
+  try {
+    const store = new CatalogStore(
+      cache,
+      {} as SessionCleanup,
+      async () => {},
+      () => [],
+      async () => {},
+      options => {
+        homes.push(options.accountGeminiHome);
+        fingerprints.push(options.sharedDaemonCredential);
+        return discoveryConnection(requests);
+      },
+      {
+        scope: apiKey => {
+          if (apiKey === "bad") throw new Error("invalid marker");
+          return apiKey === markerB ? "account:acct-b" : "account:acct-a";
+        },
+        accountHome: apiKey => apiKey === markerB ? "/profiles/acct-b" : "/profiles/acct-a",
+      },
+    );
+    await store.discoverModels(markerB);
+    assert.equal(homes[0], "/profiles/acct-b");
+    await store.refresh({ defaults: {}, models: {} }, markerB);
+    const cached = JSON.parse(await fs.readFile(cache, "utf8"));
+    assert.equal(cached.account, "account:acct-b");
+    await store.discoverModels(markerA);
+    assert.equal(homes.at(-1), "/profiles/acct-a");
+    assert.notEqual(fingerprints[0], fingerprints.at(-1));
+    await assert.rejects(store.discoverModels("bad"), /invalid marker/);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("malformed account markers fail closed before any ACP spawn", async () => {
+  const requests: AuthRequest[] = [];
+  const harness = await adapterHarness(requests, () => inferenceConnection(requests));
+  try {
+    const events = await stream(harness, "pi-antigravity-acp:account:../evil");
+    assert.ok(events.some(event => event.type === "error"), JSON.stringify(events));
+    assert.equal(harness.spawns(), 0);
+  } finally {
+    await harness.restore();
+  }
+});
+
+test("provider model refresh fails closed on malformed OAuth account markers", async () => {
+  let discoveries = 0;
+  const runtime = {
+    discoverModels: async () => {
+      discoveries += 1;
+      return [];
+    },
+    currentAccount: () => "primary",
+    anyAccountReady: () => true,
+  } as unknown as AntigravityRuntime;
+  const { provider } = createAntigravityProvider(runtime);
+  await provider.refreshModels({
+    allowNetwork: true,
+    credential: { type: "oauth", access: "pi-antigravity-acp:account:../evil", refresh: "synthetic", expires: 0 },
+    signal: new AbortController().signal,
+    publish: async () => true,
+  });
+  assert.equal(discoveries, 0);
 });
 
 test("an OMP-stored key authenticates inference with no local ACP auth", async () => {
