@@ -16,8 +16,10 @@ test("fresh legacy login runs agy login even when status reports signed in and s
   const savedUserProfile = process.env.USERPROFILE;
   const savedGeminiHome = process.env.GEMINI_HOME;
   const savedLoginBin = process.env.OMP_ACP_LOGIN_BIN;
+  const savedLoginMode = process.env.OMP_ACP_LOGIN_MODE;
   process.env.HOME = home;
   process.env.USERPROFILE = home;
+  process.env.OMP_ACP_LOGIN_MODE = "browser";
   delete process.env.GEMINI_HOME;
   const token = JSON.stringify({ token: { refresh_token: "synthetic-refresh" } });
   const stub = createLoginStub({
@@ -55,6 +57,7 @@ test("fresh legacy login runs agy login even when status reports signed in and s
     if (savedUserProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = savedUserProfile;
     if (savedGeminiHome === undefined) delete process.env.GEMINI_HOME; else process.env.GEMINI_HOME = savedGeminiHome;
     if (savedLoginBin === undefined) delete process.env.OMP_ACP_LOGIN_BIN; else process.env.OMP_ACP_LOGIN_BIN = savedLoginBin;
+    if (savedLoginMode === undefined) delete process.env.OMP_ACP_LOGIN_MODE; else process.env.OMP_ACP_LOGIN_MODE = savedLoginMode;
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
