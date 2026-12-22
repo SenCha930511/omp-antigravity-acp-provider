@@ -211,8 +211,10 @@ export class CatalogStore {
           // confirmed configuration rather than sharing one global tier list.
           try {
             // A stale size from the previous model must not be attributed to
-            // the next model when the server emits no new usage_update.
-            if (usageMap && option.value !== currentModel) usageMap.delete(sessionId);
+            // the next model when the server emits no new usage_update. Keep
+            // the initial size only for the first option when it is current.
+            const keepInitialUsage = option.value === currentModel && models.length === 0;
+            if (usageMap && !keepInitialUsage) usageMap.delete(sessionId);
             await connection.setModel(sessionId, option.value);
             await waitForUsageSize(500);
             const contextWindow = usageMap?.get(sessionId)?.size;

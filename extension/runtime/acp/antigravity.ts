@@ -94,6 +94,11 @@ export function resolveAntigravityAccountCliTokenPath(geminiHome: string): strin
 	return path.join(geminiHome, ".gemini", "antigravity-cli", "antigravity-oauth-token");
 }
 
+/** The ACP app-data directory agy 1.6+ resolves from an isolated account HOME. */
+export function resolveAntigravityAccountAcpDirectory(geminiHome: string): string {
+	return path.join(geminiHome, ".gemini", "antigravity-acp");
+}
+
 export function isAntigravityLoggedOut(directory = resolveAntigravityAcpDirectory()): boolean {
 	return regularFile(path.join(directory, ANTIGRAVITY_LOGOUT_MARKER));
 }
@@ -236,6 +241,16 @@ export function clearAntigravityCredentials(
 	} finally {
 		fs.rmSync(temporary, { force: true });
 	}
+}
+
+/** Remove both the adapter's account profile store and the stores agy 1.6+
+ * resolves from the isolated account HOME. */
+export function clearAntigravityAccountCredentials(geminiHome: string): void {
+	clearAntigravityCredentials(path.join(geminiHome, "antigravity-acp"));
+	const cliAcp = resolveAntigravityAccountAcpDirectory(geminiHome);
+	clearAntigravityCredentials(cliAcp);
+	fs.rmSync(path.join(cliAcp, ANTIGRAVITY_LOGOUT_MARKER), { force: true });
+	fs.rmSync(resolveAntigravityAccountCliTokenPath(geminiHome), { force: true });
 }
 
 function directOrWrapper(command: string, source: AntigravityLaunch["source"]): AntigravityLaunch {

@@ -3,9 +3,8 @@ import { saveAdapterPermissionMode, updateAdapterConfig, type AdapterPermissionM
 import { antigravityAccountEmail, authReady, formatLogoutSummary, inspectAcpAuth, keychain, ompCredentialSummary, type CommandAuthCoordinator, type OmpCommandContext } from "./auth-sync.ts";
 import { AccountStore, isSafeAccountId, normalizeAccountId } from "./account-store.ts";
 import fs from "node:fs";
-import path from "node:path";
 import { ensureAccountHome, inspectStoreAccount } from "./account-env.ts";
-import { clearAntigravityCredentials } from "./runtime/acp/antigravity.ts";
+import { clearAntigravityAccountCredentials } from "./runtime/acp/antigravity.ts";
 import { parseNativeToolMode, type NativeToolMode } from "./tool-routing.ts";
 import { saveToolPolicy, type ToolPolicy } from "./tool-policy.ts";
 import { DEFAULT_MAX_COLD_HISTORY_SEED_STEPS, DEFAULT_USAGE_MODE, updateContextSettings, resolveContextOptions, resolveEffectiveMaxColdSeedSteps, saveContextSettings, type ContextSettings } from "./context-settings.ts";
@@ -626,7 +625,7 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
       if (store && accountTargetId) {
         const home = store.homeOf(accountTargetId);
         await closeAccountProcesses(accountTargetId);
-        clearAntigravityCredentials(path.join(home, "antigravity-acp"));
+        clearAntigravityAccountCredentials(home);
         store.remove(accountTargetId);
         if (deps.getCurrentAccount?.() === accountTargetId) deps.setCurrentAccount?.(store.selectAccount());
         if (targetId) {

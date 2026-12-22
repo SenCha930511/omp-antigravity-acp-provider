@@ -72,6 +72,7 @@ import {
   TierConnection,
   Type,
   checkAntigravityAcpUpdate,
+  clearAntigravityAccountCredentials,
   clearAntigravityCredentials,
   clearAntigravityLogoutMarker,
   createAntigravityProvider,
@@ -84,7 +85,6 @@ import {
   prepareManagedRuntime,
   registerSessionStoreMutationObserver,
   resolveAntigravityAcpDirectory,
-  resolveAntigravityAccountCliTokenPath,
   resolveAntigravityCliTokenPath,
   sharedDaemonCredentialFingerprint,
   stopSharedDaemons,
@@ -904,9 +904,6 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
   }
 
   let invalidateCatalog = () => {};
-  const clearAccountCliToken = (home: string): void => {
-    fs.rmSync(resolveAntigravityAccountCliTokenPath(home), { force: true });
-  };
   const auth = new OmpAuthCoordinator({
     connections,
     stateDir,
@@ -926,19 +923,13 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
         // Only the profile being signed in loses its stored login; every
         // other registered account and its token files stay intact.
         if (request.accountId) {
-          const home = accountStore.homeOf(request.accountId);
-          clearAntigravityCredentials(path.join(home, "antigravity-acp"));
-          clearAccountCliToken(home);
+          clearAntigravityAccountCredentials(accountStore.homeOf(request.accountId));
         } else {
           clearAntigravityCredentials();
         }
         return;
       }
-      for (const a of accountStore.list()) {
-        const home = accountStore.homeOf(a.id);
-        clearAntigravityCredentials(path.join(home, "antigravity-acp"));
-        clearAccountCliToken(home);
-      }
+      for (const a of accountStore.list()) clearAntigravityAccountCredentials(accountStore.homeOf(a.id));
       clearAntigravityCredentials();
       try {
         for (const name of fs.readdirSync(accountStore.accountsRoot)) {

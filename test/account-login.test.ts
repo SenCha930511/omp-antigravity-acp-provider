@@ -113,6 +113,7 @@ test("account login isolates HOME, forces CLI file storage, and copies the token
     assert.equal(env.GEMINI_HOME, accountHome);
     assert.equal(env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE, "1");
     assert.equal(fs.readFileSync(path.join(accountHome, "antigravity-acp", "antigravity-oauth-token"), "utf8"), token);
+    assert.equal(fs.readFileSync(path.join(accountHome, ".gemini", "antigravity-acp", "antigravity-oauth-token"), "utf8"), token);
     assert.equal(connections.at(-1)?.accountGeminiHome, accountHome);
   } finally {
     await runtime.close().catch(() => undefined);

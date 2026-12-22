@@ -80,6 +80,12 @@ await assert.rejects(run("login a b", ctx), /Usage:/, "extra words are refused")
   await fs.mkdir(acpDir, { recursive: true });
   const tokenPath = path.join(acpDir, "acp_token.json");
   await fs.writeFile(tokenPath, JSON.stringify({ refresh_token: "live-token" }));
+  const cliTokenPath = path.join(logoutStore.homeOf("acct-a"), ".gemini", "antigravity-cli", "antigravity-oauth-token");
+  const cliAcpTokenPath = path.join(logoutStore.homeOf("acct-a"), ".gemini", "antigravity-acp", "antigravity-oauth-token");
+  for (const file of [cliTokenPath, cliAcpTokenPath]) {
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(file, JSON.stringify({ token: { refresh_token: "stale" } }));
+  }
   let logoutCurrent: string | undefined = "acct-a";
   let live = true;
   let tokenAtClose: boolean | undefined;
@@ -99,6 +105,8 @@ await assert.rejects(run("login a b", ctx), /Usage:/, "extra words are refused")
   assert.equal(live, false, "account logout closes the live process");
   assert.equal(tokenAtClose, true, "credentials are removed only after the live process closes");
   assert.equal(existsSync(tokenPath), false, "account logout removes the stored token");
+  assert.equal(existsSync(cliTokenPath), false, "account logout removes the CLI token");
+  assert.equal(existsSync(cliAcpTokenPath), false, "account logout removes the CLI ACP token");
   assert.equal(existsSync(path.join(acpDir, "logged-out")), true, "account logout keeps the logout marker");
   assert.equal(logoutStore.get("acct-a"), undefined, "account logout removes the registry entry");
 }

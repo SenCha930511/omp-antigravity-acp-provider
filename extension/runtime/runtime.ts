@@ -66,6 +66,7 @@ import { join } from "node:path";
 import {
 	clearAntigravityCredentials,
 	inspectAntigravityAuth,
+	resolveAntigravityAccountAcpDirectory,
 	resolveAntigravityAccountCliTokenPath,
 	resolveAntigravityAcpDirectory,
 	resolveAntigravityCliTokenPath,
@@ -555,18 +556,22 @@ function wantsManualLogin(): boolean {
 // inspection and account email read the token under `<accountHome>/antigravity-acp`,
 // so copy it there before verification.
 function syncCliTokenToAcp(env: NodeJS.ProcessEnv, accountHome?: string): void {
-	const directory = accountHome ? join(accountHome, "antigravity-acp") : resolveAntigravityAcpDirectory(env);
 	const source = accountHome ? resolveAntigravityAccountCliTokenPath(accountHome) : resolveAntigravityCliTokenPath(env);
-	const target = join(directory, "antigravity-oauth-token");
+	const directories = accountHome
+		? [join(accountHome, "antigravity-acp"), resolveAntigravityAccountAcpDirectory(accountHome)]
+		: [resolveAntigravityAcpDirectory(env)];
 	try {
 		const token = readFileSync(source);
-		mkdirSync(directory, { recursive: true, mode: 0o700 });
-		const temporary = `${target}.${randomUUID()}.tmp`;
-		try {
-			writeFileSync(temporary, token, { mode: 0o600 });
-			renameSync(temporary, target);
-		} finally {
-			rmSync(temporary, { force: true });
+		for (const directory of directories) {
+			mkdirSync(directory, { recursive: true, mode: 0o700 });
+			const target = join(directory, "antigravity-oauth-token");
+			const temporary = `${target}.${randomUUID()}.tmp`;
+			try {
+				writeFileSync(temporary, token, { mode: 0o600 });
+				renameSync(temporary, target);
+			} finally {
+				rmSync(temporary, { force: true });
+			}
 		}
 	} catch { /* Verification below reports a missing login. */ }
 }
