@@ -1,6 +1,7 @@
 // Public OMP models are derived only from server-advertised IDs and choices.
 import { EFFORTS, splitLegacyEffort } from "./efforts.ts";
-import { KNOWN_MODEL_LIMITS, UNKNOWN_MODEL_LIMITS } from "./runtime/models.ts";
+import type { ModelPromptCache } from "@earendil-works/pi-ai";
+import { KNOWN_MODEL_LIMITS, PROMPT_CACHE_TTL_SECONDS, UNKNOWN_MODEL_LIMITS } from "./runtime/models.ts";
 export { EFFORTS, splitLegacyEffort };
 export interface AdvertisedModel {
   modelId: string;
@@ -24,6 +25,7 @@ export interface PublicCatalogModel {
   cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
   thinkingLevelMap?: Partial<Record<string, string | null>>;
   thinking?: { mode: "effort"; efforts: string[]; defaultLevel?: string };
+  promptCache?: ModelPromptCache;
 }
 const ROUTE_PREFIX = "__omp_acp_thought__:";
 // The legacy "<base>-<effort>" suffix lives in efforts.ts so pricing agrees.
@@ -120,6 +122,7 @@ function publicModel(
     contextWindow: advertised?.contextWindow ?? known?.contextWindow ?? UNKNOWN_MODEL_LIMITS.contextWindow,
     maxTokens: advertised?.maxTokens ?? known?.maxTokens ?? UNKNOWN_MODEL_LIMITS.maxTokens,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    promptCache: { short: PROMPT_CACHE_TTL_SECONDS },
     ...(efforts.length ? {
       thinkingLevelMap: Object.fromEntries(EFFORTS.map(effort => [effort, map[effort] ?? null])),
       thinking: { mode: "effort", efforts, defaultLevel },

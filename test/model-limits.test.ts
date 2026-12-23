@@ -87,3 +87,22 @@ test("alias and extended-effort ids resolve the same limits as the catalog", () 
   assert.deepEqual(modelLimits("gemini-helium-xhigh"), { contextWindow: 1_048_576, maxTokens: 65_536 });
   assert.deepEqual(modelLimits("gemini-3.1-flash-image-high"), { contextWindow: 131_072, maxTokens: 32_768 });
 });
+
+test("runtime fallback models declare the 300-second prompt cache lifetime", () => {
+  assert.ok(FALLBACK_MODELS.length > 0);
+  for (const model of FALLBACK_MODELS) {
+    assert.deepEqual(model.promptCache, { short: 300 }, model.id);
+  }
+});
+
+test("projected models declare the 300-second prompt cache lifetime", () => {
+  const models = projectModels([
+    { modelId: "gemini-4-argon-low", name: "Gemini 4 Argon (low)" },
+    { modelId: "gemini-4-argon-high", name: "Gemini 4 Argon (high)" },
+    { modelId: "claude-sonnet-4-6", name: "Claude Sonnet 4.6" },
+  ]);
+  assert.ok(models.length > 0);
+  for (const model of models) {
+    assert.deepEqual(model.promptCache, { short: 300 }, model.id);
+  }
+});

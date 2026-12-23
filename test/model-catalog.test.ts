@@ -314,3 +314,27 @@ test("CatalogStore captures dynamic contextWindow from usage_update during model
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("catalog rows declare the 300-second prompt cache lifetime", () => {
+  const models = projectCatalog([
+    { modelId: "gemini-4-argon-low", name: "Gemini 4 Argon (low)" },
+    { modelId: "gemini-4-argon-high", name: "Gemini 4 Argon (high)" },
+    { modelId: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", selector: true },
+  ]);
+  assert.ok(models.length > 0);
+  for (const model of models) {
+    assert.deepEqual(model.promptCache, { short: 300 }, model.id);
+  }
+});
+
+test("partner and offline fallback rows declare the 300-second prompt cache lifetime", () => {
+  assert.ok(PARTNER_FALLBACK_MODELS.length > 0);
+  for (const model of PARTNER_FALLBACK_MODELS) {
+    assert.deepEqual(model.promptCache, { short: 300 }, model.id);
+  }
+  const offline = offlineFallbackModels();
+  assert.ok(offline.length > 0);
+  for (const model of offline) {
+    assert.deepEqual(model.promptCache, { short: 300 }, model.id);
+  }
+});
