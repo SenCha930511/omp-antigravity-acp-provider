@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.3 — 2026-12-23
+
+- Declare agy's five-minute implicit prompt-cache lifetime as `promptCache: { short: 300 }` on runtime and catalog model rows, so OMP expires prompt cache on the same schedule as Antigravity. Added in [#119](https://github.com/SenCha930511/omp-antigravity-acp-provider/pull/119).
+- Report completed Antigravity model-step usage from the local session store at every tool boundary, including when agy advertises `/usage`. Tool-use messages now carry the step's cache-read tokens so OMP refreshes its prompt-cache timestamp during a live session and does not compact prematurely on steer; the final response reports only the remaining steps. Added in [#119](https://github.com/SenCha930511/omp-antigravity-acp-provider/pull/119).
+
 ## 0.5.2 — 2026-12-23
 
 - Preserve warm rewind anchors after completed tool calls when routine ACP tool notifications are hidden. Every tool handoff still invalidates earlier candidate output, and a later answer can anchor a settled turn regardless of `debugToolUpdates`. Per-turn ACP tool identities reject orphaned or conflicting notifications and calls that remain open at turn end. Added in [#114](https://github.com/SenCha930511/omp-antigravity-acp-provider/pull/114).
