@@ -924,7 +924,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
         }
         continue;
       }
-      const lease = runtimes.acquire(ownerId);
+      const lease = await runtimes.acquireWhenReady(ownerId);
       if (lease.value.autoApproveProcess === currentPermissionProfile().autoApproveProcess) return lease;
       lease.release();
       await runtimes.close(ownerId, "explicit");

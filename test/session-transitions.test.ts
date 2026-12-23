@@ -213,7 +213,7 @@ async function fixture(maxIdleEntries = 2) {
   }, runtime => runtime.close(), { timeoutMs: 0, maxIdleEntries,
     canDispose: runtime => ![...runtime.resolvedBindings].some((b: any) => b.connection.activePrompts > 0) });
   async function turn(id: string, messages: any[], options: { model?: any; systemPrompt?: string; tools?: any[]; promptCacheKey?: string; signal?: AbortSignal } = {}) {
-    const lease = pool.acquire(id), events: any[] = [];
+    const lease = await pool.acquireWhenReady(id), events: any[] = [];
     try {
       for await (const event of lease.value.stream(options.model ?? model,
         { messages, systemPrompt: options.systemPrompt ?? "FIXTURE_RULES", tools: options.tools ?? [] },
