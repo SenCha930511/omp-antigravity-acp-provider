@@ -15,6 +15,7 @@ import {
   inspectAcpAuth,
   keychain,
   logoutFollow,
+  ompCredentialSummary,
   removeOmpCredentialRecord,
   runCmdKey,
   runSecurity,
@@ -24,6 +25,7 @@ import {
   type OmpCommandContext,
 } from "../extension/auth-sync.ts";
 import { createSecretService } from "../extension/secret-service.ts";
+import { accountAuthMarker } from "../extension/runtime/constants.ts";
 import type { TierConnection } from "../extension/tier-connection.ts";
 import { clearAntigravityCredentials } from "../extension/runtime.mjs";
 
@@ -42,7 +44,8 @@ interface AuthFixture {
   ctx: OmpCommandContext;
   notices: string[];
   logoutCallCount: () => number;
-  storeMarker: () => void;
+  storeMarker: (accountId?: string) => void;
+  lend: (...accountIds: string[]) => void;
   removeMarker: () => void;
   fireGeneration: () => void;
   followedNotices: () => string[];
@@ -64,7 +67,8 @@ function authCoordinatorFixture(overrides: {
 } = {}): AuthFixture {
   const generationListeners: (() => void)[] = [];
   const piHandlers = new Map<string, ((event: unknown, ctx: OmpCommandContext) => unknown)[]>();
-  const ompCredentials = new Map<string, { refresh?: string; email?: string; authorizedAt?: number }>();
+  const ompCredentials = new Map<string, { refresh: string; accountId?: string; authorizedAt?: number }>();
+  let loans: { type: "oauth"; refresh: string; access: string; accountId: string }[] = [];
   const notices: string[] = [];
   const logouts: string[] = [];
   let catalogInvalidations = 0;
@@ -73,7 +77,12 @@ function authCoordinatorFixture(overrides: {
     modelRegistry: {
       authStorage: {
         credentials: {
-          getOAuth: (provider: string) => ompCredentials.get(provider),
+          getOAuth: (provider: string) => ompCredentials.get(provider) ?? loans[0],
+          list: provider => {
+            const marker = ompCredentials.get(provider);
+            const rows = marker ? [{ type: "oauth", ...marker }, ...loans] : loans;
+            return rows.map(credential => ({ credential }));
+          },
           remove: async (provider: string) => {
             ompCredentials.delete(provider);
             if (!overrides.deferGeneration) for (const listener of generationListeners) listener();
@@ -123,8 +132,12 @@ function authCoordinatorFixture(overrides: {
     ctx,
     notices,
     logoutCallCount: () => logouts.length,
-    storeMarker: () => {
-      ompCredentials.set("antigravity-acp-provider", { refresh: MARKER, authorizedAt: Date.now() });
+    lend: (...ids) => {
+      loans = ids.map(accountId => ({ type: "oauth", refresh: "remote-refresh-sentinel", access: accountAuthMarker(accountId), accountId }));
+      fireGeneration();
+    },
+    storeMarker: accountId => {
+      ompCredentials.set("antigravity-acp-provider", { refresh: MARKER, authorizedAt: Date.now(), accountId });
       fireGeneration();
     },
     removeMarker: () => { ompCredentials.delete("antigravity-acp-provider"); fireGeneration(); },
@@ -517,14 +530,14 @@ test("durable removal fails closed before marker removal and fresh login skips p
     fixture.storeMarker();
     await assert.rejects(fixture.coordinator.performCommandLogout(fixture.ctx, { global: true }),
       /Unable to confirm removal of the Antigravity/);
-    assert.equal(fixture.coordinator.ompMarkerStored(fixture.ctx), true,
+    assert.equal(ompCredentialSummary(fixture.ctx).record, "non-secret managed marker",
       "a failed platform-store removal must not remove the OMP marker");
     assert.equal(fixture.coordinator.apiKeyFallback, true,
       "a failed platform-store removal must not sync the provider as logged out");
     assert.equal(fixture.catalogInvalidationCount(), 0);
     const attempt = await fixture.coordinator.beginFreshGoogleLogin();
     fixture.coordinator.cancelFreshGoogleLogin(attempt);
-    assert.equal(fixture.coordinator.ompMarkerStored(fixture.ctx), true,
+    assert.equal(ompCredentialSummary(fixture.ctx).record, "non-secret managed marker",
       "an isolated fresh login must not touch the OMP marker");
   } finally {
     keychain.present = originalPresent;
@@ -1129,6 +1142,53 @@ test("the followed logout clears local credentials without touching platform sto
     secretService.remove = originalSecretRemove;
     logoutFollow.delayMs = originalDelayMs;
   }
+});
+
+test("only the removed account may be lent again during the logout delay", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const accounts of [["a"], ["b"], ["a", "b"]]) {
+    let cleared = false;
+    const fixture = authCoordinatorFixture({ clearCredentials: () => { cleared = true; } });
+    fixture.storeMarker("a");
+    fixture.coordinator.watchOmpCredentials(fixture.ctx);
+    fixture.removeMarker();
+    fixture.lend(...accounts);
+    t.mock.timers.tick(logoutFollow.delayMs);
+    await settleAsync();
+    assert.equal(cleared, !accounts.includes("b"), `re-listed accounts: ${accounts}`);
+  }
+});
+
+test("an account that appears while logout waits for an idle runtime cancels cleanup", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let busy = true;
+  const fixture = authCoordinatorFixture({ isPoolBusy: () => busy });
+  fixture.storeMarker("a");
+  fixture.coordinator.watchOmpCredentials(fixture.ctx);
+  fixture.removeMarker();
+  t.mock.timers.tick(logoutFollow.delayMs);
+  await settleAsync();
+  fixture.lend("b");
+  busy = false;
+  t.mock.timers.tick(logoutFollow.retryMs);
+  await settleAsync();
+  assert.equal(fixture.logoutCallCount(), 0);
+});
+
+test("another account listed during runtime teardown protects its sessions and credentials", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let cleared = false;
+  const fixture = authCoordinatorFixture({
+    closeAllRuntimes: async () => { fixture.lend("a", "b"); },
+    clearCredentials: () => { cleared = true; },
+  });
+  fixture.storeMarker("a");
+  fixture.coordinator.watchOmpCredentials(fixture.ctx);
+  fixture.removeMarker();
+  t.mock.timers.tick(logoutFollow.delayMs);
+  await settleAsync();
+  assert.equal(fixture.logoutCallCount(), 0);
+  assert.equal(cleared, false);
 });
 
 test("a marker restored mid-flight keeps the re-logged-in local credentials", async () => {
