@@ -15,6 +15,7 @@ import { computeSharedDaemonKey } from "../extension/runtime/acp/shared-daemon-p
 import { BoundedStderrTail } from "../extension/runtime/acp/stderr-tail.ts";
 import { ACP_STEP_TEXT_BYTES, buildPromptParts } from "../extension/runtime/prompt.ts";
 import { AntigravityRuntime } from "../extension/runtime/runtime.ts";
+import { PiEventWriter } from "../extension/runtime/stream/pi-events.ts";
 import { restoreOmpToolDescriptions } from "../extension/tool-catalog.ts";
 import { cleanOmpSystemInstructions } from "../extension/tool-routing.ts";
 import { TranscriptRouting } from "../extension/transcript-routing.ts";
@@ -273,6 +274,39 @@ test("TierConnection does not flush held AgentNoticeFilter text into a steer-mut
   conn.promptForModel = async () => { calls++; return { stopReason: "max_tokens" }; };
   await conn.promptWithContinuations({ sessionId: "s1", prompt: [] }, undefined, AbortSignal.abort());
   assert.equal(calls, 1);
+});
+
+test("yieldToolBoundary reports the completed model step usage before ending the toolUse message", () => {
+  const runtime = Object.create(AntigravityRuntime.prototype) as unknown as {
+    yieldToolBoundary: (binding: Record<string, unknown>) => void;
+  };
+  const writer = new PiEventWriter({ id: "gemini-3.8-flash" });
+  const binding = {
+    session: { sessionId: "acp-usage-1" },
+    connection: {
+      getFreshContextTokens: () => 1_234,
+      takeStepUsage: () => ({
+        inputTokens: 140,
+        outputTokens: 20,
+        thoughtTokens: 10,
+        cachedReadTokens: 40,
+        cachedWriteTokens: 5,
+        totalTokens: 165,
+      }),
+    },
+    writer,
+    boundaryUsageRev: 0,
+    lastToolBoundaryUsageSource: "none",
+  };
+  runtime.yieldToolBoundary(binding);
+  assert.equal(writer.finished, true);
+  assert.equal(writer.message.stopReason, "toolUse");
+  assert.equal(writer.message.usage.input, 100);
+  assert.equal(writer.message.usage.cacheRead, 40);
+  assert.equal(writer.message.usage.cacheWrite, 5);
+  assert.equal(writer.message.usage.reasoning, 10);
+  assert.equal(writer.message.usage.contextTokens, 1_234);
+  assert.equal(writer.message.usage.contextTokensSource, "server");
 });
 
 test("awaitContinuation honors queue-mode steer after tool return and cleans up yielded signal listeners", async () => {

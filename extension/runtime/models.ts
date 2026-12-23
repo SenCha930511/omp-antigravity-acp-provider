@@ -9,6 +9,7 @@ import type {
 
 export const PROVIDER_ID = "antigravity-acp-provider";
 export const API_ID = "antigravity-acp-provider";
+export const PROMPT_CACHE_TTL_SECONDS = 300;
 
 export interface AntigravityModel extends Omit<Model<typeof API_ID>, "baseUrl" | "input" | "compat"> {
 	baseUrl?: string;
@@ -212,6 +213,7 @@ function baseModel(
 		...(thinkingLevelMap ? { thinkingLevelMap } : {}),
 		input: ["text", "image"],
 		cost: ZERO_COST,
+		promptCache: { short: PROMPT_CACHE_TTL_SECONDS },
 		...modelLimits(id),
 	};
 }

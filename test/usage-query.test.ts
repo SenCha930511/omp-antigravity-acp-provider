@@ -254,6 +254,90 @@ test("a turn without /usage reports the local session db delta inline", async ()
   }
 });
 
+test("a tool boundary reports one completed step and the final response reports only the remaining step", async () => {
+  const store = await temporaryStore();
+  const sessionId = "00000000-0000-4000-8000-00000000000a";
+  const file = createStore(store.dir, sessionId);
+  insertStep(file, 4, { input: 900, output: 90, cachedWrite: 0, cachedRead: 0, thought: 0 });
+  const connection = createConnection({ ompAcpDirectory: store.dir, ompUsageMode: "off" });
+  let boundaryUsage: unknown;
+  mockAcpPrompt(connection, async () => {
+    insertStep(file, 5, { input: 100, output: 20, cachedWrite: 5, cachedRead: 40, thought: 10 });
+    boundaryUsage = connection.takeStepUsage?.(sessionId);
+    assert.equal(connection.takeStepUsage?.(sessionId), undefined, "one completed step must be reported once");
+    insertStep(file, 6, { input: 200, output: 30, cachedWrite: 0, cachedRead: 60, thought: 15 });
+    return { stopReason: "end_turn" };
+  });
+  try {
+    const response = await connection.prompt({ sessionId, prompt: [{ type: "text", text: "hello" }] });
+    assert.deepEqual(boundaryUsage, {
+      inputTokens: 140,
+      outputTokens: 20,
+      thoughtTokens: 10,
+      cachedReadTokens: 40,
+      cachedWriteTokens: 5,
+      totalTokens: 165,
+    });
+    assert.deepEqual(response.usage, {
+      inputTokens: 260,
+      outputTokens: 30,
+      thoughtTokens: 15,
+      cachedReadTokens: 60,
+      cachedWriteTokens: 0,
+      totalTokens: 290,
+    });
+    assert.deepEqual(connection.usageStatus.get(sessionId), { source: "local session db (1 call)", cache: "reported" });
+  } finally {
+    await connection.close();
+    await store.cleanup();
+  }
+});
+
+test("an advertised /usage session still reports tool boundary steps from the session db", async () => {
+  const store = await temporaryStore();
+  const sessionId = "00000000-0000-4000-8000-00000000000b";
+  const file = createStore(store.dir, sessionId);
+  insertStep(file, 4, { input: 900, output: 90, cachedWrite: 0, cachedRead: 0, thought: 0 });
+  const connection = createConnection({ ompAcpDirectory: store.dir, ompUsageMode: "auto" });
+  connection.usageCommands.add(sessionId);
+  let usageQueries = 0;
+  let boundaryUsage: unknown;
+  mockAcpPrompt(connection, async ({ prompt: [first] }) => {
+    if (first?.type === "text" && first.text === "/usage") {
+      usageQueries++;
+      return { stopReason: "end_turn" };
+    }
+    insertStep(file, 5, { input: 100, output: 20, cachedWrite: 5, cachedRead: 40, thought: 10 });
+    boundaryUsage = connection.takeStepUsage?.(sessionId);
+    insertStep(file, 6, { input: 200, output: 30, cachedWrite: 0, cachedRead: 60, thought: 15 });
+    return { stopReason: "end_turn" };
+  });
+  try {
+    const response = await connection.prompt({ sessionId, prompt: [{ type: "text", text: "hello" }] });
+    assert.deepEqual(boundaryUsage, {
+      inputTokens: 140,
+      outputTokens: 20,
+      thoughtTokens: 10,
+      cachedReadTokens: 40,
+      cachedWriteTokens: 5,
+      totalTokens: 165,
+    });
+    assert.deepEqual(response.usage, {
+      inputTokens: 260,
+      outputTokens: 30,
+      thoughtTokens: 15,
+      cachedReadTokens: 60,
+      cachedWriteTokens: 0,
+      totalTokens: 290,
+    });
+    assert.equal(usageQueries, 1, "a tool boundary turn must not send a post-turn /usage query");
+    assert.deepEqual(connection.usageStatus.get(sessionId), { source: "local session db (1 call)", cache: "reported" });
+  } finally {
+    await connection.close();
+    await store.cleanup();
+  }
+});
+
 test("the session db cursor is per session", async () => {
   const store = await temporaryStore();
   const first = createStore(store.dir, "00000000-0000-4000-8000-000000000002");
