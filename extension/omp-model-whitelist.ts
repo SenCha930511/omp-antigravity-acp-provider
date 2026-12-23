@@ -280,6 +280,14 @@ export function resolveOmpConfigPath(agentDir: string): string | undefined {
   return undefined;
 }
 
+export async function ensureProviderModelsEnabledInDir(
+  agentDir: string,
+  provider?: string,
+): Promise<WhitelistFileUpdate | undefined> {
+  const configPath = resolveOmpConfigPath(agentDir);
+  return configPath ? ensureProviderModelsEnabled(configPath, provider) : undefined;
+}
+
 export async function ensureProviderModelsEnabled(file: string, provider?: string): Promise<WhitelistFileUpdate> {
   const requested = path.resolve(file);
   let target: string;
