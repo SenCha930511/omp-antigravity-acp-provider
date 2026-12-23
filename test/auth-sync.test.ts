@@ -741,6 +741,20 @@ test("account email sources distinguish managed agy CLI tokens from legacy manag
   }
 });
 
+test("the unified CLI file token supplies the account email", async () => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "omp-auth-unified-email-"));
+  try {
+    const cliDir = path.join(home, ".gemini", "antigravity-cli");
+    await fs.mkdir(cliDir, { recursive: true });
+    await fs.writeFile(path.join(cliDir, "antigravity-oauth-token-unified"),
+      JSON.stringify({ id_token_email: "unified@example.com", unified: true, token: { refresh_token: "synthetic-unified-refresh" } }));
+    await fs.writeFile(path.join(cliDir, "antigravity-oauth-token-unified-session"), "");
+    assert.equal(await antigravityAccountEmail("cli", home), "unified@example.com");
+  } finally {
+    await fs.rm(home, { recursive: true, force: true });
+  }
+});
+
 test("global logout clears platform keyring entries while fresh login leaves them untouched", async () => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "omp-auth-keyring-"));
   const savedHome = process.env.GEMINI_HOME;
