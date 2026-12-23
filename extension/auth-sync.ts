@@ -636,12 +636,19 @@ export class OmpAuthCoordinator implements CommandAuthCoordinator {
     };
   }
 
-  ompMarkerStored(ctx: OmpCommandContext | undefined): boolean | undefined {
+  private ompOAuthState(ctx: OmpCommandContext | undefined): "marker" | "other" | "absent" | undefined {
     try {
       const credentials = ompCredentialStore(ctx);
       if (!credentials?.getOAuth) return undefined;
-      return Boolean(credentials.getOAuth("antigravity-acp-provider"));
+      const oauth = credentials.getOAuth("antigravity-acp-provider");
+      if (!oauth) return "absent";
+      return oauth.refresh === MARKER ? "marker" : "other";
     } catch { return undefined; }
+  }
+
+  ompMarkerStored(ctx: OmpCommandContext | undefined): boolean | undefined {
+    const state = this.ompOAuthState(ctx);
+    return state === undefined ? undefined : state === "marker";
   }
 
   private async awaitFollowedLogout(): Promise<void> {
@@ -943,10 +950,15 @@ try {
   }
 
   private onCredentialGeneration(): void {
-    const current = this.ompMarkerStored(this.activeContext);
-    if (current === undefined) return;
+    const state = this.ompOAuthState(this.activeContext);
+    if (state === undefined) return;
     const wasPresent = this.markerPresent === true;
+    const current = state === "marker";
     this.markerPresent = current;
+    // OMP lists stored credentials before lent accounts. Re-registering a
+    // provider withdraws and re-lists its loans, so reacting to those rows
+    // would register it again. A remaining account also rules out a full logout.
+    if (state === "other") return;
     if (current) {
       this.suppressFollow = false;
       this.baseSuppressFollow = false;
