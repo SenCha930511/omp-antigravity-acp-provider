@@ -10,7 +10,7 @@ import { FORCE_FILE_STORAGE_ENV } from "./runtime/acp/credential-storage.ts";
 import { parseNativeToolMode, type NativeToolMode } from "./tool-routing.ts";
 import { saveToolPolicy, type ToolPolicy } from "./tool-policy.ts";
 import { DEFAULT_MAX_COLD_HISTORY_SEED_STEPS, DEFAULT_USAGE_MODE, updateContextSettings, resolveContextOptions, resolveEffectiveMaxColdSeedSteps, saveContextSettings, type ContextSettings } from "./context-settings.ts";
-import { ensureProviderModelsEnabled, PROVIDER_MODEL_SELECTOR, resolveOmpConfigPath } from "./omp-model-whitelist.ts";
+import { ensureProviderModelsEnabled, ensureProviderModelsEnabledInDir, PROVIDER_MODEL_SELECTOR, resolveOmpConfigPath } from "./omp-model-whitelist.ts";
 import { errorMessageOf } from "./fs-atomic.ts";
 import type { CatalogStore, ConfiguredCatalogModel } from "./catalog-store.ts";
 import type { SessionCleanup, CleanupMode } from "./session-cleanup.ts";
@@ -676,6 +676,9 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
           } catch {}
         }
         throw error;
+      }
+      if (deps.ompAgentDir) {
+        try { await ensureProviderModelsEnabledInDir(deps.ompAgentDir); } catch { /* best effort */ }
       }
       const auth = await inspectProfileAuth(loggedInHome);
       const email = await profileAccountEmail(undefined, loggedInHome);

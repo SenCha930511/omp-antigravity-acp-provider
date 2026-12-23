@@ -59,6 +59,7 @@ import {
 } from "./auth-sync.ts";
 import { withAccountEnv } from "./account-env.ts";
 import { CatalogStore, type ConfiguredCatalogModel } from "./catalog-store.ts";
+import { ensureProviderModelsEnabledInDir } from "./omp-model-whitelist.ts";
 import type { CommandControllerDeps, ToolAuditSummary } from "./commands.ts";
 import { formatCompactionNotice } from "./acp-compaction.ts";
 import { classifyAcpFailure } from "./acp-errors.ts";
@@ -1525,6 +1526,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
             // keeps the offline effort list until the next restart.
             initialModels = await catalogStore.refresh(contextSettings, options?.apiKey);
             registerAllHostProviders();
+            if (initialModels.length > 0) void syncOmpModelWhitelist();
           }
           if (options?.signal?.aborted) throw new Error("ACP request cancelled during startup");
           const original = catalogStore.upstreamModels.get(model.id);
@@ -1602,6 +1604,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
                 }),
             });
             noteLoginSucceeded(loginAttempt);
+            await syncOmpModelWhitelist();
             // Record the signed-in account on the marker credential so OMP's
             // account list can label it; the email is identity data, not a secret.
             const home = loginAccountId && loginAccountId !== "primary"
@@ -1639,6 +1642,14 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     },
   };
 
+  async function syncOmpModelWhitelist(): Promise<void> {
+    try {
+      await ensureProviderModelsEnabledInDir(path.dirname(stateDir));
+    } catch (error) {
+      console.warn("[antigravity-acp] Unable to update OMP enabledModels:", error instanceof Error ? error.message : String(error));
+    }
+  }
+
   let startupRefresh: Promise<void> | undefined;
   let startupGeneration = 0;
   function refreshModelsOnStartup() {
@@ -1654,6 +1665,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
         if (generation !== startupGeneration) return;
         initialModels = models;
         registerAllHostProviders();
+        if (models.length > 0) void syncOmpModelWhitelist();
       });
     tracked = pending.catch(() => {
       if (generation === startupGeneration && startupRefresh === tracked) startupRefresh = undefined;
