@@ -9,15 +9,21 @@ const recovery = (rows: TraceEntry[]) => rows.filter(row => ["new", "resume", "f
 
 // A real OMP process and the built adapter use stdio ACP and loopback MCP.
 // Only the external model is replaced; the host owns its tree and compaction.
-export async function exerciseRewind(source: string | undefined, scenario: "tree" | "long" | "timed") {
+export async function exerciseRewind(source: string | undefined, scenario: "tree" | "long" | "timed" | "tools" | "tools-debug") {
   const home = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "omp-acp-rewind-")));
   const state = path.join(home, "agent/antigravity-acp-provider");
   const start = (resume?: string) => openOmp(home, state, source, {}, resume);
   let host: { close(): Promise<void>; stderr(): string } | undefined;
   try {
     await fs.mkdir(state, { recursive: true });
+    if (scenario === "tools-debug") {
+      await fs.writeFile(path.join(state, "config.json"), JSON.stringify({ debugToolUpdates: true }));
+    }
     await fs.mkdir(path.join(home, "work"));
-    await fs.writeFile(path.join(home, "work/witness.txt"), "PRIVATE_TOOL_RESULT\n");
+    const reads = scenario === "tools" || scenario === "tools-debug" ? 6 : 1;
+    for (let i = 0; i < reads; i++) {
+      await fs.writeFile(path.join(home, `work/witness-${i}.txt`), `PRIVATE_TOOL_RESULT_${i}\n`);
+    }
     await fs.writeFile(path.join(state, "models-cache.json"), JSON.stringify({ schemaVersion: 2,
       models: [{ modelId: "gemini-3.8-flash", name: "Offline flash" }] }));
     await fs.writeFile(path.join(state, "context.json"), JSON.stringify({ defaults: {
@@ -89,7 +95,9 @@ export async function exerciseRewind(source: string | undefined, scenario: "tree
       const phase = { RW_ZERO: "held", RW_THINKING: "thinking_delta", RW_PARTIAL: "text_delta" }[label];
       const before = (await rows()).length;
       const sent = await rpc.command("prompt", { message: label });
-      await rpc.until(async () => (await rows()).slice(before).find(row => row.kind === phase), phase);
+      const observed = await rpc.until(async () => (await rows()).slice(before).find(row =>
+        row.kind === phase || row.kind === "adapter-error"), phase);
+      assert.equal(observed.kind, phase, observed.message);
       await rpc.command("abort");
       assert.equal((await rpc.frame("prompt_result", sent.id, label)).status, "aborted");
       const edit = await forkFrom((await last("user")).id, label, `${label}_EDIT`, base);
@@ -126,6 +134,18 @@ export async function exerciseRewind(source: string | undefined, scenario: "tree
       assert.deepEqual(recovery(resumed.turn).map(row => [row.kind, row.id]), [["resume", base.id]]);
       await forkFrom(target, "RW_FOLLOW", "RW_REVISED", base);
       assert.deepEqual((await rows()).filter(row => row.kind === "execution" || row.kind === "tool-delivered"), []);
+      return;
+    }
+
+    if (scenario === "tools" || scenario === "tools-debug") {
+      const base = await send("RW_BASE");
+      const tools = await send("RW_TOOLS");
+      assert.equal(tools.id, base.id);
+      assert.equal(tools.turn.filter(row => row.kind === "tool-delivered").length, 6);
+      await interruptAndEdit(tools, "RW_THINKING");
+      const log = await rows();
+      assert.equal(log.filter(row => row.kind === "execution").length, 6, "editing must not repeat tools");
+      assert.equal(log.filter(row => row.kind === "tool-delivered").length, 6, "results must not be redelivered");
       return;
     }
 

@@ -14,6 +14,8 @@ interface ToolRecord {
   turn: number;
   identity: ToolIdentity;
   conflict: boolean;
+  /** Only model prompts track completion; permissions and supplemental reads don't depend on it. */
+  settled?: boolean;
 }
 
 type UnknownRecord = Record<string, unknown>;
@@ -73,6 +75,25 @@ export class PermissionIdentityRegistry {
     this.merge(current, "tool", fieldValue(update, meta, TOOL_KEYS));
     this.merge(current, "kind", kindValue(update.kind));
     session.set(toolCallId, current);
+  }
+
+  // Use the existing per-turn ACP identities. A partial update cannot establish
+  // a call on its own, and a status-less update retains the previous status.
+  observeModelTool(sessionId: string, update: { sessionUpdate: string; toolCallId: string; status?: unknown }): boolean {
+    const record = this.records.get(sessionId)?.get(update.toolCallId);
+    const initial = update.sessionUpdate === "tool_call";
+    if (!record || record.conflict || (!initial && record.settled === undefined)) return false;
+    if (initial || update.status != null) record.settled = update.status === "completed" || update.status === "failed";
+    return true;
+  }
+
+  hasUnsettledModelTools(sessionId: string): boolean {
+    const records = this.records.get(sessionId);
+    if (!records) return false;
+    for (const record of records.values()) {
+      if (record.settled === false) return true;
+    }
+    return false;
   }
 
   check(sessionId: string, turn: number, request: unknown): PermissionDecision | undefined {

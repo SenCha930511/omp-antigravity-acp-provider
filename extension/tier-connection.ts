@@ -244,7 +244,8 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
         if (showAcpUpdate(notification, this.debugToolUpdates)) await handlers.onUpdate?.(notification);
         return;
       }
-      const isToolUpdate = update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update";
+      const event = notification.update;
+      const isToolUpdate = event.sessionUpdate === "tool_call" || event.sessionUpdate === "tool_call_update";
       const isAgentMessage = update.sessionUpdate === "agent_message_chunk";
       const isThought = update.sessionUpdate === "agent_thought_chunk";
       if (capture) {
@@ -262,7 +263,6 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
         for (const listener of [...this.steerActivity.get(id) ?? []]) listener();
         if (frozen) return;
       }
-      if (isToolUpdate && !visible) this.noteHiddenActivity(id);
       let forward = notification;
       if (isAgentMessage && update.content?.type === "text" && typeof update.content.text === "string") {
         const retriesBefore = this.noticeFilter.retryNotices;
@@ -279,7 +279,13 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
         }
       } else {
         const held = this.emitHeldNotice(id);
-        if (isToolUpdate) this.resetModelOutput(id);
+        if (isToolUpdate) {
+          this.resetModelOutput(id);
+          // Filtering a status for display does not invalidate a later answer.
+          if (this.modelCaptures?.has(id) && !this.permissionIdentity.observeModelTool(id, event)) {
+            this.noteHiddenActivity(id);
+          }
+        }
         if (isThought || isAgentMessage) this.captureModelMessageId(id, update.messageId);
         await held;
       }
@@ -911,6 +917,7 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
       const started = performance.now();
       this.firstOutput?.set(id, started);
       const response = await this.promptWithContinuations(request, deferred?.signal ?? signal, signal, evidence);
+      if (evidence && this.permissionIdentity?.hasUnsettledModelTools(id)) evidence.sawMutedOrHiddenActivity = true;
       this.diagnostics?.record("acp.prompt", performance.now() - started);
       if (abortedAt !== undefined && ["cancelled", "end_turn"].includes(response.stopReason)) this.diagnostics?.record("acp.cancel-confirmation", performance.now() - abortedAt);
       // Observe completion before issuing optional supplemental billing requests.

@@ -23,15 +23,15 @@ function attach(id, turns, servers) {
   writeFileSync(file(id), JSON.stringify(turns));
 }
 
-async function readWitness(session) {
+async function readWitness(session, index) {
   const bridge = session.servers.find(server => server.name === "pi-bridge");
   const client = new Client({ name: "offline-rewind", version: "1" }, { capabilities: {} });
   try {
     await client.connect(new StreamableHTTPClientTransport(new URL(bridge.url), {
       requestInit: { headers: Object.fromEntries(bridge.headers.map(({ name, value }) => [name, value])) },
     }));
-    const result = await client.callTool({ name: "omp_read", arguments: { path: "witness.txt" } });
-    if (result.isError || !JSON.stringify(result.content).includes("PRIVATE_TOOL_RESULT")) {
+    const result = await client.callTool({ name: "omp_read", arguments: { path: `witness-${index}.txt` } });
+    if (result.isError || !JSON.stringify(result.content).includes(`PRIVATE_TOOL_RESULT_${index}`)) {
       throw new Error(`Unexpected read result: ${JSON.stringify(result.content).slice(0, 300)}`);
     }
   } finally { await client.close(); }
@@ -109,9 +109,15 @@ async function handle({ id, method, params = {} }) {
         log({ kind: "held", label, id: sessionId });
         return;
       }
-      if (label === "RW_TOOL") {
-        await readWitness(session);
-        log({ kind: "tool-delivered", id: sessionId });
+      if (label === "RW_TOOL" || label === "RW_TOOLS") {
+        const count = label === "RW_TOOLS" ? 6 : 1;
+        for (let i = 0; i < count; i++) {
+          const toolCallId = `${messageId}-read-${i}`;
+          update({ sessionUpdate: "tool_call", toolCallId, title: "omp_read", status: "in_progress" });
+          await readWitness(session, i);
+          log({ kind: "tool-delivered", id: sessionId });
+          update({ sessionUpdate: "tool_call_update", toolCallId, status: "completed" });
+        }
       }
       if (label === "RW_TIMED") {
         update({ sessionUpdate: "agent_thought_chunk", messageId, content: { type: "text", text: "Offline thought." } });

@@ -349,6 +349,8 @@ By default a new user message waits for the active ACP turn to finish (`OMP_ACP_
 
 Warm recovery is automatic, including after restarting OMP or upgrading `agy`. You can edit a request before any output, during reasoning, after a partial answer, or several turns later. The adapter reuses a saved ACP session when its history matches. Otherwise, it requests `session/fork` at the latest matching completed answer and sends only the missing history and your new request.
 
+A final answer after tool calls can be a fork point once the calls have finished and their results have been delivered. Hiding tool status updates (the default) does not change which answers are eligible.
+
 OMP's menu Retry can undo and rerun the same text when the host supplies navigation evidence. An unchanged `/retry` after a failed request stays on the original session. Rewinding a conversation does not undo changes already made by tools.
 
 The adapter keeps up to four inactive branches per conversation and 32 fork points per branch. The usual 30-day history retention applies. The adapter stores fingerprints and tool-delivery proofs, not copies of prompts, answers or tool results. If a result is still owed to a branch, the adapter keeps it separate and stops rather than guessing when it cannot verify delivery.

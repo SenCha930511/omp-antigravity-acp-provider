@@ -24,6 +24,7 @@ export class SessionRuntimePool<T> {
   private readonly leases = new Map<T, number>();
   private readonly timers = new Map<T, NodeJS.Timeout>();
   private readonly disposing = new Set<Promise<void>>();
+  private readonly teardowns = new Map<string | undefined, Promise<void>>();
   private closing = false;
   private closeBarrier?: Promise<void>;
 
@@ -145,10 +146,19 @@ export class SessionRuntimePool<T> {
     const entry = this.entries.get(sessionId);
     // Detach before awaiting teardown so a new turn cannot reuse a closed runtime.
     this.entries.delete(sessionId);
-    if (entry) {
-      this.clearTimer(entry); this.leases.delete(entry);
-      await this.disposeEntry(entry, sessionId, reason);
-    }
+    if (!entry) return;
+    this.clearTimer(entry); this.leases.delete(entry);
+    const teardown = this.disposeEntry(entry, sessionId, reason);
+    this.teardowns.set(sessionId, teardown);
+    try { await teardown; }
+    finally { if (this.teardowns.get(sessionId) === teardown) this.teardowns.delete(sessionId); }
+  }
+
+  // A session re-acquired while its previous runtime is still closing must wait
+  // for teardown to release the cross-process session lease before starting.
+  async acquireWhenReady(sessionId?: string) {
+    while (this.teardowns.has(sessionId)) await this.teardowns.get(sessionId)!.catch(() => {});
+    return this.acquire(sessionId);
   }
 
   private async disposeEntry(entry: T, sessionId: string | undefined, reason: RuntimePoolCloseReason): Promise<void> {

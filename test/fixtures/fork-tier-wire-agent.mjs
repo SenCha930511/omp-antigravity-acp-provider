@@ -127,10 +127,19 @@ createInterface({ input: process.stdin }).on("line", line => {
         text(sessionId, "Your previous", "step-10");
         if (value === "before-permission") requestPermission(sessionId, id, "end_turn");
         else {
-          notify(sessionId, { sessionUpdate: "tool_call", toolCallId: "read", title: "Read", status: "completed" });
+          notify(sessionId, { sessionUpdate: "tool_call", toolCallId: `read-${id}`, title: "Read", status: "completed" });
           if (value === "after-tool") text(sessionId, "final answer", "step-30");
           done(id);
         }
+      } else if (value === "pending-with-answer" || value === "orphan-with-answer") {
+        if (value === "pending-with-answer") {
+          notify(sessionId, { sessionUpdate: "tool_call", toolCallId: "pending", title: "Read", status: "pending" });
+          notify(sessionId, { sessionUpdate: "tool_call", toolCallId: "other", title: "Read", status: "completed" });
+        } else {
+          notify(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "unknown", status: "completed" });
+        }
+        text(sessionId, "final answer", "step-30");
+        done(id);
       } else if (value === "hidden-tool") {
         notify(sessionId, { sessionUpdate: "tool_call", toolCallId: "hidden", title: "Read", status: "pending" });
         done(id);

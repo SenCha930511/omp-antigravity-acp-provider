@@ -74,6 +74,27 @@ test("refining a disposed session creates a fresh runtime", async () => {
   assert.deepEqual(disposed, [[first.id, "explicit"], [next.id, "pool-close"]]);
 });
 
+test("reacquiring an evicted session waits for pending teardown", async () => {
+  const gate = Promise.withResolvers<void>();
+  let serial = 0;
+  const pool = new SessionRuntimePool(() => ({ id: ++serial }), () => gate.promise,
+    { timeoutMs: 0, maxIdleEntries: 1 });
+  const first = pool.acquire("saved");
+  first.release();
+  const other = pool.acquire("other");
+  other.release();
+  let ready = false;
+  const next = pool.acquireWhenReady("saved").then(lease => { ready = true; return lease; });
+  await Promise.resolve(); await Promise.resolve();
+  assert.equal(ready, false, "acquisition must wait for the evicted runtime's teardown");
+  assert.equal(pool.peek("saved"), undefined);
+  gate.resolve();
+  const lease = await next;
+  assert.notEqual(lease.value, first.value);
+  lease.release();
+  await pool.closeAll();
+});
+
 test("detach happens before asynchronous teardown completes", async () => {
   let release!: () => void;
   let serial = 0;
