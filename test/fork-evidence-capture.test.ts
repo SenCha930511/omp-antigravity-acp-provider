@@ -57,16 +57,20 @@ for (const [prompt, chunks, expected] of [
   });
 }
 
-test("tool and permission handoffs invalidate even delayed pre-handoff text until the next real output", async t => {
-  const { connection, cwd } = fixture(t, { ompDebugToolUpdates: true });
-  const { sessionId } = await connection.newSession(cwd);
-  for (const kind of ["before-tool", "before-permission", "after-tool"]) {
-    const captured = evidence();
-    await connection.promptWithMinUsageRev(request(sessionId, kind), undefined, () => 0, captured);
-    assert.equal(captured.messageId, kind === "after-tool" ? "step-30" : undefined, kind);
-    assert.equal(captured.finalOutput, kind === "after-tool" ? "identified" : "none", kind);
-  }
-});
+for (const ompDebugToolUpdates of [false, true]) {
+  test(`only a final answer after a settled handoff can anchor a turn (debug=${ompDebugToolUpdates})`, async t => {
+    const { connection, cwd } = fixture(t, { ompDebugToolUpdates });
+    const { sessionId } = await connection.newSession(cwd);
+    for (const kind of ["before-tool", "before-permission", "after-tool", "pending-with-answer", "orphan-with-answer"]) {
+      const captured = evidence();
+      await connection.promptWithMinUsageRev(request(sessionId, kind), undefined, () => 0, captured);
+      const answered = !kind.startsWith("before-");
+      assert.equal(captured.messageId, answered ? "step-30" : undefined, kind);
+      assert.equal(captured.finalOutput, answered ? "identified" : "none", kind);
+      if (answered) assert.equal(captured.sawMutedOrHiddenActivity, kind !== "after-tool", kind);
+    }
+  });
+}
 
 test("a complete held output-limit notice neither sets an anchor nor starts another prompt", async t => {
   const { connection, cwd } = fixture(t);

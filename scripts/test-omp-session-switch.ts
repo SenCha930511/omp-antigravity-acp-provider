@@ -15,6 +15,8 @@ import { exerciseRewind } from "../test/fixtures/omp-rewind.ts";
 const root = fileURLToPath(new URL("../", import.meta.url));
 const omp = process.env.OMP_ACP_TEST_OMP_BIN ?? "omp";
 const version = execFileSync(omp, ["--version"], { encoding: "utf8" }).trim();
+await exerciseRewind(undefined, "tools");
+console.log(`Actual ${version} RPC: Edit after six tools forks at the final answer without replay: PASS`);
 await exerciseRewind(undefined, "tree");
 console.log(`Actual ${version} RPC: Edit, same-text Retry, interrupted turns, completed tools and A → B → A → B: PASS`);
 const temporary = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "omp-session-rpc-")));

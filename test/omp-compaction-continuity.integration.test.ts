@@ -19,6 +19,10 @@ test("OMP stops a still-oversized cold ACP rebuild after two compaction retries 
   t => exerciseContinuity(t, "cap"));
 test("OMP times a completed thought without replaying history on append, restart or fork", options,
   () => exerciseRewind(source, "timed"));
+for (const mode of ["tools", "tools-debug"] as const) {
+  test(`OMP forks at the final answer after six tools without history replay (${mode})`, options,
+    () => exerciseRewind(source, mode));
+}
 test("OMP navigates completed and interrupted turns, retries and returns to both branches without redelivering tools", options,
   () => exerciseRewind(source, "tree"));
 test("OMP preserves over six cold seed steps of Chinese history across rewind, idle eviction and restart", options,
