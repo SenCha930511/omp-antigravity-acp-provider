@@ -8,6 +8,7 @@ import { randomUUID } from "node:crypto";
 import {
   inspectAntigravityAuth,
   isAntigravityLoggedOut,
+  resolveAntigravityAccountCliTokenSource,
   resolveAntigravityAcpDirectory,
 } from "./runtime.mjs";
 import { legacyGeminiHomeFromEnv, legacyGlobalFileLoginPresent, type AccountStore } from "./account-store.ts";
@@ -184,7 +185,7 @@ export async function antigravityAccountEmail(source?: "cli" | "managed" | "mana
   }
   if (source === undefined || source === "cli" || source === "managed") {
     const files = directories.map(directory => path.join(directory, "antigravity-oauth-token"));
-    if (home) files.push(path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token"));
+    if (home) files.push(resolveAntigravityAccountCliTokenSource(home));
     for (const file of files) {
       try {
         const cliEmail = emailFromCliTokenJson(fs.readFileSync(file, "utf8"));

@@ -7,8 +7,8 @@ import {
 	inspectAccountEmail,
 	inspectAntigravityAuth,
 	isAntigravityLoggedOut,
+	resolveActiveAntigravityCliTokenPath,
 	resolveAntigravityAccountAcpDirectory,
-	resolveAntigravityAccountCliTokenPath,
 	resolveAntigravityAccountGeminiHome,
 	type AntigravityAuthHealth,
 } from "./runtime/acp/antigravity.ts";
@@ -113,7 +113,7 @@ export function legacyGlobalFileLoginPresent(legacyGeminiHome: string, env: Node
 	delete fileEnv.GEMINI_API_KEY;
 	const status = inspectAntigravityAuth(path.join(legacyGeminiHome, "antigravity-acp"), fileEnv).status;
 	if (status === "oauth-refreshable" || status === "gcp-adc") return true;
-	return readRefreshableToken(path.join(legacyGeminiHome, "antigravity-cli", "antigravity-oauth-token"), "cli") !== undefined;
+	return readRefreshableToken(resolveActiveAntigravityCliTokenPath(path.join(legacyGeminiHome, "antigravity-cli")), "cli") !== undefined;
 }
 
 export interface AccountRecord {
@@ -229,12 +229,12 @@ export class AccountStore {
 
 		const legacyHome = this.legacyGlobalHome();
 		const writes: Array<{ target: string; contents: Buffer }> = [];
-		const legacyCliPath = path.join(legacyHome, "antigravity-cli", "antigravity-oauth-token");
+		const legacyCliPath = resolveActiveAntigravityCliTokenPath(path.join(legacyHome, "antigravity-cli"));
 		const legacyAcpCliPath = path.join(legacyHome, "antigravity-acp", "antigravity-oauth-token");
 		const cliToken = readRefreshableToken(legacyCliPath, "cli");
 		const acpCliToken = readRefreshableToken(legacyAcpCliPath, "either");
 		if (cliToken) {
-			writes.push({ target: resolveAntigravityAccountCliTokenPath(profileHome), contents: cliToken });
+			writes.push({ target: resolveActiveAntigravityCliTokenPath(path.join(profileHome, ".gemini", "antigravity-cli")), contents: cliToken });
 		}
 		const oauthToken = cliToken && acpCliToken
 			? (mtimeMs(legacyAcpCliPath) > mtimeMs(legacyCliPath) ? acpCliToken : cliToken)
