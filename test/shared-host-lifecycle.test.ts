@@ -4,7 +4,7 @@ import { setImmediate } from "node:timers/promises";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import type { Tool } from "@earendil-works/pi-ai";
-import { MARKER, type OmpCommandContext } from "../extension/auth-sync.ts";
+import { logoutFollow, MARKER, type OmpCommandContext } from "../extension/auth-sync.ts";
 import { Diagnostics } from "../extension/diagnostics.ts";
 import { AcpSessionStore, AntigravityRuntime, SessionCleanup } from "../extension/runtime.mjs";
 import { sharedHostFixture } from "./fixtures/shared-host.ts";
@@ -41,9 +41,14 @@ function credentialsFixture() {
   const listeners = new Set<() => void>();
   const reads = new Set<string>();
   const signalGeneration = () => { for (const notify of listeners) notify(); };
+  const setOAuth = (credential: typeof marker) => {
+    marker = credential;
+    signalGeneration();
+  };
   return {
     reads,
     signalGeneration,
+    setOAuth,
     get marker() { return marker; },
     context(host: Host, label: string): OmpCommandContext {
       return { ...host.context, modelRegistry: { authStorage: { credentials: {
@@ -54,8 +59,7 @@ function credentialsFixture() {
         },
         async remove(provider) {
           assert.equal(provider, providerId);
-          marker = undefined;
-          signalGeneration();
+          setOAuth(undefined);
         },
         onGeneration(listener) {
           listeners.add(listener);
@@ -483,6 +487,43 @@ test("a child's model switch and detach leave the parent's standby warm until it
   await parent.event("model_select", { provider: "openai" });
   await standby.exit.promise;
   assert.equal(standby.closed, true);
+});
+
+test("replacing a child host's lent accounts does not re-register the provider", async t => {
+  const f = await sharedHostFixture(t);
+  const parent = await f.attach("parent"), child = await f.attach("child");
+  const creds = credentialsFixture();
+  const lent = { refresh: "remote-refresh-sentinel" };
+  creds.setOAuth(lent);
+  await parent.event("session_start", {}, creds.context(parent, "parent"));
+  await child.event("session_start", {}, creds.context(child, "child"));
+  const registrations = () => [parent.registrations.length, child.registrations.length];
+  const before = registrations();
+
+  // OMP withdraws the old source before listing the replacement. Reacting
+  // to either generation by registering again would restart the same cycle.
+  creds.setOAuth(undefined);
+  assert.equal(parent.registrations.at(-1)?.apiKey, MARKER);
+  creds.setOAuth(lent);
+  assert.deepEqual(registrations(), before);
+});
+
+test("removing a stored marker while another account remains does not log out the provider", async t => {
+  const f = await sharedHostFixture(t);
+  const parent = await f.attach("parent");
+  const creds = credentialsFixture();
+  await parent.event("session_start", {}, creds.context(parent, "parent"));
+  const acp = await turn(f, parent, "using the remaining account");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+
+  // OMP lists persisted rows first. Removing the marker exposes the next
+  // account, which can itself disappear transiently during a source refresh.
+  creds.setOAuth({ refresh: "remote-refresh-sentinel" });
+  creds.setOAuth(undefined);
+  t.mock.timers.tick(logoutFollow.delayMs);
+  await setImmediate();
+  assert.equal(parent.registrations.at(-1)?.apiKey, MARKER);
+  assert.equal(acp.closed, false);
 });
 
 test("credential callbacks use the surviving host after repeated child contexts and a child command", async t => {
