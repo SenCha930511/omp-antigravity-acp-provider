@@ -56,6 +56,28 @@ test("syncAntigravityOAuthToken copies the CLI token atomically into the ACP tre
   }
 });
 
+test("syncAntigravityOAuthToken uses the agy 1.6 unified CLI token while its session marker exists", () => {
+  const { root, home } = fixture();
+  const env = { HOME: home };
+  const cliDir = path.join(home, ".gemini", "antigravity-cli");
+  const acpToken = path.join(home, ".gemini", "antigravity-acp", "antigravity-oauth-token");
+  const sessionMarker = path.join(cliDir, "antigravity-oauth-token-unified-session");
+  try {
+    writeToken(path.join(cliDir, "antigravity-oauth-token"), "LEGACY_TOKEN", new Date(Date.now() - 10_000));
+    writeToken(path.join(cliDir, "antigravity-oauth-token-unified"), "UNIFIED_TOKEN");
+    writeToken(sessionMarker, "");
+    assert.equal(syncAntigravityOAuthToken(env), true);
+    assert.equal(fs.readFileSync(acpToken, "utf8"), "UNIFIED_TOKEN");
+
+    fs.rmSync(sessionMarker);
+    fs.rmSync(acpToken);
+    assert.equal(syncAntigravityOAuthToken(env), true);
+    assert.equal(fs.readFileSync(acpToken, "utf8"), "LEGACY_TOKEN");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("an explicit GEMINI_HOME owns both the CLI source and the ACP target", () => {
   const { root, home } = fixture();
   const geminiHome = path.join(root, "custom-gemini");

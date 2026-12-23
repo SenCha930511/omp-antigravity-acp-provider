@@ -66,9 +66,9 @@ import {
 	inspectAntigravityAuth,
 	isAntigravityLoggedOut,
 	resolveAntigravityAccountAcpDirectory,
-	resolveAntigravityAccountCliTokenPath,
+	resolveAntigravityAccountCliTokenSource,
 	resolveAntigravityAcpDirectory,
-	resolveAntigravityCliTokenPath,
+	resolveAntigravityCliTokenSource,
 	type AntigravityAuthHealth,
 } from "./acp/antigravity.ts";
 import { AcpForkSetupError, AntigravityAcpConnection, classifyRecoveryFailure, type AntigravityConnectionOptions } from "./acp/connection.ts";
@@ -647,7 +647,7 @@ export function syncAntigravityAccountCliToken(geminiHome: string, options: { re
 	const respectLogoutMarker = options.respectLogoutMarker === true;
 	const loggedOut = () => respectLogoutMarker && directories.some(directory => isAntigravityLoggedOut(directory));
 	if (loggedOut()) return false;
-	const source = resolveAntigravityAccountCliTokenPath(geminiHome);
+	const source = resolveAntigravityAccountCliTokenSource(geminiHome);
 	let sourceMtimeMs: number;
 	let token: Buffer;
 	try {
@@ -710,7 +710,7 @@ function syncCliTokenToAcp(env: NodeJS.ProcessEnv, accountHome?: string): void {
 		syncAntigravityAccountCliToken(accountHome);
 		return;
 	}
-	const source = resolveAntigravityCliTokenPath(env);
+	const source = resolveAntigravityCliTokenSource(env);
 	const directories = [resolveAntigravityAcpDirectory(env)];
 	try {
 		const token = fs.readFileSync(source);

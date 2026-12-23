@@ -7,7 +7,7 @@ import test from "node:test";
 import { AccountStore } from "../extension/account-store.ts";
 import { authReady, keychain, secretService } from "../extension/auth-sync.ts";
 import { registerOmpAdapter } from "../extension/index.ts";
-import { AntigravityRuntime, clearAntigravityLegacyGlobalCredentials, syncAntigravityAccountCliToken, type TierConnection } from "../extension/runtime.mjs";
+import { AntigravityRuntime, clearAntigravityAccountCredentials, clearAntigravityLegacyGlobalCredentials, syncAntigravityAccountCliToken, type TierConnection } from "../extension/runtime.mjs";
 import { createLoginStub } from "./fixtures/login-stub.ts";
 
 const MODEL_ID = "gemini-3.8-flash";
@@ -340,6 +340,79 @@ test("primary login isolates HOME, USERPROFILE and GEMINI_HOME and writes only u
   }
 }));
 
+test("primary login syncs an agy 1.6 unified CLI token into the ACP profile", () => withIsolatedEnv(async root => {
+  const legacyHome = path.join(root, "legacy");
+  const stateDir = path.join(root, "state");
+  fs.mkdirSync(legacyHome, { recursive: true });
+  const store = new AccountStore(stateDir, { legacyGeminiHome: legacyHome, legacyEnv: { HOME: path.join(root, "home") } });
+  const profileHome = store.primaryProfileHome();
+  const token = cliToken("unified-refresh", "unified@example.com");
+  const cliDir = path.join(profileHome, ".gemini", "antigravity-cli");
+  const stub = createLoginStub({
+    dir: path.join(root, "stub"),
+    statusExit: 1,
+    loginExit: 0,
+    tokenPath: path.join(cliDir, "antigravity-oauth-token-unified"),
+    tokenContent: token,
+    extraFiles: [{ path: path.join(cliDir, "antigravity-oauth-token-unified-session"), content: "" }],
+  });
+  const previousBin = process.env.OMP_ACP_LOGIN_BIN;
+  process.env.OMP_ACP_LOGIN_BIN = stub.bin;
+  const connections: Array<{ accountGeminiHome?: string }> = [];
+  const runtime = new AntigravityRuntime(inferenceConnectionFactory(options => connections.push(options)), "yolo", {
+    get: () => undefined, save: () => undefined, remove: () => undefined,
+  } as never);
+  runtime.setAccountStore(store);
+  try {
+    await runtime.loginGoogle(undefined, undefined, undefined, "primary");
+    assert.equal(fs.readFileSync(path.join(profileHome, "antigravity-acp", "antigravity-oauth-token"), "utf8"), token);
+    assert.equal(fs.readFileSync(path.join(profileHome, ".gemini", "antigravity-acp", "antigravity-oauth-token"), "utf8"), token);
+    assert.equal(connections.at(-1)?.accountGeminiHome, profileHome);
+  } finally {
+    await runtime.close().catch(() => undefined);
+    if (previousBin === undefined) delete process.env.OMP_ACP_LOGIN_BIN;
+    else process.env.OMP_ACP_LOGIN_BIN = previousBin;
+  }
+}));
+
+test("local logout removes an agy 1.6 unified CLI token and session marker", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "omp-unified-logout-"));
+  try {
+    const home = path.join(root, "profile");
+    const cliDir = path.join(home, ".gemini", "antigravity-cli");
+    writeJson(path.join(cliDir, "antigravity-oauth-token-unified"), JSON.parse(cliToken("unified-refresh")));
+    writeJson(path.join(cliDir, "antigravity-oauth-token-unified-session"), {});
+    writeJson(path.join(home, ".gemini", "antigravity-acp", "antigravity-oauth-token"), JSON.parse(cliToken("unified-refresh")));
+
+    clearAntigravityAccountCredentials(home);
+
+    assert.equal(fs.existsSync(path.join(cliDir, "antigravity-oauth-token-unified")), false);
+    assert.equal(fs.existsSync(path.join(cliDir, "antigravity-oauth-token-unified-session")), false);
+    assert.equal(fs.existsSync(path.join(home, ".gemini", "antigravity-acp", "antigravity-oauth-token")), false);
+    assert.equal(fs.existsSync(path.join(home, "antigravity-acp", "logged-out")), true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("detects and migrates an agy 1.6 unified legacy CLI login", () => withIsolatedEnv(async root => {
+  const legacyHome = path.join(root, "legacy");
+  const stateDir = path.join(root, "state");
+  const store = new AccountStore(stateDir, { legacyGeminiHome: legacyHome, legacyEnv: { HOME: path.join(root, "home") } });
+  const token = cliToken("unified-legacy-refresh", "unified@example.com");
+  const legacyCliDir = path.join(legacyHome, "antigravity-cli");
+  writeJson(path.join(legacyCliDir, "antigravity-oauth-token-unified"), JSON.parse(token));
+  writeJson(path.join(legacyCliDir, "antigravity-oauth-token-unified-session"), {});
+
+  assert.equal(store.legacyFileLoginPresent(), true);
+  assert.equal(store.migrateLegacyPrimaryLogin(), "migrated");
+  const profileHome = store.primaryProfileHome();
+  assert.equal(fs.readFileSync(path.join(profileHome, ".gemini", "antigravity-cli", "antigravity-oauth-token"), "utf8"), token);
+  assert.equal(fs.readFileSync(path.join(profileHome, "antigravity-acp", "antigravity-oauth-token"), "utf8"), token);
+  assert.equal(fs.readFileSync(path.join(profileHome, ".gemini", "antigravity-acp", "antigravity-oauth-token"), "utf8"), token);
+  assert.equal(store.primaryHealth().status, "oauth-refreshable");
+}));
+
 test("inference spawns with the primary profile home", () => withIsolatedEnv(async root => {
   const stateDir = path.join(root, "state");
   const store = new AccountStore(stateDir, { legacyGeminiHome: path.join(root, "legacy"), legacyEnv: { HOME: path.join(root, "home") } });
@@ -573,11 +646,16 @@ test("legacy global cleanup removes only the legacy ACP tree and CLI token", () 
     const profileHome = path.join(root, "state", "profiles", "primary");
     const accountHome = path.join(root, "state", "accounts", "acct-a");
     const legacyAcp = path.join(legacyHome, "antigravity-acp");
-    const legacyCli = path.join(legacyHome, "antigravity-cli", "antigravity-oauth-token");
+    const legacyCliDir = path.join(legacyHome, "antigravity-cli");
+    const legacyCli = path.join(legacyCliDir, "antigravity-oauth-token");
+    const legacyUnified = path.join(legacyCliDir, "antigravity-oauth-token-unified");
+    const legacyUnifiedSession = path.join(legacyCliDir, "antigravity-oauth-token-unified-session");
     writeJson(path.join(legacyAcp, "acp_token.json"), JSON.parse(acpToken("legacy-acp", "legacy@example.com")));
     writeJson(path.join(legacyAcp, "antigravity-oauth-token"), JSON.parse(cliToken("legacy-acp-cli")));
     writeJson(path.join(legacyAcp, "settings.json"), { auth: { type: "oauth-personal" }, gcp: { project: "p" } });
     writeJson(legacyCli, JSON.parse(cliToken("legacy-cli")));
+    writeJson(legacyUnified, JSON.parse(cliToken("legacy-unified")));
+    writeJson(legacyUnifiedSession, {});
     const profileToken = path.join(profileHome, "antigravity-acp", "acp_token.json");
     const accountToken = path.join(accountHome, "antigravity-acp", "acp_token.json");
     writeJson(profileToken, JSON.parse(acpToken("profile-refresh")));
@@ -588,6 +666,8 @@ test("legacy global cleanup removes only the legacy ACP tree and CLI token", () 
     assert.equal(fs.existsSync(path.join(legacyAcp, "acp_token.json")), false);
     assert.equal(fs.existsSync(path.join(legacyAcp, "antigravity-oauth-token")), false);
     assert.equal(fs.existsSync(legacyCli), false);
+    assert.equal(fs.existsSync(legacyUnified), false);
+    assert.equal(fs.existsSync(legacyUnifiedSession), false);
     assert.equal(fs.existsSync(path.join(legacyAcp, "logged-out")), true);
     const settings = JSON.parse(fs.readFileSync(path.join(legacyAcp, "settings.json"), "utf8"));
     assert.equal(settings.auth, undefined);

@@ -15,6 +15,7 @@ export interface LoginStubOptions {
   releasePath?: string;
   tokenPath?: string;
   tokenContent?: string;
+  extraFiles?: Array<{ path: string; content: string }>;
   envLogPath?: string;
   outputs?: LoginStubOutput[];
   codePath?: string;
@@ -36,7 +37,7 @@ export function createLoginStub(options: LoginStubOptions): LoginStub {
   const loginExit = options.loginExit ?? 0;
   const quote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
   const bin = path.join(dir, process.platform === "win32" ? "agy-login-stub.cmd" : "agy-login-stub");
-  if (!options.startedPath && !options.releasePath && !options.tokenPath && !options.envLogPath && !options.outputs?.length && !options.codePath) {
+  if (!options.startedPath && !options.releasePath && !options.tokenPath && !options.extraFiles?.length && !options.envLogPath && !options.outputs?.length && !options.codePath) {
     if (process.platform === "win32") {
       fs.writeFileSync(bin, [
         "@echo off",
@@ -92,6 +93,9 @@ export function createLoginStub(options: LoginStubOptions): LoginStub {
   }
   if (options.tokenPath) {
     lines.push(`if (login) { fs.mkdirSync(path.dirname(${JSON.stringify(options.tokenPath)}), { recursive: true }); fs.writeFileSync(${JSON.stringify(options.tokenPath)}, ${JSON.stringify(options.tokenContent ?? "")}); }`);
+  }
+  for (const file of options.extraFiles ?? []) {
+    lines.push(`if (login) { fs.mkdirSync(path.dirname(${JSON.stringify(file.path)}), { recursive: true }); fs.writeFileSync(${JSON.stringify(file.path)}, ${JSON.stringify(file.content)}); }`);
   }
   lines.push(`process.exit(status ? ${statusExit} : ${loginExit});`);
   fs.writeFileSync(script, lines.join("\n") + "\n");

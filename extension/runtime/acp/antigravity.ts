@@ -7,6 +7,10 @@ import { resolveManagedAgyCli, verifyManagedAgyCliSync } from "../agy-cli.ts";
 import { AntigravityAcpError } from "./errors.ts";
 import { usableApiKey } from "../constants.ts";
 
+const CLI_TOKEN_FILE = "antigravity-oauth-token";
+const UNIFIED_CLI_TOKEN_FILE = "antigravity-oauth-token-unified";
+const UNIFIED_CLI_SESSION_FILE = "antigravity-oauth-token-unified-session";
+
 export interface AntigravityLaunch {
 	command: string;
 	args: string[];
@@ -104,6 +108,23 @@ export function resolveAntigravityCliTokenPath(env: NodeJS.ProcessEnv = process.
  * resolves this path from HOME rather than GEMINI_HOME. */
 export function resolveAntigravityAccountCliTokenPath(geminiHome: string): string {
 	return path.join(geminiHome, ".gemini", "antigravity-cli", "antigravity-oauth-token");
+}
+
+/** The CLI token file the current agy CLI selects. A unified login writes
+ * `antigravity-oauth-token-unified` plus an empty session marker; the CLI reads
+ * the unified file only while that marker is a regular file. */
+export function resolveActiveAntigravityCliTokenPath(cliDirectory: string): string {
+	return regularFile(path.join(cliDirectory, UNIFIED_CLI_SESSION_FILE))
+		? path.join(cliDirectory, UNIFIED_CLI_TOKEN_FILE)
+		: path.join(cliDirectory, CLI_TOKEN_FILE);
+}
+
+export function resolveAntigravityCliTokenSource(env: NodeJS.ProcessEnv = process.env): string {
+	return resolveActiveAntigravityCliTokenPath(path.dirname(resolveAntigravityCliTokenPath(env)));
+}
+
+export function resolveAntigravityAccountCliTokenSource(geminiHome: string): string {
+	return resolveActiveAntigravityCliTokenPath(path.dirname(resolveAntigravityAccountCliTokenPath(geminiHome)));
 }
 
 /** The ACP app-data directory agy 1.6+ resolves from an isolated account HOME. */
@@ -255,6 +276,12 @@ export function clearAntigravityCredentials(
 	}
 }
 
+function clearCliTokenFiles(cliDirectory: string): void {
+	for (const name of [CLI_TOKEN_FILE, UNIFIED_CLI_TOKEN_FILE, UNIFIED_CLI_SESSION_FILE]) {
+		fs.rmSync(path.join(cliDirectory, name), { force: true });
+	}
+}
+
 /** Remove both the adapter's account profile store and the stores agy 1.6+
  * resolves from the isolated account HOME. Local logout uses this for profiles
  * and accounts; it never touches the legacy global stores. */
@@ -263,7 +290,7 @@ export function clearAntigravityAccountCredentials(geminiHome: string): void {
 	const cliAcp = resolveAntigravityAccountAcpDirectory(geminiHome);
 	clearAntigravityCredentials(cliAcp);
 	fs.rmSync(path.join(cliAcp, ANTIGRAVITY_LOGOUT_MARKER), { force: true });
-	fs.rmSync(resolveAntigravityAccountCliTokenPath(geminiHome), { force: true });
+	clearCliTokenFiles(path.dirname(resolveAntigravityAccountCliTokenPath(geminiHome)));
 }
 
 /** Legacy global cleanup for an explicit `logout --global`: remove the ACP tree
@@ -271,7 +298,7 @@ export function clearAntigravityAccountCredentials(geminiHome: string): void {
  * separate and stay intact; local logout never calls this. */
 export function clearAntigravityLegacyGlobalCredentials(env: NodeJS.ProcessEnv = process.env): void {
 	clearAntigravityCredentials(resolveAntigravityAcpDirectory(env));
-	fs.rmSync(resolveAntigravityCliTokenPath(env), { force: true });
+	clearCliTokenFiles(path.dirname(resolveAntigravityCliTokenPath(env)));
 }
 
 function directOrWrapper(command: string, source: AntigravityLaunch["source"]): AntigravityLaunch {
@@ -346,9 +373,14 @@ export function accountEmailFromTokenJson(raw: string): string | undefined {
 
 export function inspectAccountEmail(geminiHome: string): string | undefined {
 	const acpDir = path.join(geminiHome, "antigravity-acp");
-	for (const name of ["acp_token.json", "antigravity-oauth-token"]) {
+	const files = [
+		path.join(acpDir, "acp_token.json"),
+		path.join(acpDir, "antigravity-oauth-token"),
+		resolveAntigravityAccountCliTokenSource(geminiHome),
+	];
+	for (const file of files) {
 		try {
-			const email = accountEmailFromTokenJson(fs.readFileSync(path.join(acpDir, name), "utf8"));
+			const email = accountEmailFromTokenJson(fs.readFileSync(file, "utf8"));
 			if (email) return email;
 		} catch { /* token file absent */ }
 	}

@@ -93,7 +93,7 @@ import {
   prepareManagedRuntime,
   registerSessionStoreMutationObserver,
   resolveAntigravityAcpDirectory,
-  resolveAntigravityCliTokenPath,
+  resolveAntigravityCliTokenSource,
   sharedDaemonCredentialFingerprint,
   stopSharedDaemons,
   syncAntigravityAccountCliToken,
@@ -276,7 +276,7 @@ export function syncAntigravityOAuthToken(env: NodeJS.ProcessEnv = process.env):
   try {
     const acpDir = resolveAntigravityAcpDirectory(env);
     if (isAntigravityLoggedOut(acpDir)) return false;
-    const cliToken = resolveAntigravityCliTokenPath(env);
+    const cliToken = resolveAntigravityCliTokenSource(env);
     const acpToken = path.join(acpDir, "antigravity-oauth-token");
     const cliStat = fs.statSync(cliToken);
     if (!cliStat.isFile()) return false;
