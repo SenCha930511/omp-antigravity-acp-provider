@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.2 — 2026-12-23
+
+- Preserve warm rewind anchors after completed tool calls when routine ACP tool notifications are hidden. Every tool handoff still invalidates earlier candidate output, and a later answer can anchor a settled turn regardless of `debugToolUpdates`. Per-turn ACP tool identities reject orphaned or conflicting notifications and calls that remain open at turn end. Added in [#114](https://github.com/SenCha930511/omp-antigravity-acp-provider/pull/114).
+- Wait for an evicted runtime's teardown before re-acquiring the same session lease, so reusing the session immediately after idle eviction does not fail with `ELOCKED`. Added in [#114](https://github.com/SenCha930511/omp-antigravity-acp-provider/pull/114).
+- Select the `agy` 1.6 unified CLI token while `antigravity-oauth-token-unified-session` exists and sync it into the ACP profile as `antigravity-oauth-token`, so `/login` completes instead of failing `session/new` with `-32000 Authentication required`. Local and global logout clear unified tokens and session markers, legacy unified logins migrate, and account email comes from the unified file. Added in [#115](https://github.com/SenCha930511/omp-antigravity-acp-provider/pull/115).
+- Add `antigravity-acp-provider/*` to OMP's `enabledModels` whitelist after startup discovery, first-use discovery, native OAuth login, and `/antigravity-acp login`, so discovered CLI chat models appear in `/model` without a manual refresh. Configs without an `enabledModels` allow-list keep the existing no-op behavior. Added in [#116](https://github.com/SenCha930511/omp-antigravity-acp-provider/pull/116).
+
 ## 0.5.1 — 2026-12-22
 
 - Manage the `agy` CLI as the primary managed runtime. Install it from Google's manifest into `~/.local/opt/agy-cli/`, verify the recorded SHA-512 before every launch and login, commit payloads atomically with unique payload directories, keep the previous version, and update in the background once per day. `runtimeSource: auto` prefers an explicit `AGY_ACP_BIN`, then a usable `PATH` CLI, then the managed CLI, then an installed legacy managed ACP `.par`. `runtimeSource: managed` falls back to an installed legacy `.par` when the managed CLI is missing; `runtimeSource: managed-acp` selects the legacy `.par` directly. Added in [#112](https://github.com/SenCha930511/omp-antigravity-acp-provider/pull/112).
