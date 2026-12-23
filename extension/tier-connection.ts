@@ -94,6 +94,13 @@ export function mergeContinuationResponse(first: PromptResponse, next: PromptRes
 }
 
 type UpdateHandler = NonNullable<NonNullable<ConstructorParameters<typeof AntigravityAcpConnection>[0]["handlers"]>["onUpdate"]>;
+
+interface StepUsageState {
+  dbPath: string;
+  cursor: number;
+  reported: boolean;
+}
+
 export class TierConnection extends AntigravityAcpConnection implements OmpRoutedConnection {
   confirmedThinking: { model: string; effort: string } | undefined;
   debugToolUpdates: boolean;
@@ -113,6 +120,7 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
   private readonly usageCaptures = new Map<string, { text: string }>();
   private readonly modelCaptures = new Map<string, OmpModelPromptEvidence>();
   private readonly usageReads = new Map<string, Promise<SessionUsage | undefined>>();
+  private readonly stepUsageStates = new Map<string, StepUsageState>();
   private cleanup?: SessionCleanup;
   private diagnostics?: Diagnostics;
   private readonly firstOutput = new Map<string, number>();
@@ -819,6 +827,19 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
     return undefined;
   }
 
+  // A tool boundary ends the OMP message while the prompt keeps running. The
+  // completed model steps already in the session store are reported there, so
+  // the next boundary or the final response sees only what remains.
+  takeStepUsage(sessionId: string): NonNullable<PromptResponse["usage"]> | undefined {
+    const state = this.stepUsageStates.get(sessionId);
+    if (!state) return undefined;
+    const batch = readModelStepsAfter(state.dbPath, state.cursor);
+    if (!batch) return undefined;
+    state.cursor = batch.maxIdx;
+    state.reported = true;
+    return usageFromStepBatch(batch);
+  }
+
   private async promptForModel(
     request: Parameters<AntigravityAcpConnection["prompt"]>[0],
     signal: AbortSignal | undefined,
@@ -897,6 +918,7 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
     // internal cancellation skips the hold so the upstream prompt sends
     // session/cancel at once.
     const deferred = signal ? deferredAbortSignal(signal, this.steerTimings, { source: this, sessionId: id }, queueHold, () => !isSteerAbort(signal)) : undefined;
+    let stepUsageState: StepUsageState | undefined;
     try { await this.cleanup?.touch(id); } catch { /* Cleanup must not affect inference. */ }
     try {
       const envUsageEnabled = process.env.OMP_ACP_USAGE !== "off";
@@ -909,11 +931,15 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
       }
       // This session's last completed model step before the prompt bounds the
       // post-turn delta, so rows from earlier turns are never re-counted. The
-      // store is only read when this turn sends no /usage query, and the read
-      // stays inline with the turn instead of becoming detached work.
-      const dbPath = envUsageEnabled && !queryUsage && this.acpDirectory
+      // cursor is shared with tool boundaries even when this turn queries
+      // /usage, so a completed step is reported exactly once.
+      const dbPath = envUsageEnabled && this.acpDirectory
         ? conversationDbPath(this.acpDirectory, id) : undefined;
       const dbCursor = dbPath === undefined ? undefined : peekMaxModelStepIdx(dbPath);
+      stepUsageState = dbPath !== undefined && dbCursor !== undefined
+        ? { dbPath, cursor: dbCursor, reported: false }
+        : undefined;
+      if (stepUsageState) this.stepUsageStates.set(id, stepUsageState);
       const started = performance.now();
       this.firstOutput?.set(id, started);
       const response = await this.promptWithContinuations(request, deferred?.signal ?? signal, signal, evidence);
@@ -941,13 +967,26 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
           },
         };
       };
+      if (stepUsageState?.reported) {
+        const batch = await this.readModelUsageBatch(stepUsageState.dbPath, stepUsageState.cursor, signal);
+        this.usageBaselines.delete(id);
+        if (batch) {
+          this.usageStatus.set(id, {
+            source: `local session db (${batch.calls} call${batch.calls === 1 ? "" : "s"})`,
+            cache: "reported",
+          });
+          return withContext({ ...response, usage: usageFromStepBatch(batch) });
+        }
+        this.usageStatus.set(id, { source: "unavailable", cache: "unknown" });
+        return withContext({ ...response, usage: undefined });
+      }
       if (response.usage || response.stopReason === "cancelled" || !envUsageEnabled || signal?.aborted) {
         this.usageBaselines.delete(id);
         this.usageStatus.set(id, { source: response.usage ? "ACP response" : "unavailable", cache: "unknown" });
         return withContext(response);
       }
       if (!queryUsage) {
-        const batch = dbCursor === undefined ? undefined : await this.readModelUsageBatch(dbPath, dbCursor, signal);
+        const batch = stepUsageState === undefined ? undefined : await this.readModelUsageBatch(stepUsageState.dbPath, stepUsageState.cursor, signal);
         this.usageBaselines.delete(id);
         if (batch) {
           this.usageStatus.set(id, {
@@ -972,6 +1011,7 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
         return withContext(response);
       }
     } finally {
+      if (stepUsageState && this.stepUsageStates.get(id) === stepUsageState) this.stepUsageStates.delete(id);
       deferred?.dispose();
       signal?.removeEventListener("abort", aborted);
       this.firstOutput?.delete(id);

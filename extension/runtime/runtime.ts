@@ -360,6 +360,7 @@ export interface OmpRoutedConnection {
 	setOmpContextWindow?: (sessionId: string, contextWindow: number) => void;
 	getContextUsageRevision?: (sessionId: string) => number;
 	getFreshContextTokens?: (sessionId: string, sinceRev: number) => number | undefined;
+	takeStepUsage?: (sessionId: string) => NonNullable<PromptResponse["usage"]> | undefined;
 	promptWithMinUsageRev?: (
 		request: Parameters<AntigravityAcpConnection["prompt"]>[0],
 		signal: AbortSignal | undefined,
@@ -1870,6 +1871,13 @@ export class AntigravityRuntime {
 		if (tokens !== undefined && Number.isSafeInteger(tokens) && tokens > 0) {
 			writer.noteServerContextTokens(tokens);
 			binding.lastToolBoundaryUsageSource = "server";
+		}
+		const stepUsage = routed.takeStepUsage?.(binding.session.sessionId);
+		if (stepUsage) {
+			writer.message.usage = mergeUsage(
+				writer.message.usage,
+				usageFromPrompt({ stopReason: "end_turn", usage: stepUsage }),
+			);
 		}
 		writer.done("toolUse");
 		const notifyYield = binding.ompYieldFinish;

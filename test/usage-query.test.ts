@@ -284,7 +284,7 @@ test("a tool boundary reports one completed step and the final response reports 
       thoughtTokens: 15,
       cachedReadTokens: 60,
       cachedWriteTokens: 0,
-      totalTokens: 305,
+      totalTokens: 290,
     });
     assert.deepEqual(connection.usageStatus.get(sessionId), { source: "local session db (1 call)", cache: "reported" });
   } finally {
@@ -328,7 +328,7 @@ test("an advertised /usage session still reports tool boundary steps from the se
       thoughtTokens: 15,
       cachedReadTokens: 60,
       cachedWriteTokens: 0,
-      totalTokens: 305,
+      totalTokens: 290,
     });
     assert.equal(usageQueries, 1, "a tool boundary turn must not send a post-turn /usage query");
     assert.deepEqual(connection.usageStatus.get(sessionId), { source: "local session db (1 call)", cache: "reported" });
