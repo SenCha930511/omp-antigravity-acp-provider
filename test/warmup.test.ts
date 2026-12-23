@@ -1,6 +1,7 @@
 // Standby warmup lifecycle. Every connection here is a fake: no ACP process,
 // no credential store and no model request is ever touched.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -8,6 +9,7 @@ import test from "node:test";
 import type { TestContext } from "node:test";
 import { registerOmpAdapter } from "../extension/index.ts";
 import { keychain, secretService } from "../extension/auth-sync.ts";
+import { PROVIDER_MODEL_SELECTOR } from "../extension/omp-model-whitelist.ts";
 import { AntigravityRuntime, type TierConnection } from "../extension/runtime.mjs";
 const realSetTimeout = globalThis.setTimeout;
 
@@ -542,6 +544,22 @@ test("session_start warms only after the startup discovery connection closes", a
   }
 });
 
+test("startup discovery adds the adapter to OMP's model whitelist", async t => {
+  const handle = await startAdapter(t, { seedCache: false, env: { OMP_ACP_WARMUP: "off" } });
+  const configPath = path.join(path.dirname(handle.stateDir), "config.yml");
+  try {
+    await fs.writeFile(configPath, "enabledModels:\n  - nchc/one\n");
+    await handle.hooks.get("session_start")?.({}, {});
+    await waitForReal(t, () => handle.provider.models.some(model => model.id === MODEL_ID), "startup discovery");
+    await waitForReal(t, () => {
+      try { return readFileSync(configPath, "utf8").includes(PROVIDER_MODEL_SELECTOR); } catch { return false; }
+    }, "model whitelist update");
+    assert.match(readFileSync(configPath, "utf8"), /- "antigravity-acp-provider\/\*"/);
+  } finally {
+    await handle.restore();
+  }
+});
+
 test("session_start returns while startup discovery is still waiting on ACP", async t => {
   const gate = Promise.withResolvers<void>();
   const handle = await startAdapter(t, {
@@ -585,11 +603,13 @@ test("account invalidation prevents an in-flight startup refresh from publishing
     env: { OMP_ACP_WARMUP: "off" },
     configure: connection => { connection.sessionGate = gate.promise; },
   });
+  const configPath = path.join(path.dirname(handle.stateDir), "config.yml");
   const previousKeychainApplicable = keychain.applicable;
   const previousSecretApplicable = secretService.applicable;
   keychain.applicable = false;
   secretService.applicable = false;
   try {
+    await fs.writeFile(configPath, "enabledModels:\n  - nchc/one\n");
     const start = handle.hooks.get("session_start");
     if (!start) throw new Error("the adapter did not register session_start");
     await start({}, {});
@@ -624,6 +644,7 @@ test("account invalidation prevents an in-flight startup refresh from publishing
       "the stale startup refresh must not re-register providers");
     assert.deepEqual(handle.provider.models.map(model => model.id), publishedModels,
       "the stale startup refresh must not replace the invalidated catalog");
+    assert.match(readFileSync(configPath, "utf8"), /- "antigravity-acp-provider\/\*"/);
   } finally {
     gate.resolve();
     keychain.applicable = previousKeychainApplicable;
