@@ -185,10 +185,11 @@ test("readiness resolves without waiting on a pending background update check", 
       throw new Error("a pending check must not install");
     },
   };
+  let timer: ReturnType<typeof setTimeout> | undefined;
   const first = await Promise.race([
     ensureManagedRuntime(undefined, seams).then(() => "ready" as const),
-    new Promise<"immediate">(resolve => setTimeout(() => resolve("immediate"), 1_000)),
-  ]);
+    new Promise<"immediate">(resolve => { timer = setTimeout(() => resolve("immediate"), 1_000); }),
+  ]).finally(() => { if (timer) clearTimeout(timer); });
   assert.equal(first, "ready", "readiness must not await the network check");
   assert.equal(checks, 1, "exactly one background check starts");
   await ensureManagedRuntime(undefined, seams);

@@ -23,9 +23,14 @@ try {
     .map(file => path.join(root, "test", file));
   // The offline CLI tests spawn these programs in separate Node processes.
   // Bundle their TypeScript just like the tests, but never run them as tests.
-  const cliEntries = entries.some(file => path.basename(file) === "warm-live-cli.test.ts")
-    ? ["fork", "rewind"].map(gate => path.join(root, "scripts", `verify-warm-${gate}-live.ts`))
-    : [];
+  const cliEntries = [
+    ...(entries.some(file => path.basename(file) === "warm-live-cli.test.ts")
+      ? ["fork", "rewind"].map(gate => path.join(root, "scripts", `verify-warm-${gate}-live.ts`))
+      : []),
+    ...(entries.some(file => path.basename(file) === "session-cleanup.test.ts")
+      ? [path.join(root, "test", "fixtures", "cleanup-peer-acquire.ts")]
+      : []),
+  ];
   await build({
     entryPoints: [...entries, ...cliEntries],
     outdir: output,

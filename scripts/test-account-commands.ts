@@ -14,8 +14,16 @@ keychain.present = async () => false;
 keychain.remove = async () => false;
 secretService.present = async () => undefined;
 
-const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-account-cmd-"));
-const geminiHome = await fs.mkdtemp(path.join(os.tmpdir(), "omp-account-cmd-gemini-"));
+const tempDirs: string[] = [];
+async function makeTemp(prefix: string) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+try {
+const stateDir = await makeTemp("omp-account-cmd-");
+const geminiHome = await makeTemp("omp-account-cmd-gemini-");
 const store = new AccountStore(stateDir, { legacyGeminiHome: geminiHome, legacyEnv: { HOME: geminiHome } as NodeJS.ProcessEnv });
 store.register("acct-a", "a@example.com");
 store.register("acct-b", "b@example.com");
@@ -93,8 +101,8 @@ await assert.rejects(run("login ../evil", ctx), /Usage:/, "unsafe account ids ar
 await assert.rejects(run("login a b", ctx), /Usage:/, "extra words are refused");
 
 {
-  const logoutState = await fs.mkdtemp(path.join(os.tmpdir(), "omp-account-logout-"));
-  const logoutHome = await fs.mkdtemp(path.join(os.tmpdir(), "omp-account-logout-gemini-"));
+  const logoutState = await makeTemp("omp-account-logout-");
+  const logoutHome = await makeTemp("omp-account-logout-gemini-");
   const logoutStore = new AccountStore(logoutState, { legacyGeminiHome: logoutHome, legacyEnv: { HOME: logoutHome } as NodeJS.ProcessEnv });
   logoutStore.register("acct-a", "a@example.com");
   const acpDir = path.join(logoutStore.homeOf("acct-a"), "antigravity-acp");
@@ -133,8 +141,8 @@ await assert.rejects(run("login a b", ctx), /Usage:/, "extra words are refused")
 }
 
 {
-  const loginState = await fs.mkdtemp(path.join(os.tmpdir(), "omp-account-login-"));
-  const loginHome = await fs.mkdtemp(path.join(os.tmpdir(), "omp-account-login-gemini-"));
+  const loginState = await makeTemp("omp-account-login-");
+  const loginHome = await makeTemp("omp-account-login-gemini-");
   const savedGeminiHome = process.env.GEMINI_HOME;
   const savedAgyBin = process.env.AGY_ACP_BIN;
   const savedSecretApplicable = secretService.applicable;
@@ -154,10 +162,14 @@ await assert.rejects(run("login a b", ctx), /Usage:/, "extra words are refused")
     await fs.mkdir(directory, { recursive: true });
     await fs.writeFile(path.join(directory, "acp_token.json"), JSON.stringify({ refresh_token: "token-" + (accountId ?? "legacy") }));
   } as any;
+  let command: any;
+  let shutdown: ((event: unknown, ctx: unknown) => unknown) | undefined;
   try {
-    let command: any;
     await registerOmpAdapter({
-      on() {}, registerProvider() {}, registerTool() {},
+      on(name: string, handler: (event: unknown, ctx: unknown) => unknown) {
+        if (name === "session_shutdown") shutdown = handler;
+      },
+      registerProvider() {}, registerTool() {},
       registerCommand(_name: string, registered: any) { command = registered; },
     } as any, loginState);
     const loginCtx: any = { ui: { notify() {}, input: async () => "x" }, sessionManager: { getSessionId: () => "fixture" } };
@@ -200,6 +212,7 @@ await assert.rejects(run("login a b", ctx), /Usage:/, "extra words are refused")
     assert.ok(loginStore.get("acct-a"), "re-authenticating an existing account keeps it registered");
     assert.equal(existsSync(tokenOf("acct-b")), true, "re-authenticating an account keeps other accounts' tokens");
   } finally {
+    await shutdown?.({}, {});
     AntigravityRuntime.prototype.loginGoogle = originalLoginGoogle;
     secretService.applicable = savedSecretApplicable;
     secretService.present = savedSecretPresent;
@@ -210,3 +223,6 @@ await assert.rejects(run("login a b", ctx), /Usage:/, "extra words are refused")
 }
 
 console.log("Account commands use, accounts, logout, login isolation and failure handling: PASS");
+} finally {
+  for (const dir of tempDirs) await fs.rm(dir, { recursive: true, force: true });
+}

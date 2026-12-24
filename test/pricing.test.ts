@@ -98,3 +98,8 @@ test("carbon, neon, and orchestrator variants resolve to exact rates and cost to
   applyApiCostEstimate("gemini-pro-orchestrator-argon", orchArgonUsage);
   assert.deepEqual(orchArgonUsage.cost, { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 0, total: 24.2 });
 });
+
+test("officialApiCost normalizes uppercase MODELS/ prefix and uppercase model IDs", () => {
+  assert.deepEqual(officialApiCost("MODELS/GEMINI-4-ARGON"), officialApiCost("gemini-4-argon"));
+  assert.deepEqual(officialApiCost("MODELS/CLAUDE-SONNET-5-5"), officialApiCost("claude-sonnet-5-5"));
+});

@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import test, { type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import type { OmpCommandContext } from "../extension/auth-sync.ts";
@@ -11,7 +10,7 @@ import { TierConnection } from "../extension/runtime.mjs";
 import { createWarmRolePool, type WarmRoleEntry } from "../extension/warm-role-pool.ts";
 import { isNonPublicHost, runWebSearch } from "../extension/web-search.ts";
 
-const fixture = fileURLToPath(new URL("../../test/fixtures/web-search-acp.mjs", import.meta.url));
+const fixture = path.resolve("test/fixtures/web-search-acp.mjs");
 
 test("OMP's registered web hook runs an isolated, grounded ACP search", async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-acp-web-"));
@@ -648,7 +647,7 @@ test("runWebSearch excludes grounding redirects whose destination is rejected as
       signal: new AbortController().signal,
       resolveRedirect: async () => null,
       connect: cwd => {
-        let handlers: Parameters<typeof runWebSearch>[1] extends never ? never : {
+        let handlers: {
           onUpdate?: (n: { sessionId: string; update: Record<string, unknown> }) => void;
           onPermission?: (p: Record<string, unknown>) => Promise<unknown>;
         } = {};
@@ -696,7 +695,7 @@ test("runWebSearch rejects non-public direct source URLs", async () => {
       prepareRuntime: async () => {},
       signal: new AbortController().signal,
       connect: cwd => {
-        let handlers: Parameters<typeof runWebSearch>[1] extends never ? never : {
+        let handlers: {
           onUpdate?: (n: { sessionId: string; update: Record<string, unknown> }) => void;
           onPermission?: (p: Record<string, unknown>) => Promise<unknown>;
         } = {};
@@ -734,5 +733,130 @@ test("runWebSearch rejects non-public direct source URLs", async () => {
       },
     }),
     /no.*source|did not return/i,
+  );
+});
+
+test("isNonPublicHost blocks non-public IPv6 transition/special forms and allows public equivalents", () => {
+  for (const host of [
+    "::7f00:1",
+    "64:ff9b::7f00:1",
+    "64:ff9b:1::808:808",
+    "2002:7f00:1::",
+    "ff02::1",
+    "fec0::1",
+    "100::1",
+    "::ffff:0:7f00:1",
+    "0:0:0:0:0:ffff:7f00:1",
+  ]) {
+    assert.equal(isNonPublicHost(host), true, `expected ${host} to be blocked`);
+  }
+  for (const host of [
+    "2001:4860:4860::8888",
+    "64:ff9b::808:808",
+    "2002:0808:0808::",
+  ]) {
+    assert.equal(isNonPublicHost(host), false, `expected ${host} to be allowed`);
+  }
+});
+
+test("runWebSearch never follows grounding redirects on a non-default port", async t => {
+  let fetches = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    fetches++;
+    throw new Error("fetch must not be called for non-default port");
+  });
+  await runWebSearch({ query: "non-default port redirect" }, {
+    requireAuth: async () => {},
+    prepareRuntime: async () => {},
+    signal: new AbortController().signal,
+    connect: cwd => {
+      let handlers: {
+        onUpdate?: (n: { sessionId: string; update: Record<string, unknown> }) => void;
+      } = {};
+      return {
+        process: { alive: true, exited: new Promise(() => {}) },
+        async initialize() {
+          return { protocolVersion: 1, agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } } };
+        },
+        async newSession(dir: string) {
+          assert.equal(dir, cwd);
+          return { sessionId: "s-port", modes: { currentModeId: "default", availableModes: [{ id: "default", name: "Default" }] } };
+        },
+        getSessionState() { return { modes: { currentModeId: "default", availableModes: [{ id: "default", name: "Default" }] } }; },
+        rebindHandlers(next: typeof handlers) { handlers = next ?? {}; },
+        async promptWithoutUsageDeltas() {
+          handlers.onUpdate?.({
+            sessionId: "s-port",
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: "ws-port",
+              title: "search_web",
+              kind: "search",
+              status: "completed",
+              rawInput: { query: "non-default port redirect" },
+              rawOutput: { content: "Found https://vertexaisearch.cloud.google.com:8443/grounding-api-redirect/PORT_TOKEN" },
+            },
+          });
+          return { stopReason: "end_turn" };
+        },
+        consumeNoticeCapture() { return undefined; },
+        async closeSession() { return true; },
+        async discardSession() {},
+        async close() {},
+      } as unknown as ReturnType<Parameters<typeof runWebSearch>[1]["connect"]>;
+    },
+  });
+  assert.equal(fetches, 0);
+});
+
+test("runWebSearch throws cancelled when aborted during redirect resolution", async () => {
+  const controller = new AbortController();
+  await assert.rejects(
+    runWebSearch({ query: "abort during redirect" }, {
+      requireAuth: async () => {},
+      prepareRuntime: async () => {},
+      signal: controller.signal,
+      resolveRedirect: async () => {
+        controller.abort();
+        return new URL("https://example.com/result");
+      },
+      connect: cwd => {
+        let handlers: {
+          onUpdate?: (n: { sessionId: string; update: Record<string, unknown> }) => void;
+        } = {};
+        return {
+          process: { alive: true, exited: new Promise(() => {}) },
+          async initialize() {
+            return { protocolVersion: 1, agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } } };
+          },
+          async newSession(dir: string) {
+            assert.equal(dir, cwd);
+            return { sessionId: "s-abort", modes: { currentModeId: "default", availableModes: [{ id: "default", name: "Default" }] } };
+          },
+          getSessionState() { return { modes: { currentModeId: "default", availableModes: [{ id: "default", name: "Default" }] } }; },
+          rebindHandlers(next: typeof handlers) { handlers = next ?? {}; },
+          async promptWithoutUsageDeltas() {
+            handlers.onUpdate?.({
+              sessionId: "s-abort",
+              update: {
+                sessionUpdate: "tool_call",
+                toolCallId: "ws-abort",
+                title: "search_web",
+                kind: "search",
+                status: "completed",
+                rawInput: { query: "abort during redirect" },
+                rawOutput: { content: "Found https://vertexaisearch.cloud.google.com/grounding-api-redirect/ABORT_TOKEN" },
+              },
+            });
+            return { stopReason: "end_turn" };
+          },
+          consumeNoticeCapture() { return undefined; },
+          async closeSession() { return true; },
+          async discardSession() {},
+          async close() {},
+        } as unknown as ReturnType<Parameters<typeof runWebSearch>[1]["connect"]>;
+      },
+    }),
+    /cancel|abort/i,
   );
 });

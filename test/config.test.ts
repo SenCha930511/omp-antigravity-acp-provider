@@ -5,6 +5,8 @@ import path from "node:path";
 import test from "node:test";
 
 import { loadAdapterConfig, loadRuntimeSourcePreference, parseSharedDaemonIdleMs, readOmpApprovalMode, resolveAdapterPermissionMode, resolveSharedDaemonEnabled, saveAdapterPermissionMode, updateAdapterConfig } from "../extension/adapter-config.ts";
+import { legacyGeminiHomeFromEnv } from "../extension/account-store.ts";
+import { withConfigLock } from "../extension/fs-atomic.ts";
 import { registerOmpAdapter } from "../extension/index.ts";
 import { keychain, secretService, type OmpCommandContext } from "../extension/auth-sync.ts";
 import { createAntigravityArgumentCompletions, createAntigravityCommandHandler, type CommandControllerDeps, type RuntimeBundleView } from "../extension/commands.ts";
@@ -184,8 +186,9 @@ test("command settings default and update without dropping unset fields", () => 
   }
 });
 
-test("adapter startup preserves permissions from either legacy config location", async () => {
+test("adapter startup preserves permissions from either legacy config location", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "omp-legacy-permissions-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const keys = ["HOME", "PI_CODING_AGENT_DIR", "PI_CONFIG_DIR", "GEMINI_HOME"] as const;
   const previousEnv = new Map(keys.map(key => [key, process.env[key]]));
   const previousKeychain = keychain.present;
@@ -497,4 +500,29 @@ test("config normalizes off/auto-edit synonyms, preserves sibling keys, and migr
     if (prevHome === undefined) delete process.env.HOME;
     else process.env.HOME = prevHome;
   }
+});
+
+test("readOmpApprovalMode keeps quoted scalar values with apostrophes inside trailing comments", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "omp-yaml-comment-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const agent = path.join(root, "agent");
+  fs.mkdirSync(agent);
+  fs.writeFileSync(path.join(agent, "config.yml"), "tools:\n  approvalMode: 'yolo' # don't change\n");
+  assert.equal(readOmpApprovalMode(agent, root, []), "yolo");
+});
+
+test("updateAdapterConfig shares config.json.lock with withConfigLock and refuses live contention", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "omp-config-lock-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "config.json");
+  withConfigLock(file, () => {
+    assert.throws(() => updateAdapterConfig(file, { usageMode: "auto" }), /locked/i);
+  });
+  updateAdapterConfig(file, { usageMode: "auto" });
+  assert.equal(loadAdapterConfig(file).usageMode, "auto");
+});
+
+test("legacyGeminiHomeFromEnv expands bare tilde GEMINI_HOME to HOME", () => {
+  const home = path.join(os.tmpdir(), "omp-gemini-home-tilde");
+  assert.equal(legacyGeminiHomeFromEnv({ HOME: home, GEMINI_HOME: "~" }), home);
 });

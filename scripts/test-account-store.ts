@@ -5,7 +5,15 @@ import path from "node:path";
 import { AccountStore, accountIdForEmail } from "../extension/account-store.ts";
 import { inspectAccountEmail } from "../extension/runtime/acp/antigravity.ts";
 
-const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-account-store-"));
+const tempDirs: string[] = [];
+function makeTemp(prefix: string) {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(d);
+  return d;
+}
+
+try {
+const dir = makeTemp("omp-account-store-");
 let clock = 1_000;
 const store = new AccountStore(dir, { now: () => clock });
 
@@ -53,13 +61,13 @@ assert.throws(() => store.register("../evil"), /Invalid account id/);
 assert.throws(() => store.register("primary"), /Invalid account id/);
 assert.throws(() => store.homeOf("../evil"), /Invalid account id/);
 
-const ffDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-account-ff-"));
+const ffDir = makeTemp("omp-account-ff-");
 const ff = new AccountStore(ffDir, { now: () => clock });
 fs.writeFileSync(path.join(ffDir, "config.json"), JSON.stringify({ selector: "fill-first", accounts: [{ id: "f1" }, { id: "f2" }] }));
 ff.markUsed("f1");
 assert.equal(ff.selectAccount(), "f1", "fill-first keeps the first usable account");
 
-const moveDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-account-move-"));
+const moveDir = makeTemp("omp-account-move-");
 const move = new AccountStore(moveDir, { now: () => clock });
 const pendingHome = move.homeOf("pending-1");
 fs.mkdirSync(path.join(pendingHome, "antigravity-acp"), { recursive: true });
@@ -149,7 +157,7 @@ assert.equal(
 assert.ok(move.get("pending-fail"), "pending record must be retained when move fails");
 
 
-const delDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-account-del-"));
+const delDir = makeTemp("omp-account-del-");
 const del = new AccountStore(delDir, { now: () => clock });
 del.register("gone-1");
 del.register("keep-1");
@@ -159,7 +167,7 @@ del.register("keep-2");
 assert.equal(del.get("gone-1"), undefined, "later saves do not resurrect a removed account");
 assert.deepEqual(del.list().map(a => a.id).sort(), ["keep-1", "keep-2"]);
 
-const lockDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-account-lock-"));
+const lockDir = makeTemp("omp-account-lock-");
 const lockStore = new AccountStore(lockDir, { now: () => clock });
 const lockPath = path.join(lockDir, "config.json.lock");
 fs.writeFileSync(lockPath, JSON.stringify({ pid: 99_999_999, at: Date.now() }));
@@ -172,3 +180,6 @@ lockStore.register("after-stale-lock");
 assert.equal(lockStore.get("after-stale-lock")?.id, "after-stale-lock", "an expired lock is cleared");
 
 console.log("Account store selection, cooldown and registry persistence: PASS");
+} finally {
+  for (const d of tempDirs) fs.rmSync(d, { recursive: true, force: true });
+}

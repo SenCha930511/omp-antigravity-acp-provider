@@ -25,6 +25,7 @@ import {
 } from "../extension/runtime/launch.ts";
 
 const work = fs.mkdtempSync(path.join(os.tmpdir(), "acp-runtime-source-"));
+try {
 const bin = path.join(work, "bin");
 const home = path.join(work, "home");
 fs.mkdirSync(bin, { recursive: true });
@@ -1162,5 +1163,7 @@ function probeCount(log: string): number {
   assert.equal(probeCount(probeLog), 1, "a matching off-PATH stamp must reuse the recorded version");
 }
 
-fs.rmSync(work, { recursive: true, force: true });
 console.log("acp-runtime-source: all launch plan cases passed");
+} finally {
+  fs.rmSync(work, { recursive: true, force: true });
+}

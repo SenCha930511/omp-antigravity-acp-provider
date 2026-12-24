@@ -376,6 +376,7 @@ test("loginGoogle keeps the status then browser login sequence with a valid OMP_
 test("login refuses a tampered managed CLI after standalone fallback", async (t) => {
   const home = tempRoot(t, "agy-login-managed-integrity-");
   const saved = saveEnv();
+  t.after(saved.restore);
   saved.set("HOME", home);
   saved.set("USERPROFILE", home);
   saved.set("GEMINI_HOME", path.join(home, "gemini"));

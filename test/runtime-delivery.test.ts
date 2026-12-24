@@ -273,8 +273,7 @@ test("cancellation preserves a settled batch for the next turn", async () => {
     await seedSettledRelay(binding, "call-1");
 
     f.actions.push("abort");
-    const controller = new AbortController();
-    await f.run([user("FIRST_ASK"), first.message, user("NEXT_ASK")], "delivery", controller.signal);
+    await f.run([user("FIRST_ASK"), first.message, user("NEXT_ASK")], "delivery", undefined);
 
     const next = await f.run([user("FIRST_ASK"), first.message, user("NEXT_ASK")]);
     assert.equal(next.error, undefined, `the cancelled batch must be retried, got ${next.error}`);

@@ -68,8 +68,9 @@ function makeHandler() {
   };
 }
 
-test("cleanup configuration starts the collector exactly once", async () => {
+test("cleanup configuration starts the collector exactly once", async t => {
   const fixture = makeHandler();
+  t.after(() => fs.rmSync(fixture.state, { recursive: true, force: true }));
   let starts = 0;
   let configured: string | undefined;
   fixture.deps.cleanup = {
@@ -86,7 +87,6 @@ test("cleanup configuration starts the collector exactly once", async () => {
   assert.match(fixture.notices[0]!, /Warning:\s+Soft budget exceeded/);
   assert.match(fixture.notices[0]!, /Failures:\s+1/);
   assert.doesNotMatch(fixture.notices[0]!, /"removed"|"warning"/);
-  fs.rmSync(fixture.state, { recursive: true, force: true });
 });
 
 test("balanced cleanup command persists retention and accepts custom days without starting a model", async t => {
@@ -117,8 +117,9 @@ test("balanced cleanup command persists retention and accepts custom days withou
   assert.equal(f.runtimeCreates(), 0);
 });
 
-test("usage, account and refresh report without instantiating a runtime", async () => {
+test("usage, account and refresh report without instantiating a runtime", async t => {
   const fixture = makeHandler();
+  t.after(() => fs.rmSync(fixture.state, { recursive: true, force: true }));
   await fixture.handler("usage", fixture.ctx);
   assert.match(fixture.notices[0]!, /Queries:\s+off → off/);
   assert.doesNotMatch(fixture.notices[0]!, /Connection|configured|effective|\{/);
@@ -133,7 +134,6 @@ test("usage, account and refresh report without instantiating a runtime", async 
   assert.match(fixture.notices[2]!, /ACP model cache refreshed/);
   assert.match(fixture.notices[2]!, /Models:\s+none advertised/);
   assert.equal(fixture.runtimeCreates(), 0);
-  fs.rmSync(fixture.state, { recursive: true, force: true });
 });
 
 test("refresh awaits followed permissions before discovering models", async t => {
@@ -173,6 +173,7 @@ test("account reports the synchronized permission mode without instantiating a r
 
 test("refresh adds the adapter to an existing model whitelist and reports it", async t => {
   const fixture = makeHandler();
+  t.after(() => fs.rmSync(fixture.state, { recursive: true, force: true }));
   const config = path.join(fixture.state, "config.yml");
   fs.writeFileSync(config, "enabledModels:\n  - nchc/one\n");
   fixture.deps.catalog = {
@@ -184,22 +185,22 @@ test("refresh adds the adapter to an existing model whitelist and reports it", a
   assert.match(notice, /Models:\s+gemini-3\.8-flash/);
   assert.match(notice, /OMP whitelist:\s+antigravity-acp-provider\/\* added to .*config\.yml/);
   assert.match(fs.readFileSync(config, "utf8"), /- "antigravity-acp-provider\/\*"/);
-  t.after(() => fs.rmSync(fixture.state, { recursive: true, force: true }));
 });
 
 test("refresh with no advertised models leaves the model whitelist untouched", async t => {
   const fixture = makeHandler();
+  t.after(() => fs.rmSync(fixture.state, { recursive: true, force: true }));
   const config = path.join(fixture.state, "config.yml");
   const before = "enabledModels:\n  - nchc/one\n";
   fs.writeFileSync(config, before);
   await fixture.handler("refresh", fixture.ctx);
   assert.equal(fs.readFileSync(config, "utf8"), before);
   assert.doesNotMatch(fixture.notices.at(-1)!, /OMP whitelist/);
-  t.after(() => fs.rmSync(fixture.state, { recursive: true, force: true }));
 });
 
 test("refresh warns without failing when the model whitelist shape is unsupported", async t => {
   const fixture = makeHandler();
+  t.after(() => fs.rmSync(fixture.state, { recursive: true, force: true }));
   const config = path.join(fixture.state, "config.yml");
   const before = "enabledModels: [nchc/one, # note\n]\n";
   fs.writeFileSync(config, before);
@@ -212,11 +213,11 @@ test("refresh warns without failing when the model whitelist shape is unsupporte
   assert.match(notice, /OMP whitelist warning/);
   assert.match(notice, /not a supported YAML shape/);
   assert.equal(fs.readFileSync(config, "utf8"), before);
-  t.after(() => fs.rmSync(fixture.state, { recursive: true, force: true }));
 });
 
-test("account retains credential-store errors without starting a runtime", async () => {
+test("account retains credential-store errors without starting a runtime", async t => {
   const fixture = makeHandler();
+  t.after(() => fs.rmSync(fixture.state, { recursive: true, force: true }));
   fixture.ctx.modelRegistry = {
     authStorage: { credentials: { getOAuth: () => { throw new Error("credential store unavailable"); } } },
   };
@@ -225,11 +226,11 @@ test("account retains credential-store errors without starting a runtime", async
   assert.match(fixture.notices[0]!, /OMP warning:\s+credential store unavailable/);
   assert.doesNotMatch(fixture.notices[0]!, /\{|"present"/);
   assert.equal(fixture.runtimeCreates(), 0);
-  fs.rmSync(fixture.state, { recursive: true, force: true });
 });
 
-test("account, status and login read keyring health instead of a Promise", async () => {
+test("account, status and login read keyring health instead of a Promise", async t => {
   const fixture = makeHandler();
+  t.after(() => fs.rmSync(fixture.state, { recursive: true, force: true }));
   const savedHome = process.env.GEMINI_HOME;
   const savedKey = process.env.GEMINI_API_KEY;
   const originalKeychainPresent = keychain.present;
@@ -304,7 +305,6 @@ test("account, status and login read keyring health instead of a Promise", async
     secretService.present = noSecretService;
     if (savedHome === undefined) delete process.env.GEMINI_HOME; else process.env.GEMINI_HOME = savedHome;
     if (savedKey === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = savedKey;
-    fs.rmSync(fixture.state, { recursive: true, force: true });
   }
   assert.equal(process.env.GEMINI_HOME, savedHome);
   assert.equal(process.env.GEMINI_API_KEY, savedKey);
@@ -372,8 +372,9 @@ test("login awaits followed permissions before acquiring the async runtime lease
   assert.equal(leased, false);
 });
 
-test("removed quota, tools, diagnostics and debug subcommands reject without a runtime or settings", async () => {
+test("removed quota, tools, diagnostics and debug subcommands reject without a runtime or settings", async t => {
   const fixture = makeHandler();
+  t.after(() => fs.rmSync(fixture.state, { recursive: true, force: true }));
   let prepared = 0;
   fixture.deps.prepareRuntime = async () => { prepared++; };
   for (const input of [
@@ -388,11 +389,11 @@ test("removed quota, tools, diagnostics and debug subcommands reject without a r
   assert.deepEqual(fs.readdirSync(fixture.state), [], "Removed commands must not write settings");
   assert.equal(fixture.notices.length, 0);
   assert.equal(fixture.runtimeCreates(), 0);
-  fs.rmSync(fixture.state, { recursive: true, force: true });
 });
 
-test("unknown subcommands and stray arguments fail with usage errors, not a runtime", async () => {
+test("unknown subcommands and stray arguments fail with usage errors, not a runtime", async t => {
   const fixture = makeHandler();
+  t.after(() => fs.rmSync(fixture.state, { recursive: true, force: true }));
   await assert.rejects(fixture.handler("unknown", fixture.ctx), /Usage: \/antigravity-acp \[status\|account\|/);
   await assert.rejects(fixture.handler("permissions invalid", fixture.ctx), /Usage: \/antigravity-acp permissions default\|auto-edit\|yolo\|follow/);
   await assert.rejects(fixture.handler("permissions", fixture.ctx), /Usage: \/antigravity-acp permissions/);
@@ -405,7 +406,6 @@ test("unknown subcommands and stray arguments fail with usage errors, not a runt
   assert.deepEqual(fs.readdirSync(fixture.state), [], "Invalid commands must not write settings");
   assert.equal(fixture.notices.length, 0);
   assert.equal(fixture.runtimeCreates(), 0);
-  fs.rmSync(fixture.state, { recursive: true, force: true });
 });
 
 test("shared-daemon persists before changing live policy and reports an environment override", async t => {
@@ -429,8 +429,9 @@ test("shared-daemon persists before changing live policy and reports an environm
   assert.equal(f.runtimeCreates(), 0);
 });
 
-test("valid permissions persist and expose the requested state before closing every runtime exactly once", async () => {
+test("valid permissions persist and expose the requested state before closing every runtime exactly once", async t => {
   const fixture = makeHandler();
+  t.after(() => fs.rmSync(fixture.state, { recursive: true, force: true }));
   let requested = "default", closed = 0;
   const mutations: string[] = [], legacyCalls: string[] = [];
   const runtimes = [bundle, bundle].map(existing => ({
@@ -455,11 +456,11 @@ test("valid permissions persist and expose the requested state before closing ev
   assert.match(fixture.notices[0]!, /Antigravity ACP \(OMP adapter\)/);
   // Only the status display needs the live runtime; the setter itself does not.
   assert.equal(fixture.runtimeCreates(), 1);
-  fs.rmSync(fixture.state, { recursive: true, force: true });
 });
 
-test("reselecting the current permission mode does not close runtimes or rewrite settings", async () => {
+test("reselecting the current permission mode does not close runtimes or rewrite settings", async t => {
   const fixture = makeHandler();
+  t.after(() => fs.rmSync(fixture.state, { recursive: true, force: true }));
   let closed = 0, mutations = 0;
   fixture.deps.getPermissionMode = () => "default";
   fixture.deps.setPermissionModeState = () => { mutations++; };
@@ -468,7 +469,6 @@ test("reselecting the current permission mode does not close runtimes or rewrite
   assert.equal(closed, 0);
   assert.equal(mutations, 0);
   assert.equal(fs.existsSync(fixture.deps.configPath), false);
-  fs.rmSync(fixture.state, { recursive: true, force: true });
 });
 
 test("reselecting follow awaits an updated mode before leasing a runtime", async t => {
@@ -500,8 +500,9 @@ test("reselecting follow awaits an updated mode before leasing a runtime", async
   assert.equal(fs.existsSync(fixture.deps.configPath), false);
 });
 
-test("permissions and native-tools do not mutate live state or close runtimes if persistence fails", async () => {
+test("permissions and native-tools do not mutate live state or close runtimes if persistence fails", async t => {
   const fixture = makeHandler();
+  t.after(() => fs.rmSync(fixture.state, { recursive: true, force: true }));
   let requested = "default", closed = 0;
   const permissionMutations: string[] = [], policyMutations: string[] = [], legacyCalls: string[] = [];
   fixture.deps.getPermissionMode = () => requested;
@@ -521,11 +522,11 @@ test("permissions and native-tools do not mutate live state or close runtimes if
   assert.deepEqual(permissionMutations, []);
   assert.deepEqual(policyMutations, []);
   assert.deepEqual(legacyCalls, []);
-  fs.rmSync(fixture.state, { recursive: true, force: true });
 });
 
-test("status holds a runtime lease for its snapshot", async () => {
+test("status holds a runtime lease for its snapshot", async t => {
   const fixture = makeHandler();
+  t.after(() => fs.rmSync(fixture.state, { recursive: true, force: true }));
   let acquired = 0, released = 0;
   fixture.deps.acquireRuntimeForSession = () => {
     acquired++;
@@ -540,11 +541,11 @@ test("status holds a runtime lease for its snapshot", async () => {
   assert.doesNotMatch(fixture.notices[0]!, /Processes|omittedTools|Shared daemon|\{|\}/);
   assert.equal(acquired, 1);
   assert.equal(released, 1);
-  fs.rmSync(fixture.state, { recursive: true, force: true });
 });
 
-test("status reports shared daemon metrics when enabled or active", async () => {
+test("status reports shared daemon metrics when enabled or active", async t => {
   const fixture = makeHandler();
+  t.after(() => fs.rmSync(fixture.state, { recursive: true, force: true }));
   fixture.deps.isSharedDaemonEnabled = () => true;
   fixture.deps.inspectSharedDaemons = async () => [{
     version: 1,
@@ -564,11 +565,11 @@ test("status reports shared daemon metrics when enabled or active", async () => 
   fixture.deps.inspectSharedDaemons = async () => [];
   await fixture.handler("status", fixture.ctx);
   assert.match(fixture.notices[1]!, /Shared daemon:\s+on · idle \(no daemon running\)/);
-  fs.rmSync(fixture.state, { recursive: true, force: true });
 });
 
-test("status summarizes live runtime details without process JSON or zero metric noise", async () => {
+test("status summarizes live runtime details without process JSON or zero metric noise", async t => {
   const fixture = makeHandler();
+  t.after(() => fs.rmSync(fixture.state, { recursive: true, force: true }));
   let acquired = 0, released = 0;
   fixture.deps.acquireRuntimeForSession = () => {
     acquired++;
@@ -609,11 +610,11 @@ test("status summarizes live runtime details without process JSON or zero metric
   assert.doesNotMatch(report, /processes|mcpHttp|waitingForTools|\{|\}/);
   assert.equal(acquired, 1);
   assert.equal(released, 1);
-  fs.rmSync(fixture.state, { recursive: true, force: true });
 });
 
-test("context separates shared settings, effective limits and model-only overrides", async () => {
+test("context separates shared settings, effective limits and model-only overrides", async t => {
   const fixture = makeHandler();
+  t.after(() => fs.rmSync(fixture.state, { recursive: true, force: true }));
   fixture.deps.getContextSettings = () => ({
     defaults: { reserveTokens: 5_000, maxTransferBytes: 65_536, usageMode: "auto" },
     models: { "gemini-test": { maxTokens: 8_000, maxImageBytes: 0 } },
@@ -631,11 +632,11 @@ test("context separates shared settings, effective limits and model-only overrid
   assert.match(report, /Overrides:\s+maxTokens=8,000 tokens, maxImageBytes=0 B/);
   assert.doesNotMatch(report, /context\.json|"settings"|"effective"/);
   assert.equal(fixture.runtimeCreates(), 0);
-  fs.rmSync(fixture.state, { recursive: true, force: true });
 });
 
-test("usage keeps context compatibility details and compaction/accounting errors while omitting idle connections", async () => {
+test("usage keeps context compatibility details and compaction/accounting errors while omitting idle connections", async t => {
   const fixture = makeHandler();
+  t.after(() => fs.rmSync(fixture.state, { recursive: true, force: true }));
   fixture.deps.getContextSettings = () => ({ defaults: { usageMode: "auto" }, models: {} });
   const connection = {
     contextUsage: new Map([["session-a", { used: 500, size: 1_000 }]]),
@@ -665,7 +666,6 @@ test("usage keeps context compatibility details and compaction/accounting errors
   assert.match(report, /Accounting error session-a:\s+Official usage query failed or timed out/);
   assert.equal((report.match(/Connection \d/g) ?? []).length, 1);
   assert.doesNotMatch(report, /Active prompts|"connections"|"compactions"/);
-  fs.rmSync(fixture.state, { recursive: true, force: true });
 });
 
 function makeCompletions(modelIds = ["gemini-3.8-flash", "gemini-4-argon"]) {
@@ -678,7 +678,7 @@ function makeCompletions(modelIds = ["gemini-3.8-flash", "gemini-4-argon"]) {
   return { complete, items };
 }
 
-test("argument completions list every subcommand and stay in sync with the handler usage error", async () => {
+test("argument completions list every subcommand and stay in sync with the handler usage error", async t => {
   const { items } = makeCompletions();
   const all = items("");
   const labels = all.map(item => item.label);
@@ -689,12 +689,12 @@ test("argument completions list every subcommand and stay in sync with the handl
     assert.ok(item.description.length > 0);
   }
   const fixture = makeHandler();
+  t.after(() => fs.rmSync(fixture.state, { recursive: true, force: true }));
   await assert.rejects(fixture.handler("__nosuch", fixture.ctx), (error: Error) => {
     const listed = error.message.slice(error.message.indexOf("[") + 1, error.message.indexOf("]")).split("|");
     assert.deepEqual(listed, labels);
     return true;
   });
-  fs.rmSync(fixture.state, { recursive: true, force: true });
 });
 
 test("argument completions filter by prefix, ignore case, and chain fixed values", () => {

@@ -12,9 +12,11 @@ const model = { id: "gemini-3.8-flash", name: "Flash", api: "antigravity-acp-pro
 const modes = { currentModeId: "yolo", availableModes: [{ id: "yolo", name: "Yolo" }] };
 const models = { currentModelId: model.id, availableModels: [{ modelId: model.id, name: "Flash" }] };
 
+const tempDirs: string[] = [];
 async function scenario(exhausted: Set<string>, accountIds: string[]) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rotation-"));
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rotation-home-"));
+  tempDirs.push(dir, home);
   const store = new AccountStore(dir, { legacyGeminiHome: home, legacyEnv: { HOME: home } as NodeJS.ProcessEnv });
   for (const id of accountIds) store.register(id, id + "@example.com");
   const spawnedHomes: string[] = [];
@@ -56,6 +58,7 @@ async function run(runtime: any, sessionId: string, options: Record<string, unkn
   return events;
 }
 
+try {
 {
   const { runtime, store, spawnedHomes } = await scenario(new Set(["acct-a"]), ["acct-a", "acct-b"]);
   const events = await run(runtime, "rotate-1");
@@ -187,3 +190,6 @@ async function run(runtime: any, sessionId: string, options: Record<string, unkn
 }
 
 console.log("Account quota rotation, cooldown, account switching, marker routing and logout close: PASS");
+} finally {
+  for (const dir of tempDirs) await fs.rm(dir, { recursive: true, force: true });
+}
