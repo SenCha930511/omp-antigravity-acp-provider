@@ -211,7 +211,15 @@ async function buildLaunchPlan(
     };
   }
   const runtimeSource = loadRuntimeSourcePreference(stateDir);
-  const managedVersion = readManagedVersion(home, platform, options.arch, options.musl);
+  let cachedManagedVersion: string | undefined;
+  let managedVersionLoaded = false;
+  const getManagedVersion = (): string | undefined => {
+    if (!managedVersionLoaded) {
+      cachedManagedVersion = readManagedVersion(home, platform, options.arch, options.musl);
+      managedVersionLoaded = true;
+    }
+    return cachedManagedVersion;
+  };
   const managedOptions = {
     home,
     platform,
@@ -222,7 +230,7 @@ async function buildLaunchPlan(
   if (runtimeSource === "cli") {
     const cli = await findAgyCli(env, platform, recorded, options.signal);
     if (!cli) throw new Error('runtimeSource is "cli" in config.json, but no usable agy CLI was found. Install the CLI or set runtimeSource to "auto".');
-    return cliPlan(stateDir, platform, cli, managedVersion, persist, recorded);
+    return cliPlan(stateDir, platform, cli, getManagedVersion(), persist, recorded);
   }
   if (runtimeSource === "managed") {
     const managed = resolveManagedAgyCli(managedOptions);
@@ -250,7 +258,7 @@ async function buildLaunchPlan(
   const cli = await findAgyCli(env, platform, recorded, options.signal);
   if (cli) {
     try {
-      return cliPlan(stateDir, platform, cli, managedVersion, persist, recorded);
+      return cliPlan(stateDir, platform, cli, getManagedVersion(), persist, recorded);
     } catch {
       // Fall through to the recorded CLI or the managed runtime when wrapper persistence fails.
     }
@@ -259,7 +267,7 @@ async function buildLaunchPlan(
     const recordedCli = await recordedCliRuntime(recorded, env, platform, options.signal);
     if (recordedCli) {
       try {
-        return cliPlan(stateDir, platform, recordedCli, managedVersion, persist, recorded);
+        return cliPlan(stateDir, platform, recordedCli, getManagedVersion(), persist, recorded);
       } catch {
         // Fall through to the managed runtime when wrapper persistence fails.
       }
@@ -270,6 +278,7 @@ async function buildLaunchPlan(
     const probed = await probeAgyCli(managedCli.binary, env, options.signal);
     if (probed) return managedCliPlan(managedCli.binary, probed.version, managedCli.version, true);
   }
+  const managedVersion = getManagedVersion();
   return {
     source: "managed",
     quota: { kind: "none" },
@@ -349,9 +358,7 @@ function explicitAcpCommand(
   home: string,
   platform: NodeJS.Platform,
 ): DirectCommand {
-  const command = configured === "~" ? home
-    : configured.startsWith("~/") || (platform === "win32" && configured.startsWith("~\\"))
-      ? path.join(home, configured.slice(2)) : configured;
+  const command = expandUserPath(configured, home, platform);
   if (platform !== "linux") return { command, args: [] };
   try {
     const fd = fs.openSync(command, "r");
@@ -429,6 +436,10 @@ function recordedCli(
   return { path: file, version: recorded.cliVersion, stamp };
 }
 
+function agyNames(platform: NodeJS.Platform): readonly string[] {
+  return platform === "win32" ? ["agy.exe", "agy.cmd", "agy.bat", "agy"] : ["agy", "agy.exe"];
+}
+
 export async function findAgyCli(
   env: NodeJS.ProcessEnv,
   platform: NodeJS.Platform = process.platform,
@@ -439,14 +450,13 @@ export async function findAgyCli(
   // executable first, then its batch shims, and keep looking if one candidate
   // fails the actual version probe. PATH tests use POSIX fixtures off Windows;
   // the probe therefore stays on the host platform rather than a simulated one.
-  const names = platform === "win32" ? ["agy.exe", "agy.cmd", "agy.bat", "agy"] : ["agy", "agy.exe"];
-  for (const name of names) {
-    const agy = findExecutableOnPath(name, env);
-    if (!agy) continue;
-    const known = recordedCli(recorded, agy, platform);
-    if (known) return known;
-    const probed = await probeAgyCli(agy, env, signal);
-    if (probed) return probed;
+  for (const name of agyNames(platform)) {
+    for (const agy of findExecutablesOnPath(name, env)) {
+      const known = recordedCli(recorded, agy, platform);
+      if (known) return known;
+      const probed = await probeAgyCli(agy, env, signal);
+      if (probed) return probed;
+    }
   }
   return undefined;
 }
@@ -532,15 +542,20 @@ function pathsEqual(left: string, right: string, platform: NodeJS.Platform): boo
     : resolvedLeft === resolvedRight;
 }
 
-function findExecutableOnPath(name: string, env: NodeJS.ProcessEnv): string | undefined {
+function findExecutablesOnPath(name: string, env: NodeJS.ProcessEnv): string[] {
+  const matches: string[] = [];
   for (const directory of (env.PATH ?? env.Path ?? "").split(path.delimiter)) {
     if (!directory) continue;
     // PATH entries are relative to the caller's cwd, which may differ from the
     // cwd the wrapper or supervisor later uses. Persist an absolute path.
     const candidate = path.resolve(directory, name);
-    if (isExecutableFile(candidate)) return candidate;
+    if (isExecutableFile(candidate)) matches.push(candidate);
   }
-  return undefined;
+  return matches;
+}
+
+function findExecutableOnPath(name: string, env: NodeJS.ProcessEnv): string | undefined {
+  return findExecutablesOnPath(name, env)[0];
 }
 
 function isExecutableFile(file: string): boolean {
@@ -552,12 +567,12 @@ function isExecutableFile(file: string): boolean {
   }
 }
 
-function readLegacyManagedVersion(home: string): string | undefined {
+export function readLegacyManagedVersion(home: string): string | undefined {
+  const file = path.join(home, ".local", "opt", "agy-acp", "current", "install-integrity.json");
   let parsed: unknown;
   try {
-    parsed = JSON.parse(
-      fs.readFileSync(path.join(home, ".local", "opt", "agy-acp", "current", "install-integrity.json"), "utf8"),
-    );
+    if (fs.statSync(file).size > 8 * 1024) return undefined;
+    parsed = JSON.parse(fs.readFileSync(file, "utf8"));
   } catch {
     return undefined;
   }
@@ -660,8 +675,7 @@ export function resolveLoginBinary(options: {
     const expanded = expandUserPath(preferred, home, platform);
     if (isExecutableFile(expanded)) return { kind: "found", binary: expanded };
   }
-  const names = platform === "win32" ? ["agy.exe", "agy.cmd", "agy.bat", "agy"] : ["agy", "agy.exe"];
-  for (const name of names) {
+  for (const name of agyNames(platform)) {
     const binary = findExecutableOnPath(name, env);
     if (binary) return { kind: "found", binary };
   }
@@ -677,10 +691,9 @@ export function resolveLoginCommand(
   platform: NodeJS.Platform = process.platform,
   configured = env.OMP_ACP_LOGIN_BIN?.trim(),
 ): LoginCommand {
-  let file = configured || undefined;
+  let file = configured ? expandUserPath(configured, os.homedir(), platform) : undefined;
   if (!file) {
-    const names = platform === "win32" ? ["agy.exe", "agy.cmd", "agy.bat", "agy"] : ["agy", "agy.exe"];
-    for (const name of names) {
+    for (const name of agyNames(platform)) {
       file = findExecutableOnPath(name, env);
       if (file) break;
     }

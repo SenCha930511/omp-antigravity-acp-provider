@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { CatalogStore } from "../extension/catalog-store.ts";
 import { PARTNER_FALLBACK_MODELS, knownModelMetadata, projectCatalog, readModels, thoughtRoute, parseThoughtRoute, selectRuntimeModel } from "../extension/model-catalog.ts";
+import { modelLimits, projectModels } from "../extension/runtime/models.ts";
 import type { TierConnection } from "../extension/tier-connection.ts";
 import type { SessionCleanup } from "../extension/session-cleanup.ts";
 import { offlineFallbackModels } from "../extension/index.ts";
@@ -336,5 +337,22 @@ test("partner and offline fallback rows declare the 300-second prompt cache life
   assert.ok(offline.length > 0);
   for (const model of offline) {
     assert.deepEqual(model.promptCache, { short: 300 }, model.id);
+  }
+});
+
+test("knownModelMetadata and modelLimits agree on gemini-pro-agent-foo and projectModels deduplicates colliding IDs", () => {
+  assert.deepEqual(knownModelMetadata("gemini-pro-agent-foo"), { contextWindow: 1_048_576, maxTokens: 65_536 });
+  assert.deepEqual(modelLimits("gemini-pro-agent-foo"), { contextWindow: 1_048_576, maxTokens: 65_536 });
+  const variants = [
+    { modelId: "gemini-4-argon-low", name: "Gemini 4 Argon (low)" },
+    { modelId: "gemini-4-argon-high", name: "Gemini 4 Argon (high)" },
+  ];
+  const canonical = { modelId: "gemini-4-argon", name: "Gemini 4 Argon" };
+  for (const models of [[...variants, canonical], [canonical, ...variants]]) {
+    const projected = projectModels(models);
+    assert.deepEqual(projected.map(m => m.id), ["gemini-4-argon"]);
+    assert.equal(projected[0]!.reasoning, true);
+    assert.equal(projected[0]!.thinkingLevelMap?.low, "gemini-4-argon-low");
+    assert.equal(projected[0]!.thinkingLevelMap?.high, "gemini-4-argon-high");
   }
 });

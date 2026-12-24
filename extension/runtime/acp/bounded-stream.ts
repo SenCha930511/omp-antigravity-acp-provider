@@ -100,7 +100,7 @@ export function boundedNdjsonStream(
 						}
 						let frame: Uint8Array<ArrayBufferLike>;
 						if (chunks.length === 0) {
-							frame = tail;
+							frame = tail.slice();
 						} else {
 							frame = new Uint8Array(frameLength);
 							let cursor = 0;

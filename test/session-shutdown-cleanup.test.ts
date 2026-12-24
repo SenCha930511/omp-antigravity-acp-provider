@@ -89,7 +89,7 @@ test("session_shutdown finishes cleanup after runtime teardown rejection and pre
 
   let serial = 0;
   try {
-    const createConnection: NonNullable<ConstructorParameters<typeof registerOmpAdapter>[2]> = options => {
+    const createConnection: NonNullable<Parameters<typeof registerOmpAdapter>[2]> = options => {
       const exited = Promise.withResolvers<{ code: number }>();
       const processHandle = { alive: true, pid: process.pid, exited: exited.promise, generation: ++serial };
       const sessionId = randomUUID();

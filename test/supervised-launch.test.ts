@@ -1,6 +1,6 @@
 // The launch plan's spawn target must reach the owned supervisor. These cases
 // are pure: no ACP session, no child process and no network.
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -14,8 +14,9 @@ import { resolveProcessSpawn, resolveSupervisorEntry } from "../extension/runtim
 
 const cwd = process.cwd();
 
-function wrapperFixture(): string {
+function wrapperFixture(t: TestContext): string {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "acp-supervised-launch-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const wrapper = path.join(directory, "agy-acp-cli.sh");
   fs.writeFileSync(wrapper, "#!/bin/sh\nexit 0\n");
   fs.chmodSync(wrapper, 0o755);
@@ -140,15 +141,15 @@ test("a bare entry still goes through the supervisor with node resolution", () =
   assert.deepEqual(spawn.args.slice(3), ["/tmp/fixture-entry.mjs", "--flag"]);
 });
 
-test("plan spawning verifies the wrapper bytes before naming the spawned path", () => {
-  const wrapper = wrapperFixture();
+test("plan spawning verifies the wrapper bytes before naming the spawned path", (t) => {
+  const wrapper = wrapperFixture(t);
   const plan = wrapperPlan(wrapper);
   assert.deepEqual(resolveLaunchTarget(plan), { command: wrapper, args: [] });
 
   fs.writeFileSync(wrapper, "#!/bin/sh\necho tampered\n");
   assert.throws(() => resolveLaunchTarget(plan), /changed after selection/);
 
-  const executable = wrapperFixture();
+  const executable = wrapperFixture(t);
   const fresh = wrapperPlan(executable);
   if (process.platform !== "win32") {
     fs.chmodSync(executable, 0o644);
@@ -158,8 +159,8 @@ test("plan spawning verifies the wrapper bytes before naming the spawned path", 
   assert.throws(() => resolveLaunchTarget(fresh), /missing/);
 });
 
-test("the direct spawn form keeps the Windows command-processor wrapper", () => {
-  const wrapper = wrapperFixture();
+test("the direct spawn form keeps the Windows command-processor wrapper", (t) => {
+  const wrapper = wrapperFixture(t);
   const plan = wrapperPlan(wrapper);
   assert.deepEqual(resolveLaunchSpawn(plan, "linux"), { command: wrapper, args: [] });
   const winSpawn = resolveLaunchSpawn(plan, "win32");
@@ -202,8 +203,8 @@ test("a plan without a spawn target fails closed", () => {
   assert.throws(() => resolveLaunchTarget(pending), /No ACP runtime is installed/);
 });
 
-test("repeated selection repairs lost execute bits on an identical wrapper", { skip: process.platform === "win32" }, () => {
-  const wrapper = wrapperFixture();
+test("repeated selection repairs lost execute bits on an identical wrapper", { skip: process.platform === "win32" }, (t) => {
+  const wrapper = wrapperFixture(t);
   const script = fs.readFileSync(wrapper, "utf8");
   const plan = wrapperPlan(wrapper);
   fs.chmodSync(wrapper, 0o644);
@@ -216,4 +217,20 @@ test("repeated selection repairs lost execute bits on an identical wrapper", { s
 
   writeCliWrapper(wrapper, script);
   assert.deepEqual(resolveLaunchTarget(plan), { command: wrapper, args: [] }, "repeated selection is idempotent");
+});
+
+test("supervisor exits promptly on spawn ENOENT without waiting for agent grace period", { skip: process.platform === "win32" }, async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "acp-supervisor-enoent-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const missing = path.join(directory, "missing-agy-binary");
+  const started = Date.now();
+  const child = spawn(process.execPath, [resolveSupervisorEntry(), "--command", missing], {
+    stdio: ["pipe", "ignore", "pipe"],
+    timeout: 5_000,
+  });
+  child.stdin.on("error", () => {});
+  const code = await new Promise<number | null>(resolve => child.once("exit", exitCode => resolve(exitCode)));
+  const elapsedMs = Date.now() - started;
+  assert.notEqual(code, 0);
+  assert.ok(elapsedMs < 400, `expected prompt ENOENT exit (<400ms), got ${elapsedMs}ms`);
 });

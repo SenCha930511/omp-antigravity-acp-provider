@@ -1,15 +1,8 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
 import { AcpFailure } from "./acp-errors.ts";
+import { createQuotaWorkingDirectory } from "./runtime/acp/quota.ts";
 import { isWindowsBatchFile, resolveCommandProbe } from "./runtime/launch.ts";
-
-function createQuotaWorkingDirectory(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-antigravity-acp-quota-"));
-  try { fs.chmodSync(dir, 0o700); } catch { /* Best effort on Windows. */ }
-  return dir;
-}
 
 export interface SessionUsage {
   input: number; completion: number; thinking: number; cached?: number; total: number;

@@ -150,7 +150,7 @@ export class AntigravityAcpConnection {
 			onCompatibilityNoise: () => this.process.recordCompatibilityNoise(),
 			onProtocolError: (error) => {
 				rejectProtocolFailure(error);
-				void this.close();
+				void this.close().catch(() => undefined);
 			},
 			closeOnProtocolError: true,
 		});
@@ -173,23 +173,27 @@ export class AntigravityAcpConnection {
 						this.attaching.set(notification.sessionId, notification.update.availableCommands);
 					} else this.updateUsageCommands(notification.sessionId, notification.update.availableCommands);
 				} else if (notification.update.sessionUpdate === "config_option_update") {
-					this.updateSessionState(notification.sessionId, notification.update);
+					if (this.sessions.has(notification.sessionId) || this.attaching.has(notification.sessionId)) {
+						this.updateSessionState(notification.sessionId, notification.update);
+					}
 				} else if (notification.update.sessionUpdate === "current_mode_update") {
-					const state = this.getSessionState(notification.sessionId);
-					const modeSelector = findSessionSelector(state, "mode");
-					const currentModeId = notification.update.currentModeId;
-					this.sessions.set(notification.sessionId, {
-						...state,
-						...(state.modes
-							? { modes: { ...state.modes, currentModeId } }
-							: {}),
-						...(modeSelector && state.configOptions
-							? { configOptions: state.configOptions.map(option =>
-								option.type === "select" && option.id === modeSelector.id
-									? { ...option, currentValue: currentModeId }
-									: option) }
-							: {}),
-					});
+					if (this.sessions.has(notification.sessionId) || this.attaching.has(notification.sessionId)) {
+						const state = this.getSessionState(notification.sessionId);
+						const modeSelector = findSessionSelector(state, "mode");
+						const currentModeId = notification.update.currentModeId;
+						this.sessions.set(notification.sessionId, {
+							...state,
+							...(state.modes
+								? { modes: { ...state.modes, currentModeId } }
+								: {}),
+							...(modeSelector && state.configOptions
+								? { configOptions: state.configOptions.map(option =>
+									option.type === "select" && option.id === modeSelector.id
+										? { ...option, currentValue: currentModeId }
+										: option) }
+								: {}),
+						});
+					}
 				}
 				// Loading history can replay complete transcripts, tool calls and
 				// old usage. Only new compaction events can invalidate recovery.
@@ -323,7 +327,9 @@ export class AntigravityAcpConnection {
 			}
 			const commands = this.attaching.get(sessionId);
 			const state = this.updateSessionState(sessionId, response);
-			if (commands && !("availableCommands" in response)) this.updateUsageCommands(sessionId, commands);
+			if (commands && !(response && typeof response === "object" && "availableCommands" in response)) {
+				this.updateUsageCommands(sessionId, commands);
+			}
 			return state;
 		} catch (error) {
 			// Configuration updates sent before a rejection are provisional.
@@ -369,8 +375,12 @@ export class AntigravityAcpConnection {
 			this.sessions.set(childId, {});
 			throw new AcpForkSetupError(childId, "Invalid ACP fork session configuration", cause);
 		}
-		const session = { ...response, ...state };
+		const commands = response && typeof response === "object"
+			? (response as { availableCommands?: AvailableCommand[] | null }).availableCommands
+			: undefined;
+		const session = { ...response, ...state, ...(commands === undefined ? {} : { availableCommands: commands }) };
 		this.sessions.set(childId, session);
+		if (commands) this.updateUsageCommands(childId, commands);
 		return session;
 	}
 
@@ -450,7 +460,7 @@ export class AntigravityAcpConnection {
 				aborting = true;
 				void this.cancel(request.sessionId).catch(() => undefined);
 				cancelTimer = setTimeout(() => {
-					void this.close().finally(() => finish(() => reject(abortError())));
+					void this.close().catch(() => undefined).finally(() => finish(() => reject(abortError())));
 				}, 1_500);
 				cancelTimer.unref?.();
 			};
@@ -556,8 +566,11 @@ export class AntigravityAcpConnection {
 	}
 
 	private updateSessionState(sessionId: string, response: unknown): SessionState {
-		const commands = (response as { availableCommands?: AvailableCommand[] | null }).availableCommands;
-		const state = { ...this.sessions.get(sessionId), ...decodeSessionState(response), ...(commands === undefined ? {} : { availableCommands: commands }) };
+		const decoded = decodeSessionState(response);
+		const commands = response && typeof response === "object"
+			? (response as { availableCommands?: AvailableCommand[] | null }).availableCommands
+			: undefined;
+		const state = { ...this.sessions.get(sessionId), ...decoded, ...(commands === undefined ? {} : { availableCommands: commands }) };
 		this.sessions.set(sessionId, state);
 		if (commands) this.updateUsageCommands(sessionId, commands);
 		return state;
@@ -638,7 +651,7 @@ export class AntigravityAcpConnection {
 		}
 		return new Promise<T>((resolve, reject) => {
 			const abort = () => {
-				void this.close();
+				void this.close().catch(() => undefined);
 				reject(abortError());
 			};
 			signal.addEventListener("abort", abort, { once: true });
@@ -699,7 +712,7 @@ export class AntigravityAcpConnection {
 				this.processFailure,
 				new Promise<never>((_resolve, reject) => {
 					timer = setTimeout(() => {
-						if (closeOnTimeout) void this.close();
+						if (closeOnTimeout) void this.close().catch(() => undefined);
 						reject(new AcpOperationTimeoutError(phase, timeoutMs, this.process?.stderrTail ?? ""));
 					}, timeoutMs);
 					timer.unref?.();

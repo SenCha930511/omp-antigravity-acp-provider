@@ -80,7 +80,7 @@ TierConnection.prototype.prompt = async function(request: any, signal: AbortSign
     });
     // Known synthetic event tests the display pipeline separately from the
     // real server counters. It is never sent to Google as a prompt.
-    if (report.label === "argon-high") await handlers.onUpdate?.({
+    if (report.label === "flash-high") await handlers.onUpdate?.({
       sessionId: request.sessionId,
       update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: synthetic } },
     });
@@ -152,7 +152,7 @@ async function run(label: string, id: string, effort: string, useTool: boolean) 
       assert.ok(report.answer.includes("OMP_TOOL_PROBE_OK"));
     }
     else assert.ok(report.answer.length > 0);
-    if (label === "argon-high") assert.ok(report.syntheticDisplayed, "Synthetic ACP thought was not forwarded");
+    if (label === "flash-high") assert.ok(report.syntheticDisplayed, "Synthetic ACP thought was not forwarded");
     console.log(JSON.stringify(report));
   } finally {
     await hooks.get("session_shutdown")?.({}, { sessionManager: { getSessionId: () => sessionId } });
@@ -160,9 +160,8 @@ async function run(label: string, id: string, effort: string, useTool: boolean) 
 }
 
 try {
-  await run("argon-high", "gemini-3.8-flash", "high", false);
   await run("flash-high", "gemini-3.8-flash", "high", false);
-  await run("argon-tool", "gemini-3.8-flash", "medium", true);
+  await run("flash-tool", "gemini-3.8-flash", "medium", true);
 } finally {
   await hooks.get("session_shutdown")?.({}, {});
   TierConnection.prototype.prompt = originalPrompt;

@@ -315,7 +315,7 @@ const SEED_FAILURES = [
 
 for (const [action, pattern] of SEED_FAILURES) {
 	test(`a ${action} attempt fails the seed turn, retires the partial session and rebuilds on retry`, async () => {
-		const f = await fixture();
+		const f = fixture();
 		try {
 			f.actions.push(action);
 			await assert.rejects(f.turn(), (error: unknown) =>
@@ -337,7 +337,7 @@ for (const [action, pattern] of SEED_FAILURES) {
 }
 
 test("legitimate seed steps that answer OK complete the turn", async () => {
-	const f = await fixture();
+	const f = fixture();
 	try {
 		const answer = await f.turn();
 		assert.equal(f.connections.length, 1);
@@ -351,7 +351,7 @@ test("legitimate seed steps that answer OK complete the turn", async () => {
 });
 
 test("shadow seed chunks precede the final side question on one retained ACP session", async () => {
-	const f = await fixture();
+	const f = fixture();
 	try {
 		const answer = await f.side("SHADOW_FINAL_QUESTION");
 		assert.match(JSON.stringify(answer.content), /FINAL_ANSWER/);
@@ -384,7 +384,7 @@ test("shadow seed chunks precede the final side question on one retained ACP ses
 
 for (const [action, pattern] of SEED_FAILURES) {
 	test(`shadow: a ${action} seed attempt invalidates only the shadow and blocks the final side question`, async () => {
-		const f = await fixture();
+		const f = fixture();
 		try {
 			await f.turn();
 			const main = f.connections[0];
@@ -589,7 +589,6 @@ test("agy 1.5.27 quota, 404, and unlisted warning banners during seed steps repo
 		try {
 			f.actions.push(peer => {
 				send(peer);
-				return { stopReason: "end_turn" };
 			});
 			await assert.rejects(f.turn(), error => {
 				const message = String(error);

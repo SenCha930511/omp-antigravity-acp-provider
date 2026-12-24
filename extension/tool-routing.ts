@@ -194,21 +194,24 @@ function headingLevel(line: string): number | undefined {
   return match ? match[1]!.length : undefined;
 }
 
+const FENCE_LINE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})\s*$/;
+
 interface Fence {
   readonly char: "`" | "~";
   readonly length: number;
 }
 
 function openingFence(line: string): Fence | undefined {
-  const match = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+  const match = FENCE_LINE.exec(line);
   if (!match) return undefined;
-  const char = match[1]![0] as "`" | "~";
-  if (char === "`" && match[2]!.includes("`")) return undefined;
-  return { char, length: match[1]!.length };
+  const run = match[1]!;
+  if (run[0] === "`" && match[2]!.includes("`")) return undefined;
+  return { char: run[0] as "`" | "~", length: run.length };
 }
 
 function closesFence(line: string, open: Fence): boolean {
-  const match = /^\s{0,3}(`{3,}|~{3,})\s*$/.exec(line);
+  const match = FENCE_CLOSE.exec(line);
   return match !== null && match[1]![0] === open.char && match[1]!.length >= open.length;
 }
 

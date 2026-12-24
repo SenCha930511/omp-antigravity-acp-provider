@@ -32,7 +32,6 @@ export default async function(pi: any) {
   let serial = 0;
   let autoCompactionTriggered = false;
   let cleanupConfigured = false;
-  const quotaText = process.env.OMP_ACP_SESSION_TEST_QUOTA_TEXT;
   const wirePeer = process.env.OMP_ACP_SESSION_TEST_PEER;
   const observedScopes = new WeakSet<object>();
   const models = ["gemini-3.8-flash", "fixture-other"];
@@ -85,7 +84,7 @@ export default async function(pi: any) {
       async setModel(id: string, model: string) { server[id].models.currentModelId = model; persist(); log({ kind: "model", id, model }); },
       holdPromptWatchdog() { return () => {}; },
       configureUsage() {},
-      waitForUsageCommand() { return quotaText !== undefined; },
+      waitForUsageCommand() { return false; },
       async prompt(request: any, signal?: AbortSignal) {
         c.activePrompts++;
         const currentText = request.prompt.filter((b: { type: string }) => b.type === "text").at(-1)?.text?.trim() ?? "";
@@ -93,11 +92,6 @@ export default async function(pi: any) {
           mode: server[c.id].modes.currentModeId, prompt: request.prompt });
         const abort = () => { void c.cancel(c.id); };
         try {
-          if (quotaText !== undefined && currentText === "/usage") {
-            await options.handlers.onUpdate({ sessionId: c.id, update: { sessionUpdate: "agent_message_chunk",
-              content: { type: "text", text: quotaText } } });
-            return { stopReason: "end_turn" };
-          }
           if (currentText === "REQ_HOLD_CANCEL") {
             pending = Promise.withResolvers<any>();
             signal?.addEventListener("abort", abort, { once: true });

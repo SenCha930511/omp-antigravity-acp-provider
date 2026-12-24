@@ -304,3 +304,38 @@ test("tools/call reports structured validation details and updates toolsByName l
     await bridge.close();
   }
 });
+
+test("no-op updateTools preserves revision and cached listing", () => {
+  const bridge = new PiMcpBridge({ tools: [tool], onCall: async () => ({ content: [] }) });
+  const internal = bridge as unknown as {
+    revision: number;
+    fitted: unknown;
+    listTools(): unknown;
+  };
+  internal.fitted = { marker: true };
+  const beforeRevision = internal.revision;
+  bridge.updateTools([tool]);
+  assert.equal(internal.revision, beforeRevision);
+  assert.deepEqual(internal.fitted, { marker: true });
+});
+
+test("fitToolsToBudget omits empty descriptions when cap drops below MIN_TEXT", () => {
+  const fitted = fitToolsToBudget([
+    {
+      name: "empty_desc",
+      description: "",
+      inputSchema: {
+        type: "object",
+        properties: {
+          field: { type: "string", description: "" },
+          long: { type: "string", description: "x".repeat(500) },
+        },
+      },
+    },
+  ], 10);
+  const entry = fitted[0]!;
+  assert.equal("description" in entry, false);
+  const properties = (entry.inputSchema as { properties: Record<string, Record<string, unknown>> }).properties;
+  assert.equal("description" in properties.field!, false);
+  assert.equal("description" in properties.long!, false);
+});

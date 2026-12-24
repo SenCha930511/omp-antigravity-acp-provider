@@ -1,4 +1,5 @@
 import type {
+	AvailableCommand,
 	NewSessionResponse,
 	SessionConfigOption,
 	SessionConfigSelectOption,
@@ -18,6 +19,7 @@ export interface SessionState {
 	modes?: SessionModeState | null;
 	configOptions?: SessionConfigOption[] | null;
 	models?: { currentModelId: string; availableModels: AcpModelInfo[] } | null;
+	availableCommands?: readonly AvailableCommand[] | null;
 }
 
 export type AcpNewSessionResponse = NewSessionResponse & SessionState;

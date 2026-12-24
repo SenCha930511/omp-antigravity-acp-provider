@@ -278,7 +278,7 @@ export class AcpMuxServer {
 		if (!hasId && hasMethod) {
 			if (env.method === "session/cancel") {
 				const sessionId = extractSessionId(env.params);
-				if (sessionId && this.sessionOwner.get(sessionId)?.client !== client) {
+				if (!sessionId || this.sessionOwner.get(sessionId)?.client !== client) {
 					return;
 				}
 			}
@@ -354,6 +354,7 @@ export class AcpMuxServer {
 
 		// Case 1: Upstream response to a client (or detached) request.
 		if (hasId && !hasMethod) {
+			if (typeof env.id !== "number") return;
 			const upKey = String(env.id);
 			const pending = this.pendingClientReqs.get(upKey);
 			if (!pending) return;

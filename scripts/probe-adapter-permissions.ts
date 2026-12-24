@@ -14,9 +14,6 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-adapter-permissions-"));
 const sentinel = "OMP_PROBE_BEFORE_SESSION_PROMPT";
 const { AntigravityRuntime, TierConnection, Type } = await import(pathToFileURL(path.join(root, "extension/runtime.mjs")).href);
-const managed = path.join(os.homedir(), ".local", "opt", "agy-acp", "current", "agy_acp_server.par");
-const managedRecord = JSON.parse(fs.readFileSync(path.join(path.dirname(managed), "install-integrity.json"), "utf8")) as { version?: unknown };
-if (typeof managedRecord.version !== "string") throw new Error("Managed ACP install record has no version");
 const tools = [{ name: "read", description: "Read a synthetic value without executing it.", parameters: Type.Object({ path: Type.String() }) }];
 
 type RequestedMode = "default" | "auto_edit" | "yolo";
@@ -115,16 +112,22 @@ try {
     await probe(repeatedCli, { channel: "cli", requested, modelId: "gemini-4-argon" });
   }
   const managedCommand = resolveManagedAcpCommand();
-  if (!managedCommand) throw new Error("The managed ACP runtime is not installed");
-  const managedPlan: RuntimeLaunchPlan = {
-    source: "managed-acp",
-    target: { kind: "direct", value: managedCommand },
-    quota: { kind: "acp", value: managedCommand },
-    installManaged: false,
-    managedVersion: managedRecord.version,
-  };
-  for (const requested of ["default", "auto_edit", "yolo"] as const) {
-    await probe(managedPlan, { channel: "managed-acp", requested, modelId: "gemini-3.8-flash" });
+  if (!managedCommand) {
+    console.log(JSON.stringify({ channel: "managed-acp", skipped: "Legacy managed ACP runtime is not installed" }));
+  } else {
+    const managedRecordPath = path.join(path.dirname(managedCommand.command), "install-integrity.json");
+    const managedRecord = JSON.parse(fs.readFileSync(managedRecordPath, "utf8")) as { version?: unknown };
+    if (typeof managedRecord.version !== "string") throw new Error("Managed ACP install record has no version");
+    const managedPlan: RuntimeLaunchPlan = {
+      source: "managed-acp",
+      target: { kind: "direct", value: managedCommand },
+      quota: { kind: "acp", value: managedCommand },
+      installManaged: false,
+      managedVersion: managedRecord.version,
+    };
+    for (const requested of ["default", "auto_edit", "yolo"] as const) {
+      await probe(managedPlan, { channel: "managed-acp", requested, modelId: "gemini-3.8-flash" });
+    }
   }
 } finally {
   fs.rmSync(stateDir, { recursive: true, force: true });

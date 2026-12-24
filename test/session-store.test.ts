@@ -52,17 +52,26 @@ test("separate processes merge records; ordered clear/remove cannot be overtaken
     await store.flush();`;
   const children = ["A", "B"].map(prefix => spawn(process.execPath, ["--input-type=module", "-e", script, file, prefix], { stdio: "ignore" }));
   const exits = children.map(child => once(child, "exit"));
-  const a = new AcpSessionStore(file), b = new AcpSessionStore(file);
-  await Promise.all(Array.from({ length: 6 }, (_, i) => (i % 2 ? a : b).save(record("P" + i))));
-  for (const result of await Promise.all(exits)) assert.equal(result[0], 0);
-  assert.equal(JSON.parse(await fs.readFile(file, "utf8")).length, 18);
-  const mutable = record("captured"), save = a.save(mutable);
-  mutable.historyFingerprint = "changed after enqueue";
-  await save;
-  assert.equal((await b.get("captured"))?.historyFingerprint, "digest");
-  const writes = [a.save(record("old")), b.remove("old"), a.clear(), b.save(record("new"))];
-  await Promise.all(writes); await a.flush();
-  assert.deepEqual(JSON.parse(await fs.readFile(file, "utf8")).map((value: any) => value.piSessionId), ["new"]);
+  try {
+    const a = new AcpSessionStore(file), b = new AcpSessionStore(file);
+    await Promise.all(Array.from({ length: 6 }, (_, i) => (i % 2 ? a : b).save(record("P" + i))));
+    for (const result of await Promise.all(exits)) assert.equal(result[0], 0);
+    assert.equal(JSON.parse(await fs.readFile(file, "utf8")).length, 18);
+    const mutable = record("captured"), save = a.save(mutable);
+    mutable.historyFingerprint = "changed after enqueue";
+    await save;
+    assert.equal((await b.get("captured"))?.historyFingerprint, "digest");
+    const writes = [a.save(record("old")), b.remove("old"), a.clear(), b.save(record("new"))];
+    await Promise.all(writes); await a.flush();
+    assert.deepEqual(JSON.parse(await fs.readFile(file, "utf8")).map((value: any) => value.piSessionId), ["new"]);
+  } finally {
+    await Promise.all(children.map(async (child, i) => {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+        await exits[i]!.catch(() => {});
+      }
+    }));
+  }
 }));
 
 test("corrupt/failed registry writes preserve data, clean temporary files, and do not poison the queue", async () => fixture(async file => {
@@ -182,9 +191,24 @@ test("session ownership excludes another process until the owner releases it", a
   const script = `const {AcpSessionStore}=await import(${JSON.stringify(bundle)}); const s=new AcpSessionStore(process.argv[1]);
     try { const release=await s.acquireSessionLease('chat',()=>{}); await release(); process.exit(0); }
     catch(e) { if (!/already open/.test(e.message)) process.exit(2); process.exit(3); }`;
-  const child = () => spawn(process.execPath, ["--input-type=module", "-e", script, file], { stdio: "ignore" });
-  try { assert.equal((await once(child(), "exit"))[0], 3); } finally { await release(); }
-  assert.equal((await once(child(), "exit"))[0], 0);
+  const spawned: Array<{ child: ReturnType<typeof spawn>; exited: Promise<unknown[]> }> = [];
+  const child = () => {
+    const proc = spawn(process.execPath, ["--input-type=module", "-e", script, file], { stdio: "ignore" });
+    const entry = { child: proc, exited: once(proc, "exit") };
+    spawned.push(entry);
+    return entry.exited;
+  };
+  try {
+    try { assert.equal((await child())[0], 3); } finally { await release(); }
+    assert.equal((await child())[0], 0);
+  } finally {
+    await Promise.all(spawned.map(async ({ child: proc, exited }) => {
+      if (proc.exitCode === null && proc.signalCode === null) {
+        proc.kill("SIGKILL");
+        await exited.catch(() => {});
+      }
+    }));
+  }
 }));
 
 test("ambiguous mappings never restore another OMP conversation's ACP session", async () => fixture(async file => {

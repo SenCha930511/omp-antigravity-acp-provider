@@ -32,7 +32,7 @@ async function fixture(t: TestContext) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-acp-image-test-"));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const state = path.join(root, "adapter");
-  const brain = path.join(root, "antigravity-acp", "brain");
+  const brain = path.join(state, "profiles", "primary", "antigravity-acp", "brain");
   const trackedEnv = ["GEMINI_HOME", "AGY_ACP_BIN", "OMP_ACP_DANGEROUSLY_SKIP_PERMISSIONS", "OMP_ACP_SHARED_DAEMON"] as const;
   const previous = trackedEnv.map(key => process.env[key]);
   Object.assign(process.env, { GEMINI_HOME: root, AGY_ACP_BIN: process.execPath,
@@ -205,7 +205,7 @@ test("generates and edits through isolated ACP, using only scoped one-shot image
 
 test("only newly created artifacts count, even when the filesystem clock lags", async t => {
   const f = await fixture(t);
-  const directory = path.join(f.root, "antigravity-acp", "brain", "fixture-image-session");
+  const directory = path.join(f.state, "profiles", "primary", "antigravity-acp", "brain", "fixture-image-session");
   await fs.mkdir(directory, { recursive: true });
   await fs.writeFile(path.join(directory, "old.png"), Buffer.from(png, "base64"));
   f.setRun(async () => "end_turn");

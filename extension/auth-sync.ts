@@ -13,7 +13,7 @@ import {
 } from "./runtime.mjs";
 import { legacyGeminiHomeFromEnv, legacyGlobalFileLoginPresent, type AccountStore } from "./account-store.ts";
 import type { AntigravityAuthHealth } from "./runtime/acp/antigravity.ts";
-import { FORCE_FILE_STORAGE_ENV, KEYCHAIN_ACCOUNT } from "./runtime/acp/credential-storage.ts";
+import { FORCE_FILE_STORAGE_ENV, KEYCHAIN_ACCOUNT, KEYCHAIN_SERVICE } from "./runtime/acp/credential-storage.ts";
 import { parseAccountAuthMarker } from "./runtime/constants.ts";
 import type { RuntimeLaunchSource } from "./runtime/launch.ts";
 import { createSecretService, runSecretTool } from "./secret-service.ts";
@@ -41,7 +41,7 @@ function isConfirmedMissing(error: unknown): boolean {
     && typeof detail.stderr === "string" && /could not be found/.test(detail.stderr);
 }
 
-export const KEYCHAIN_SERVICE = "gemini";
+export { KEYCHAIN_SERVICE };
 // Legacy global keychain accounts. Isolated profiles store credentials in files;
 // these platform entries are only inspected by legacy detection/diagnostics and
 // removed by an explicit `logout --global`.
@@ -462,6 +462,7 @@ export interface CommandAuthCoordinator {
 }
 
 const DEFAULT_HOST_KEY = Symbol("default auth host");
+const activeLoginLockTokens = new Set<string>();
 
 interface CredentialStore {
   applicable: boolean;
@@ -558,7 +559,7 @@ export class OmpAuthCoordinator implements CommandAuthCoordinator {
     if (!file) return;
     const existing = this.readActiveLoginLock();
     if (existing) {
-      if (existing.pid !== process.pid) {
+      if (existing.pid !== process.pid || (existing.token !== this.loginLockToken && activeLoginLockTokens.has(existing.token))) {
         throw new Error("Another OMP session is already signing in to Antigravity. Complete or cancel that login first.");
       }
       if (this.loginLockToken === existing.token) return;
@@ -570,11 +571,12 @@ export class OmpAuthCoordinator implements CommandAuthCoordinator {
       try {
         fs.writeFileSync(file, JSON.stringify({ pid: process.pid, token, startedAt: Date.now() }), { mode: 0o600, flag: "wx" });
         this.loginLockToken = token;
+        activeLoginLockTokens.add(token);
         return;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
         const active = this.readActiveLoginLock();
-        if (active && active.pid !== process.pid) {
+        if (active && (active.pid !== process.pid || (active.token !== this.loginLockToken && activeLoginLockTokens.has(active.token)))) {
           throw new Error("Another OMP session is already signing in to Antigravity. Complete or cancel that login first.");
         }
         if (active && active.pid === process.pid && active.token === this.loginLockToken) return;
@@ -588,6 +590,7 @@ export class OmpAuthCoordinator implements CommandAuthCoordinator {
     const file = this.loginLockPath;
     const token = this.loginLockToken;
     this.loginLockToken = undefined;
+    if (token) activeLoginLockTokens.delete(token);
     if (!file || !token) return;
     try {
       const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as { token?: unknown } | null;

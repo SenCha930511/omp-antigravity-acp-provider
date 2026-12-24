@@ -236,9 +236,8 @@ test("TranscriptRouting.resolve returns the rotated routing id without mutating 
   const routing = new TranscriptRouting();
   const oldOwner = { id: "old" } as never;
   const newOwner = { id: "new" } as never;
-  const attempt = routing.noteStream("old-route", oldOwner);
+  routing.noteStream("old-route", oldOwner);
   assert.equal(routing.take("transcript-1", "/tmp/a.jsonl"), "transcript-1");
-  void attempt;
   routing.noteStream("transcript-1", oldOwner);
   routing.take("transcript-1", "/tmp/a.jsonl");
   routing.noteStream("rotated-route", newOwner, oldOwner);
@@ -759,17 +758,53 @@ test("requestPiTool yields ask immediately and batches ordinary tools", async ()
   // `ask` opens a host-owned form; the stream must end synchronously so the
   // host opens it while the stream is still live and focuses its input.
   const askBinding = makeBinding();
-  void runtime.requestPiTool(askBinding, { id: "ask-1", name: "ask", arguments: { html: "<form/>" } });
+  const askPending = runtime.requestPiTool(askBinding, { id: "ask-1", name: "ask", arguments: { html: "<form/>" } });
   assert.equal(askBinding.writer.finished, true);
   assert.equal(askBinding.toolBatchTimer, undefined);
   askBinding.pendingTools.get("ask-1")!.resolve({ content: [] });
+  await askPending;
 
   // Ordinary tools still wait for the batch timer so consecutive calls
   // arrive in one boundary.
   const readBinding = makeBinding();
-  void runtime.requestPiTool(readBinding, { id: "read-1", name: "read", arguments: { path: "x" } });
+  const readPending = runtime.requestPiTool(readBinding, { id: "read-1", name: "read", arguments: { path: "x" } });
   assert.equal(readBinding.writer.finished, false);
   assert.notEqual(readBinding.toolBatchTimer, undefined);
   clearTimeout(readBinding.toolBatchTimer);
   readBinding.pendingTools.get("read-1")!.resolve({ content: [] });
+  await readPending;
+});
+
+test("requestPiTool rejects duplicate invocation id without displacing the first pending entry", async () => {
+  const runtime = Object.create(AntigravityRuntime.prototype) as unknown as {
+    requestPiTool: (binding: AskTestBinding, invocation: {
+      id: string; name: string; arguments: Record<string, unknown>;
+    }) => Promise<{ isError?: boolean; content: Array<{ type: string; text?: string }> }>;
+  };
+  const binding: AskTestBinding = {
+    session: { sessionId: "acp-dup-1" },
+    connection: {
+      holdPromptWatchdog() { return () => {}; },
+      getFreshContextTokens() { return undefined; },
+    },
+    pendingTools: new Map(),
+    route: { kind: "main" },
+    abortRequested: false,
+    permission: undefined,
+    writer: {
+      finished: false,
+      toolCall() {},
+      done(this: AskTestWriter) { this.finished = true; },
+    },
+  };
+  const first = runtime.requestPiTool(binding, { id: "dup-1", name: "read", arguments: { path: "first" } });
+  const originalEntry = binding.pendingTools.get("dup-1");
+  assert.ok(originalEntry);
+  const duplicate = await runtime.requestPiTool(binding, { id: "dup-1", name: "read", arguments: { path: "second" } });
+  assert.equal(duplicate.isError, true);
+  assert.equal(binding.pendingTools.get("dup-1"), originalEntry);
+  clearTimeout(binding.toolBatchTimer);
+  originalEntry.resolve({ content: [{ type: "text", text: "from-first" }] });
+  const resolved = await first;
+  assert.equal(resolved.isError, undefined);
 });

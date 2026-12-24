@@ -695,10 +695,11 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
   async function runWarmup(generation: number, controller: AbortController): Promise<void> {
     const stale = () => controller.signal.aborted || generation !== warmupGeneration;
     try {
+      const home = currentAccountGeminiHome();
       // A missing login is a user action; warmup must not surface it.
       if (!(await authReady(authRuntimeSource, {
-        primaryHome: accountStore.primaryProfileHome(),
-        env: accountStore.primaryProfileEnv(),
+        primaryHome: home,
+        env: profileEnvFor(home),
       }))) return;
       if (stale()) return;
       // Serialized behind the same preparation every request uses, so warmup
@@ -710,7 +711,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
         prepared = prepareSpawn({
           cwd: process.cwd(),
           ompNativeTools: toolPolicy.nativeTools,
-          accountGeminiHome: currentAccountGeminiHome(),
+          accountGeminiHome: home,
         });
       } catch {
         // No usable provider target: stay silent and let inference report it.
@@ -942,10 +943,11 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     if (model.id !== IMAGE_MODEL.id) throw new Error(`Unsupported Antigravity image model: ${model.id}`);
     const controller = new AbortController();
     const signal = options?.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
+    const home = currentAccountGeminiHome();
     const turn = generateAcpImage(request, { ...options, signal }, {
       async prepare(apiKey) { await requireAcpAuth(apiKey); await prepareRuntime(); },
-      spawn: opts => spawnConnection({ ...opts, accountGeminiHome: currentAccountGeminiHome(), ompCleanup: cleanup }, true),
-      acpDir: path.resolve(resolveAntigravityAcpDirectory()),
+      spawn: opts => spawnConnection({ ...opts, accountGeminiHome: home, ompCleanup: cleanup }, true),
+      acpDir: path.resolve(resolveAntigravityAcpDirectory(profileEnvFor(home))),
       credentialKey: currentRoleCredentialKey,
       ...(warmupEnabled ? { reuse: warmImagePool } : {}),
     }).finally(() => roleTurns.delete(controller));
@@ -1003,16 +1005,18 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       // Local logout clears only adapter-owned profiles and accounts. The
       // legacy global ACP tree and agy CLI token belong to pre-profile logins
       // and are removed only by an explicit `logout --global`.
-      for (const a of accountStore.list()) clearAntigravityAccountCredentials(accountStore.homeOf(a.id));
+      const accounts = accountStore.list();
+      const accountIds = new Set(accounts.map(a => a.id));
+      for (const a of accounts) clearAntigravityAccountCredentials(accountStore.homeOf(a.id));
       clearAntigravityAccountCredentials(accountStore.primaryProfileHome());
       if (request?.kind === "logout" && request.global === true) clearAntigravityLegacyGlobalCredentials();
       try {
         for (const name of fs.readdirSync(accountStore.accountsRoot)) {
-          if (accountStore.list().some(a => a.id === name)) continue;
+          if (accountIds.has(name)) continue;
           fs.rmSync(path.join(accountStore.accountsRoot, name), { recursive: true, force: true });
         }
       } catch {}
-      for (const a of accountStore.list()) accountStore.remove(a.id);
+      for (const a of accounts) accountStore.remove(a.id);
       currentAccountId = undefined;
       for (const b of runtimes.values()) b.runtime.setCurrentAccount(undefined);
     },
