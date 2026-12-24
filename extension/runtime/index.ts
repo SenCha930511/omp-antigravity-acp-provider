@@ -25,6 +25,7 @@ export {
   type AntigravityCliQuotaAuth,
 } from "./acp/antigravity.ts";
 export { sessionModes } from "./acp/session-state.ts";
+export { createQuotaWorkingDirectory } from "./acp/quota.ts";
 export { describeCredentialStorage } from "./acp/credential-storage.ts";
 export { FALLBACK_MODELS, projectModels } from "./models.ts";
 export { AcpSessionStore, registerSessionStoreMutationObserver, SESSION_STORE_TTL_MS } from "../session-store.ts";
