@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 import { inspectAccountEmail, inspectAntigravityAuth } from "./runtime/acp/antigravity.ts";
@@ -13,10 +14,10 @@ export function withAccountEnv(baseEnv: NodeJS.ProcessEnv, geminiHome: string): 
 	};
 }
 
-/** Environment for `agy login`: the CLI resolves its token from HOME and its
- * app-data tree from GEMINI_HOME, so an isolated login pins both plus the
- * file-only stores. Health and inference keep the real HOME so GCP ADC still
- * resolves the user's gcloud config. */
+/** Environment for `agy login` and isolated CLI quota probes: the CLI resolves
+ * its token from HOME and its app-data tree from GEMINI_HOME, so both plus the
+ * file-only stores are pinned. Health and inference keep the real HOME so GCP
+ * ADC still resolves the user's gcloud config. */
 export function isolatedLoginEnv(home: string, baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
 	return {
 		...baseEnv,
@@ -26,6 +27,29 @@ export function isolatedLoginEnv(home: string, baseEnv: NodeJS.ProcessEnv = proc
 		AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
 		AGY_ACP_FORCE_FILE_STORAGE: "1",
 	};
+}
+
+export function quotaProbeEnv(
+	home: string,
+	baseEnv: NodeJS.ProcessEnv = process.env,
+	options: { preserveGcpAdc?: boolean; platform?: NodeJS.Platform } = {},
+): NodeJS.ProcessEnv {
+	const env = isolatedLoginEnv(home, baseEnv);
+	if (!options.preserveGcpAdc) return env;
+	const realHome = baseEnv.HOME?.trim() || baseEnv.USERPROFILE?.trim() || os.homedir();
+	const platform = options.platform ?? process.platform;
+	const explicitAdc = baseEnv.GOOGLE_APPLICATION_CREDENTIALS?.trim();
+	if (explicitAdc) {
+		env.GOOGLE_APPLICATION_CREDENTIALS =
+			explicitAdc === "~" || explicitAdc.startsWith("~/") || explicitAdc.startsWith("~\\")
+				? path.join(realHome, explicitAdc.slice(2))
+				: explicitAdc;
+		return env;
+	}
+	if (!baseEnv.CLOUDSDK_CONFIG?.trim() && platform !== "win32") {
+		env.CLOUDSDK_CONFIG = path.join(realHome, ".config", "gcloud");
+	}
+	return env;
 }
 
 export function accountEnvFor(store: AccountStore, accountId: string, baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {

@@ -57,7 +57,7 @@ import {
   logoutFollow,
   type OmpCommandContext,
 } from "./auth-sync.ts";
-import { withAccountEnv } from "./account-env.ts";
+import { quotaProbeEnv, withAccountEnv } from "./account-env.ts";
 import { CatalogStore, type ConfiguredCatalogModel } from "./catalog-store.ts";
 import { ensureProviderModelsEnabledInDir } from "./omp-model-whitelist.ts";
 import type { CommandControllerDeps, ToolAuditSummary } from "./commands.ts";
@@ -85,6 +85,7 @@ import {
   createAntigravityProvider,
   isAntigravityLoggedOut,
   isInvalidAccountAuthMarker,
+  inspectAntigravityCliQuotaAuth,
   inspectRuntimeSetup,
   inspectSharedDaemons,
   loadConfig,
@@ -1210,17 +1211,20 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     const source = plan ? quotaSourceForPlan(plan) : undefined;
     if (!plan || !source) return undefined;
     if (source.kind === "cli") {
-      // The probe runs agy against the isolated antigravity-acp profile. A
-      // CLI-only login reaches that profile only through this token sync, which
-      // prepareRuntime runs after an ACP login check or during sign-in; without
-      // it here, every probe would start agy's interactive sign-in instead of
-      // reporting quota.
-      // This read already bypassed the report cache and will query the new
-      // account. Do not abort its own signal when importing the CLI login.
+      const profileEnv = profileEnvFor(home);
       if (syncAntigravityAccountCliToken(home, { respectLogoutMarker: true })) invalidateWarmup();
+      const cliAuth = inspectAntigravityCliQuotaAuth(home, profileEnv);
+      if (cliAuth === "none") return undefined;
       const email = usingApiKey ? undefined : await antigravityAccountEmail("cli", home).catch(() => undefined);
       if (signal?.aborted || cacheKey !== quotaCacheKey()) return undefined;
-      return { snapshot: await fetchCliQuota(source.cliPath, signal, profileEnvFor(home)), email };
+      return {
+        snapshot: await fetchCliQuota(
+          source.cliPath,
+          signal,
+          quotaProbeEnv(home, profileEnv, { preserveGcpAdc: cliAuth === "gcp-adc" }),
+        ),
+        email,
+      };
     }
     // Quota keeps the local-login credential route: OMP's usage provider has no
     // credential parameter, so an OMP-stored API key is not forwarded here.

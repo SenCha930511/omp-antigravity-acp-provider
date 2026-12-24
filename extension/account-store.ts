@@ -454,8 +454,9 @@ export class AccountStore {
 			const targetHome = this.homeOf(id);
 			if (pendingId && pendingId !== id && geminiHome !== targetHome) {
 				fs.mkdirSync(path.dirname(targetHome), { recursive: true, mode: 0o700 });
-				for (const name of ["antigravity-acp"]) {
+				for (const name of ["antigravity-acp", ".gemini"]) {
 					const from = path.join(geminiHome, name);
+					if (!fs.existsSync(from)) continue;
 					const to = path.join(targetHome, name);
 					try {
 						fs.rmSync(to, { recursive: true, force: true });

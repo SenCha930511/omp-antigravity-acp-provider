@@ -198,6 +198,8 @@ interface QuotaProcessOptions {
   signal?: AbortSignal;
 }
 
+const INTERACTIVE_OAUTH_PROMPT = /Authentication required\.\s*Please visit the URL to log in:|accounts\.google\.com\/o\/oauth2\/auth\b/i;
+
 // The usage probe runs in the background of an interactive OMP session. On POSIX,
 // when its agy profile has no login, `-p /usage` opens /dev/tty and waits for a
 // pasted authorization code, reading the user's keystrokes meant for OMP; a
@@ -262,6 +264,9 @@ function runWithoutTerminal(command: string, args: readonly string[], options: Q
   });
   child.stderr.on("data", (chunk: string) => {
     stderr = (stderr + chunk).slice(-4096);
+    if (!failure && INTERACTIVE_OAUTH_PROMPT.test(stderr)) {
+      stop(new Error(`${command} requested interactive sign-in during quota probe`));
+    }
   });
   child.once("error", (error) => {
     if (child.pid !== undefined) {

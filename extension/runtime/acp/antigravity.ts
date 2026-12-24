@@ -225,6 +225,35 @@ export function inspectAntigravityAuth(
 	return { status: "missing", tokenFile, settingsFile };
 }
 
+export type AntigravityCliQuotaAuth = "api-key-env" | "cli-oauth" | "gcp-adc" | "none";
+
+function settingsJsonCorrupt(settingsPath: string): boolean {
+	if (!regularFile(settingsPath)) return false;
+	try {
+		JSON.parse(fs.readFileSync(settingsPath, "utf8"));
+		return false;
+	} catch {
+		return true;
+	}
+}
+
+export function inspectAntigravityCliQuotaAuth(
+	geminiHome: string,
+	env: NodeJS.ProcessEnv = process.env,
+): AntigravityCliQuotaAuth {
+	if (usableApiKey(env.GEMINI_API_KEY)) return "api-key-env";
+	const acpDirs = [resolveAntigravityAccountAcpDirectory(geminiHome), path.join(geminiHome, "antigravity-acp")];
+	for (const directory of acpDirs) {
+		if (cliTokenRefreshToken(path.join(directory, CLI_TOKEN_FILE))) return "cli-oauth";
+	}
+	if (acpDirs.some(directory => isAntigravityLoggedOut(directory))) return "none";
+	for (const directory of acpDirs) {
+		const settingsPath = path.join(directory, "settings.json");
+		if (!settingsJsonCorrupt(settingsPath) && gcpAdcAvailable(settingsPath, env)) return "gcp-adc";
+	}
+	return "none";
+}
+
 export function hasAntigravityAuth(): boolean {
 	const status = inspectAntigravityAuth().status;
 	return status === "api-key-env" || status === "oauth-refreshable" || status === "gcp-adc";

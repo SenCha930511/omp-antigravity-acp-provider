@@ -649,16 +649,15 @@ export function syncAntigravityAccountCliToken(geminiHome: string, options: { re
 	const loggedOut = () => respectLogoutMarker && directories.some(directory => isAntigravityLoggedOut(directory));
 	if (loggedOut()) return false;
 	const source = resolveAntigravityAccountCliTokenSource(geminiHome);
-	let sourceMtimeMs: number;
-	let token: Buffer;
+	let sourceMtimeMs: number | undefined;
+	let token: Buffer | undefined;
 	try {
 		const stat = fs.statSync(source);
-		if (!stat.isFile()) return false;
-		sourceMtimeMs = stat.mtimeMs;
-		token = fs.readFileSync(source);
-	} catch {
-		return false;
-	}
+		if (stat.isFile()) {
+			sourceMtimeMs = stat.mtimeMs;
+			token = fs.readFileSync(source);
+		}
+	} catch { /* CLI store may be absent; still mirror between ACP trees below. */ }
 	let copied = false;
 	const installed: string[] = [];
 	const removeInstalled = () => {
@@ -667,38 +666,87 @@ export function syncAntigravityAccountCliToken(geminiHome: string, options: { re
 		}
 		installed.length = 0;
 	};
-	for (const directory of directories) {
-		if (loggedOut()) {
-			removeInstalled();
-			return false;
-		}
-		const target = join(directory, "antigravity-oauth-token");
-		try {
-			if (fs.statSync(target).mtimeMs >= sourceMtimeMs) continue;
-		} catch { /* A missing target is always replaced. */ }
-		try {
-			fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-			const temporary = `${target}.${randomUUID()}.tmp`;
-			try {
-				fs.writeFileSync(temporary, token, { mode: 0o600 });
-				fs.renameSync(temporary, target);
-				installed.push(target);
-				copied = true;
-				// Logout writes its marker before deleting credentials. If it
-				// landed while this copy was in flight, the marker wins and every
-				// file installed by this sync is removed.
-				if (loggedOut()) {
-					removeInstalled();
-					return false;
-				}
-			} finally {
-				fs.rmSync(temporary, { force: true });
+	if (sourceMtimeMs !== undefined && token !== undefined) {
+		for (const directory of directories) {
+			if (loggedOut()) {
+				removeInstalled();
+				return false;
 			}
-		} catch { /* Verification below reports a missing login. */ }
+			const target = join(directory, "antigravity-oauth-token");
+			try {
+				const targetStat = fs.statSync(target);
+				if (targetStat.mtimeMs > sourceMtimeMs) continue;
+				if (targetStat.mtimeMs === sourceMtimeMs && fs.readFileSync(target).equals(token)) continue;
+			} catch { /* A missing target is always replaced. */ }
+			try {
+				fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+				const temporary = `${target}.${randomUUID()}.tmp`;
+				try {
+					fs.writeFileSync(temporary, token, { mode: 0o600 });
+					fs.renameSync(temporary, target);
+					installed.push(target);
+					copied = true;
+					// Logout writes its marker before deleting credentials. If it
+					// landed while this copy was in flight, the marker wins and every
+					// file installed by this sync is removed.
+					if (loggedOut()) {
+						removeInstalled();
+						return false;
+					}
+				} finally {
+					fs.rmSync(temporary, { force: true });
+				}
+			} catch { /* Verification below reports a missing login. */ }
+		}
 	}
 	if (loggedOut()) {
 		removeInstalled();
 		return false;
+	}
+	// Mirror between the legacy `<home>/antigravity-acp` and agy 1.6+
+	// `<home>/.gemini/antigravity-acp` trees without flagging warmup
+	// invalidation, which stays tied to new CLI token imports.
+	const legacyAcpDir = directories[0]!;
+	const homeAcpDir = directories[1]!;
+	const legacyAcpToken = join(legacyAcpDir, "antigravity-oauth-token");
+	const homeAcpToken = join(homeAcpDir, "antigravity-oauth-token");
+	const regularStat = (file: string): fs.Stats | undefined => {
+		try {
+			const stat = fs.statSync(file);
+			return stat.isFile() ? stat : undefined;
+		} catch {
+			return undefined;
+		}
+	};
+	const legacyStat = regularStat(legacyAcpToken);
+	const homeStat = regularStat(homeAcpToken);
+	const mirrorPair = legacyStat && (!homeStat || homeStat.mtimeMs < legacyStat.mtimeMs)
+		? { src: legacyAcpToken, srcStat: legacyStat, dstDir: homeAcpDir, dst: homeAcpToken, dstStat: homeStat }
+		: homeStat && (!legacyStat || legacyStat.mtimeMs < homeStat.mtimeMs)
+			? { src: homeAcpToken, srcStat: homeStat, dstDir: legacyAcpDir, dst: legacyAcpToken, dstStat: legacyStat }
+			: undefined;
+	if (mirrorPair && !loggedOut()) {
+		const { src, srcStat, dstDir, dst, dstStat } = mirrorPair;
+		try {
+			const bytes = fs.readFileSync(src);
+			const unchanged = dstStat !== undefined && dstStat.size === srcStat.size && fs.readFileSync(dst).equals(bytes);
+			if (!unchanged) {
+				fs.mkdirSync(dstDir, { recursive: true, mode: 0o700 });
+				const temporary = `${dst}.${randomUUID()}.tmp`;
+				try {
+					fs.writeFileSync(temporary, bytes, { mode: 0o600 });
+					try { fs.utimesSync(temporary, srcStat.atime, srcStat.mtime); } catch { /* Best effort. */ }
+					fs.renameSync(temporary, dst);
+					if (loggedOut()) {
+						fs.rmSync(dst, { force: true });
+						removeInstalled();
+						return false;
+					}
+				} finally {
+					fs.rmSync(temporary, { force: true });
+				}
+			}
+		} catch { /* Verification below reports a missing login. */ }
 	}
 	return copied;
 }
