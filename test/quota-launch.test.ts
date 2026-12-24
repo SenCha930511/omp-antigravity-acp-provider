@@ -402,12 +402,13 @@ test("quotaProbeEnv and inspectAntigravityCliQuotaAuth model isolated CLI quota 
   const withDefaultGcloud = quotaProbeEnv(profileHome, baseEnv, { preserveGcpAdc: true, platform: "darwin" });
   assert.equal(withDefaultGcloud.CLOUDSDK_CONFIG, path.join(realHome, ".config", "gcloud"));
 
+  const explicitGcloud = path.join(os.tmpdir(), "omp-custom-gcloud");
   const withExplicitGcloud = quotaProbeEnv(
     profileHome,
-    { ...baseEnv, CLOUDSDK_CONFIG: "/custom/gcloud" },
+    { ...baseEnv, CLOUDSDK_CONFIG: explicitGcloud },
     { preserveGcpAdc: true, platform: "darwin" },
   );
-  assert.equal(withExplicitGcloud.CLOUDSDK_CONFIG, "/custom/gcloud");
+  assert.equal(withExplicitGcloud.CLOUDSDK_CONFIG, explicitGcloud);
 
   const withAdcPath = quotaProbeEnv(
     profileHome,
