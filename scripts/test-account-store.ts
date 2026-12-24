@@ -70,6 +70,25 @@ assert.equal(moved.id, accountIdForEmail(email));
 assert.equal(inspectAccountEmail(move.homeOf(moved.id)), email, "credentials moved to the hashed home");
 assert.equal(move.get("pending-1"), undefined, "pending record removed after the move");
 
+const cliPendingHome = move.homeOf("pending-cli");
+const cliEmail = "cli-user@example.com";
+const cliToken = JSON.stringify({
+  id_token: b64url({ alg: "RS256" }) + "." + b64url({ email: cliEmail }) + ".sig",
+  token: { refresh_token: "cli-refresh" },
+});
+fs.mkdirSync(path.join(cliPendingHome, "antigravity-acp"), { recursive: true });
+fs.mkdirSync(path.join(cliPendingHome, ".gemini", "antigravity-acp"), { recursive: true });
+fs.mkdirSync(path.join(cliPendingHome, ".gemini", "antigravity-cli"), { recursive: true });
+fs.writeFileSync(path.join(cliPendingHome, "antigravity-acp", "antigravity-oauth-token"), cliToken);
+fs.writeFileSync(path.join(cliPendingHome, ".gemini", "antigravity-acp", "antigravity-oauth-token"), cliToken);
+fs.writeFileSync(path.join(cliPendingHome, ".gemini", "antigravity-cli", "antigravity-oauth-token"), cliToken);
+const movedCli = move.registerFromHome(cliPendingHome, "pending-cli");
+assert.ok(movedCli, "registerFromHome returns a record for pending CLI account");
+assert.equal(movedCli.id, accountIdForEmail(cliEmail));
+assert.equal(fs.existsSync(path.join(move.homeOf(movedCli.id), "antigravity-acp", "antigravity-oauth-token")), true);
+assert.equal(fs.existsSync(path.join(move.homeOf(movedCli.id), ".gemini", "antigravity-acp", "antigravity-oauth-token")), true);
+assert.equal(fs.existsSync(path.join(move.homeOf(movedCli.id), ".gemini", "antigravity-cli", "antigravity-oauth-token")), true);
+
 
 const delDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-account-del-"));
 const del = new AccountStore(delDir, { now: () => clock });

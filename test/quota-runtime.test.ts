@@ -152,6 +152,39 @@ test("a pre-aborted read never starts the CLI, and a missing CLI rejects", { ski
   }
 });
 
+test("CLI quota fails fast and kills the process group on an interactive OAuth prompt", { skip: process.platform === "win32" }, async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "omp-cli-quota-oauth-prompt-"));
+  const cli = path.join(directory, "agy");
+  const helperFile = path.join(directory, "helper");
+  fs.writeFileSync(cli, [
+    "#!/bin/sh",
+    "sleep 30 &",
+    `echo $! > '${helperFile}'`,
+    "echo 'Authentication required. Please visit the URL to log in:' >&2",
+    "echo '  https://accounts.google.com/o/oauth2/auth?client_id=fixture' >&2",
+    "sleep 30",
+    "",
+  ].join("\n"));
+  fs.chmodSync(cli, 0o755);
+  const startedAt = Date.now();
+  try {
+    await assert.rejects(fetchCliQuota(cli), /interactive sign-in/i);
+    const elapsed = Date.now() - startedAt;
+    assert.ok(elapsed < 5_000, `expected fast rejection on interactive OAuth prompt, took ${elapsed}ms`);
+    if (fs.existsSync(helperFile)) {
+      const helper = Number(fs.readFileSync(helperFile, "utf8").trim());
+      let alive = true;
+      for (let i = 0; i < 50 && alive; i++) {
+        try { process.kill(helper, 0); await new Promise(resolve => setTimeout(resolve, 20)); } catch { alive = false; }
+      }
+      if (alive) process.kill(helper, "SIGKILL");
+      assert.equal(alive, false, "the sleeping child must be killed with the probe process group");
+    }
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("Windows .cmd quota goes through cmd.exe without shell mode or losing arguments", () => {
   const cli = "C:\\Program Files (x86)\\Team & Tools\\agy.cmd";
   const args = ["--app_data_dir=antigravity-acp", "-p", "/usage"];
