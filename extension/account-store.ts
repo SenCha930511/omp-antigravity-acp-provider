@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { isMissingFileError, withConfigLock, writeFileAtomic } from "./fs-atomic.ts";
 import {
 	clearAntigravityLogoutMarker,
 	inspectAccountEmail,
@@ -144,17 +145,39 @@ function readGcpSettings(file: string): Buffer | undefined {
 	}
 }
 
-function writeFileAtomic(target: string, contents: Buffer | string): void {
-	const directory = path.dirname(target);
-	fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-	try { fs.chmodSync(directory, 0o700); } catch { /* Best effort on platforms without POSIX modes. */ }
-	const temporary = `${target}.${randomUUID()}.tmp`;
-	try {
-		fs.writeFileSync(temporary, contents, { mode: 0o600 });
-		fs.renameSync(temporary, target);
-	} finally {
-		fs.rmSync(temporary, { force: true });
+function extractParsedConfig(parsed: unknown): AccountStoreConfig & { accounts: AccountRecord[] } {
+	let accounts: AccountRecord[] = [];
+	let selector: AccountSelectorStrategy | undefined;
+	let cooldownMs: number | undefined;
+	if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+		const record = parsed as {
+			accounts?: unknown;
+			selector?: unknown;
+			cooldownMs?: unknown;
+		};
+		if (Array.isArray(record.accounts)) {
+			accounts = record.accounts
+				.filter((entry): entry is Record<string, unknown> => Boolean(entry) && typeof entry === "object" && !Array.isArray(entry))
+				.flatMap((entry) => {
+					if (typeof entry.id !== "string") return [];
+					const id = normalizeAccountId(entry.id);
+					if (!id) return [];
+					return [{
+						id,
+						...(typeof entry.label === "string" && entry.label.trim() ? { label: entry.label } : {}),
+						...(typeof entry.quotaExhaustedUntil === "number" ? { quotaExhaustedUntil: entry.quotaExhaustedUntil } : {}),
+						...(typeof entry.lastUsedAt === "number" ? { lastUsedAt: entry.lastUsedAt } : {}),
+					}];
+				});
+		}
+		if (isSelectorStrategy(record.selector)) selector = record.selector;
+		if (typeof record.cooldownMs === "number" && Number.isFinite(record.cooldownMs) && record.cooldownMs >= 0) cooldownMs = record.cooldownMs;
 	}
+	return { selector, cooldownMs, accounts };
+}
+
+function cloneAccounts(accounts: readonly AccountRecord[]): AccountRecord[] {
+	return accounts.map((account) => ({ ...account }));
 }
 
 export function legacyGlobalFileLoginPresent(legacyGeminiHome: string, env: NodeJS.ProcessEnv = process.env): boolean {
@@ -215,8 +238,6 @@ export class AccountStore {
 	readonly accountsRoot: string;
 	private readonly configPath: string;
 	private readonly now: () => number;
-	private readonly deletedIds = new Set<string>();
-	private baseSnapshot: AccountStoreConfig & { accounts: AccountRecord[] } | undefined;
 
 	private readonly legacyGeminiHome: string;
 	private readonly legacyEnv: NodeJS.ProcessEnv;
@@ -349,50 +370,34 @@ export class AccountStore {
 		return this.readParsedFresh();
 	}
 
-	captureBase(): void {
-		this.baseSnapshot = this.readParsedFresh();
-	}
-
-	private readParsedFresh(): AccountStoreConfig & { accounts: AccountRecord[] } {
-		let accounts: AccountRecord[] = [];
-		let selector: AccountSelectorStrategy | undefined;
-		let cooldownMs: number | undefined;
+	private readRawConfig(backupOnCorrupt: boolean): { preserved: Record<string, unknown>; fresh: AccountStoreConfig & { accounts: AccountRecord[] } } {
 		let raw: string;
 		try {
 			raw = fs.readFileSync(this.configPath, "utf8");
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
-				return { selector: undefined, cooldownMs: undefined, accounts: [] };
+			if (isMissingFileError(error)) {
+				return { preserved: {}, fresh: { selector: undefined, cooldownMs: undefined, accounts: [] } };
 			}
 			throw new Error("Failed to read the Antigravity account registry", { cause: error });
 		}
+		let parsed: unknown;
 		try {
-			const parsed = JSON.parse(raw) as {
-				accounts?: unknown;
-				selector?: unknown;
-				cooldownMs?: unknown;
-			};
-			if (Array.isArray(parsed.accounts)) {
-				accounts = parsed.accounts
-					.filter((entry): entry is Record<string, unknown> => Boolean(entry) && typeof entry === "object" && !Array.isArray(entry))
-					.flatMap((entry) => {
-						if (typeof entry.id !== "string") return [];
-						const id = normalizeAccountId(entry.id);
-						if (!id) return [];
-						return [{
-							id,
-							...(typeof entry.label === "string" && entry.label.trim() ? { label: entry.label } : {}),
-							...(typeof entry.quotaExhaustedUntil === "number" ? { quotaExhaustedUntil: entry.quotaExhaustedUntil } : {}),
-							...(typeof entry.lastUsedAt === "number" ? { lastUsedAt: entry.lastUsedAt } : {}),
-						}];
-					});
-			}
-			if (isSelectorStrategy(parsed.selector)) selector = parsed.selector;
-			if (typeof parsed.cooldownMs === "number" && Number.isFinite(parsed.cooldownMs) && parsed.cooldownMs >= 0) cooldownMs = parsed.cooldownMs;
+			parsed = JSON.parse(raw);
 		} catch (error) {
+			if (backupOnCorrupt) {
+				try { fs.copyFileSync(this.configPath, this.configPath + ".corrupt-backup"); } catch {}
+				throw new Error("Antigravity account registry config is corrupt; refusing to overwrite it", { cause: error });
+			}
 			throw new Error("Antigravity account registry config is corrupt", { cause: error });
 		}
-		return { selector, cooldownMs, accounts };
+		const preserved = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+			? { ...(parsed as Record<string, unknown>) }
+			: {};
+		return { preserved, fresh: extractParsedConfig(parsed) };
+	}
+
+	private readParsedFresh(): AccountStoreConfig & { accounts: AccountRecord[] } {
+		return this.readRawConfig(false).fresh;
 	}
 
 	list(): AccountRecord[] {
@@ -413,68 +418,66 @@ export class AccountStore {
 	}
 
 	register(id: string, label?: string): AccountRecord {
-		this.captureBase();
-		this.deletedIds.delete(id);
 		if (!isSafeAccountId(id)) throw new Error("Invalid account id: " + id);
-		const parsed = this.parsed();
-		const existing = parsed.accounts.find((account) => account.id === id);
+		const base = this.readParsedFresh();
+		const accounts = cloneAccounts(base.accounts);
+		const existing = accounts.find((account) => account.id === id);
 		if (existing) {
 			if (label && existing.label !== label) {
 				existing.label = label;
-				this.save(parsed);
+				this.save({ ...base, accounts }, base, new Set());
 			}
 			return { ...existing };
 		}
 		const record: AccountRecord = { id, ...(label ? { label } : {}) };
-		this.save({ ...parsed, accounts: [...parsed.accounts, record] });
+		this.save({ ...base, accounts: [...accounts, record] }, base, new Set());
 		return record;
 	}
 
 	remove(id: string): boolean {
-		this.captureBase();
-		const parsed = this.parsed();
-		if (!parsed.accounts.some((account) => account.id === id)) return false;
-		this.deletedIds.add(id);
-		this.save({ ...parsed, accounts: parsed.accounts.filter((account) => account.id !== id) });
+		const base = this.readParsedFresh();
+		if (!base.accounts.some((account) => account.id === id)) return false;
+		const accounts = cloneAccounts(base.accounts.filter((account) => account.id !== id));
+		this.save({ ...base, accounts }, base, new Set([id]));
 		return true;
 	}
 
 	setLabel(id: string, label: string | undefined): AccountRecord | undefined {
-		this.captureBase();
-		const parsed = this.parsed();
-		const record = parsed.accounts.find((account) => account.id === id);
+		const base = this.readParsedFresh();
+		const accounts = cloneAccounts(base.accounts);
+		const record = accounts.find((account) => account.id === id);
 		if (!record) return undefined;
 		if (label === undefined) delete record.label;
 		else record.label = label;
-		this.save(parsed);
+		this.save({ ...base, accounts }, base, new Set());
 		return { ...record };
 	}
 
-	markQuotaExhausted(id: string, cooldownMs = this.cooldownMs()): void {
-		this.captureBase();
-		const parsed = this.parsed();
-		const record = parsed.accounts.find((account) => account.id === id);
+	markQuotaExhausted(id: string, cooldownMs?: number): void {
+		const base = this.readParsedFresh();
+		const accounts = cloneAccounts(base.accounts);
+		const record = accounts.find((account) => account.id === id);
 		if (!record) return;
-		record.quotaExhaustedUntil = this.now() + cooldownMs;
-		this.save(parsed);
+		record.quotaExhaustedUntil = this.now() + (cooldownMs ?? base.cooldownMs ?? DEFAULT_COOLDOWN_MS);
+		this.save({ ...base, accounts }, base, new Set());
 	}
 
 	markUsed(id: string): void {
-		this.captureBase();
-		const parsed = this.parsed();
-		const record = parsed.accounts.find((account) => account.id === id);
+		const base = this.readParsedFresh();
+		const accounts = cloneAccounts(base.accounts);
+		const record = accounts.find((account) => account.id === id);
 		if (!record) return;
 		record.lastUsedAt = this.now();
-		this.save(parsed);
+		this.save({ ...base, accounts }, base, new Set());
 	}
 
 	clearQuotaExhaustion(id: string): void {
-		this.captureBase();
-		const parsed = this.parsed();
-		const record = parsed.accounts.find((account) => account.id === id);
+		const base = this.readParsedFresh();
+		const accounts = cloneAccounts(base.accounts);
+		const record = accounts.find((account) => account.id === id);
 		if (!record || record.quotaExhaustedUntil === undefined) return;
 		delete record.quotaExhaustedUntil;
-		this.save(parsed);
+		this.save({ ...base, accounts }, base, new Set());
 	}
 
 	isCoolingDown(id: string): boolean {
@@ -547,51 +550,22 @@ export class AccountStore {
 		return inspectAntigravityAuth(path.join(this.primaryProfileHome(), "antigravity-acp"), this.primaryProfileEnv());
 	}
 
-	private save(config: AccountStoreConfig & { accounts: AccountRecord[] }): void {
-		const target = this.configPath;
-		const lockPath = target + ".lock";
-		fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
-		let lockFd: number | undefined;
-		try {
-			lockFd = fs.openSync(lockPath, "wx");
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "EEXIST" && this.clearStaleLock(lockPath)) {
-				try { lockFd = fs.openSync(lockPath, "wx"); } catch (retryError) {
-					throw new Error("Antigravity account registry is locked by another writer", { cause: retryError });
-				}
-			} else {
-				throw new Error("Antigravity account registry is locked by another writer", { cause: error });
-			}
-		}
-		try { fs.writeSync(lockFd!, JSON.stringify({ pid: process.pid, at: Date.now() })); } catch {}
-		try { this.saveLocked(config); } finally {
-			if (lockFd !== undefined) { try { fs.closeSync(lockFd); } catch {} try { fs.rmSync(lockPath, { force: true }); } catch {} }
-		}
+	private save(
+		config: AccountStoreConfig & { accounts: AccountRecord[] },
+		base: AccountStoreConfig & { accounts: AccountRecord[] },
+		deletedIds: ReadonlySet<string>,
+	): void {
+		withConfigLock(this.configPath, () => {
+			this.saveLocked(config, base, deletedIds);
+		});
 	}
 
-	private clearStaleLock(lockPath: string): boolean {
-		try {
-			const stat = fs.statSync(lockPath);
-			if (Date.now() - stat.mtimeMs > 30_000) {
-				fs.rmSync(lockPath, { force: true });
-				return true;
-			}
-			let pid: unknown;
-			try { pid = (JSON.parse(fs.readFileSync(lockPath, "utf8")) as { pid?: unknown }).pid; } catch {}
-			if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 1) return false;
-			try { process.kill(pid, 0); return false; }
-			catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") return false; }
-			fs.rmSync(lockPath, { force: true });
-			return true;
-		} catch {
-			return false;
-		}
-	}
-
-	private saveLocked(config: AccountStoreConfig & { accounts: AccountRecord[] }): void {
-		const target = this.configPath;
-		const fresh = this.readParsedFresh();
-		const base = this.baseSnapshot ?? fresh;
+	private saveLocked(
+		config: AccountStoreConfig & { accounts: AccountRecord[] },
+		base: AccountStoreConfig & { accounts: AccountRecord[] },
+		deletedIds: ReadonlySet<string>,
+	): void {
+		const { preserved, fresh } = this.readRawConfig(true);
 		const baseById = new Map(base.accounts.map(a => [a.id, a] as const));
 		const freshById = new Map(fresh.accounts.map(a => [a.id, a] as const));
 		const intendedById = new Map(config.accounts.map(a => [a.id, a] as const));
@@ -599,7 +573,7 @@ export class AccountStore {
 		for (const f of fresh.accounts) {
 			const intended = intendedById.get(f.id);
 			const baseRec = baseById.get(f.id);
-			if (this.deletedIds.has(f.id) && !intended) continue;
+			if (deletedIds.has(f.id) && !intended) continue;
 			if (intended && baseRec && JSON.stringify(intended) !== JSON.stringify(baseRec)) {
 				const mergedRec: Record<string, unknown> = { ...(f as unknown as Record<string, unknown>) };
 				for (const key of ["label", "quotaExhaustedUntil", "lastUsedAt"] as const) {
@@ -616,44 +590,20 @@ export class AccountStore {
 			}
 		}
 		for (const a of config.accounts) {
-			if (!freshById.has(a.id) && !baseById.has(a.id) && !this.deletedIds.has(a.id)) mergedAccounts.push(a);
+			if (!freshById.has(a.id) && !baseById.has(a.id) && !deletedIds.has(a.id)) mergedAccounts.push(a);
 		}
-		const selector = config.selector !== undefined && config.selector !== fresh.selector ? fresh.selector : (config.selector ?? fresh.selector);
-		const cooldownMs = config.cooldownMs !== undefined && config.cooldownMs !== fresh.cooldownMs ? fresh.cooldownMs : (config.cooldownMs ?? fresh.cooldownMs);
-		config = { ...config, accounts: mergedAccounts, selector, cooldownMs };
-		fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
-		const temporary = `${target}.${randomUUID()}.tmp`;
+		const selector = fresh.selector;
+		const cooldownMs = fresh.cooldownMs;
+		const merged: Record<string, unknown> = {
+			...preserved,
+			accounts: mergedAccounts,
+			...("selector" in preserved || selector === undefined ? {} : { selector }),
+			...("cooldownMs" in preserved || cooldownMs === undefined ? {} : { cooldownMs }),
+		};
 		try {
-			const preserved = this.preserveConfig();
-			const merged: Record<string, unknown> = {
-				...preserved,
-				accounts: config.accounts,
-				...("selector" in preserved ? {} : (config.selector === undefined ? {} : { selector: config.selector })),
-				...("cooldownMs" in preserved ? {} : (config.cooldownMs === undefined ? {} : { cooldownMs: config.cooldownMs })),
-				...("selector" in preserved && config.selector !== undefined && config.selector !== preserved.selector ? { selector: preserved.selector } : {}),
-				...("cooldownMs" in preserved && config.cooldownMs !== undefined && config.cooldownMs !== preserved.cooldownMs ? { cooldownMs: preserved.cooldownMs } : {}),
-			};
-			fs.writeFileSync(temporary, `${JSON.stringify(merged, null, 2)}\n`, { mode: 0o600 });
-			fs.renameSync(temporary, target);
+			writeFileAtomic(this.configPath, `${JSON.stringify(merged, null, 2)}\n`);
 		} catch (error) {
-			try { fs.rmSync(temporary, { force: true }); } catch {}
 			throw new Error("Failed to persist the Antigravity account registry", { cause: error });
-		}
-	}
-
-	private preserveConfig(): Record<string, unknown> {
-		let raw: string;
-		try {
-			raw = fs.readFileSync(this.configPath, "utf8");
-		} catch {
-			return {};
-		}
-		try {
-			const parsed = JSON.parse(raw) as Record<string, unknown>;
-			return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? { ...parsed } : {};
-		} catch (error) {
-			try { fs.copyFileSync(this.configPath, this.configPath + ".corrupt-backup"); } catch {}
-			throw new Error("Antigravity account registry config is corrupt; refusing to overwrite it", { cause: error });
 		}
 	}
 }
@@ -663,9 +613,9 @@ export function legacyGeminiHomeFromEnv(env: NodeJS.ProcessEnv = process.env): s
 	const geminiHome = env.GEMINI_HOME?.trim();
 	if (geminiHome) {
 		if (geminiHome === "~") {
-		return path.join(home, ".gemini");
-	}
-	if (geminiHome.startsWith("~/") || geminiHome.startsWith("~\\")) {
+			return home;
+		}
+		if (geminiHome.startsWith("~/") || geminiHome.startsWith("~\\")) {
 			return path.join(home, geminiHome.slice(2));
 		}
 		return geminiHome;

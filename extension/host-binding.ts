@@ -145,11 +145,10 @@ async function shutdownHost(engine: AdapterEngine, host: HostBinding, ctx: OmpCo
     if (id) {
       forget(id, ctx.sessionManager?.getSessionFile?.());
       host.observedSessionIds.delete(id);
-    } else {
-      const surviving = otherTranscriptIds(activeHosts, host);
-      for (const observed of host.observedSessionIds) if (!surviving.has(observed)) forget(observed);
-      host.observedSessionIds.clear();
     }
+    const surviving = otherTranscriptIds(activeHosts, host);
+    for (const observed of host.observedSessionIds) if (!surviving.has(observed)) forget(observed);
+    host.observedSessionIds.clear();
     const pending: Promise<unknown>[] = Array.from(closing, key => lifecycle.closeSession(key, false, "session-shutdown"));
     if (last) pending.push(engine.stopWarmup());
     pending.push(lifecycle.waitClosing(), runtimes.closeIdle());

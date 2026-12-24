@@ -683,7 +683,7 @@ test("argument completions list every subcommand and stay in sync with the handl
   const all = items("");
   const labels = all.map(item => item.label);
   assert.deepEqual(labels,
-    ["status", "account", "login", "logout", "usage", "context", "cleanup", "native-tools", "shared-daemon", "permissions", "refresh", "update", "doctor"]);
+    ["status", "account", "accounts", "login", "add", "use", "logout", "usage", "context", "cleanup", "native-tools", "shared-daemon", "permissions", "refresh", "update", "doctor"]);
   for (const item of all) {
     assert.equal(item.value, `${item.label} `);
     assert.ok(item.description.length > 0);

@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import { writeJsonAtomic, isMissingFileError } from "./fs-atomic.ts";
+import { writeJsonAtomic } from "./fs-atomic.ts";
 import {
   projectRebuildDiagnosticEvent, projectRecoveryObservation,
   type RebuildDiagnosticEvent, type RecoveryObservation,
@@ -66,7 +66,7 @@ export class Diagnostics {
       this.enabled = enabled;
       return;
     }
-    try { this.enabled = JSON.parse(fs.readFileSync(file, "utf8")).enabled === true; } catch (e) { if (!isMissingFileError(e)) this.enabled = false; }
+    try { this.enabled = JSON.parse(fs.readFileSync(file, "utf8")).enabled === true; } catch { /* Missing or invalid config leaves diagnostics off. */ }
   }
   configure(enabled: boolean) {
     writeJsonAtomic(this.file, { enabled }, false);

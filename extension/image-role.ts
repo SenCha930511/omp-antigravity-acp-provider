@@ -202,6 +202,22 @@ async function readImage(file: string, remaining: number): Promise<{ bytes: Buff
   } catch { /* Unreadable files and unsafe file types are not image output. */ }
 }
 
+async function canonicalizeHome(target: string): Promise<string | undefined> {
+  let current = path.resolve(target);
+  const missing: string[] = [];
+  while (true) {
+    try {
+      return path.join(await fs.realpath(current), ...missing.reverse());
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
+      const parent = path.dirname(current);
+      if (parent === current) return undefined;
+      missing.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
 async function imageFiles(roots: readonly string[]): Promise<string[]> {
   const files: string[] = [];
   for (const directory of roots) {
@@ -419,8 +435,10 @@ export async function generateAcpImage(request: ImageRequest, options: ImageOpti
       catch (error) { if (signal.aborted) throw error; /* Fall back to the server default model. */ }
     }
     // Canonicalize the user's configured home (which may have an alias
-    // such as /var on macOS), not the ACP data or artifact directories.
-    const home = await fs.realpath(path.dirname(acp.acpDir)).catch(() => undefined);
+    // such as /var on macOS), walking up when an isolated profile directory
+    // has not been created yet. Symlinks in any created component are still
+    // rejected by imageFiles/collectImages via fs.realpath equality checks.
+    const home = await canonicalizeHome(path.dirname(acp.acpDir));
     const roots = home ? [path.join(home, path.basename(acp.acpDir), "brain", sessionId), sessionCwd] : [sessionCwd];
     // Filesystem timestamps can lag Date.now() even for a fresh write.
     const existing = new Set(await imageFiles(roots));

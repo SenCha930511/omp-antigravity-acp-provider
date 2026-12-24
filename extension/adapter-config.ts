@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { isMissingFileError, writeJsonAtomic } from "./fs-atomic.ts";
+import { isMissingFileError, withConfigLock, writeJsonAtomic } from "./fs-atomic.ts";
 
 export type AdapterPermissionMode = "default" | "auto_edit" | "yolo" | "follow";
 export type EffectivePermissionMode = Exclude<AdapterPermissionMode, "follow">;
@@ -108,25 +108,27 @@ function parseAdapterConfig(parsed: unknown, seed: AdapterConfigSeed): AdapterCo
 }
 
 export function updateAdapterConfig(file: string, patch: Partial<AdapterConfig>, seed: AdapterConfigSeed = {}): AdapterConfig {
-  let existing: Record<string, unknown> = {};
-  try {
-    const parsed: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw new Error("Adapter config must be a JSON object");
+  return withConfigLock(file, () => {
+    let existing: Record<string, unknown> = {};
+    try {
+      const parsed: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("Adapter config must be a JSON object");
+      }
+      existing = parsed as Record<string, unknown>;
+    } catch (error) {
+      if (!isMissingFileError(error)) throw error;
     }
-    existing = parsed as Record<string, unknown>;
-  } catch (error) {
-    if (!isMissingFileError(error)) throw error;
-  }
-  const merged = { ...existing, ...patch };
-  const config = parseAdapterConfig(merged, seed);
-  const nextOnDisk = { ...existing };
-  // Normalize present keys without persisting defaults or legacy seed values.
-  for (const key of Object.keys(config) as (keyof AdapterConfig)[]) {
-    if (Object.hasOwn(merged, key)) nextOnDisk[key] = config[key];
-  }
-  writeJsonAtomic(file, nextOnDisk);
-  return config;
+    const merged = { ...existing, ...patch };
+    const config = parseAdapterConfig(merged, seed);
+    const nextOnDisk = { ...existing };
+    // Normalize present keys without persisting defaults or legacy seed values.
+    for (const key of Object.keys(config) as (keyof AdapterConfig)[]) {
+      if (Object.hasOwn(merged, key)) nextOnDisk[key] = config[key];
+    }
+    writeJsonAtomic(file, nextOnDisk);
+    return config;
+  });
 }
 
 export function saveAdapterPermissionMode(mode: AdapterPermissionMode, file: string): void {
@@ -163,8 +165,20 @@ function yamlScalar(value: string): string {
   const trimmed = value.trim();
   if (trimmed.startsWith('"') || trimmed.startsWith("'")) {
     const quote = trimmed[0]!;
-    const end = trimmed.lastIndexOf(quote);
-    if (end > 0) return trimmed.slice(1, end);
+    for (let index = 1; index < trimmed.length; index++) {
+      const char = trimmed[index]!;
+      if (quote === '"' && char === "\\") {
+        index++;
+        continue;
+      }
+      if (char === quote) {
+        if (quote === "'" && trimmed[index + 1] === "'") {
+          index++;
+          continue;
+        }
+        return trimmed.slice(1, index);
+      }
+    }
   }
   return trimmed.replace(/\s+#.*$/u, "").trim();
 }

@@ -1,7 +1,8 @@
 import { describeCredentialStorage, usableApiKey } from "./runtime.mjs";
 import { saveAdapterPermissionMode, updateAdapterConfig, type AdapterPermissionMode } from "./adapter-config.ts";
 import { antigravityAccountEmail, authReady, formatLogoutSummary, inspectAcpAuth, keychain, legacyGlobalLoginDetected, ompCredentialSummary, type CommandAuthCoordinator, type OmpCommandContext } from "./auth-sync.ts";
-import { AccountStore, isSafeAccountId, normalizeAccountId } from "./account-store.ts";
+import { AccountStore, DEFAULT_COOLDOWN_MS, DEFAULT_SELECTOR_STRATEGY, isSafeAccountId, normalizeAccountId } from "./account-store.ts";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { ensureAccountHome, inspectStoreAccount, withAccountEnv } from "./account-env.ts";
@@ -178,7 +179,10 @@ const LEGACY_LOGIN_HINT = "present · run /login to move it into the isolated pr
 const SUBCOMMANDS: SubcommandSpec[] = [
   { name: "status", description: "Runtime, permissions and usage report (default)" },
   { name: "account", description: "Signed-in Google account and credential state" },
+  { name: "accounts", description: "List registered Antigravity accounts and rotation status" },
   { name: "login", description: "Start a fresh Antigravity Google authorization" },
+  { name: "add", description: "Sign in and add an Antigravity account", usage: "[account-id]" },
+  { name: "use", description: "Switch the active Antigravity account", usage: "<account-id>" },
   {
     name: "logout",
     description: "Clear adapter-owned profiles, saved sessions and the OMP marker",
@@ -607,8 +611,8 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
       const previousAccountId = deps.getCurrentAccount?.();
       await deps.prepareRuntime();
       const store = deps.accountStore;
-      const pendingAccountId = requestedId ?? (parts.length === 2 || command === "add"
-        ? "account-" + crypto.randomUUID().slice(0, 8)
+      const pendingAccountId = requestedId ?? (command === "add"
+        ? "account-" + randomUUID().slice(0, 8)
         : deps.getCurrentAccount?.() ?? store?.selectAccount());
       const pendingAccountExisted = Boolean(store && pendingAccountId && store.get(pendingAccountId));
       const pendingHome = store && pendingAccountId ? store.homeOf(pendingAccountId) : undefined;
@@ -646,21 +650,21 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
               return answer;
             },
           });
+          if (store && pendingAccountId) {
+            const home = store.homeOf(pendingAccountId);
+            const registered = store.registerFromHome(home, pendingAccountId);
+            if (registered) { deps.setCurrentAccount?.(registered.id); lease.value.runtime.setCurrentAccount?.(registered.id); }
+            if (pendingHome && !pendingAccountExisted && !pendingHomeExisted && registered?.id !== pendingAccountId) {
+              try { fs.rmSync(pendingHome, { recursive: true, force: true }); } catch {}
+            }
+            loggedInHome = registered ? store.homeOf(registered.id) : home;
+          } else if (store) {
+            loggedInHome = store.primaryProfileHome();
+          }
         } finally {
           lease.release();
         }
         deps.auth.noteLoginSucceeded(loginAttempt);
-        if (store && pendingAccountId) {
-          const home = store.homeOf(pendingAccountId);
-          const registered = store.registerFromHome(home, pendingAccountId);
-          if (registered) { deps.setCurrentAccount?.(registered.id); lease.value.runtime.setCurrentAccount?.(registered.id); }
-          if (pendingHome && !pendingAccountExisted && !pendingHomeExisted && registered?.id !== pendingAccountId) {
-            try { fs.rmSync(pendingHome, { recursive: true, force: true }); } catch {}
-          }
-          loggedInHome = registered ? store.homeOf(registered.id) : home;
-        } else if (store) {
-          loggedInHome = store.primaryProfileHome();
-        }
       } catch (error) {
         if (loginAttempt) deps.auth.cancelFreshGoogleLogin(loginAttempt);
         if (store && pendingAccountId) {
@@ -725,7 +729,8 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
       if (!id || !store.get(id)) throw new Error("Unknown account: " + (value ?? ""));
       deps.setCurrentAccount?.(id);
       store.markUsed(id);
-      ctx.ui.notify("Antigravity ACP: active account is now " + id + (store.emailOf(id) ? " <" + store.emailOf(id) + ">" : "") + ".", "info");
+      const email = store.emailOf(id);
+      ctx.ui.notify("Antigravity ACP: active account is now " + id + (email ? " <" + email + ">" : "") + ".", "info");
       return;
     }
 
@@ -733,20 +738,24 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
       const store = deps.accountStore;
       if (!store) throw new Error("Multi-account store is not available in this host");
       const current = deps.getCurrentAccount?.();
-      const rows = store.list().map((a) => {
+      const snapshot = store.parsed();
+      const now = Date.now();
+      const rows = snapshot.accounts.map((a) => {
         const info = inspectStoreAccount(store, a.id);
         const active = a.id === current ? " (active)" : "";
-        const cool = store.isCoolingDown(a.id) ? " · quota cooldown" : "";
+        const cool = a.quotaExhaustedUntil !== undefined && a.quotaExhaustedUntil > now ? " · quota cooldown" : "";
         return a.id + active + (info.email ? " <" + info.email + ">" : "") + " · " + info.health.status + cool;
       });
       const primary = store.primaryHealth();
       const primaryEmail = await profileAccountEmail();
       const readyStatus = (status: string) => status === "api-key-env" || status === "oauth-refreshable" || status === "gcp-adc";
-      const anyReady = readyStatus(primary.status) || store.list().some(account => readyStatus(store.healthOf(account.id).status));
+      const anyReady = readyStatus(primary.status) || snapshot.accounts.some(account => readyStatus(store.healthOf(account.id).status));
       const legacyHint = anyReady ? undefined : await legacyLoginHint();
+      const selector = snapshot.selector ?? DEFAULT_SELECTOR_STRATEGY;
+      const cooldownMs = snapshot.cooldownMs ?? DEFAULT_COOLDOWN_MS;
 
       ctx.ui.notify(section("Antigravity ACP accounts", [
-        ["Selector", store.selector() + " · cooldown " + Math.round(store.cooldownMs() / 1000) + "s"],
+        ["Selector", selector + " · cooldown " + Math.round(cooldownMs / 1000) + "s"],
         ["Primary profile", primary.status + (primaryEmail ? " <" + primaryEmail + ">" : "")],
         ["Legacy login", legacyHint],
         ...rows.map((row, i) => ["Account " + (i + 1), row] as DisplayField),
