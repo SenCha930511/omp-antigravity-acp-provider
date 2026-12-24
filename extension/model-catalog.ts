@@ -1,8 +1,8 @@
 // Public OMP models are derived only from server-advertised IDs and choices.
 import { EFFORTS, splitLegacyEffort } from "./efforts.ts";
 import type { ModelPromptCache } from "@earendil-works/pi-ai";
-import { KNOWN_MODEL_LIMITS, PROMPT_CACHE_TTL_SECONDS, UNKNOWN_MODEL_LIMITS } from "./runtime/models.ts";
-export { EFFORTS, splitLegacyEffort };
+import { KNOWN_MODEL_LIMITS, PROMPT_CACHE_TTL_SECONDS, UNKNOWN_MODEL_LIMITS, isKnownGemini1MModel } from "./runtime/models.ts";
+export { EFFORTS, splitLegacyEffort, isKnownGemini1MModel };
 export interface AdvertisedModel {
   modelId: string;
   name: string;
@@ -63,14 +63,6 @@ export function parseThoughtRoute(value: string): { modelId: string; effort: str
   throw new Error("Invalid local ACP thought selector route");
 }
 
-export function isKnownGemini1MModel(id: string): boolean {
-  const base = (splitLegacyEffort(id)?.base ?? id).replace(/^models\//i, "").toLowerCase();
-  if (!base.startsWith("gemini-")) return false;
-  const known = KNOWN_MODEL_LIMITS[base];
-  if (known) return known.contextWindow >= 1_000_000;
-  return /^gemini-pro-agent(?:$|[-/])/.test(base);
-}
-
 // Client-side metadata for the partner models Antigravity advertises besides
 // Gemini. Partner limits come from the same CloudCode-observed table the
 // runtime uses (KNOWN_MODEL_LIMITS, adapted from a community Antigravity bridge plugin;
@@ -80,10 +72,11 @@ export function isKnownGemini1MModel(id: string): boolean {
 export function knownModelMetadata(id: string): { contextWindow: number; maxTokens: number } | undefined {
   // Pricing normalizes the optional "models/" alias prefix too; keep the
   // known partner limits consistent with the ID the server may advertise.
-  const base = (splitLegacyEffort(id)?.base ?? id).replace(/^models\//i, "");
-  const known = KNOWN_MODEL_LIMITS[base.toLowerCase()];
+  const exact = id.replace(/^models\//i, "").toLowerCase();
+  const base = (splitLegacyEffort(id)?.base ?? id).replace(/^models\//i, "").toLowerCase();
+  const known = KNOWN_MODEL_LIMITS[id.toLowerCase()] ?? KNOWN_MODEL_LIMITS[exact] ?? KNOWN_MODEL_LIMITS[base];
   if (known) return known;
-  if (isKnownGemini1MModel(id)) return { contextWindow: 1_000_000, maxTokens: 65_536 };
+  if (isKnownGemini1MModel(id)) return { contextWindow: 1_048_576, maxTokens: 65_536 };
   return undefined;
 }
 

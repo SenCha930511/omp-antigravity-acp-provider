@@ -168,7 +168,7 @@ async function main(): Promise<void> {
 
 	let mux: AcpMuxServer;
 	const stderr = new BoundedStderrTail(STDERR_LIMIT, {
-		onLine: (line) => mux?.broadcastStderrLine(line.slice(0, SHARED_DAEMON_STDERR_LINE_MAX_BYTES)),
+		onLine: (line) => mux?.broadcastStderrLine(truncateUtf8(line, SHARED_DAEMON_STDERR_LINE_MAX_BYTES)),
 	});
 	let ready = false;
 	let shuttingDown = false;
@@ -181,6 +181,7 @@ async function main(): Promise<void> {
 	try {
 		agent = spawnUpstreamAgent(parsed.command, parsed.commandArgs, parsed.cwd);
 	} catch (error) {
+		if (socketPath && path.dirname(socketPath) !== daemonDir) removeDaemonSocket(socketPath);
 		writeStartupError(errorPath, error instanceof Error ? error.message : String(error));
 		process.exit(64);
 		return;
@@ -373,8 +374,12 @@ async function main(): Promise<void> {
 							pid: process.pid,
 							...(agent.pid === undefined ? {} : { upstreamPid: agent.pid }),
 						})}\n`;
-						socket.end(reply, () => shutdown(0));
-						setImmediate(() => shutdown(0));
+						const fallback = setTimeout(() => shutdown(0), 100);
+						fallback.unref();
+						socket.end(reply, () => {
+							clearTimeout(fallback);
+							shutdown(0);
+						});
 						return;
 					}
 					if (control !== undefined) {
@@ -485,6 +490,19 @@ async function main(): Promise<void> {
 	} else {
 		server.listen(0, "127.0.0.1", onListening);
 	}
+}
+
+function truncateUtf8(text: string, maxBytes: number): string {
+	if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+	let used = 0;
+	let end = 0;
+	for (const ch of text) {
+		const size = Buffer.byteLength(ch, "utf8");
+		if (used + size > maxBytes) break;
+		used += size;
+		end += ch.length;
+	}
+	return text.slice(0, end);
 }
 
 void main();

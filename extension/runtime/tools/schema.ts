@@ -208,7 +208,7 @@ function translateUnicodeEscapes(source: string): string | undefined {
 // (BEL), `\A`, `\z`, `\K`, `\Q…\E`, `\e` change or lose their meaning. A
 // digit is never safe (RE2 reads octal, JavaScript reads a backreference), and
 // a lone trailing backslash is invalid in both engines.
-const RE2_SAFE_ESCAPE_LETTERS = new Set(["f", "n", "r", "t", "v", "d", "D", "s", "S", "w", "W", "b", "B", "x", "0"]);
+const RE2_SAFE_ESCAPE_LETTERS = new Set(["f", "n", "r", "t", "v", "d", "D", "s", "S", "w", "W", "b", "B", "x"]);
 
 // Lookaheads `(?=` / `(?!` and lookbehinds `(?<=` / `(?<!` have no RE2 form.
 // `(?<name>` groups are fine and stay. Go also rejects `\b`/`\B` inside a
@@ -236,6 +236,10 @@ function isRE2Safe(source: string): boolean {
 				}
 				if (!/^[0-9a-fA-F]{2}/.test(source.slice(index + 1))) return false;
 				index += 2;
+				continue;
+			}
+			if (next === "0") {
+				if (/[0-7]/.test(source[index + 1] ?? "")) return false;
 				continue;
 			}
 			if (/[a-zA-Z0-9]/u.test(next) && !RE2_SAFE_ESCAPE_LETTERS.has(next)) return false;

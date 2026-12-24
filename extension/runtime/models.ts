@@ -65,13 +65,28 @@ export const KNOWN_MODEL_LIMITS: Readonly<Record<string, { contextWindow: number
 	"gpt-oss-120b-medium": { contextWindow: 131_072, maxTokens: 32_768 },
 });
 
+const GEMINI_PRO_AGENT_PATTERN = /^gemini-pro-agent(?:$|[-/])/;
+
+export function isKnownGemini1MModel(id: string): boolean {
+	const exact = id.replace(/^models\//iu, "").toLowerCase();
+	const base = (splitLegacyEffort(id)?.base ?? id).replace(/^models\//iu, "").toLowerCase();
+	if (!base.startsWith("gemini-")) return false;
+	const known = KNOWN_MODEL_LIMITS[exact] ?? KNOWN_MODEL_LIMITS[base];
+	if (known) return known.contextWindow >= 1_000_000;
+	return GEMINI_PRO_AGENT_PATTERN.test(base);
+}
+
 /** Resolve limits for a possibly effort-suffixed model ID. gpt-oss-120b-medium
  * is itself a catalog ID, so the exact ID wins before stripping the suffix.
  * The same normalization the catalog uses (all effort suffixes, the models/
  * alias) keeps both consumers answering identically for one ID. */
 export function modelLimits(id: string): { contextWindow: number; maxTokens: number } {
-	const base = (splitLegacyEffort(id)?.base ?? id).replace(/^models\//iu, "");
-	return KNOWN_MODEL_LIMITS[id.toLowerCase()] ?? KNOWN_MODEL_LIMITS[base.toLowerCase()] ?? UNKNOWN_MODEL_LIMITS;
+	const exact = id.replace(/^models\//iu, "").toLowerCase();
+	const base = (splitLegacyEffort(id)?.base ?? id).replace(/^models\//iu, "").toLowerCase();
+	const known = KNOWN_MODEL_LIMITS[id.toLowerCase()] ?? KNOWN_MODEL_LIMITS[exact] ?? KNOWN_MODEL_LIMITS[base];
+	if (known) return known;
+	if (GEMINI_PRO_AGENT_PATTERN.test(base)) return { contextWindow: 1_048_576, maxTokens: 65_536 };
+	return UNKNOWN_MODEL_LIMITS;
 }
 type Effort = "low" | "medium" | "high";
 type Variants = Partial<Record<Effort, string>>;
@@ -131,9 +146,12 @@ export function projectModels(models: readonly AcpModelInfo[]): (Model<typeof AP
 		if (group && Object.keys(group.variants).length >= 2) {
 			if (emittedGroups.has(key!)) continue;
 			emittedGroups.add(key!);
+			const canonical = canonicalId(group.name, group.variants);
+			if (emittedIds.has(canonical)) continue;
+			emittedIds.add(canonical);
 			for (const member of group.members) emittedIds.add(member.modelId.trim());
 			projected.push(
-				reasoningModel(canonicalId(group.name, group.variants), group.name, group.variants),
+				reasoningModel(canonical, group.name, group.variants),
 			);
 			continue;
 		}

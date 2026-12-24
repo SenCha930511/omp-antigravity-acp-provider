@@ -130,6 +130,10 @@ function shutdown(_reason, exitCode) {
 	} catch {
 		// Agent input already closed.
 	}
+	if (!agent.pid) {
+		process.exit(exitCode);
+		return;
+	}
 	signalAgent("SIGTERM");
 	hardKillTimer = setTimeout(() => {
 		void signalAgent("SIGKILL").finally(() => process.exit(exitCode));

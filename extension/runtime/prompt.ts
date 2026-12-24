@@ -237,8 +237,8 @@ const PRUNED_TOOL_PLACEHOLDER = "[tool result pruned by OMP]";
 
 function isPrunedToolResult(message: { role: string }): boolean {
   if (message.role !== "toolResult") return false;
-  const marker = Reflect.get(message, "prunedAt");
-  return typeof marker === "number" && Number.isFinite(marker);
+  const descriptor = Object.getOwnPropertyDescriptor(message, "prunedAt");
+  return typeof descriptor?.value === "number" && Number.isFinite(descriptor.value);
 }
 
 // OMP keeps a prune marker where the tool result was. The old text must not be
@@ -508,8 +508,7 @@ interface RequestSplit {
 function inProgressText(kind: PromptKind): string {
   if (kind === "ephemeral") {
     return "This request is already in progress; the history includes prior assistant actions and tool results. " +
-      "Continue from those results rather than restarting completed work; do not replay earlier tool calls automatically. " +
-      EPHEMERAL_NO_TOOLS_TEXT + "\n\n";
+      "Continue from those results rather than restarting completed work; do not replay earlier tool calls automatically.\n\n";
   }
   return "This request is already in progress; the history includes prior assistant actions and tool results. " +
     "Continue from those results rather than restarting completed work; do not replay earlier tool calls automatically, " +
@@ -766,12 +765,19 @@ function historyRecordItems(
             if (offset < text.length) flush();
           }
         } else {
+          const rawBlockBytes = Buffer.byteLength(safeJson(block), "utf8");
+          if (current.length && currentBytes + rawBlockBytes + 1 > HISTORY_RECORD_CHUNK_BYTES) {
+            flush();
+          }
           current.push(block);
+          currentBytes += rawBlockBytes + (current.length > 1 ? 1 : 0);
         }
       }
       flush();
       const chunks: RecordItem[] = [];
-      for (const part of parts) {
+      const queue = [...parts];
+      while (queue.length > 0) {
+        const part = queue.shift()!;
         const partImages: TransferBlock[] = [];
         const partAttachments: number[] = [];
         for (const block of part) {
@@ -782,7 +788,33 @@ function historyRecordItems(
           partAttachments.push(block.attachment);
         }
         const candidate = { ...record, content: part };
-        chunks.push(make(candidate, partImages, partAttachments));
+        let json: string;
+        try {
+          json = serializeRecord(candidate, framing.envelopeBytes);
+        } catch (splitError) {
+          const splitMessage = splitError instanceof Error ? splitError.message : "";
+          if (!splitMessage.includes("Maximum context length exceeded")) throw splitError;
+          if (part.length > 1) {
+            const mid = Math.ceil(part.length / 2);
+            queue.unshift(part.slice(0, mid), part.slice(mid));
+            continue;
+          }
+          const only = part[0];
+          if (only?.type === "text" && typeof only.text === "string" && only.text.length > 1) {
+            const rawBytes = Buffer.byteLength(only.text, "utf8");
+            const limit = Math.max(1, Math.floor(rawBytes * 0.8));
+            const span = takeTextChunkSpan(only.text, limit, 0);
+            if (span.end > 0 && span.end < only.text.length) {
+              queue.unshift(
+                [{ ...only, text: only.text.slice(0, span.end) }],
+                [{ ...only, text: only.text.slice(span.end) }],
+              );
+              continue;
+            }
+          }
+          throw splitError;
+        }
+        chunks.push(make(candidate, partImages, partAttachments, json));
       }
       return chunks;
     }

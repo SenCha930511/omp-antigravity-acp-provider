@@ -82,13 +82,15 @@ export interface ManagedAgyCliOptions {
 let nextUpdateCheckAt = 0;
 let backgroundUpdate: Promise<void> | undefined;
 let backgroundUpdateError: string | undefined;
-let latestManifest: { key: string; manifest: ManagedAgyCliManifest; checkedAt: number } | undefined;
+const latestManifest = new Map<string, { manifest: ManagedAgyCliManifest; checkedAt: number }>();
+let cachedHostMuslLinux: boolean | undefined;
 
 export function isMuslLinux(platform: NodeJS.Platform = process.platform): boolean {
 	if (platform !== "linux" || process.platform !== "linux") return false;
-	if (fs.existsSync("/etc/alpine-release")) return true;
+	if (cachedHostMuslLinux !== undefined) return cachedHostMuslLinux;
 	const report = process.report?.getReport() as { header?: { glibcVersionRuntime?: string } } | undefined;
-	return !report?.header?.glibcVersionRuntime;
+	cachedHostMuslLinux = fs.existsSync("/etc/alpine-release") || !report?.header?.glibcVersionRuntime;
+	return cachedHostMuslLinux;
 }
 
 export function managedAgyCliPlatformKey(
@@ -352,15 +354,16 @@ async function readBoundedText(response: Response, maxBytes: number): Promise<st
 async function fetchManifest(options: ManagedAgyCliOptions, force: boolean): Promise<ManagedAgyCliManifest> {
 	const key = optionsKey(options);
 	const now = optionsNow(options);
-	if (!force && latestManifest?.key === key && now - latestManifest.checkedAt < UPDATE_CHECK_INTERVAL_MS) {
-		return latestManifest.manifest;
+	const cached = latestManifest.get(key);
+	if (!force && cached && now - cached.checkedAt < UPDATE_CHECK_INTERVAL_MS) {
+		return cached.manifest;
 	}
 	const url = `${AGY_CLI_MANIFEST_BASE_URL}/${key}.json`;
 	const fetchImpl = options.fetch ?? globalThis.fetch;
 	const response = await fetchImpl(url, { signal: AbortSignal.timeout(MANIFEST_TIMEOUT_MS) });
 	if (!response.ok) throw new Error(`Antigravity CLI manifest for ${key} returned HTTP ${response.status}`);
 	const manifest = parseManifest(await readBoundedText(response, MANIFEST_MAX_BYTES), key);
-	latestManifest = { key, manifest, checkedAt: now };
+	latestManifest.set(key, { manifest, checkedAt: now });
 	return manifest;
 }
 
@@ -657,17 +660,29 @@ function pruneVersions(root: string, current: ManagedAgyCliInstallRecord, previo
 	}
 }
 
-function updateCheckedAt(root: string, record: ManagedAgyCliInstallRecord, options: ManagedAgyCliOptions): void {
+async function updateCheckedAt(root: string, record: ManagedAgyCliInstallRecord, options: ManagedAgyCliOptions): Promise<void> {
 	const checkedAt = new Date(optionsNow(options)).toISOString();
 	if (record.checkedAt === checkedAt) return;
-	writeInstallRecord(root, { ...record, checkedAt });
+	await withInstallLock(root, async () => {
+		const fresh = readInstallRecord(root);
+		if (
+			!fresh ||
+			fresh.version !== record.version ||
+			fresh.url !== record.url ||
+			fresh.sha512 !== record.sha512 ||
+			fresh.payloadDir !== record.payloadDir
+		) {
+			return;
+		}
+		writeInstallRecord(root, { ...fresh, checkedAt });
+	});
 }
 
 async function installManifestVersion(
 	manifest: ManagedAgyCliManifest,
 	options: ManagedAgyCliOptions,
 	onProgress?: (message: string) => void,
-): Promise<{ version: string; changed: boolean; binary: string }> {
+): Promise<{ version: string; changed: boolean; binary: string; record: ManagedAgyCliInstallRecord }> {
 	const root = managedAgyCliRoot(optionsHome(options));
 	const platform = optionsPlatform(options);
 	const key = optionsKey(options);
@@ -683,15 +698,17 @@ async function installManifestVersion(
 				current.record.sha512 === manifest.sha512 &&
 				current.record.platform === key;
 			if (sameArtifact && await verifyInstallIntegrity(current)) {
-				writeInstallRecord(root, { ...current.record, checkedAt: nowIso });
-				pruneVersions(root, current.record, previousRecord);
-				return { version: manifest.version, changed: false, binary: current.binary };
+				const updatedRecord = { ...current.record, checkedAt: nowIso };
+				writeInstallRecord(root, updatedRecord);
+				pruneVersions(root, updatedRecord, previousRecord);
+				return { version: manifest.version, changed: false, binary: current.binary, record: updatedRecord };
 			}
 			if (comparison > 0) {
 				if (await verifyInstallIntegrity(current)) {
-					writeInstallRecord(root, { ...current.record, checkedAt: nowIso });
-					pruneVersions(root, current.record, previousRecord);
-					return { version: current.record.version, changed: false, binary: current.binary };
+					const updatedRecord = { ...current.record, checkedAt: nowIso };
+					writeInstallRecord(root, updatedRecord);
+					pruneVersions(root, updatedRecord, previousRecord);
+					return { version: current.record.version, changed: false, binary: current.binary, record: updatedRecord };
 				}
 				throw new Error(
 					`Managed agy CLI ${current.record.version} is damaged and newer than the manifest version ${manifest.version}. ` +
@@ -761,7 +778,7 @@ async function installManifestVersion(
 				throw error;
 			}
 			pruneVersions(root, record, previousRecord);
-			return { version: manifest.version, changed: true, binary };
+			return { version: manifest.version, changed: true, binary, record };
 		} finally {
 			fs.rmSync(staging, { recursive: true, force: true });
 		}
@@ -771,7 +788,6 @@ async function installManifestVersion(
 function scheduleBackgroundUpdate(root: string, options: ManagedAgyCliOptions): void {
 	const now = optionsNow(options);
 	if (backgroundUpdate || now < nextUpdateCheckAt) return;
-	nextUpdateCheckAt = now + UPDATE_CHECK_INTERVAL_MS;
 	const update = (async () => {
 		backgroundUpdateError = undefined;
 		const manifest = await fetchManifest(options, true);
@@ -780,7 +796,8 @@ function scheduleBackgroundUpdate(root: string, options: ManagedAgyCliOptions): 
 			const comparison = compareRuntimeVersions(current.record.version, manifest.version);
 			if (comparison > 0) {
 				if (await verifyInstallIntegrity(current)) {
-					updateCheckedAt(root, current.record, options);
+					await updateCheckedAt(root, current.record, options);
+					nextUpdateCheckAt = optionsNow(options) + UPDATE_CHECK_INTERVAL_MS;
 					return;
 				}
 				throw new Error(
@@ -794,11 +811,13 @@ function scheduleBackgroundUpdate(root: string, options: ManagedAgyCliOptions): 
 				current.record.sha512 === manifest.sha512 &&
 				await verifyInstallIntegrity(current)
 			) {
-				updateCheckedAt(root, current.record, options);
+				await updateCheckedAt(root, current.record, options);
+				nextUpdateCheckAt = optionsNow(options) + UPDATE_CHECK_INTERVAL_MS;
 				return;
 			}
 		}
 		await installManifestVersion(manifest, options);
+		nextUpdateCheckAt = optionsNow(options) + UPDATE_CHECK_INTERVAL_MS;
 	})().catch((error: unknown) => {
 		backgroundUpdateError = error instanceof Error ? error.message : String(error);
 	}).finally(() => {
@@ -820,15 +839,14 @@ export async function ensureManagedAgyCli(
 		return resolved;
 	}
 	const manifest = await fetchManifest(options, true);
-	await installManifestVersion(manifest, options, onProgress);
-	const installed = await resolveVerifiedManagedAgyCli(options);
-	if (!installed) {
-		throw new Error(resolveManagedAgyCli(options)
-			? "The managed agy CLI failed integrity verification after installation. Run /antigravity-acp update to repair it."
-			: 'The managed agy CLI is still missing after installation. Run /antigravity-acp update to install it, or set runtimeSource to "auto".');
-	}
-	onProgress?.(`Antigravity CLI ${installed.version} is ready.`);
-	return installed;
+	const installed = await installManifestVersion(manifest, options, onProgress);
+	const verified: ResolvedManagedAgyCli = {
+		version: installed.version,
+		binary: installed.binary,
+		record: installed.record,
+	};
+	onProgress?.(`Antigravity CLI ${verified.version} is ready.`);
+	return verified;
 }
 
 export async function checkManagedAgyCliUpdate(
@@ -856,7 +874,8 @@ export async function updateManagedAgyCli(
 ): Promise<{ version: string; changed: boolean; binary: string }> {
 	const manifest = await fetchManifest(options, true);
 	onProgress?.(`Verified Antigravity CLI manifest for ${manifest.version}.`);
-	return installManifestVersion(manifest, options, onProgress);
+	const { version, changed, binary } = await installManifestVersion(manifest, options, onProgress);
+	return { version, changed, binary };
 }
 
 export function inspectManagedAgyCli(options: ManagedAgyCliOptions = {}): ManagedAgyCliSetupStatus {
@@ -867,7 +886,7 @@ export function inspectManagedAgyCli(options: ManagedAgyCliOptions = {}): Manage
 	} catch {
 		key = undefined;
 	}
-	const cached = key !== undefined && latestManifest?.key === key ? latestManifest.manifest : undefined;
+	const cached = key !== undefined ? latestManifest.get(key)?.manifest : undefined;
 	const installedVersion = resolved?.version;
 	const approvedVersion = cached?.version;
 	return {

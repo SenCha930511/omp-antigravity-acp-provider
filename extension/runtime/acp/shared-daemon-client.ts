@@ -325,6 +325,10 @@ async function ensureDaemonConnected(
 		applyDefaultTlsEnvironment(applyAcpProxyEnvironment(options.env ?? process.env)),
 		options.credentialStorage ?? {},
 	);
+	if (options.accountGeminiHome) {
+		env.GEMINI_HOME = options.accountGeminiHome;
+		env.AGY_ACP_FORCE_FILE_STORAGE = "1";
+	}
 	if (env.AGY_CLI_DISABLE_AUTO_UPDATE === undefined) {
 		env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
 	}
@@ -371,7 +375,12 @@ async function ensureDaemonConnected(
 				}
 			}
 			signal.throwIfAborted();
-			await forceStopPidTree(current.upstreamPid, current.upstreamStartId, signal);
+			await forceStopPidTree(
+				current.upstreamPid,
+				current.upstreamStartId,
+				signal,
+				"Shared Antigravity ACP process is still running. Close it and retry.",
+			);
 			signal.throwIfAborted();
 			removeStaleMetadata(metadataPath, current);
 		} else if (process.platform !== "win32") {
@@ -473,7 +482,12 @@ async function waitForPidExit(pid: number | undefined, timeoutMs: number): Promi
 	return !isPidAlive(pid);
 }
 
-async function forceStopPidTree(pid: number | undefined, startId: string | undefined, signal?: AbortSignal): Promise<boolean> {
+async function forceStopPidTree(
+	pid: number | undefined,
+	startId: string | undefined,
+	signal?: AbortSignal,
+	stillRunningMessage = "Shared Antigravity ACP process is still running; credentials were not removed. Close it and retry logout.",
+): Promise<boolean> {
 	if (!pid) return false;
 	const ownership = await processOwnership(pid, startId);
 	signal?.throwIfAborted();
@@ -483,7 +497,7 @@ async function forceStopPidTree(pid: number | undefined, startId: string | undef
 	}
 	await signalProcessTree(pid, "SIGKILL");
 	if (!await waitForPidExit(pid, FORCE_KILL_WAIT_MS) && await processOwnership(pid, startId) !== "gone") {
-		throw new Error("Shared Antigravity ACP process is still running; credentials were not removed. Close it and retry logout.");
+		throw new Error(stillRunningMessage);
 	}
 	return true;
 }
@@ -586,6 +600,7 @@ export class SharedDaemonTransport implements AntigravityTransport {
 	private settled = false;
 	private closing?: Promise<void>;
 	private closedByCaller = false;
+	private outputClosed = false;
 
 	private socket?: net.Socket;
 	private connectedDaemonPid?: number;
@@ -626,6 +641,7 @@ export class SharedDaemonTransport implements AntigravityTransport {
 				this.pendingWrites.push(chunk);
 			},
 			close: async () => {
+				this.outputClosed = true;
 				if (this.fallbackWriter) {
 					await this.fallbackWriter.close().catch(() => undefined);
 					return;
@@ -787,6 +803,9 @@ export class SharedDaemonTransport implements AntigravityTransport {
 				if (connected.socket.destroyed || !connected.socket.writable) break;
 				connected.socket.write(chunk);
 			}
+			if (this.outputClosed && !connected.socket.destroyed) {
+				connected.socket.end();
+			}
 		} catch (error) {
 			if (this.closedByCaller || this.settled) {
 				this.closeInput();
@@ -813,6 +832,9 @@ export class SharedDaemonTransport implements AntigravityTransport {
 			this.fallbackWriter = writer;
 			for (const chunk of this.pendingWrites.splice(0)) {
 				void writer.write(chunk).catch(() => undefined);
+			}
+			if (this.outputClosed) {
+				void writer.close().catch(() => undefined);
 			}
 			const reader = direct.input.getReader();
 			void (async () => {
