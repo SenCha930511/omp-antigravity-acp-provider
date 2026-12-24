@@ -639,6 +639,19 @@ function wantsManualLogin(): boolean {
 	return process.platform === "linux" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY;
 }
 
+function isRefreshableCliTokenBytes(bytes: Buffer): boolean {
+	try {
+		const parsed: unknown = JSON.parse(bytes.toString("utf8"));
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+		const token = (parsed as Record<string, unknown>).token;
+		if (!token || typeof token !== "object" || Array.isArray(token)) return false;
+		const refreshToken = (token as Record<string, unknown>).refresh_token;
+		return typeof refreshToken === "string" && refreshToken.length > 0;
+	} catch {
+		return false;
+	}
+}
+
 /** Copies an isolated profile/account CLI token into both ACP app-data trees
  * (the legacy `<home>/antigravity-acp` and agy 1.6+ `<home>/.gemini/antigravity-acp`).
  * Skips targets newer than the source so a refresh written by the server is not
@@ -648,57 +661,108 @@ export function syncAntigravityAccountCliToken(geminiHome: string, options: { re
 	const respectLogoutMarker = options.respectLogoutMarker === true;
 	const loggedOut = () => respectLogoutMarker && directories.some(directory => isAntigravityLoggedOut(directory));
 	if (loggedOut()) return false;
-	const source = resolveAntigravityAccountCliTokenSource(geminiHome);
-	let sourceMtimeMs: number;
-	let token: Buffer;
-	try {
-		const stat = fs.statSync(source);
-		if (!stat.isFile()) return false;
-		sourceMtimeMs = stat.mtimeMs;
-		token = fs.readFileSync(source);
-	} catch {
-		return false;
-	}
-	let copied = false;
+	const regularStat = (file: string): fs.Stats | undefined => {
+		try {
+			const stat = fs.statSync(file);
+			return stat.isFile() ? stat : undefined;
+		} catch {
+			return undefined;
+		}
+	};
 	const installed: string[] = [];
 	const removeInstalled = () => {
 		for (const installedTarget of installed) {
-			try { fs.rmSync(installedTarget, { force: true }); } catch { /* Best effort. */ }
+			try { fs.rmSync(installedTarget, { force: true }); } catch {}
 		}
 		installed.length = 0;
 	};
-	for (const directory of directories) {
-		if (loggedOut()) {
-			removeInstalled();
-			return false;
-		}
-		const target = join(directory, "antigravity-oauth-token");
+	const writeTokenAtomic = (directory: string, target: string, bytes: Buffer, stat: fs.Stats): boolean => {
+		fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+		const temporary = `${target}.${randomUUID()}.tmp`;
 		try {
-			if (fs.statSync(target).mtimeMs >= sourceMtimeMs) continue;
-		} catch { /* A missing target is always replaced. */ }
-		try {
-			fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-			const temporary = `${target}.${randomUUID()}.tmp`;
-			try {
-				fs.writeFileSync(temporary, token, { mode: 0o600 });
-				fs.renameSync(temporary, target);
-				installed.push(target);
-				copied = true;
-				// Logout writes its marker before deleting credentials. If it
-				// landed while this copy was in flight, the marker wins and every
-				// file installed by this sync is removed.
-				if (loggedOut()) {
-					removeInstalled();
-					return false;
-				}
-			} finally {
-				fs.rmSync(temporary, { force: true });
+			fs.writeFileSync(temporary, bytes, { mode: 0o600 });
+			try { fs.utimesSync(temporary, stat.atime, stat.mtime); } catch {}
+			fs.renameSync(temporary, target);
+			installed.push(target);
+			if (loggedOut()) {
+				removeInstalled();
+				return false;
 			}
-		} catch { /* Verification below reports a missing login. */ }
+			return true;
+		} finally {
+			fs.rmSync(temporary, { force: true });
+		}
+	};
+	const source = resolveAntigravityAccountCliTokenSource(geminiHome);
+	let sourceStat: fs.Stats | undefined;
+	let token: Buffer | undefined;
+	try {
+		const stat = fs.statSync(source);
+		if (stat.isFile()) {
+			sourceStat = stat;
+			token = fs.readFileSync(source);
+		}
+	} catch {}
+	let copied = false;
+	if (sourceStat !== undefined && token !== undefined) {
+		for (const directory of directories) {
+			if (loggedOut()) {
+				removeInstalled();
+				return false;
+			}
+			const target = join(directory, "antigravity-oauth-token");
+			try {
+				const targetStat = fs.statSync(target);
+				if (targetStat.mtimeMs > sourceStat.mtimeMs) continue;
+				if (targetStat.mtimeMs === sourceStat.mtimeMs && fs.readFileSync(target).equals(token)) continue;
+			} catch {}
+			try {
+				if (!writeTokenAtomic(directory, target, token, sourceStat)) return false;
+				copied = true;
+			} catch {}
+		}
 	}
 	if (loggedOut()) {
 		removeInstalled();
 		return false;
+	}
+	const legacyAcpDir = directories[0]!;
+	const homeAcpDir = directories[1]!;
+	const legacyAcpToken = join(legacyAcpDir, "antigravity-oauth-token");
+	const homeAcpToken = join(homeAcpDir, "antigravity-oauth-token");
+	const readEntry = (dir: string, file: string) => {
+		const stat = regularStat(file);
+		if (!stat) return undefined;
+		try {
+			const bytes = fs.readFileSync(file);
+			return { dir, file, stat, bytes, valid: isRefreshableCliTokenBytes(bytes) };
+		} catch {
+			return undefined;
+		}
+	};
+	const legacy = readEntry(legacyAcpDir, legacyAcpToken);
+	const home = readEntry(homeAcpDir, homeAcpToken);
+	type MirrorSide = NonNullable<typeof legacy>;
+	let pair: { src: MirrorSide; dstDir: string; dst: string; dstBytes?: Buffer } | undefined;
+	if (legacy?.valid && !home?.valid) {
+		pair = { src: legacy, dstDir: homeAcpDir, dst: homeAcpToken, dstBytes: home?.bytes };
+	} else if (home?.valid && !legacy?.valid) {
+		pair = { src: home, dstDir: legacyAcpDir, dst: legacyAcpToken, dstBytes: legacy?.bytes };
+	} else if (legacy?.valid && home?.valid) {
+		if (legacy.stat.mtimeMs > home.stat.mtimeMs) {
+			pair = { src: legacy, dstDir: homeAcpDir, dst: homeAcpToken, dstBytes: home.bytes };
+		} else if (home.stat.mtimeMs > legacy.stat.mtimeMs) {
+			pair = { src: home, dstDir: legacyAcpDir, dst: legacyAcpToken, dstBytes: legacy.bytes };
+		}
+	}
+	if (pair && !loggedOut()) {
+		const { src, dstDir, dst, dstBytes } = pair;
+		const unchanged = dstBytes !== undefined && dstBytes.equals(src.bytes);
+		if (!unchanged) {
+			try {
+				if (!writeTokenAtomic(dstDir, dst, src.bytes, src.stat)) return false;
+			} catch {}
+		}
 	}
 	return copied;
 }

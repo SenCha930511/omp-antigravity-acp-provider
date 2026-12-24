@@ -9,6 +9,7 @@ export { MANAGED_AUTH_MARKER, accountAuthMarker, isInvalidAccountAuthMarker, isM
 export { loadConfig, migrateLegacyConfig, savePermissionMode } from "./config.ts";
 export {
   inspectAntigravityAuth,
+  inspectAntigravityCliQuotaAuth,
   hasAntigravityAuth,
   clearAntigravityCredentials,
   clearAntigravityAccountCredentials,
@@ -21,6 +22,7 @@ export {
   resolveAntigravityAccountCliTokenSource,
   resolveAntigravityCliTokenPath,
   resolveAntigravityCliTokenSource,
+  type AntigravityCliQuotaAuth,
 } from "./acp/antigravity.ts";
 export { sessionModes } from "./acp/session-state.ts";
 export { describeCredentialStorage } from "./acp/credential-storage.ts";

@@ -70,6 +70,84 @@ assert.equal(moved.id, accountIdForEmail(email));
 assert.equal(inspectAccountEmail(move.homeOf(moved.id)), email, "credentials moved to the hashed home");
 assert.equal(move.get("pending-1"), undefined, "pending record removed after the move");
 
+const cliPendingHome = move.homeOf("pending-cli");
+const cliEmail = "cli-user@example.com";
+const cliToken = JSON.stringify({
+  id_token: b64url({ alg: "RS256" }) + "." + b64url({ email: cliEmail }) + ".sig",
+  token: { refresh_token: "cli-refresh" },
+});
+fs.mkdirSync(path.join(cliPendingHome, "antigravity-acp"), { recursive: true });
+fs.mkdirSync(path.join(cliPendingHome, ".gemini", "antigravity-acp"), { recursive: true });
+fs.mkdirSync(path.join(cliPendingHome, ".gemini", "antigravity-cli"), { recursive: true });
+fs.writeFileSync(path.join(cliPendingHome, "antigravity-acp", "antigravity-oauth-token"), cliToken);
+fs.writeFileSync(path.join(cliPendingHome, ".gemini", "antigravity-acp", "antigravity-oauth-token"), cliToken);
+fs.writeFileSync(path.join(cliPendingHome, ".gemini", "antigravity-cli", "antigravity-oauth-token"), cliToken);
+const movedCli = move.registerFromHome(cliPendingHome, "pending-cli");
+assert.ok(movedCli, "registerFromHome returns a record for pending CLI account");
+assert.equal(movedCli.id, accountIdForEmail(cliEmail));
+assert.equal(fs.existsSync(path.join(move.homeOf(movedCli.id), "antigravity-acp", "antigravity-oauth-token")), true);
+assert.equal(fs.existsSync(path.join(move.homeOf(movedCli.id), ".gemini", "antigravity-acp", "antigravity-oauth-token")), true);
+assert.equal(fs.existsSync(path.join(move.homeOf(movedCli.id), ".gemini", "antigravity-cli", "antigravity-oauth-token")), true);
+assert.equal(fs.existsSync(path.join(cliPendingHome, "antigravity-acp")), false, "pending antigravity-acp moved completely");
+assert.equal(fs.existsSync(path.join(cliPendingHome, ".gemini")), false, "pending .gemini moved completely");
+if (process.platform !== "win32") {
+	assert.equal(fs.statSync(move.homeOf(movedCli.id)).mode & 0o777, 0o700, "targetHome created with 0700 mode");
+}
+
+// Trailing path.sep matching targetHome must not self-delete credentials.
+const trailingHome = move.homeOf(movedCli.id) + path.sep;
+const reRegistered = move.registerFromHome(trailingHome, "pending-trailing");
+assert.equal(reRegistered?.id, movedCli.id);
+assert.equal(fs.existsSync(path.join(move.homeOf(movedCli.id), ".gemini", "antigravity-acp", "antigravity-oauth-token")), true);
+assert.equal(fs.existsSync(path.join(move.homeOf(movedCli.id), "antigravity-acp", "antigravity-oauth-token")), true);
+
+// Pending home with only .gemini clears stale targetHome/antigravity-acp/logged-out.
+const staleLogoutEmail = "stale-logout@example.com";
+const staleLogoutId = accountIdForEmail(staleLogoutEmail);
+const staleTarget = move.homeOf(staleLogoutId);
+fs.mkdirSync(path.join(staleTarget, "antigravity-acp"), { recursive: true });
+fs.writeFileSync(path.join(staleTarget, "antigravity-acp", "logged-out"), "{}\n");
+const geminiOnlyPending = move.homeOf("pending-gemini-only");
+const geminiOnlyToken = JSON.stringify({
+	id_token: b64url({ alg: "RS256" }) + "." + b64url({ email: staleLogoutEmail }) + ".sig",
+	token: { refresh_token: "fresh" },
+});
+fs.mkdirSync(path.join(geminiOnlyPending, ".gemini", "antigravity-acp"), { recursive: true });
+fs.writeFileSync(path.join(geminiOnlyPending, ".gemini", "antigravity-acp", "antigravity-oauth-token"), geminiOnlyToken);
+move.register("pending-gemini-only");
+const staleMoved = move.registerFromHome(geminiOnlyPending, "pending-gemini-only");
+assert.equal(staleMoved?.id, staleLogoutId);
+assert.equal(fs.existsSync(path.join(staleTarget, "antigravity-acp", "logged-out")), false, "stale logged-out marker cleared");
+assert.equal(move.get("pending-gemini-only"), undefined, "pending record removed after moving .gemini");
+
+// Existing targetHome/.gemini must be preserved if moving/copying fails.
+const failEmail = "fail-move@example.com";
+const failId = accountIdForEmail(failEmail);
+const failTarget = move.homeOf(failId);
+fs.mkdirSync(path.join(failTarget, ".gemini", "antigravity-acp"), { recursive: true });
+fs.writeFileSync(path.join(failTarget, ".gemini", "antigravity-acp", "antigravity-oauth-token"), "existing-token");
+const failPending = move.homeOf("pending-fail");
+const failPendingToken = JSON.stringify({
+	id_token: b64url({ alg: "RS256" }) + "." + b64url({ email: failEmail }) + ".sig",
+	token: { refresh_token: "new-token" },
+});
+fs.mkdirSync(path.join(failPending, ".gemini", "antigravity-acp"), { recursive: true });
+fs.writeFileSync(path.join(failPending, ".gemini", "antigravity-acp", "antigravity-oauth-token"), failPendingToken);
+move.register("pending-fail");
+const origCpSync = fs.cpSync;
+fs.cpSync = () => { throw new Error("simulated copy failure"); };
+try {
+	move.registerFromHome(failPending, "pending-fail");
+} finally {
+	fs.cpSync = origCpSync;
+}
+assert.equal(
+	fs.readFileSync(path.join(failTarget, ".gemini", "antigravity-acp", "antigravity-oauth-token"), "utf8"),
+	"existing-token",
+	"existing targetHome/.gemini must survive a failed move",
+);
+assert.ok(move.get("pending-fail"), "pending record must be retained when move fails");
+
 
 const delDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-account-del-"));
 const del = new AccountStore(delDir, { now: () => clock });

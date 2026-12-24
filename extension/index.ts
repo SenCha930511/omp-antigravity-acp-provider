@@ -57,7 +57,7 @@ import {
   logoutFollow,
   type OmpCommandContext,
 } from "./auth-sync.ts";
-import { withAccountEnv } from "./account-env.ts";
+import { quotaProbeEnv, withAccountEnv } from "./account-env.ts";
 import { CatalogStore, type ConfiguredCatalogModel } from "./catalog-store.ts";
 import { ensureProviderModelsEnabledInDir } from "./omp-model-whitelist.ts";
 import type { CommandControllerDeps, ToolAuditSummary } from "./commands.ts";
@@ -85,6 +85,7 @@ import {
   createAntigravityProvider,
   isAntigravityLoggedOut,
   isInvalidAccountAuthMarker,
+  inspectAntigravityCliQuotaAuth,
   inspectRuntimeSetup,
   inspectSharedDaemons,
   loadConfig,
@@ -1194,6 +1195,32 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     return promise.finally(() => signal.removeEventListener("abort", settle));
   }
 
+  function mirrorGcpSettingsForCliQuota(home: string): void {
+    const legacyDir = path.join(home, "antigravity-acp");
+    if (isAntigravityLoggedOut(legacyDir)) return;
+    const source = path.join(legacyDir, "settings.json");
+    const targetDir = path.join(home, ".gemini", "antigravity-acp");
+    const target = path.join(targetDir, "settings.json");
+    if (fs.existsSync(target)) return;
+    try {
+      const bytes = fs.readFileSync(source);
+      const parsed: unknown = JSON.parse(bytes.toString("utf8"));
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      const gcp = (parsed as Record<string, unknown>).gcp;
+      if (!gcp || typeof gcp !== "object" || Array.isArray(gcp)) return;
+      const project = (gcp as Record<string, unknown>).project;
+      if (typeof project !== "string" || !project.trim()) return;
+      fs.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+      const temporary = `${target}.${randomUUID()}.tmp`;
+      try {
+        fs.writeFileSync(temporary, bytes, { mode: 0o600 });
+        fs.renameSync(temporary, target);
+      } finally {
+        fs.rmSync(temporary, { force: true });
+      }
+    } catch {}
+  }
+
   async function loadQuotaSnapshot(signal?: AbortSignal): Promise<QuotaSnapshotWithIdentity | undefined> {
     const usingApiKey = Boolean(usableApiKey(process.env.GEMINI_API_KEY));
     const home = currentAccountGeminiHome();
@@ -1210,17 +1237,21 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     const source = plan ? quotaSourceForPlan(plan) : undefined;
     if (!plan || !source) return undefined;
     if (source.kind === "cli") {
-      // The probe runs agy against the isolated antigravity-acp profile. A
-      // CLI-only login reaches that profile only through this token sync, which
-      // prepareRuntime runs after an ACP login check or during sign-in; without
-      // it here, every probe would start agy's interactive sign-in instead of
-      // reporting quota.
-      // This read already bypassed the report cache and will query the new
-      // account. Do not abort its own signal when importing the CLI login.
+      const profileEnv = profileEnvFor(home);
       if (syncAntigravityAccountCliToken(home, { respectLogoutMarker: true })) invalidateWarmup();
+      const cliAuth = inspectAntigravityCliQuotaAuth(home, profileEnv);
+      if (cliAuth === "none") return undefined;
+      if (cliAuth === "gcp-adc") mirrorGcpSettingsForCliQuota(home);
       const email = usingApiKey ? undefined : await antigravityAccountEmail("cli", home).catch(() => undefined);
       if (signal?.aborted || cacheKey !== quotaCacheKey()) return undefined;
-      return { snapshot: await fetchCliQuota(source.cliPath, signal, profileEnvFor(home)), email };
+      return {
+        snapshot: await fetchCliQuota(
+          source.cliPath,
+          signal,
+          quotaProbeEnv(home, profileEnv, { preserveGcpAdc: cliAuth === "gcp-adc" }),
+        ),
+        email,
+      };
     }
     // Quota keeps the local-login credential route: OMP's usage provider has no
     // credential parameter, so an OMP-stored API key is not forwarded here.
