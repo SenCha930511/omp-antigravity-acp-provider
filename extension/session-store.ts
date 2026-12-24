@@ -9,7 +9,6 @@ import type { ImageHistoryCheckpoint } from "./runtime/image-history.ts";
 import type { PrunedHistoryCheckpoint } from "./runtime/pruned-history.ts";
 import { releaseAfter } from "./lock-release.ts";
 import { resolvePiAgentDir } from "./runtime/config.ts";
-import { isCompactionSummaryRoutingId } from "./runtime/routing.ts";
 import { isCanonicalForkMessageId } from "./tool-routing.ts";
 
 export const SESSION_STORE_TTL_MS = 30 * 24 * 60 * 60_000;
@@ -189,9 +188,8 @@ function validHistory(history: SavedBranchHistory): boolean {
 function validRecord(row: SavedSessionRecord): boolean {
   if (!validCheckpoint(row) || typeof row.piSessionId !== "string" || typeof row.cwd !== "string") return false;
   const dir = row.ompDirectory;
-  if (dir === undefined) return row.ompForkUnconfirmed === undefined || !isCompactionSummaryRoutingId(row.piSessionId);
+  if (dir === undefined) return true;
   return !!dir && dir.version === 1 && typeof dir.revision === "string" && UUID.test(dir.revision) &&
-    !isCompactionSummaryRoutingId(row.piSessionId) &&
     validHistory(dir.active) && Array.isArray(dir.parked) && dir.parked.length <= PARKED_CAPACITY &&
     dir.parked.every(branch => validCheckpoint(branch) && validHistory(branch.history));
 }
@@ -326,7 +324,7 @@ export class AcpSessionStore {
       const rows = await this.read();
       const row = rows.find(value => value.piSessionId === id);
       if (!row || ambiguousRoutes(rows).has(id)) return;
-      if (!row.ompDirectory && (!migrate || isCompactionSummaryRoutingId(id))) {
+      if (!row.ompDirectory && !migrate) {
         if (Date.now() - row.lastActive <= SESSION_STORE_TTL_MS) return row;
         this.notifyRemoved(id);
         return;
@@ -441,9 +439,8 @@ export class AcpSessionStore {
       if (!validRecord(captured)) throw new Error("Invalid or unsupported ACP session registry record; refusing to overwrite it");
       const evicted: SavedSessionRecord[] = [];
       records.push(captured);
+      records.sort((a, b) => b.lastActive - a.lastActive);
       if (records.length > SESSION_STORE_CAPACITY) {
-        records.sort((a, b) => Number(isCompactionSummaryRoutingId(a.piSessionId)) -
-          Number(isCompactionSummaryRoutingId(b.piSessionId)) || b.lastActive - a.lastActive);
         for (let i = records.length - 1; records.length > SESSION_STORE_CAPACITY && i >= 0; i--) {
           const candidate = records[i];
           if (candidate === captured) {
@@ -455,7 +452,7 @@ export class AcpSessionStore {
           evicted.push(...records.splice(i, 1));
         }
         if (records.length > SESSION_STORE_CAPACITY) return false;
-      } else records.sort((a, b) => b.lastActive - a.lastActive);
+      }
       await this.write(records);
       if (trim && record.ompDirectory) {
         const retained = captured.ompDirectory!.parked;

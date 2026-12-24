@@ -1,3 +1,14 @@
+// A cancelled request stops waiting without cancelling another caller's
+// runtime installation or catalog discovery.
+export async function waitForPreparation<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
+  const { promise, reject } = Promise.withResolvers<never>();
+  const abort = () => reject(signal.reason);
+  signal.addEventListener("abort", abort, { once: true });
+  if (signal.aborted) abort();
+  try { return await Promise.race([pending, promise]); }
+  finally { signal.removeEventListener("abort", abort); }
+}
+
 export interface SteerTimings {
   /** Longest silent stretch tolerated while waiting for a turn the server cannot cancel. */
   idleMs: number;

@@ -51,7 +51,7 @@ async function handle({ id, method, params = {} }) {
   if (method === "session/new") {
     const created = randomUUID();
     attach(created, [], mcpServers);
-    log({ kind: "new", id: created });
+    log({ kind: "new", id: created, requestId: process.argv[3] || undefined });
     return respond({ sessionId: created, ...selectors });
   }
   if (method === "session/resume" || method === "session/load") {
@@ -99,7 +99,7 @@ async function handle({ id, method, params = {} }) {
       const turn = { label, messageId, tokens: input.length, completed: false };
       session.turns.push(turn);
       appendFileSync(join(state, "requests.jsonl"), JSON.stringify({ sessionId, prompt: params.prompt }) + "\n");
-      log({ kind: "prompt", id: sessionId, label, messageId, hiddenSeed, labels: input.match(/RW_[A-Z0-9_]+/g) ?? [],
+      log({ kind: "prompt", id: sessionId, label, messageId, hiddenSeed, labels: input.match(/RW_[A-Z0-9_]+|CONTINUITY_WARM_\d+/g) ?? [],
         history: params.prompt.some(block => block.resource?.uri?.endsWith(":history")), toolResult: input.includes("PRIVATE_TOOL_RESULT") });
       if (label === "RW_THINKING" || label === "RW_PARTIAL" || label === "RW_ZERO") {
         writeFileSync(file(sessionId), JSON.stringify(session.turns));

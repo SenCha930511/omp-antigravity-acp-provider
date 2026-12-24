@@ -220,19 +220,15 @@ export async function exerciseRewind(source: string | undefined, scenario: "tree
     // A separate OMP transcript has no right to the original route. Its cold
     // rebuild must overflow before any ACP request, compact, then retry once.
     await rpc.command("fork");
+    const coldMain = (await rpc.command("get_state")).data?.sessionId;
+    assert.ok(coldMain);
     const beforeCold = (await rows()).length;
     await rpc.prompt("RW_COLD");
     const cold = (await rows()).slice(beforeCold);
-    const overflow = cold.findIndex(row => row.kind === "adapter-error" && row.requiresCompaction);
-    assert.ok(overflow >= 0, "independent cold replay must actually exceed the default history budget");
-    const counts = cold[overflow].message?.match(/requires (\d+) hidden history seed steps \(safe limit is (\d+)\)/);
-    assert.ok(counts && Number(counts[1]) > 6 && Number(counts[2]) === 6, cold[overflow].message);
-    assert.equal(prompts(cold.slice(0, overflow)).length, 0);
-    const compacted = cold.findIndex(row => row.event === "session_compact");
-    assert.ok(compacted > overflow);
-    const coldId = cold.slice(0, overflow).find(row => row.kind === "new")?.id;
-    assert.ok(coldId && coldId !== a.id && coldId !== b.id);
-    assert.deepEqual(prompts(cold).filter(row => row.id === coldId).map(row => row.label), ["RW_COLD"]);
+    const { ready, overflow } = await rpc.assertColdRecovery(cold, coldMain, "RW_COLD", "RW_LONG_");
+    assert.ok(ready !== a.id && ready !== b.id);
+    const counts = overflow.message?.match(/requires (\d+) hidden history seed steps \(safe limit is (\d+)\)/);
+    assert.ok(counts && Number(counts[1]) > 6 && Number(counts[2]) === 6, overflow.message);
   } catch (error) {
     const recent = (await trace(state)).slice(-50).map(row => [row.event ?? row.kind, row.label ?? row.managed,
       row.id ?? row.sessionId, row.messageId ?? row.message]);

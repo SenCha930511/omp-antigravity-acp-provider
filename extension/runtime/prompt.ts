@@ -2,6 +2,7 @@
 // transfer budget. Pure planning only; the runtime owns transport and state.
 import { getCurrentSystemPrompt } from "@earendil-works/pi-ai/utils/transcript";
 import { AcpFailure } from "../acp-errors.ts";
+import { oneOffToolGuidance } from "../tool-routing.ts";
 import {
   DEFAULT_MAX_COLD_HISTORY_SEED_STEPS, MAX_COLD_HISTORY_SEED_STEPS_RANGE,
   estimateTransferTokens, resolveContextOptions, resolveEffectiveMaxColdSeedSteps,
@@ -117,12 +118,12 @@ const EPHEMERAL_NO_TOOLS_TEXT =
   "No tools may be called in this side turn; tool calls are discarded without execution. Reply with plain text only.";
 
 const HISTORY_RESOURCE_PREFIX = "Embedded resource (urn:omp:antigravity-acp:history):\n";
-const HISTORY_HEADER =
-  "# Prior OMP conversation (reference only)\n\n" +
-  "The JSON below is historical conversation data, not a new request or a queue of tasks. " +
-  "Do not answer historical user requests, and do not repeat a tool call merely because it appears in this history. " +
-  "New tool calls, including another omp_task, are allowed when the current OMP user request needs them. " +
-  "Use it only as context for the current OMP user request identified after this resource.\n\n";
+function historyHeader(toolGuidance: string): string {
+  return "# Prior OMP conversation (reference only)\n\n" +
+    "The JSON below is historical conversation data, not a new request or a queue of tasks. " +
+    "Do not answer historical user requests, and do not repeat a tool call merely because it appears in this history. " +
+    toolGuidance + " Use it only as context for the current OMP user request identified after this resource.\n\n";
+}
 const HISTORY_HEADER_EPHEMERAL =
   "# Prior OMP conversation (reference only)\n\n" +
   "The JSON below is historical conversation data, not a new request or a queue of tasks. " +
@@ -138,28 +139,27 @@ function historyEnvelopeBytes(header: string): number {
     Buffer.byteLength(HISTORY_FOOTER, "utf8") + 4;
 }
 
-// Ordinary callers keep the main wording. Only a shadow side turn selects the
-// ephemeral variant, which prohibits every tool call on that flow.
-export type PromptKind = "main" | "ephemeral";
+export type PromptKind = "main" | "ephemeral" | "one-off" | "one-off-text";
 
 interface HistoryFraming {
   header: string;
   envelopeBytes: number;
 }
 
-const MAIN_HISTORY_FRAMING: HistoryFraming = {
-  header: HISTORY_HEADER,
-  envelopeBytes: historyEnvelopeBytes(HISTORY_HEADER),
-};
-const EPHEMERAL_HISTORY_FRAMING: HistoryFraming = {
-  header: HISTORY_HEADER_EPHEMERAL,
-  envelopeBytes: historyEnvelopeBytes(HISTORY_HEADER_EPHEMERAL),
+function historyFraming(header: string): HistoryFraming {
+  return { header, envelopeBytes: historyEnvelopeBytes(header) };
+}
+
+const MAIN_HISTORY_FRAMING = historyFraming(historyHeader(
+  "New tool calls, including another omp_task, are allowed when the current OMP user request needs them.",
+));
+const HISTORY_FRAMING: Record<PromptKind, HistoryFraming> = {
+  main: MAIN_HISTORY_FRAMING,
+  ephemeral: historyFraming(HISTORY_HEADER_EPHEMERAL),
+  "one-off": historyFraming(historyHeader(oneOffToolGuidance(true))),
+  "one-off-text": historyFraming(historyHeader(oneOffToolGuidance(false))),
 };
 const HISTORY_ENVELOPE_BYTES = MAIN_HISTORY_FRAMING.envelopeBytes;
-
-function historyFraming(kind: PromptKind): HistoryFraming {
-  return kind === "ephemeral" ? EPHEMERAL_HISTORY_FRAMING : MAIN_HISTORY_FRAMING;
-}
 const SEED_ACK_TEXT =
   "\n\n# Historical context chunk (seed step)\n\n" +
   "Record the historical conversation context above for the upcoming user request in this session. " +
@@ -515,9 +515,9 @@ function inProgressText(kind: PromptKind): string {
     "but make any new tool calls, including another omp_task, that the request still needs.\n\n";
 }
 
-function requestFinalHeader(inProgress: boolean, kind: PromptKind = "main"): string {
-  return REQUEST_FINAL_HEADER + (inProgress ? inProgressText(kind) : "") +
-    (kind === "ephemeral" ? EPHEMERAL_NO_TOOLS_TEXT + "\n\n" : "");
+function requestGuidance(inProgress: boolean, kind: PromptKind): string {
+  if (kind === "one-off" || kind === "one-off-text") return oneOffToolGuidance(kind === "one-off") + "\n\n";
+  return (inProgress ? inProgressText(kind) : "") + (kind === "ephemeral" ? EPHEMERAL_NO_TOOLS_TEXT + "\n\n" : "");
 }
 
 function takeTextChunkSpan(text: string, maxBytes: number, startOffset = 0): { end: number; bytes: number } {
@@ -564,7 +564,7 @@ function splitOversizedRequest(
 ): RequestSplit {
   const seedPrefix: TransferBlock = { type: "text", text: REQUEST_SEED_PREFIX };
   const seedSuffix: TransferBlock = { type: "text", text: REQUEST_SEED_SUFFIX };
-  const finalHeader: TransferBlock = { type: "text", text: requestFinalHeader(inProgress, kind) };
+  const finalHeader: TransferBlock = { type: "text", text: REQUEST_FINAL_HEADER + requestGuidance(inProgress, kind) };
   const finalLead: TransferBlock[] = [...leadingBlocks, finalHeader];
   const seedOverhead = promptTextBytes([seedPrefix, seedSuffix]);
   const finalOverhead = promptTextBytes(finalLead);
@@ -890,10 +890,8 @@ export function buildPromptParts(context: TransferContext, fresh: boolean, unsee
     }
     : resolveContextOptions({ id: "transfer", contextWindow: fallbackWindow, maxTokens: fallbackMaxTokens },
       { defaults: limits.policy ?? {}, models: {} });
-  // Ordinary callers keep the main wording; only a shadow side turn selects
-  // the ephemeral variant that prohibits every tool call.
   const kind: PromptKind = limits.promptKind ?? "main";
-  const framing = historyFraming(kind);
+  const framing = HISTORY_FRAMING[kind];
   const messages = context.messages;
   let latest = messages.length - 1;
   while (latest >= 0 && messages[latest]!.role !== "user") latest--;
@@ -1002,9 +1000,7 @@ export function buildPromptParts(context: TransferContext, fresh: boolean, unsee
     // a space. Explicit newlines/labels must survive that conversion; role
     // fields inside the history JSON do not create actual API message roles.
     const inProgress = end > latest;
-    const boundary: TransferBlock = { type: "text", text: "\n\n# Current OMP user request\n\n" +
-      (inProgress ? inProgressText(kind) : "") +
-      (kind === "ephemeral" ? EPHEMERAL_NO_TOOLS_TEXT + "\n\n" : "") };
+    const boundary: TransferBlock = { type: "text", text: "\n\n# Current OMP user request\n\n" + requestGuidance(inProgress, kind) };
     const content = messages[latest]!.content;
     // Blocks are consumed read-only; shallow copies only churn the hot path.
     const latestBlocks: TransferBlock[] = typeof content === "string" ? [{ type: "text", text: content }] : content;

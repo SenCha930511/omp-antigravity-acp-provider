@@ -102,16 +102,33 @@ test("historic and replaceable checkpoint records read without migration", async
   assert.equal(await fs.readFile(file, "utf8"), original);
 }));
 
-test("an unconfirmed fork marker survives checkpoint updates and requires a versioned foreground route", async () => fixture(async file => {
+test("legacy IDs coexist with a restorable main route and gain a branch directory only on commit", async () => fixture(async file => {
+  const main = record("chat"), legacy = record("chat:compact:once"), other = record("compact:old");
+  const raw = JSON.stringify([legacy, main, other]);
+  await fs.writeFile(file, raw);
   const store = new sourceStore.AcpSessionStore(file);
-  const row = { ...record("chat"), ompCheckpointVersion: 2 as const, ompForkUnconfirmed: true as const };
+  assert.equal((await store.readDirectory("chat"))?.acpSessionId, "chat");
+  const previous = await store.readDirectory(legacy.piSessionId);
+  assert.ok(previous?.ompDirectory);
+  assert.equal(await fs.readFile(file, "utf8"), raw);
+  const branch = sourceStore.nextDirectory(previous, { ...legacy, acpSessionId: "branch" });
+  assert.equal(await store.commitDirectory(legacy.piSessionId, previous.ompDirectory.revision, branch), "committed");
+  const reopened = new sourceStore.AcpSessionStore(file);
+  assert.deepEqual(await reopened.get("chat"), main);
+  assert.deepEqual(await reopened.get("compact:old"), other);
+  const saved = await reopened.get(legacy.piSessionId);
+  assert.equal(saved?.acpSessionId, "branch");
+  assert.equal(saved?.ompDirectory?.parked[0]?.acpSessionId, legacy.acpSessionId);
+}));
+
+test("an unconfirmed fork marker survives checkpoint updates and requires a versioned checkpoint", async () => fixture(async file => {
+  const store = new sourceStore.AcpSessionStore(file);
+  const row = { ...record("chat:compact:branch"), ompCheckpointVersion: 2 as const, ompForkUnconfirmed: true as const };
   for (const ompInFlight of [true, false]) {
     await store.save({ ...row, ompInFlight });
-    assert.equal((await store.get("chat"))?.ompForkUnconfirmed, true);
+    assert.equal((await store.get(row.piSessionId))?.ompForkUnconfirmed, true);
   }
-  for (const change of [
-    { ompForkUnconfirmed: false }, { ompCheckpointVersion: undefined }, { piSessionId: "chat:side:mixed:compact:summary" },
-  ]) {
+  for (const change of [{ ompForkUnconfirmed: false }, { ompCheckpointVersion: undefined }]) {
     await fs.writeFile(file, JSON.stringify([{ ...row, ...change }]));
     await assert.rejects(store.list(), /unsupported ACP session registry record/);
   }
@@ -273,15 +290,16 @@ test("all same-directory stores notify when a session is replaced, removed, evic
   assert.equal(notices.some(([id]) => id === "after-detach"), false);
 }));
 
-test("a temporary summary cannot displace a foreground checkpoint from a full registry", async () => fixture(async file => {
+test("a full registry evicts the least recent eligible checkpoint regardless of routing ID", async () => fixture(async file => {
   const now = Date.now();
   const records = Array.from({ length: 256 }, (_, index) => ({
     ...record(`foreground-${index}`), lastActive: now - (256 - index) * 1000,
   }));
   await fs.writeFile(file, JSON.stringify(records));
   const store = new AcpSessionStore(file);
-  const summary = "foreground-255:side:mixed:compact:summary";
-  assert.equal(await store.save({ ...record(summary), lastActive: now }), false);
-  assert.deepEqual(await store.get("foreground-0"), records[0]);
-  assert.equal(await store.get(summary), undefined, "retire the temporary row before evicting any foreground state");
+  const newest = { ...record("foreground-255:compact:branch"), lastActive: now };
+  assert.equal(await store.save(newest), true);
+  assert.equal(await store.get("foreground-0"), undefined);
+  assert.deepEqual(await store.get("foreground-255"), records[255]);
+  assert.deepEqual(await store.get(newest.piSessionId), newest);
 }));
