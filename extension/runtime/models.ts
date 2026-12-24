@@ -136,16 +136,24 @@ export function projectModels(models: readonly AcpModelInfo[]): (Model<typeof AP
 
 	const emittedGroups = new Set<string>();
 	const emittedIds = new Set<string>();
+	const canonicalGroupKeys = new Map<string, string>();
+	for (const [key, group] of groups) {
+		if (Object.keys(group.variants).length >= 2) canonicalGroupKeys.set(canonicalId(group.name, group.variants), key);
+	}
 	const projected: (Model<typeof API_ID> & { provider: typeof PROVIDER_ID })[] = [];
 	for (const candidate of safe) {
 		const id = candidate.modelId.trim();
 		if (emittedIds.has(id)) continue;
 		const parsed = effortFromName(candidate.name) ?? effortFromId(id);
-		const key = parsed?.baseName.toLowerCase();
-		const group = key ? groups.get(key) : undefined;
-		if (group && Object.keys(group.variants).length >= 2) {
-			if (emittedGroups.has(key!)) continue;
-			emittedGroups.add(key!);
+		const parsedKey = parsed?.baseName.toLowerCase();
+		const parsedGroup = parsedKey ? groups.get(parsedKey) : undefined;
+		const groupKey = parsedGroup && Object.keys(parsedGroup.variants).length >= 2
+			? parsedKey
+			: canonicalGroupKeys.get(id);
+		const group = groupKey ? groups.get(groupKey) : undefined;
+		if (groupKey && group) {
+			if (emittedGroups.has(groupKey)) continue;
+			emittedGroups.add(groupKey);
 			const canonical = canonicalId(group.name, group.variants);
 			if (emittedIds.has(canonical)) continue;
 			emittedIds.add(canonical);

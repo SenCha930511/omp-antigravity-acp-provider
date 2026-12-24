@@ -343,10 +343,16 @@ test("partner and offline fallback rows declare the 300-second prompt cache life
 test("knownModelMetadata and modelLimits agree on gemini-pro-agent-foo and projectModels deduplicates colliding IDs", () => {
   assert.deepEqual(knownModelMetadata("gemini-pro-agent-foo"), { contextWindow: 1_048_576, maxTokens: 65_536 });
   assert.deepEqual(modelLimits("gemini-pro-agent-foo"), { contextWindow: 1_048_576, maxTokens: 65_536 });
-  const projected = projectModels([
+  const variants = [
     { modelId: "gemini-4-argon-low", name: "Gemini 4 Argon (low)" },
     { modelId: "gemini-4-argon-high", name: "Gemini 4 Argon (high)" },
-    { modelId: "gemini-4-argon", name: "Gemini 4 Argon" },
-  ]);
-  assert.deepEqual(projected.map(m => m.id), ["gemini-4-argon"]);
+  ];
+  const canonical = { modelId: "gemini-4-argon", name: "Gemini 4 Argon" };
+  for (const models of [[...variants, canonical], [canonical, ...variants]]) {
+    const projected = projectModels(models);
+    assert.deepEqual(projected.map(m => m.id), ["gemini-4-argon"]);
+    assert.equal(projected[0]!.reasoning, true);
+    assert.equal(projected[0]!.thinkingLevelMap?.low, "gemini-4-argon-low");
+    assert.equal(projected[0]!.thinkingLevelMap?.high, "gemini-4-argon-high");
+  }
 });

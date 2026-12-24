@@ -66,7 +66,7 @@ export class Diagnostics {
       this.enabled = enabled;
       return;
     }
-    try { this.enabled = JSON.parse(fs.readFileSync(file, "utf8")).enabled === true; } catch { /* Missing or invalid config leaves diagnostics off. */ }
+    try { this.enabled = JSON.parse(fs.readFileSync(file, "utf8")).enabled === true; } catch {}
   }
   configure(enabled: boolean) {
     writeJsonAtomic(this.file, { enabled }, false);

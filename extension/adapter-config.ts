@@ -122,7 +122,6 @@ export function updateAdapterConfig(file: string, patch: Partial<AdapterConfig>,
     const merged = { ...existing, ...patch };
     const config = parseAdapterConfig(merged, seed);
     const nextOnDisk = { ...existing };
-    // Normalize present keys without persisting defaults or legacy seed values.
     for (const key of Object.keys(config) as (keyof AdapterConfig)[]) {
       if (Object.hasOwn(merged, key)) nextOnDisk[key] = config[key];
     }

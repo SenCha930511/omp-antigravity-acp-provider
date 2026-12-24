@@ -429,9 +429,7 @@ export async function generateAcpImage(request: ImageRequest, options: ImageOpti
       catch (error) { if (signal.aborted) throw error; /* Fall back to the server default model. */ }
     }
     // Canonicalize the user's configured home (which may have an alias
-    // such as /var on macOS), walking up when an isolated profile directory
-    // has not been created yet. Symlinks in any created component are still
-    // rejected by imageFiles/collectImages via fs.realpath equality checks.
+    // such as /var on macOS), not the ACP data or artifact directories.
     const home = await canonicalizeHome(path.dirname(acp.acpDir));
     const roots = home ? [path.join(home, path.basename(acp.acpDir), "brain", sessionId), sessionCwd] : [sessionCwd];
     // Filesystem timestamps can lag Date.now() even for a fresh write.
