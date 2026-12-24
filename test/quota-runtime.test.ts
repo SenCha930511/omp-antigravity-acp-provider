@@ -185,6 +185,69 @@ test("CLI quota fails fast and kills the process group on an interactive OAuth p
   }
 });
 
+test("CLI quota OAuth prompt detection handles large stderr chunks, v2 URLs, stdout prompts, and ignores benign mentions", { skip: process.platform === "win32" }, async () => {
+  const cases: Array<{ name: string; script: string; expectReject: boolean }> = [
+    {
+      name: "prompt followed by >= 5000 bytes in one stderr chunk",
+      script: [
+        "#!/bin/sh",
+        `node -e 'process.stderr.write("Authentication required. Please visit the URL to log in:\\n" + "x".repeat(5200))'`,
+        "sleep 30",
+        "",
+      ].join("\n"),
+      expectReject: true,
+    },
+    {
+      name: "v2 oauth url with code_challenge",
+      script: [
+        "#!/bin/sh",
+        "echo 'https://accounts.google.com/o/oauth2/v2/auth?client_id=abc&code_challenge=xyz' >&2",
+        "sleep 30",
+        "",
+      ].join("\n"),
+      expectReject: true,
+    },
+    {
+      name: "prompt written to stdout",
+      script: [
+        "#!/bin/sh",
+        "echo 'Authentication required. Please visit the URL to log in:'",
+        "sleep 30",
+        "",
+      ].join("\n"),
+      expectReject: true,
+    },
+    {
+      name: "benign debug mention without code_challenge or prompt wording",
+      script: [
+        "#!/bin/sh",
+        "echo 'debug: token endpoint uses accounts.google.com/o/oauth2/auth for oauth' >&2",
+        "printf 'Gemini Models\\tWeekly Limit Remaining\\t50%%\\n'",
+        "",
+      ].join("\n"),
+      expectReject: false,
+    },
+  ];
+  for (const subcase of cases) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "omp-cli-quota-prompt-case-"));
+    const cli = path.join(directory, "agy");
+    fs.writeFileSync(cli, subcase.script);
+    fs.chmodSync(cli, 0o755);
+    const startedAt = Date.now();
+    try {
+      if (subcase.expectReject) {
+        await assert.rejects(fetchCliQuota(cli), /interactive sign-in/i, subcase.name);
+        assert.ok(Date.now() - startedAt < 5_000, `${subcase.name}: expected fast rejection`);
+      } else {
+        const snapshot = await fetchCliQuota(cli);
+        assert.equal(snapshot.groups[0]?.buckets[0]?.remainingFraction, 0.5, subcase.name);
+      }
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  }
+});
+
 test("Windows .cmd quota goes through cmd.exe without shell mode or losing arguments", () => {
   const cli = "C:\\Program Files (x86)\\Team & Tools\\agy.cmd";
   const args = ["--app_data_dir=antigravity-acp", "-p", "/usage"];

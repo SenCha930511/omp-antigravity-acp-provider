@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 import {
+	clearAntigravityLogoutMarker,
 	inspectAccountEmail,
 	inspectAntigravityAuth,
 	isAntigravityLoggedOut,
@@ -12,6 +13,54 @@ import {
 	resolveAntigravityAccountGeminiHome,
 	type AntigravityAuthHealth,
 } from "./runtime/acp/antigravity.ts";
+
+function sameDirectory(a: string, b: string): boolean {
+	if (path.resolve(a) === path.resolve(b)) return true;
+	try {
+		return fs.realpathSync(a) === fs.realpathSync(b);
+	} catch {
+		return false;
+	}
+}
+
+function moveDirectorySafe(from: string, to: string): boolean {
+	if (!fs.existsSync(to)) {
+		try {
+			fs.renameSync(from, to);
+			return true;
+		} catch {
+			const temporary = `${to}.${randomUUID()}.tmp`;
+			try {
+				fs.cpSync(from, temporary, { recursive: true });
+				fs.renameSync(temporary, to);
+				try { fs.rmSync(from, { recursive: true, force: true }); } catch {}
+				return true;
+			} catch {
+				try { fs.rmSync(temporary, { recursive: true, force: true }); } catch {}
+				return false;
+			}
+		}
+	}
+	const temporary = `${to}.${randomUUID()}.tmp`;
+	const backup = `${to}.${randomUUID()}.bak`;
+	try {
+		fs.cpSync(from, temporary, { recursive: true });
+		fs.renameSync(to, backup);
+		try {
+			fs.renameSync(temporary, to);
+		} catch {
+			try { fs.renameSync(backup, to); } catch {}
+			return false;
+		}
+		try { fs.rmSync(backup, { recursive: true, force: true }); } catch {}
+		try { fs.rmSync(from, { recursive: true, force: true }); } catch {}
+		return true;
+	} catch {
+		return false;
+	} finally {
+		try { fs.rmSync(temporary, { recursive: true, force: true }); } catch {}
+	}
+}
 
 export type LegacyPrimaryMigrationResult = "profile-present" | "migrated" | "logged-out" | "none";
 
@@ -452,20 +501,19 @@ export class AccountStore {
 		if (email) {
 			const id = accountIdForEmail(email);
 			const targetHome = this.homeOf(id);
-			if (pendingId && pendingId !== id && geminiHome !== targetHome) {
-				fs.mkdirSync(path.dirname(targetHome), { recursive: true, mode: 0o700 });
+			if (pendingId && pendingId !== id && !sameDirectory(geminiHome, targetHome)) {
+				fs.mkdirSync(targetHome, { recursive: true, mode: 0o700 });
+				let movedAll = true;
 				for (const name of ["antigravity-acp", ".gemini"]) {
 					const from = path.join(geminiHome, name);
 					if (!fs.existsSync(from)) continue;
 					const to = path.join(targetHome, name);
-					try {
-						fs.rmSync(to, { recursive: true, force: true });
-						fs.renameSync(from, to);
-					} catch {
-						try { fs.cpSync(from, to, { recursive: true }); } catch {}
-					}
+					if (!moveDirectorySafe(from, to)) movedAll = false;
 				}
-				if (pendingId) this.remove(pendingId);
+				if (movedAll) {
+					try { clearAntigravityLogoutMarker(path.join(targetHome, "antigravity-acp")); } catch {}
+					this.remove(pendingId);
+				}
 			}
 			const record = this.register(id, email);
 			this.clearQuotaExhaustion(id);

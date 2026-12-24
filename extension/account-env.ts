@@ -29,6 +29,12 @@ export function isolatedLoginEnv(home: string, baseEnv: NodeJS.ProcessEnv = proc
 	};
 }
 
+function resolveFromHome(value: string, realHome: string): string {
+	if (value === "~") return realHome;
+	if (value.startsWith("~/") || value.startsWith("~\\")) return path.join(realHome, value.slice(2));
+	return path.resolve(value);
+}
+
 export function quotaProbeEnv(
 	home: string,
 	baseEnv: NodeJS.ProcessEnv = process.env,
@@ -40,14 +46,17 @@ export function quotaProbeEnv(
 	const platform = options.platform ?? process.platform;
 	const explicitAdc = baseEnv.GOOGLE_APPLICATION_CREDENTIALS?.trim();
 	if (explicitAdc) {
-		env.GOOGLE_APPLICATION_CREDENTIALS =
-			explicitAdc === "~" || explicitAdc.startsWith("~/") || explicitAdc.startsWith("~\\")
-				? path.join(realHome, explicitAdc.slice(2))
-				: explicitAdc;
+		env.GOOGLE_APPLICATION_CREDENTIALS = resolveFromHome(explicitAdc, realHome);
 		return env;
 	}
-	if (!baseEnv.CLOUDSDK_CONFIG?.trim() && platform !== "win32") {
+	if ("GOOGLE_APPLICATION_CREDENTIALS" in env) delete env.GOOGLE_APPLICATION_CREDENTIALS;
+	const explicitGcloud = baseEnv.CLOUDSDK_CONFIG?.trim();
+	if (explicitGcloud) {
+		env.CLOUDSDK_CONFIG = resolveFromHome(explicitGcloud, realHome);
+	} else if (platform !== "win32" || !baseEnv.APPDATA?.trim()) {
 		env.CLOUDSDK_CONFIG = path.join(realHome, ".config", "gcloud");
+	} else if ("CLOUDSDK_CONFIG" in env) {
+		delete env.CLOUDSDK_CONFIG;
 	}
 	return env;
 }

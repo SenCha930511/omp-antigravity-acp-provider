@@ -1195,6 +1195,32 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     return promise.finally(() => signal.removeEventListener("abort", settle));
   }
 
+  function mirrorGcpSettingsForCliQuota(home: string): void {
+    const legacyDir = path.join(home, "antigravity-acp");
+    if (isAntigravityLoggedOut(legacyDir)) return;
+    const source = path.join(legacyDir, "settings.json");
+    const targetDir = path.join(home, ".gemini", "antigravity-acp");
+    const target = path.join(targetDir, "settings.json");
+    if (fs.existsSync(target)) return;
+    try {
+      const bytes = fs.readFileSync(source);
+      const parsed: unknown = JSON.parse(bytes.toString("utf8"));
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      const gcp = (parsed as Record<string, unknown>).gcp;
+      if (!gcp || typeof gcp !== "object" || Array.isArray(gcp)) return;
+      const project = (gcp as Record<string, unknown>).project;
+      if (typeof project !== "string" || !project.trim()) return;
+      fs.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+      const temporary = `${target}.${randomUUID()}.tmp`;
+      try {
+        fs.writeFileSync(temporary, bytes, { mode: 0o600 });
+        fs.renameSync(temporary, target);
+      } finally {
+        fs.rmSync(temporary, { force: true });
+      }
+    } catch {}
+  }
+
   async function loadQuotaSnapshot(signal?: AbortSignal): Promise<QuotaSnapshotWithIdentity | undefined> {
     const usingApiKey = Boolean(usableApiKey(process.env.GEMINI_API_KEY));
     const home = currentAccountGeminiHome();
@@ -1215,6 +1241,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       if (syncAntigravityAccountCliToken(home, { respectLogoutMarker: true })) invalidateWarmup();
       const cliAuth = inspectAntigravityCliQuotaAuth(home, profileEnv);
       if (cliAuth === "none") return undefined;
+      if (cliAuth === "gcp-adc") mirrorGcpSettingsForCliQuota(home);
       const email = usingApiKey ? undefined : await antigravityAccountEmail("cli", home).catch(() => undefined);
       if (signal?.aborted || cacheKey !== quotaCacheKey()) return undefined;
       return {

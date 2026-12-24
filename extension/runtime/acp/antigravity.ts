@@ -243,13 +243,20 @@ export function inspectAntigravityCliQuotaAuth(
 ): AntigravityCliQuotaAuth {
 	if (usableApiKey(env.GEMINI_API_KEY)) return "api-key-env";
 	const acpDirs = [resolveAntigravityAccountAcpDirectory(geminiHome), path.join(geminiHome, "antigravity-acp")];
-	for (const directory of acpDirs) {
-		if (cliTokenRefreshToken(path.join(directory, CLI_TOKEN_FILE))) return "cli-oauth";
-	}
 	if (acpDirs.some(directory => isAntigravityLoggedOut(directory))) return "none";
+	let corrupt = false;
 	for (const directory of acpDirs) {
-		const settingsPath = path.join(directory, "settings.json");
-		if (!settingsJsonCorrupt(settingsPath) && gcpAdcAvailable(settingsPath, env)) return "gcp-adc";
+		const tokenPath = path.join(directory, CLI_TOKEN_FILE);
+		if (!regularFile(tokenPath)) continue;
+		if (cliTokenRefreshToken(tokenPath)) return "cli-oauth";
+		corrupt = true;
+	}
+	if (corrupt) return "none";
+	for (const directory of acpDirs) {
+		if (settingsJsonCorrupt(path.join(directory, "settings.json"))) return "none";
+	}
+	for (const directory of acpDirs) {
+		if (gcpAdcAvailable(path.join(directory, "settings.json"), env)) return "gcp-adc";
 	}
 	return "none";
 }
@@ -405,6 +412,7 @@ export function inspectAccountEmail(geminiHome: string): string | undefined {
 	const files = [
 		path.join(acpDir, "acp_token.json"),
 		path.join(acpDir, "antigravity-oauth-token"),
+		path.join(resolveAntigravityAccountAcpDirectory(geminiHome), "antigravity-oauth-token"),
 		resolveAntigravityAccountCliTokenSource(geminiHome),
 	];
 	for (const file of files) {
