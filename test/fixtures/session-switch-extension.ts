@@ -1,5 +1,6 @@
 // Used only by the offline OMP RPC integration. Real adapter/runtime/store,
 // deterministic ACP transport, isolated state, no Google process or inference.
+import { AsyncLocalStorage } from "node:async_hooks";
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -33,13 +34,16 @@ export default async function(pi: any) {
   let autoCompactionTriggered = false;
   let cleanupConfigured = false;
   const wirePeer = process.env.OMP_ACP_SESSION_TEST_PEER;
+  // Parallel summaries share the same OMP session ID. Tag only the creation
+  // of a peer, without changing the provider's options or the ACP messages.
+  const request = new AsyncLocalStorage<string>();
   const observedScopes = new WeakSet<object>();
   const models = ["gemini-3.8-flash", "fixture-other"];
   const modes = ["yolo", "default", "auto_edit"];
   const createConnection = (options: any): any => {
     if (wirePeer) {
       const connection = new TierConnection({ ...options, command: process.env.AGY_ACP_BIN,
-        args: [wirePeer, state], sharedDaemon: undefined });
+        args: [wirePeer, state, request.getStore() ?? ""], sharedDaemon: undefined });
       void connection.process.exited.then(() => log({ kind: "peer-exit", pid: connection.process.pid }));
       return connection;
     }
@@ -186,7 +190,9 @@ export default async function(pi: any) {
     if (name === "registerProvider") return (id: string, provider: any) => {
       const original = provider.streamSimple;
       provider.streamSimple = (model: any, context: any, options: any) => {
-        log({ kind: "stream", model: model.id, sessionId: options?.sessionId, parentSessionId: options?.parentSessionId,
+        const oneOff = options?.oneOff === true;
+        const requestId = wirePeer && oneOff ? randomUUID() : undefined;
+        log({ kind: "stream", model: model.id, sessionId: options?.sessionId, parentSessionId: options?.parentSessionId, oneOff, requestId,
           promptCacheKey: options?.promptCacheKey, systemPrompt: context.systemPrompt, cwd: process.cwd(),
           ...(wirePeer ? { messageCount: context.messages.length,
             boundaries: context.messages.flatMap((message: { role: string; ompAcpBoundaryId?: string }) =>
@@ -199,7 +205,7 @@ export default async function(pi: any) {
             })) });
         const autoTrigger = !wirePeer && JSON.stringify(context.messages.at(-1)?.content).includes("REQ_AUTO_COMPACT");
         return (async function*() {
-          const stream = original(model, context, options);
+          const stream = requestId ? request.run(requestId, () => original(model, context, options)) : original(model, context, options);
           const scope = wirePeer && options?.providerSessionState?.get(id);
           if (scope?.managesServerContext && !observedScopes.has(scope)) {
             observedScopes.add(scope);
@@ -222,10 +228,10 @@ export default async function(pi: any) {
               event.message.usage.contextTokens = 50000;
               log({ kind: "synthetic-auto-compaction-trigger", used: 50000 });
             }
-            if (event.type === "done") log({ kind: "done-usage", sessionId: options?.sessionId, usage: event.message.usage,
+            if (event.type === "done") log({ kind: "done-usage", sessionId: options?.sessionId, oneOff, requestId, usage: event.message.usage,
               boundaryId: event.message.ompAcpBoundaryId });
             if (wirePeer && event.type === "error") log({
-              kind: "adapter-error", sessionId: options?.sessionId,
+              kind: "adapter-error", sessionId: options?.sessionId, oneOff,
               requiresCompaction: event.error.errorRequiresCompaction, message: event.error.errorMessage,
             });
             yield event;

@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import type { TestContext } from "node:test";
 import type { RequestPermissionResponse } from "@agentclientprotocol/sdk";
-import type { AssistantMessage, Message, Tool } from "@earendil-works/pi-ai";
+import type { AssistantMessageEvent, Message, Tool } from "@earendil-works/pi-ai";
 import { registerOmpAdapter, type OmpAdapterOptions } from "../../extension/index.ts";
 import { keychain, secretService, type OmpCommandContext } from "../../extension/auth-sync.ts";
 import type { OmpProviderSessionState } from "../../extension/omp-session-lifecycle.ts";
@@ -21,9 +21,7 @@ type HostApi = Parameters<typeof registerOmpAdapter>[0];
 interface Provider {
   models: { id: string }[];
   apiKey?: string;
-  streamSimple(model: { id: string }, context: { messages: Message[]; tools?: Tool[] }, options: object): AsyncIterable<{
-    type: string; message: AssistantMessage; error: { errorMessage: string };
-  }>;
+  streamSimple(model: { id: string }, context: { messages: Message[]; tools?: Tool[] }, options: object): AsyncIterable<AssistantMessageEvent>;
 }
 
 // No load/resume capability: if an engine loses a healthy binding it must open
@@ -49,8 +47,10 @@ class RecordingConnection {
     this.sessionRequests.push({ mcpServers });
     return { sessionId: this.sessionId, ...this.getSessionState() };
   }
+  private mode = "yolo";
+  async setMode(_id: string, mode: string) { this.mode = mode; }
   getSessionState() { return {
-    modes: { currentModeId: "yolo", availableModes: [{ id: "yolo", name: "Yolo" }] },
+    modes: { currentModeId: this.mode, availableModes: [{ id: "yolo", name: "Yolo" }, { id: "default", name: "Default" }] },
     models: { currentModelId: modelId, availableModels: [{ modelId, name: "Fixture Flash" }] },
   }; }
   rebindHandlers(next: Options["handlers"]) { this.handlers = next; }
@@ -77,7 +77,7 @@ class RecordingConnection {
   }
 }
 
-export async function sharedHostFixture(t: TestContext) {
+export async function sharedHostFixture(t: TestContext, connectionFactory?: Factory) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-shared-host-"));
   const state = path.join(root, "agent", "provider");
   await fs.mkdir(state, { recursive: true });
@@ -137,7 +137,7 @@ export async function sharedHostFixture(t: TestContext) {
       registerCommand: (_, cmd) => { command = cmd; },
       registerProvider: (key, value) => { registry.set(key, value as Provider); registrations.push(value as Provider); },
       unregisterProvider: key => { registry.delete(key); },
-    }, stateDir, factory, options);
+    }, stateDir, connectionFactory ?? factory, options);
     const shutdown = () => event("session_shutdown", {}, { ui: context.ui });
     liveHosts.add(shutdown);
     async function event(name: string, data: unknown = {}, ctx = context) {
@@ -152,7 +152,7 @@ export async function sharedHostFixture(t: TestContext) {
         if (!messages.length) transcripts.set(routingId, messages);
         messages.push({ role: "user", content: text, timestamp: messages.length + 1 });
         const provider = latest();
-        let answer: AssistantMessage | undefined;
+        let answer;
         for await (const e of provider.streamSimple(provider.models.find(m => m.id === modelId)!, { messages, tools },
           { sessionId: routingId, providerSessionState: owner })) {
           if (e.type === "error") throw new Error(e.error.errorMessage);
