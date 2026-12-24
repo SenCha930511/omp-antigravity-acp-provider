@@ -121,34 +121,89 @@ function isNonPublicIpv4(a: number, b: number, c = 0): boolean {
     || (a === 203 && b === 0 && c === 113) || a >= 224;
 }
 
+function parseIpv4Octets(input: string): [number, number, number, number] | undefined {
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(input);
+  if (!match) return undefined;
+  const octets = [Number(match[1]), Number(match[2]), Number(match[3]), Number(match[4])] as [number, number, number, number];
+  return octets.every(octet => octet >= 0 && octet <= 255) ? octets : undefined;
+}
+
+function parseIpv6Hextets(host: string): number[] | undefined {
+  if (host.includes("%")) return undefined;
+  const halves = host.split("::");
+  if (halves.length > 2) return undefined;
+  const parseSide = (side: string, allowIpv4: boolean): number[] | undefined => {
+    if (!side) return [];
+    const tokens = side.split(":");
+    const out: number[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i]!;
+      if (token.includes(".")) {
+        if (!allowIpv4 || i !== tokens.length - 1) return undefined;
+        const octets = parseIpv4Octets(token);
+        if (!octets) return undefined;
+        out.push((octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/i.test(token)) return undefined;
+        out.push(Number.parseInt(token, 16));
+      }
+    }
+    return out;
+  };
+  if (halves.length === 2) {
+    const left = parseSide(halves[0]!, false);
+    const right = parseSide(halves[1]!, true);
+    if (!left || !right) return undefined;
+    const missing = 8 - left.length - right.length;
+    if (missing < 1) return undefined;
+    return [...left, ...Array<number>(missing).fill(0), ...right];
+  }
+  const all = parseSide(halves[0]!, true);
+  return all && all.length === 8 ? all : undefined;
+}
+
+function isNonPublicIpv4Pair(hi: number, lo: number): boolean {
+  return isNonPublicIpv4(hi >> 8, hi & 0xff, lo >> 8);
+}
+
 export function isNonPublicHost(hostname: string): boolean {
   const host = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/g, "");
   if (!host) return true;
   if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")
     || host.endsWith(".internal") || host.endsWith(".localdomain") || host.endsWith(".home.arpa")) return true;
   if (!host.includes(".") && !host.includes(":")) return true;
-  if (
-    host === "::1" || host === "::"
-    || host === "0:0:0:0:0:0:0:1" || host === "0:0:0:0:0:0:0:0"
-    || /^f[cd][0-9a-f]{2}:/i.test(host) || /^fe[89ab][0-9a-f]:/i.test(host)
-  ) return true;
-  const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(host);
-  if (mappedHex) {
-    const hi = Number.parseInt(mappedHex[1]!, 16);
-    const lo = Number.parseInt(mappedHex[2]!, 16);
-    return isNonPublicIpv4(hi >> 8, hi & 0xff, lo >> 8);
+  if (host.includes(":")) {
+    const h = parseIpv6Hextets(host);
+    if (!h) return true;
+    const [h0, h1, h2, h3, h4, h5, h6, h7] = h as [number, number, number, number, number, number, number, number];
+    // :: and ::1
+    if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0 && h6 === 0 && (h7 === 0 || h7 === 1)) return true;
+    // fc00::/7 (ULA), fe80::/10 (link-local), fec0::/10 (site-local), ff00::/8 (multicast)
+    if ((h0 & 0xfe00) === 0xfc00 || (h0 & 0xffc0) === 0xfe80 || (h0 & 0xffc0) === 0xfec0 || (h0 & 0xff00) === 0xff00) return true;
+    // 100::/64 (discard)
+    if (h0 === 0x0100 && h1 === 0 && h2 === 0 && h3 === 0) return true;
+    // 64:ff9b:1::/48 (local-use NAT64 RFC 8215)
+    if (h0 === 0x0064 && h1 === 0xff9b && h2 === 0x0001) return true;
+    // ::/96 (IPv4-compatible)
+    if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) return isNonPublicIpv4Pair(h6, h7);
+    // ::ffff:0:0/96 (IPv4-mapped)
+    if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0xffff) return isNonPublicIpv4Pair(h6, h7);
+    // ::ffff:0:0:0/96 (IPv4-translated RFC 2765)
+    if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0xffff && h5 === 0) return isNonPublicIpv4Pair(h6, h7);
+    // 64:ff9b::/96 (NAT64 RFC 6052)
+    if (h0 === 0x0064 && h1 === 0xff9b && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) return isNonPublicIpv4Pair(h6, h7);
+    // 2002::/16 (6to4)
+    if (h0 === 0x2002) return isNonPublicIpv4Pair(h1, h2);
+    return false;
   }
-  const mappedDotted = /^::ffff:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/i.exec(host);
-  if (mappedDotted) {
-    return isNonPublicIpv4(Number(mappedDotted[1]), Number(mappedDotted[2]), Number(mappedDotted[3]));
-  }
-  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  const ipv4 = parseIpv4Octets(host);
   if (!ipv4) return false;
-  return isNonPublicIpv4(Number(ipv4[1]), Number(ipv4[2]), Number(ipv4[3]));
+  return isNonPublicIpv4(ipv4[0], ipv4[1], ipv4[2]);
 }
 
 function isGroundingRedirect(url: URL): boolean {
   return url.protocol === "https:"
+    && url.port === ""
     && url.hostname.toLowerCase() === GROUNDING_REDIRECT_HOST
     && url.pathname.startsWith(GROUNDING_REDIRECT_PREFIX);
 }
@@ -630,6 +685,7 @@ export async function runWebSearch(params: WebSearchParams, deps: SearchDeps) {
       deps.resolveRedirect ?? defaultResolveRedirect,
       signal,
     );
+    signal.throwIfAborted();
     const { inputTokens, outputTokens, totalTokens } = response.usage ?? {};
     healthy = true;
     return {

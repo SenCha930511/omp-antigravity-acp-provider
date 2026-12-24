@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -7,7 +6,7 @@ import type { RequestPermissionRequest, RequestPermissionResponse } from "@agent
 import type { Usage } from "@earendil-works/pi-ai";
 import { AcpFailure, acpFailureHint, classifyAcpFailure, isAcpFailure } from "./acp-errors.ts";
 import { thoughtRoute } from "./model-catalog.ts";
-import { authenticateForCredential, sessionModes, usageFromPrompt, type TierConnection } from "./runtime.mjs";
+import { authenticateForCredential, sessionModes, sharedDaemonCredentialFingerprint, usageFromPrompt, type TierConnection } from "./runtime.mjs";
 import type { AcpNewSessionResponse } from "./runtime/acp/session-state.ts";
 import { choices, selector } from "./selectors.ts";
 import { supportsSessionRouting } from "./tool-routing.ts";
@@ -73,11 +72,6 @@ interface ImageAcp {
   acpDir: string;
   reuse?: WarmImagePool;
   credentialKey?: (apiKey?: string) => string;
-}
-
-function credentialKeyOf(apiKey?: string): string {
-  const key = apiKey?.trim();
-  return key ? `key:${createHash("sha256").update(key).digest("hex")}` : "managed";
 }
 
 function imageMime(bytes: Buffer): keyof typeof IMAGE_EXTENSIONS | undefined {
@@ -321,7 +315,7 @@ export async function generateAcpImage(request: ImageRequest, options: ImageOpti
     signal.throwIfAborted();
     await beforeImageSpawn(acp.prepare(apiKey), signal);
     signal.throwIfAborted();
-    credentialKey = acp.credentialKey ? acp.credentialKey(apiKey) : credentialKeyOf(apiKey);
+    credentialKey = acp.credentialKey ? acp.credentialKey(apiKey) : sharedDaemonCredentialFingerprint(apiKey);
     const tmpRoot = await fs.realpath(os.tmpdir());
     sessionCwd = await fs.mkdtemp(path.join(tmpRoot, "omp-acp-image-"));
     const inputDir = path.join(sessionCwd, "inputs");

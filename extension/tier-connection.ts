@@ -587,6 +587,7 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
     this.usageBaselines?.delete(id);
     this.usageCommands?.delete(id);
     this.usageReads?.delete(id);
+    this.stepUsageStates?.delete(id);
     this.usageCaptures?.delete(id);
     this.firstOutput?.delete(id);
     this.modelCaptures?.delete(id);
@@ -719,6 +720,7 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
     this.noticeFilter?.clear();
     this.noticeClosed?.clear();
     this.usageReads?.clear();
+    this.stepUsageStates?.clear();
     this.permissionIdentity?.clear();
     this.permissionTurns?.clear();
     this.steerMuted?.clear();
