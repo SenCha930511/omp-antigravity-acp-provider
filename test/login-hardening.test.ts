@@ -146,6 +146,17 @@ test("AgyAuthUrlParser rejects oversized output and wrong clients without echoin
   );
 });
 
+test("AgyAuthUrlParser accepts the client printed by agy login and still rejects other clients", () => {
+  const agyLogin = authUrl({ clientId: "884354919052-36trc1jjb3tguiac32ov6cod268c5blh.apps.googleusercontent.com" });
+  assert.equal(new AgyAuthUrlParser().push(`${agyLogin}\n`), agyLogin);
+
+  const acpTerminal = authUrl({ clientId: "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com", state: "ACP_TERMINAL_SENTINEL" });
+  assert.throws(
+    () => new AgyAuthUrlParser().push(`${acpTerminal}\n`),
+    (error: unknown) => isAuthError(error, [acpTerminal, "1071006060591", "ACP_TERMINAL_SENTINEL"]),
+  );
+});
+
 test("agyAuthorizationCode extracts callback codes and rejects invalid pastes without echoing them", () => {
   assert.equal(agyAuthorizationCode("  plain-code-123  "), "plain-code-123");
   assert.equal(
