@@ -796,7 +796,6 @@ interface HistoryReplayRange {
 }
 
 // A historical tool result is data, not permission to repeat the operation.
-// Require every call batch in the range to be complete and matched before replaying a suffix.
 function validateReplay(messages: TransferMessage[], { start, end }: HistoryReplayRange): void {
   const pending = new Map<string, string>();
   const invalid = () => new Error("Cannot safely replay an incomplete or conflicting historical tool batch");
