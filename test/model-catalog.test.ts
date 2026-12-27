@@ -174,8 +174,10 @@ test("legacy compatibility translates only when the base is actually advertised"
   assert.deepEqual(resolveSelection(state(["other"]), "claude-high"), { modelId: "claude-high" });
 });
 
-test("local routes reject removed models and malformed payloads", () => {
+test("local routes reject removed models, empty model selectors, and malformed payloads", () => {
   assert.throws(() => resolveSelection(state(["other"]), thoughtRoute("removed", "high")), /no longer advertises/);
+  assert.throws(() => resolveSelection({ configOptions: [{ id: "mode", type: "select", category: "mode", options: [{ value: "default", name: "Default" }] }] }, thoughtRoute("gemini-4-neon", "high")), /did not advertise any models.*service temporarily unavailable/);
+  assert.throws(() => resolveSelection(state([]), thoughtRoute("gemini-4-neon", "high")), /did not advertise any models.*service temporarily unavailable/);
   assert.throws(() => parseThoughtRoute("__omp_acp_thought__:bad-data"), /Invalid local/);
   assert.deepEqual(resolveSelection(state(["claude"]), thoughtRoute("claude", "max")), { modelId: "claude", effort: "max" });
 });

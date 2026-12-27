@@ -55,6 +55,9 @@ export function resolveSelection(state: SelectorState | undefined, requested: st
   if (values.includes(requested)) return { modelId: requested };
   const local = parseThoughtRoute(requested);
   if (local) {
+    if (values.length === 0) {
+      throw new Error(`ACP session did not advertise any models for ${local.modelId}; service temporarily unavailable while loading model catalog`);
+    }
     if (!values.includes(local.modelId)) throw new Error(`ACP no longer advertises model ${local.modelId}`);
     return local;
   }

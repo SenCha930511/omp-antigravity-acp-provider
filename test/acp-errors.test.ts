@@ -46,6 +46,8 @@ test("context, timeout, server and transport failures remain distinguishable", (
   assert.equal((overflow as AcpFailure).requiresCompaction, true);
   assert.equal(classify("request timed out after 5000ms").code, "timeout");
   assert.equal(classify("Antigravity ACP error 503: service unavailable").code, "server");
+  assert.equal(classify("ACP session did not advertise any models for gemini-4-neon; service temporarily unavailable while loading model catalog").code, "server");
+  assert.equal(classify("ACP no longer advertises model gemini-4-neon").code, "model");
   assert.equal(classify("socket hang up").code, "transport");
   assert.equal(classify("ACP session ownership was lost").code, "protocol");
 });
