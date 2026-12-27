@@ -241,9 +241,9 @@ export function inspectAntigravityCliQuotaAuth(
 	geminiHome: string,
 	env: NodeJS.ProcessEnv = process.env,
 ): AntigravityCliQuotaAuth {
-	if (usableApiKey(env.GEMINI_API_KEY)) return "api-key-env";
 	const acpDirs = [resolveAntigravityAccountAcpDirectory(geminiHome), path.join(geminiHome, "antigravity-acp")];
 	if (acpDirs.some(directory => isAntigravityLoggedOut(directory))) return "none";
+	if (usableApiKey(env.GEMINI_API_KEY)) return "api-key-env";
 	let corrupt = false;
 	for (const directory of acpDirs) {
 		const tokenPath = path.join(directory, CLI_TOKEN_FILE);
