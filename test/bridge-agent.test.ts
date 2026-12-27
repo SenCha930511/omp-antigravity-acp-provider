@@ -11,7 +11,7 @@ import {
   ensureBridgeAgent,
   withBridgeAgent,
 } from "../extension/runtime/bridge-agent.ts";
-import { resolveLaunchSpawn, resolveRuntimeLaunchPlan, type DirectCommand, type RuntimeLaunchPlan } from "../extension/runtime/launch.ts";
+import { resolveLaunchSpawn, resolveRuntimeLaunchPlan, withCliGeminiDir, type DirectCommand, type RuntimeLaunchPlan } from "../extension/runtime/launch.ts";
 
 async function fixture(): Promise<{ root: string; gemini: string }> {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-bridge-agent-test-"));
@@ -190,6 +190,58 @@ test("withBridgeAgent leaves no agent file when the mode does not need it", asyn
     withBridgeAgent(cliPlan({ cliVersion: "1.5.29" }), target, "disabled", env);
     withBridgeAgent(cliPlan({ cliVersion: undefined }), target, "disabled", env);
     await assert.rejects(fs.access(bridgeAgentFile(gemini)));
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("withCliGeminiDir forwards --gemini-dir for CLI plans when GEMINI_HOME resolves to an absolute path", async () => {
+  const { root, gemini } = await fixture();
+  try {
+    const target: DirectCommand = { command: "/fixture/agy", args: ["acp"] };
+    assert.deepEqual(
+      withCliGeminiDir(cliPlan(), target, { GEMINI_HOME: gemini }),
+      { command: "/fixture/agy", args: ["acp", "--gemini-dir", gemini] },
+    );
+    assert.deepEqual(
+      withCliGeminiDir(cliPlan({ source: "managed" }), target, { HOME: root, GEMINI_HOME: "~/gemini" }),
+      { command: "/fixture/agy", args: ["acp", "--gemini-dir", gemini] },
+    );
+    assert.equal(withCliGeminiDir(cliPlan({ source: "managed-acp" }), target, { GEMINI_HOME: gemini }), target);
+    assert.equal(withCliGeminiDir(cliPlan({ source: "env" }), target, { GEMINI_HOME: gemini }), target);
+    assert.equal(withCliGeminiDir(cliPlan(), target, {}), target);
+    assert.equal(withCliGeminiDir(cliPlan(), target, { GEMINI_HOME: ".gemini" }), target);
+    const existing: DirectCommand = { command: "/fixture/agy", args: ["acp", "--gemini-dir", "/custom"] };
+    assert.equal(withCliGeminiDir(cliPlan(), existing, { GEMINI_HOME: gemini }), existing);
+    const existingEq: DirectCommand = { command: "/fixture/agy", args: ["acp", "--gemini_dir=/custom"] };
+    assert.equal(withCliGeminiDir(cliPlan(), existingEq, { GEMINI_HOME: gemini }), existingEq);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("wrapper launch forwards both --gemini-dir and --agent omp-acp-bridge", { skip: process.platform === "win32" }, async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-gemini-dir-wrapper-"));
+  try {
+    const bin = path.join(root, "bin");
+    const stateDir = path.join(root, "state");
+    const gemini = path.join(root, "profile");
+    const argvFile = path.join(root, "argv");
+    await fs.mkdir(bin, { recursive: true });
+    await fs.mkdir(stateDir, { recursive: true });
+    await fs.mkdir(gemini, { recursive: true });
+    const agy = path.join(bin, "agy");
+    await fs.writeFile(agy, `#!/bin/sh\nif [ "$1" = "acp" ] && [ "$2" = "--version" ]; then echo 1.6.4; exit 0; fi\nprintf '%s\\n' "$@" > '${argvFile}'\n`);
+    await fs.chmod(agy, 0o755);
+    const env = { PATH: `${bin}${path.delimiter}/usr/bin:/bin`, GEMINI_HOME: gemini };
+    const plan = await resolveRuntimeLaunchPlan(stateDir, { env, home: root, platform: "darwin" });
+    const target = resolveLaunchSpawn(plan);
+    const launch = withBridgeAgent(plan, withCliGeminiDir(plan, target, env), "disabled", env);
+    const result = spawnSync(launch.command, launch.args, { env, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual((await fs.readFile(argvFile, "utf8")).trimEnd().split("\n"),
+      ["acp", "--app_data_dir=antigravity-acp", "--gemini-dir", gemini, "--agent", "omp-acp-bridge"]);
+    assert.match(await fs.readFile(bridgeAgentFile(gemini), "utf8"), /^tools: \[\]$/m);
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }

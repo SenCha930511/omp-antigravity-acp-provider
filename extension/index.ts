@@ -17,6 +17,7 @@ import {
   resolveAcpPermissionProfile,
   resolveLaunchTarget,
   resolveRuntimeLaunchPlan,
+  withCliGeminiDir,
   type RuntimeLaunchPlan,
 } from "./runtime/launch.ts";
 import {
@@ -593,7 +594,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     // The verified plan target is spawned through the owned supervisor, so the
     // process tree, Windows batch wrappers and node resolution stay owned.
     const target = resolveLaunchTarget(plan, { autoApproveProcess });
-    const launch = withBridgeAgent(plan, target, options.ompNativeTools, env);
+    const launch = withBridgeAgent(plan, withCliGeminiDir(plan, target, env), options.ompNativeTools, env);
     return {
       options: { ...options, launch, ...(sharedDaemon ? { sharedDaemon } : {}), env },
       signature: { ...identity, target: `launch:${launch.command}\u0000${launch.args.join("\u0000")}` },

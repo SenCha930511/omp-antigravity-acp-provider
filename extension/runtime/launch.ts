@@ -163,6 +163,29 @@ export function resolveLaunchTarget(
   return { command: target.path, args: [] };
 }
 
+// The agy CLI acp subcommand ignores GEMINI_HOME and requires an absolute
+// --gemini-dir flag to honor the isolated profile directory and custom agents.
+export function withCliGeminiDir(
+  plan: RuntimeLaunchPlan,
+  target: DirectCommand,
+  env: NodeJS.ProcessEnv = process.env,
+): DirectCommand {
+  if (!isCliLaunchSource(plan.source)) return target;
+  const raw = env.GEMINI_HOME?.trim();
+  if (!raw) return target;
+  const hasGeminiDir = target.args.some(
+    arg => arg === "--gemini-dir" || arg === "--gemini_dir" || arg.startsWith("--gemini-dir=") || arg.startsWith("--gemini_dir="),
+  );
+  if (hasGeminiDir) return target;
+  const home = env.HOME?.trim() || env.USERPROFILE?.trim() || os.homedir();
+  const expanded = raw === "~" || raw.startsWith("~/") || raw.startsWith("~\\")
+    ? path.join(home, raw.slice(2))
+    : raw;
+  const geminiDir = path.dirname(path.join(expanded, "antigravity-acp"));
+  if (!path.isAbsolute(geminiDir)) return target;
+  return { command: target.command, args: [...target.args, "--gemini-dir", geminiDir] };
+}
+
 // The same verified target in the form a direct spawn needs. Windows cannot
 // spawn a .cmd file without the command processor, so a direct caller gets the
 // cmd wrapper explicitly; plan-driven spawning uses `resolveLaunchTarget` and
