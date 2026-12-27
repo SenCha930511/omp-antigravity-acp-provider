@@ -42,7 +42,7 @@ export function mapSessionUpdate(notification: SessionNotification): AcpActivity
 	}
 }
 
-function toolContentText(content: SessionNotification["update"] extends infer _T ? unknown : never): string {
+function toolContentText(content: unknown): string {
 	if (!Array.isArray(content)) return "";
 	const output: string[] = [];
 	for (const item of content.slice(0, 8)) {

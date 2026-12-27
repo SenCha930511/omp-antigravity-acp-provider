@@ -29,7 +29,7 @@ import {
 import { AntigravityAcpConnection } from "./acp/connection.ts";
 import { AcpOperationTimeoutError, AntigravityAcpError, errorMessage } from "./acp/errors.ts";
 import { withInstallLock } from "./install-lock.ts";
-import { findAgyCli, probeAgyCli, resolveManagedAcpCommand, type RuntimeLaunchPlan } from "./launch.ts";
+import { findAgyCli, probeAgyCli, readLegacyManagedVersion, resolveManagedAcpCommand, type RuntimeLaunchPlan } from "./launch.ts";
 
 export {
 	checkManagedAgyCliUpdate,
@@ -102,7 +102,7 @@ interface CachedOfficialRelease {
 const runtimeInstallRecordSchema = z.object({
 	version: z.string(),
 	platform: z.string(),
-	archiveSha256: z.string(),
+	archiveSha256: z.string().regex(/^[0-9a-f]{64}$/i, "must be a SHA-256 hex digest"),
 	binaryName: z.string().refine(isPlainBasename, "must be a plain basename"),
 	binarySha256: z.string().regex(/^[0-9a-f]{64}$/i, "must be a SHA-256 hex digest"),
 	harnessName: z.string().refine(isPlainBasename, "must be a plain basename"),
@@ -110,9 +110,9 @@ const runtimeInstallRecordSchema = z.object({
 	// Older records omitted these fields; downstream release checks still
 	// require the archive identity and payload sizes before trusting them.
 	archive: z.string().optional(),
-	archiveBytes: z.number().optional(),
-	binaryBytes: z.number().optional(),
-	harnessBytes: z.number().optional(),
+	archiveBytes: z.number().int().positive().optional(),
+	binaryBytes: z.number().int().positive().optional(),
+	harnessBytes: z.number().int().positive().optional(),
 	installedAt: z.string().optional(),
 });
 
@@ -307,10 +307,12 @@ async function ensureStandaloneReady(onProgress?: (message: string) => void): Pr
 	await ensureManagedAgyCli(onProgress);
 }
 
-function expandHomePath(value: string): string {
-	return value === "~" || value.startsWith("~/") || value.startsWith("~\\")
-		? path.join(os.homedir(), value.slice(2))
-		: value;
+function expandHomePath(value: string, platform: NodeJS.Platform = process.platform): string {
+	return value === "~"
+		? os.homedir()
+		: value.startsWith("~/") || (platform === "win32" && value.startsWith("~\\"))
+			? path.join(os.homedir(), value.slice(2))
+			: value;
 }
 
 function isExecutableFile(file: string): boolean {
@@ -328,7 +330,7 @@ export function ensureManagedRuntime(
 	onProgress?: (message: string) => void,
 	seams: ManagedInstallSeams = {},
 ): Promise<void> {
-	managedInFlight ??= ensureOnce(onProgress, "managed", seams).finally(() => {
+	managedInFlight ??= ensureOnce(onProgress, seams).finally(() => {
 		managedInFlight = undefined;
 	});
 	return managedInFlight;
@@ -372,17 +374,20 @@ export async function prepareManagedRuntime(
 		}
 		return plan;
 	}
-	const install = options.install
-		?? ((onProgress?: (message: string) => void) => ensureManagedAgyCli(onProgress, managedOptions).then(() => undefined));
 	let failure: unknown;
 	try {
-		await install(options.onProgress);
-		const managed = resolveManagedAgyCli(managedOptions);
-		if (!managed) {
-			throw new Error('The managed agy CLI is still missing after installation. Run /antigravity-acp update to install it, or set runtimeSource to "auto".');
-		}
-		if (!(await verifyManagedAgyCli(managed))) {
-			throw new Error('The managed agy CLI failed integrity verification after installation. Run /antigravity-acp update to repair it, or set runtimeSource to "auto".');
+		let managed;
+		if (options.install) {
+			await options.install(options.onProgress);
+			managed = resolveManagedAgyCli(managedOptions);
+			if (!managed) {
+				throw new Error('The managed agy CLI is still missing after installation. Run /antigravity-acp update to install it, or set runtimeSource to "auto".');
+			}
+			if (!(await verifyManagedAgyCli(managed))) {
+				throw new Error('The managed agy CLI failed integrity verification after installation. Run /antigravity-acp update to repair it, or set runtimeSource to "auto".');
+			}
+		} else {
+			managed = await ensureManagedAgyCli(options.onProgress, managedOptions);
 		}
 		const probed = await probeAgyCli(managed.binary, env, options.signal);
 		if (!probed) {
@@ -412,22 +417,6 @@ export async function prepareManagedRuntime(
 		};
 	}
 	throw failure;
-}
-
-function readLegacyManagedVersion(home: string): string | undefined {
-	const record = readInstallRecord(path.join(home, ".local", "opt", "agy-acp", "current"));
-	if (record) return record.version;
-	try {
-		const parsed: unknown = JSON.parse(
-			fs.readFileSync(path.join(home, ".local", "opt", "agy-acp", "current", "install-integrity.json"), "utf8"),
-		);
-		if (parsed && typeof parsed === "object" && "version" in parsed && typeof parsed.version === "string") {
-			return parsed.version;
-		}
-	} catch {
-		// Missing or unreadable legacy records leave managedVersion unset.
-	}
-	return undefined;
 }
 
 export async function checkAntigravityAcpUpdate(
@@ -480,27 +469,13 @@ export async function updateAntigravityAcpRuntime(
 
 async function ensureOnce(
 	onProgress: ((message: string) => void) | undefined,
-	mode: ManagedEnsureMode,
 	seams: ManagedInstallSeams = {},
 ): Promise<void> {
 	configureDefaultAuth();
 	const updateMode = loadConfig(seams.configPath).runtimeUpdates;
 	const currentDir = path.join(runtimeRoot(), "current");
-	const envOverride = process.env.AGY_ACP_BIN?.trim();
-	let hasEnvOverride = false;
-	if (envOverride) {
-		const expanded = envOverride === "~" || envOverride.startsWith("~/") || envOverride.startsWith("~\\")
-			? path.join(os.homedir(), envOverride.slice(2))
-			: envOverride;
-		try {
-			fs.accessSync(expanded, fs.constants.X_OK);
-			hasEnvOverride = fs.statSync(expanded).isFile();
-		} catch {
-			hasEnvOverride = false;
-		}
-	}
 	let repairedDir: string | undefined;
-	if ((isLegacyMode(mode) || !hasEnvOverride) && fs.existsSync(currentDir)) {
+	if (fs.existsSync(currentDir)) {
 		repairedDir = currentDir;
 		try {
 			repairRuntimeExecutablePermissions(currentDir);
@@ -510,18 +485,7 @@ async function ensureOnce(
 			if (updateMode !== "automatic") throw error;
 		}
 	}
-	let managedLaunch: AntigravityLaunch | undefined;
-	if (isLegacyMode(mode)) {
-		managedLaunch = resolveManagedLaunch();
-	} else {
-		let launch: AntigravityLaunch | undefined;
-		try {
-			launch = resolveAntigravityAcpLaunch();
-		} catch {
-		}
-		if (launch && launch.source !== "managed-acp") return;
-		managedLaunch = launch;
-	}
+	const managedLaunch = resolveManagedLaunch();
 	const managedDirectory = managedLaunch ? path.dirname(managedLaunch.command) : undefined;
 	if (managedDirectory && managedDirectory !== repairedDir) {
 		try {
@@ -565,7 +529,7 @@ async function ensureOnce(
 	const installedVersion = installedRecord?.version;
 	if (installedVersion && managedDirectory && installedRecord) {
 		const comparison = compareRuntimeVersions(installedVersion, release.version);
-		const intact = await verifyRuntimeRecordPayload(managedDirectory, installedRecord);
+		const intact = damaged ? false : await verifyRuntimeRecordPayload(managedDirectory, installedRecord);
 		if (comparison > 0) {
 			// Never downgrade a newer valid payload just because the signed
 			// manifest currently approves an older release.
@@ -582,7 +546,6 @@ async function ensureOnce(
 function scheduleBackgroundUpdate(managedLaunch: AntigravityLaunch, seams: ManagedInstallSeams): void {
 	const now = seams.now ?? Date.now;
 	if (backgroundUpdate || now() < nextUpdateCheckAt) return;
-	nextUpdateCheckAt = now() + UPDATE_CHECK_INTERVAL_MS;
 	const latestRelease = seams.resolveLatestRelease ?? resolveLatestRelease;
 	const install = seams.installRuntime ?? installRuntime;
 	const directory = path.dirname(managedLaunch.command);
@@ -593,12 +556,19 @@ function scheduleBackgroundUpdate(managedLaunch: AntigravityLaunch, seams: Manag
 		if (record) {
 			const comparison = compareRuntimeVersions(record.version, release.version);
 			if (comparison > 0) {
-				if (await verifyRuntimeRecordPayload(directory, record)) return;
+				if (await verifyRuntimeRecordPayload(directory, record)) {
+					nextUpdateCheckAt = now() + UPDATE_CHECK_INTERVAL_MS;
+					return;
+				}
 				throw new Error(`Managed Antigravity ACP ${record.version} is damaged and newer than the approved ${release.version}. Reinstall it manually.`);
 			}
-			if (comparison === 0 && await verifyRuntimeRecordPayload(directory, record) && isInstalledRelease(directory, release)) return;
+			if (comparison === 0 && await verifyRuntimeRecordPayload(directory, record) && isInstalledRelease(directory, release)) {
+				nextUpdateCheckAt = now() + UPDATE_CHECK_INTERVAL_MS;
+				return;
+			}
 		}
 		await install(release);
+		nextUpdateCheckAt = now() + UPDATE_CHECK_INTERVAL_MS;
 	})().catch((error: unknown) => {
 		backgroundUpdateError = error instanceof Error ? error.message : String(error);
 	}).finally(() => { backgroundUpdate = undefined; });
@@ -729,7 +699,10 @@ async function installRuntime(
 
 			const destination = path.join(root, "versions", release.archiveSha256);
 			const binary = path.join(destination, release.binaryName);
-			const destinationValid = await isInstalledReleasePayload(destination, release);
+			const sameAsCurrent = current !== undefined && path.resolve(destination) === path.resolve(path.dirname(current.binary));
+			const destinationValid = sameAsCurrent
+				? false
+				: await isInstalledReleasePayload(destination, release);
 			const changed = current?.record.archiveSha256 !== release.archiveSha256 || !destinationValid;
 			if (!destinationValid) await installRelease(destination, release, onProgress);
 			pointCurrentAt(root, destination);

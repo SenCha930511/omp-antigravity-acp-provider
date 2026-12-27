@@ -39,7 +39,10 @@ const result = (toolCallId: string, text: string) => ({
 
 type ResumeAction = "ok" | "method-not-found" | "timeout" | "process-exit" | "eof" | "bad-frame" | "unsupported-mode" |
   "current_mode_update" | "config_option_update" | "model-drift";
-interface PeerScript { resume?: boolean; standard?: boolean; load?: boolean; onResume?: ResumeAction[] }
+interface PeerScript {
+  resume?: boolean; standard?: boolean; load?: boolean; onResume?: ResumeAction[];
+  onPrompt?: { text: string; stopReason: string }[];
+}
 interface Rpc extends SessionRpcRequest {
   method: string;
   sessionId?: string;
@@ -129,7 +132,7 @@ async function fixture(t: TestContext) {
 interface TurnOptions {
   tools?: Context["tools"];
   model?: AntigravityModel;
-  routing?: Pick<OmpStreamOptions, "sessionId" | "parentSessionId">;
+  routing?: Pick<OmpStreamOptions, "sessionId" | "parentSessionId" | "oneOff" | "toolChoice">;
 }
 
 async function turn(runtime: AntigravityRuntime, messages: Message[], systemPrompt = OLD, options: TurnOptions = {}) {
@@ -215,7 +218,6 @@ test("persistent main creation keeps Slot 1 empty and installs policy through re
 
 for (const [name, routing] of [
   ["shadow", { sessionId: "owner:side:conversation:btw:wire:0", parentSessionId: "owner" }],
-  ["compaction summary", { sessionId: "owner:compact:wire" }],
   ["sessionless main", {}],
 ] as const) {
   test(`${name} uses only session/new with system prompt append`, async t => {
@@ -226,6 +228,72 @@ for (const [name, routing] of [
     assertNewWithPolicy(rpcs[0], OLD);
   });
 }
+
+test("a legacy :compact: id without oneOff installs replaceable main policy and keeps its tools", async t => {
+  const f = await fixture(t);
+  const sessionId = "owner:compact:wire";
+  completed(await turn(f.start(), [user("FIRST_TURN")], OLD, { routing: { sessionId }, tools: [read] }));
+  const id = assertEmptyNewThenResume(f.wires[0], OLD);
+  assert.deepEqual(antigravity(lifecycle(f.wires[0])[1])?.eagerMcpServers, ["pi-bridge"]);
+  assert.equal((await f.checkpoint(sessionId)).acpSessionId, id);
+});
+
+test("a oneOff policy goes directly to a fresh session without replacing the main policy", async t => {
+  const f = await fixture(t);
+  const main = f.start();
+  const first = user("FIRST_TURN");
+  const answer = completed(await turn(main, [first]));
+  const wire = f.wires[0];
+  const id = assertEmptyNewThenResume(wire, OLD);
+  const previous = wire.requests().length;
+  const saved = await f.checkpoint();
+
+  completed(await turn(f.start(), [user("EXTRACT")], NEW, { routing: { oneOff: true, sessionId: chat }, tools: [read] }));
+  const lifecycleEvents = lifecycle(f.wires[1]);
+  assert.deepEqual(lifecycleEvents.map(entry => entry.method), ["session/new"]);
+  const created = lifecycleEvents[0];
+  assertNewWithPolicy(created, NEW);
+  assert.notEqual(created.sessionId, id);
+  assert.deepEqual(created.serverNames, ["pi-bridge"]);
+  assert.deepEqual(antigravity(created)?.enabledTools, []);
+  assert.match(append(created)!, /omp_/);
+  assert.doesNotMatch(append(created)!, /plain text only|omp_task|wait mechanism/i);
+  assert.deepEqual(await f.checkpoint(), saved);
+
+  completed(await turn(main, [first, answer, user("FOLLOW_UP")]));
+  assertWarmDelta(wire, previous, id, "FOLLOW_UP", ["session/prompt"]);
+});
+
+for (const stopReason of ["max_tokens", "max_turn_requests"]) {
+  test(`oneOff returns truncated text at ${stopReason} without sending a continuation`, async t => {
+    const f = await fixture(t);
+    const runtime = f.start({ onPrompt: [{ text: "partial", stopReason }] });
+    const answer = completed(await turn(runtime, [user("EXTRACT")], OLD, {
+      routing: { oneOff: true, toolChoice: "required" }, tools: [read],
+    }), "length");
+    assert.deepEqual(answer.content, [{ type: "text", text: "partial" }]);
+    assert.equal(prompts(f.wires[0]).length, 1);
+  });
+}
+
+test("oneOff toolChoice none overrides startup tools and subsequent system additions on the wire", async t => {
+  const f = await fixture(t);
+  const messages: Message[] = [user("PRIOR"), { role: "system", content: "EXTRA_POLICY", toolsAdded: [search], timestamp: 2 },
+    user("SUMMARIZE")];
+  completed(await turn(f.start(), messages, OLD, { routing: { oneOff: true, toolChoice: "none" }, tools: [read] }));
+  const wire = f.wires[0];
+  const [created] = lifecycle(wire);
+  assertNewWithPolicy(created, OLD);
+  assert.match(append(created)!, /EXTRA_POLICY/);
+  assert.deepEqual(created.serverNames, []);
+  assert.deepEqual(antigravity(created)?.eagerMcpServers, []);
+  assert.deepEqual(antigravity(created)?.enabledTools, []);
+  for (const text of [append(created)!, JSON.stringify(prompts(wire)[0].prompt)]) {
+    assert.match(text, /plain text only/i);
+    assert.doesNotMatch(text, /omp_task|new tool calls|omp_read|omp_search/i);
+  }
+  assert.deepEqual(messages[1], { role: "system", content: "EXTRA_POLICY", toolsAdded: [search], timestamp: 2 });
+});
 
 test("standard ACP systemPrompt capability prevents private Slot 1 deferral and persists v1", async t => {
   const f = await fixture(t);

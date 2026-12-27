@@ -100,12 +100,6 @@ export function resolveAntigravityAcpLaunchCommand(): { command: string; args: s
 	return { command: launch.command, args: [...launch.args] };
 }
 
-export function resolveAntigravityAcpEntry(): string {
-	// Kept as a compatibility export for diagnostics; the provider now targets
-	// Google Antigravity's ACP server rather than the retired Gemini CLI client.
-	return resolveAntigravityAcpLaunch().command;
-}
-
 export function resolveNodeBinary(
 	explicit?: string,
 	env: NodeJS.ProcessEnv = process.env,

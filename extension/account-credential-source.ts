@@ -58,7 +58,7 @@ export function createAccountCredentialSource(store: AccountStore): AccountCrede
       if (primary) entries.push(primary);
       for (const account of store.list()) {
         if (!isLendable(store.healthOf(account.id).status)) continue;
-        const email = store.emailOf(account.id);
+        const email = account.label ?? inspectAccountEmail(store.homeOf(account.id));
         entries.push({ key: account.id, credential: credentialFor(account.id, email) });
       }
       return entries;

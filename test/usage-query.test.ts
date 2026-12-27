@@ -179,6 +179,7 @@ test("a /usage timeout cancels the side turn and closes a transport that never s
     assert.equal(sessionId, "session");
     cancels++;
   });
+  const realClose = connection.close.bind(connection);
   connection.close = async () => { closes++; };
   context.mock.timers.enable({ apis: ["setTimeout"] });
   try {
@@ -192,6 +193,7 @@ test("a /usage timeout cancels the side turn and closes a transport that never s
     assert.equal(closes, 1, "an undrained side query must not leave the next prompt occupied");
   } finally {
     context.mock.timers.reset();
+    await realClose();
   }
 });
 
@@ -204,6 +206,7 @@ test("a /usage timeout closes the transport even when cancel never settles", asy
     cancels++;
     return Promise.withResolvers<never>().promise;
   });
+  const realClose = connection.close.bind(connection);
   connection.close = async () => { closes++; };
   context.mock.timers.enable({ apis: ["setTimeout"] });
   try {
@@ -217,6 +220,7 @@ test("a /usage timeout closes the transport even when cancel never settles", asy
     assert.equal(closes, 1, "a wedged cancel must not leave the transport occupied");
   } finally {
     context.mock.timers.reset();
+    await realClose();
   }
 });
 

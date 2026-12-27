@@ -1,5 +1,4 @@
 import type {
-	Api,
 	AssistantMessageEventStream,
 	Context,
 	TranscriptContext,
@@ -190,5 +189,3 @@ function stream(
 ): AssistantMessageEventStream {
 	return runtime.stream(model, context, options).stream;
 }
-
-export const ANTIGRAVITY_ACP_API = "antigravity-acp-provider" satisfies Api;

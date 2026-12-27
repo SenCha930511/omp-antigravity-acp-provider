@@ -1,15 +1,8 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
 import { AcpFailure } from "./acp-errors.ts";
+import { createQuotaWorkingDirectory } from "./runtime/acp/quota.ts";
 import { isWindowsBatchFile, resolveCommandProbe } from "./runtime/launch.ts";
-
-function createQuotaWorkingDirectory(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-antigravity-acp-quota-"));
-  try { fs.chmodSync(dir, 0o700); } catch { /* Best effort on Windows. */ }
-  return dir;
-}
 
 export interface SessionUsage {
   input: number; completion: number; thinking: number; cached?: number; total: number;
@@ -198,6 +191,8 @@ interface QuotaProcessOptions {
   signal?: AbortSignal;
 }
 
+const INTERACTIVE_OAUTH_PROMPT = /Authentication required\.\s*Please visit the URL to log in:|accounts\.google\.com\/o\/oauth2\/(?:v2\/)?auth\?[^\s]*\bcode_challenge=/i;
+
 // The usage probe runs in the background of an interactive OMP session. On POSIX,
 // when its agy profile has no login, `-p /usage` opens /dev/tty and waits for a
 // pasted authorization code, reading the user's keystrokes meant for OMP; a
@@ -224,8 +219,14 @@ function runWithoutTerminal(command: string, args: readonly string[], options: Q
   });
   let stdout = "";
   let stderr = "";
+  let stdoutTail = "";
   let failure: Error | undefined;
   let killTimer: NodeJS.Timeout | undefined;
+  const detectInteractivePrompt = (previous: string, chunk: string) => {
+    if (!failure && INTERACTIVE_OAUTH_PROMPT.test(previous + chunk)) {
+      stop(new Error(`${command} requested interactive sign-in during quota probe`));
+    }
+  };
   const signalGroup = (name: NodeJS.Signals) => {
     try {
       if (process.platform === "win32" && child.pid) {
@@ -257,10 +258,13 @@ function runWithoutTerminal(command: string, args: readonly string[], options: Q
   child.stderr.setEncoding("utf8");
   child.stdout.on("data", (chunk: string) => {
     if (failure) return;
+    detectInteractivePrompt(stdoutTail, chunk);
+    stdoutTail = (stdoutTail + chunk).slice(-4096);
     stdout += chunk;
     if (stdout.length > maxBuffer) stop(new Error(`${command} stdout exceeded ${maxBuffer} bytes`));
   });
   child.stderr.on("data", (chunk: string) => {
+    detectInteractivePrompt(stderr, chunk);
     stderr = (stderr + chunk).slice(-4096);
   });
   child.once("error", (error) => {

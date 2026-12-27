@@ -15,18 +15,17 @@ const stateDir = path.join(os.homedir(), ".omp", "agent", "antigravity-acp-provi
 const launchEnv = { ...process.env };
 delete launchEnv.AGY_ACP_BIN;
 
-const { TierConnection, ensureAntigravityAcpReady } = await import(pathToFileURL(path.join(root, "extension/runtime.mjs")).href);
+const { TierConnection, prepareManagedRuntime } = await import(pathToFileURL(path.join(root, "extension/runtime.mjs")).href);
 let plan: RuntimeLaunchPlan = await resolveRuntimeLaunchPlan(stateDir, { env: launchEnv });
 if (plan.installManaged) {
-  await ensureAntigravityAcpReady();
-  plan = await resolveRuntimeLaunchPlan(stateDir, { env: launchEnv });
+  plan = await prepareManagedRuntime(plan, { env: launchEnv });
 }
 const launch = resolveLaunchSpawn(plan);
 
 const report: { plan: RuntimeLaunchPlan; launch: unknown; wrapper: string | null; advertisedModels: unknown[] } = {
   plan,
   launch,
-  wrapper: path.join(stateDir, "agy-acp-cli.sh"),
+  wrapper: plan.target?.kind === "wrapper" ? plan.target.path : null,
   advertisedModels: [],
 };
 const connection = new TierConnection({ cwd: process.cwd(), command: launch.command, args: [...launch.args], handlers: {

@@ -483,7 +483,10 @@ test("aborting or timing out during locked attach leaves the existing peer and i
 	const { stateDir, peer, connect, meta, read, write } = await daemonFixture(t);
 	const lock = resolveDaemonLockPath(stateDir, meta.key);
 	let attempts = 0;
+	const sockets = new Set<net.Socket>();
 	const stalled = net.createServer((socket) => {
+		sockets.add(socket);
+		socket.once("close", () => sockets.delete(socket));
 		socket.on("error", () => socket.destroy());
 		socket.once("data", () => {
 			// Fail the lock-free attempt, then hold the locked handshake open.
@@ -509,7 +512,10 @@ test("aborting or timing out during locked attach leaves the existing peer and i
 		assert.match(delayed.stderrTail, /timed out connecting/i);
 		assert.equal(read().token, meta.token);
 	} finally {
+		for (const socket of sockets) socket.destroy();
+		const closed = once(stalled, "close");
 		stalled.close();
+		await closed;
 		write(meta);
 	}
 	assert.ok(peer.alive && isPidAlive(meta.upstreamPid));
@@ -524,7 +530,13 @@ test("recovery and logout never signal reused PIDs or escalate without a start i
 	const unrelated = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], {
 		detached: true, stdio: "ignore", windowsHide: true,
 	});
-	t.after(() => { unrelated.kill("SIGKILL"); });
+	t.after(async () => {
+		if (unrelated.exitCode === null && unrelated.signalCode === null) {
+			const exited = once(unrelated, "exit");
+			unrelated.kill("SIGKILL");
+			await exited.catch(() => {});
+		}
+	});
 	await once(unrelated, "spawn");
 	const stale = {
 		...meta, pid: unrelated.pid!, upstreamPid: unrelated.pid!,

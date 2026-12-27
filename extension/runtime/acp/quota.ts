@@ -1,3 +1,14 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+/** Creates a private temporary working directory for quota probes. */
+export function createQuotaWorkingDirectory(): string {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-antigravity-acp-quota-"));
+	try { fs.chmodSync(dir, 0o700); } catch { /* Best effort on Windows. */ }
+	return dir;
+}
+
 /** agy retries a model-path 429 forever, logging only to stderr: no update and no reply.
  * Tolerate this many retries per inference before failing the prompt. */
 export const RESOURCE_EXHAUSTED_MAX_RETRIES = 2;

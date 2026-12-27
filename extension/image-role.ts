@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -7,11 +6,12 @@ import type { RequestPermissionRequest, RequestPermissionResponse } from "@agent
 import type { Usage } from "@earendil-works/pi-ai";
 import { AcpFailure, acpFailureHint, classifyAcpFailure, isAcpFailure } from "./acp-errors.ts";
 import { thoughtRoute } from "./model-catalog.ts";
-import { authenticateForCredential, sessionModes, usageFromPrompt, type TierConnection } from "./runtime.mjs";
+import { authenticateForCredential, sessionModes, sharedDaemonCredentialFingerprint, usageFromPrompt, type TierConnection } from "./runtime.mjs";
 import type { AcpNewSessionResponse } from "./runtime/acp/session-state.ts";
 import { choices, selector } from "./selectors.ts";
 import { supportsSessionRouting } from "./tool-routing.ts";
 import { quotaExhaustion } from "./usage-accounting.ts";
+import { waitForPreparation } from "./turn-cancellation.ts";
 import type { WarmRoleEntry, WarmRolePool } from "./warm-role-pool.ts";
 
 export const IMAGE_MODEL = {
@@ -73,11 +73,6 @@ interface ImageAcp {
   acpDir: string;
   reuse?: WarmImagePool;
   credentialKey?: (apiKey?: string) => string;
-}
-
-function credentialKeyOf(apiKey?: string): string {
-  const key = apiKey?.trim();
-  return key ? `key:${createHash("sha256").update(key).digest("hex")}` : "managed";
 }
 
 function imageMime(bytes: Buffer): keyof typeof IMAGE_EXTENSIONS | undefined {
@@ -202,6 +197,22 @@ async function readImage(file: string, remaining: number): Promise<{ bytes: Buff
   } catch { /* Unreadable files and unsafe file types are not image output. */ }
 }
 
+async function canonicalizeHome(target: string): Promise<string | undefined> {
+  let current = path.resolve(target);
+  const missing: string[] = [];
+  while (true) {
+    try {
+      return path.join(await fs.realpath(current), ...missing.reverse());
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
+      const parent = path.dirname(current);
+      if (parent === current) return undefined;
+      missing.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
 async function imageFiles(roots: readonly string[]): Promise<string[]> {
   const files: string[] = [];
   for (const directory of roots) {
@@ -261,17 +272,6 @@ async function closeImageConnection(connection: TierConnection | undefined, cwd:
   if (cwd) await fs.rm(cwd, { recursive: true, force: true }).catch(() => undefined);
 }
 
-// A shared runtime preparation may continue for other callers, but an
-// abandoned image turn must release its slot without waiting for a download.
-async function beforeImageSpawn<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
-  const { promise, reject } = Promise.withResolvers<never>();
-  const abort = () => reject(signal.reason);
-  signal.addEventListener("abort", abort, { once: true });
-  if (signal.aborted) abort();
-  try { return await Promise.race([pending, promise]); }
-  finally { signal.removeEventListener("abort", abort); }
-}
-
 export async function generateAcpImage(request: ImageRequest, options: ImageOptions | undefined, acp: ImageAcp): Promise<ImageResult> {
   const signal = AbortSignal.any([AbortSignal.timeout(180_000), ...(options?.signal ? [options.signal] : [])]);
   signal.throwIfAborted();
@@ -299,13 +299,13 @@ export async function generateAcpImage(request: ImageRequest, options: ImageOpti
   const observedSubagentCalls = new Set<string>();
   try {
     const key = typeof options?.apiKey === "function"
-      ? await beforeImageSpawn(Promise.resolve(options.apiKey({ error: undefined, lastChance: false, signal })), signal)
+      ? await waitForPreparation(Promise.resolve(options.apiKey({ error: undefined, lastChance: false, signal })), signal)
       : options?.apiKey;
     const apiKey = typeof key === "string" ? key : key?.apiKey;
     signal.throwIfAborted();
-    await beforeImageSpawn(acp.prepare(apiKey), signal);
+    await waitForPreparation(acp.prepare(apiKey), signal);
     signal.throwIfAborted();
-    credentialKey = acp.credentialKey ? acp.credentialKey(apiKey) : credentialKeyOf(apiKey);
+    credentialKey = acp.credentialKey ? acp.credentialKey(apiKey) : sharedDaemonCredentialFingerprint(apiKey);
     const tmpRoot = await fs.realpath(os.tmpdir());
     sessionCwd = await fs.mkdtemp(path.join(tmpRoot, "omp-acp-image-"));
     const inputDir = path.join(sessionCwd, "inputs");
@@ -420,7 +420,7 @@ export async function generateAcpImage(request: ImageRequest, options: ImageOpti
     }
     // Canonicalize the user's configured home (which may have an alias
     // such as /var on macOS), not the ACP data or artifact directories.
-    const home = await fs.realpath(path.dirname(acp.acpDir)).catch(() => undefined);
+    const home = await canonicalizeHome(path.dirname(acp.acpDir));
     const roots = home ? [path.join(home, path.basename(acp.acpDir), "brain", sessionId), sessionCwd] : [sessionCwd];
     // Filesystem timestamps can lag Date.now() even for a fresh write.
     const existing = new Set(await imageFiles(roots));

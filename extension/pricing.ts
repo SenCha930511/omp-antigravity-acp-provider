@@ -99,7 +99,7 @@ const RATE_RULES: readonly RateRule[] = [
 
 function normalizeModelId(modelId: string): string {
   const base = splitLegacyEffort(modelId)?.base ?? modelId;
-  return base.replace(/^models\//u, "");
+  return base.replace(/^models\//iu, "").toLowerCase();
 }
 
 export function officialApiCost(modelId: string, at = Date.now()): ApiTokenRate | undefined {

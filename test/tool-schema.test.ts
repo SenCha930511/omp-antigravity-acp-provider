@@ -208,3 +208,13 @@ test("RE2 rejects unterminated character classes", () => {
   const safe = projectToolSchema(patternSchema("[abc]"));
   assert.equal(patternOf(safe), "[abc]");
 });
+
+test("RE2 rejects octal escapes after zero while allowing standalone \\0", () => {
+  for (const pattern of ["\\01", "\\015"]) {
+    const projected = projectToolSchema(patternSchema(pattern));
+    assert.equal(patternOf(projected), undefined, `${pattern} must lose the pattern field`);
+    assert.equal(descriptionOf(projected), `pattern: ${pattern}`);
+  }
+  const safe = projectToolSchema(patternSchema("\\0x"));
+  assert.equal(patternOf(safe), "\\0x");
+});

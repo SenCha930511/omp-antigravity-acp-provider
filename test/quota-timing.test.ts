@@ -20,12 +20,10 @@ interface Probe {
   order: string[];
   waits: number[];
   blocked: boolean;
-  promptStarted: Promise<void>;
   waitStarted: Promise<void>;
   graceCalls: number[];
   graceStarted: Promise<void>;
   markGraceStarted: () => void;
-  markPromptStarted: () => void;
   markWaitStarted: () => void;
   resolveGrace?: () => void;
   closed: Promise<void>;
@@ -80,7 +78,6 @@ class FixtureConnection {
 
   async promptWithoutUsageDeltas(request: PromptRequest): Promise<{ stopReason: "end_turn" }> {
     this.probe.order.push("prompt");
-    this.probe.markPromptStarted();
     const notification: SessionNotification = {
       sessionId: request.sessionId,
       update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: quotaBody } },
@@ -102,17 +99,14 @@ class FixtureConnection {
 }
 
 function harness(blocked = false) {
-  const promptStarted = Promise.withResolvers<void>();
   const waitStarted = Promise.withResolvers<void>();
   const graceStarted = Promise.withResolvers<void>();
   const closed = Promise.withResolvers<void>();
   const probe: Probe = {
     order: [], waits: [], blocked, graceCalls: [],
-    promptStarted: promptStarted.promise,
     waitStarted: waitStarted.promise,
     graceStarted: graceStarted.promise,
     markGraceStarted: graceStarted.resolve,
-    markPromptStarted: promptStarted.resolve,
     markWaitStarted: waitStarted.resolve,
     closed: closed.promise,
     markClosed: closed.resolve,
