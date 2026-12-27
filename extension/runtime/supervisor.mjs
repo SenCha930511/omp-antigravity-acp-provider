@@ -23,8 +23,12 @@ if (windowsBatch && /["%\r\n]/u.test(agentCommand)) {
 	process.stderr.write("Antigravity ACP supervisor: Windows batch executable paths may not contain quotes, percent signs, or newlines\n");
 	process.exit(64);
 }
+// cmd.exe takes this command line verbatim, so an argument with whitespace (a
+// profile path under a home like C:\Users\Alice Smith) keeps its grouping only
+// while quoted; the batch's %* forwards the quotes untouched.
+const batchArgs = agentArgs.map((arg) => (/\s/u.test(arg) ? `"${arg}"` : arg));
 const agent = windowsBatch
-	? spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/e:on", "/v:off", "/c", `call "${agentCommand}"`, ...agentArgs], {
+	? spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/e:on", "/v:off", "/c", `call "${agentCommand}"`, ...batchArgs], {
 		stdio: ["pipe", "pipe", "pipe"],
 		windowsHide: true,
 		windowsVerbatimArguments: true,

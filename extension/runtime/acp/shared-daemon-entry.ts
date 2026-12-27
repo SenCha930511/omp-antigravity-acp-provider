@@ -100,7 +100,11 @@ function spawnUpstreamAgent(
 		if (/["%\r\n]/u.test(command)) {
 			throw new Error("Windows batch executable paths may not contain quotes, percent signs, or newlines");
 		}
-		return spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/e:on", "/v:off", "/c", `call "${command}"`, ...args], {
+		// cmd.exe takes this command line verbatim, so an argument with whitespace
+		// (a profile path under a home like C:\Users\Alice Smith) keeps its
+		// grouping only while quoted; the batch's %* forwards the quotes untouched.
+		const batchArgs = args.map((arg) => (/\s/u.test(arg) ? `"${arg}"` : arg));
+		return spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/e:on", "/v:off", "/c", `call "${command}"`, ...batchArgs], {
 			cwd,
 			stdio: ["pipe", "pipe", "pipe"],
 			windowsHide: true,
