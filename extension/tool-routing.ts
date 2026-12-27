@@ -7,9 +7,16 @@ export type NativeToolMode = "prefer" | "disabled" | "search";
 
 export const NATIVE_SEARCH_TOOLS = ["search_web"] as const;
 
-// A main session may delegate through the pi-bridge; an ephemeral side turn
-// only carries the catalog so the prompt cache stays warm.
-export type SessionRoutingKind = "main" | "ephemeral";
+// A side turn attaches the catalog for caching only. A one-off request may
+// return calls as its answer, but never waits for results or delegates work.
+export type SessionRoutingKind = "main" | "ephemeral" | "one-off";
+
+export function oneOffToolGuidance(available: boolean): string {
+  return available
+    ? "You may call the supplied omp_* tools to return structured output for the current request. " +
+      "Provide complete arguments; no tool results will follow."
+    : "No tools may be called for this request. Reply with plain text only.";
+}
 
 // Native OMP guidance talks about `task`; ACP exposes that declaration through
 // the pi-bridge MCP server. Keep the mapping short and schema-driven instead of
@@ -171,6 +178,7 @@ export function ompToolGuidance(
 ): string {
   const bridgeActive = bridgeConfigured && mcpHttpAvailable(initialize);
   const guidance = sessionKind === "ephemeral" ? EPHEMERAL_TOOL_GUIDANCE :
+    sessionKind === "one-off" ? oneOffToolGuidance(bridgeActive) :
     bridgeActive ? PI_BRIDGE_GUIDANCE : NO_PI_BRIDGE_GUIDANCE;
   const contextGuidance = bridgeActive && sessionKind === "main" ? contextControlGuidance(projectedToolNames) : "";
   const modeGuidance = mode === "disabled" ? NATIVE_TOOLS_DISABLED

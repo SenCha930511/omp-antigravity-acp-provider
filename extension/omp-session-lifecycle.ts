@@ -5,7 +5,6 @@ import { normalizeHistoryContent, readBoundaryId, type HistoryBoundary } from ".
 import type { RuntimePoolCloseReason } from "./runtime-pool.ts";
 import { SESSION_STORE_TTL_MS, type OmpSessionContinuity } from "./runtime.mjs";
 import type { PermissionMode } from "./runtime/config.ts";
-import { isCompactionSummaryRoutingId } from "./runtime/routing.ts";
 
 export type LifecycleCloseReason =
   | "owner-replaced"
@@ -288,8 +287,7 @@ export class OmpSessionLifecycle {
   }
 
   capture(id: RoutingId, host?: Map<string, OmpProviderSessionState>,
-    onOwnerReplaced?: (previous: OmpProviderSessionState) => void,
-    options?: { readonly foreground?: boolean }): Ticket {
+    onOwnerReplaced?: (previous: OmpProviderSessionState) => void): Ticket {
     let scope: Scope;
     if (host) {
       const previous = this.scopes.get(host);
@@ -318,9 +316,8 @@ export class OmpSessionLifecycle {
       entries.add(ticket);
     }
     ticket.users++;
-    // Leave the last transcript owner available across summary-only /fresh generations.
-    if (options?.foreground !== false && id && !id.includes(":side:") && !isCompactionSummaryRoutingId(id)
-      && scope.pendingReplacedOwner) {
+    // Side requests must leave the previous transcript owner for the next foreground stream.
+    if (id && !id.includes(":side:") && scope.pendingReplacedOwner) {
       const replaced = scope.pendingReplacedOwner;
       scope.pendingReplacedOwner = undefined;
       onOwnerReplaced?.(replaced);
@@ -351,7 +348,7 @@ export class OmpSessionLifecycle {
 
   captureNavigation(ticket: Ticket, context: Context, source?: NavigationSource): NavigationEvidence | undefined {
     const { id, scope } = ticket;
-    if (!id || id.includes(":side:") || isCompactionSummaryRoutingId(id)) return;
+    if (!id || id.includes(":side:")) return;
     const state = scope.navigation.get(id);
     const isCurrent = () => !scope.closed && !ticket.closed && scope.sessions.get(id) === ticket &&
       scope.navigation.get(id) === state && (!source || source.isCurrent());
@@ -392,7 +389,7 @@ export class OmpSessionLifecycle {
 
   private managesServerContext(scope: Scope, { model, sessionId }: ServerManagedContextQuery): boolean {
     if (scope.closed || !sessionId || model.api !== PROVIDER_ID || model.provider !== PROVIDER_ID || !model.id
-      || !scope.retainedIds.has(sessionId) || sessionId.includes(":side:") || isCompactionSummaryRoutingId(sessionId)) return false;
+      || !scope.retainedIds.has(sessionId) || sessionId.includes(":side:")) return false;
     let mark = scope.serverManagedMarks.get(sessionId);
     if (mark && Date.now() - mark.lastActive > SESSION_STORE_TTL_MS) {
       scope.serverManagedMarks.delete(sessionId);

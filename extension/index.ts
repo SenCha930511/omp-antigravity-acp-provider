@@ -31,7 +31,8 @@ import {
 import { SessionRuntimePool } from "./runtime-pool.ts";
 import { AccountStore } from "./account-store.ts";
 import { createAccountCredentialSource } from "./account-credential-source.ts";
-import { isCompactionSummaryRoutingId, ownerRoutingId, resolveSessionRoute } from "./runtime/routing.ts";
+import { ownerRoutingId, resolveSessionRoute } from "./runtime/routing.ts";
+import { waitForPreparation } from "./turn-cancellation.ts";
 import { createStructuredFingerprintMemo } from "./runtime/binding.ts";
 import { Diagnostics, instrumentRuntime } from "./diagnostics.ts";
 import { stableTools } from "./tool-order.ts";
@@ -500,6 +501,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     throw new Error("Antigravity ACP is not signed in. Run /login (or /antigravity-acp login) before sending a message.");
   }
   const currentRoleCredentialKey = (apiKey?: string): string => roleCredentialKey(apiKey, currentAccountGeminiHome());
+  // Independent requests live through teardown, not just until OMP gets a result.
   const roleTurns = new Map<AbortController, Promise<unknown>>();
   let managedUpdateActive = false;
   let activeStreams = 0;
@@ -846,6 +848,13 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     if (live) return live.runtime.hasWarmServerManagedContext(id, modelId, cwd, wireMode, scope);
     return retained?.catalogModelId === modelId && retained.cwd === cwd && retained.wireMode === wireMode;
   }, (id, scope) => runtimes.peek(id)?.runtime.invalidateNavigation(id, scope));
+  function configureRuntime(runtime: AntigravityRuntime) {
+    instrumentRuntime(runtime, diagnostics);
+    runtime.setAccountStore(accountStore);
+    runtime.setCurrentAccount(currentAccountId);
+    runtime.setLoginCliPath(() => selectedLaunchPlan?.cliPath);
+  }
+
   const runtimes = new SessionRuntimePool(() => {
     // A delayed spawn on a leased bundle must use the policy it was created for.
     const bundleAutoApprove = currentPermissionProfile().autoApproveProcess;
@@ -873,10 +882,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       });
       return connection;
     }, currentPermissionProfile().wireMode, sessionStore);
-    instrumentRuntime(runtime, diagnostics);
-    runtime.setAccountStore(accountStore);
-    runtime.setCurrentAccount(currentAccountId);
-    runtime.setLoginCliPath(() => selectedLaunchPlan?.cliPath);
+    configureRuntime(runtime);
     return {
       runtime,
       autoApproveProcess: bundleAutoApprove,
@@ -887,8 +893,6 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     timeoutMs: idleTimeoutMs,
     maxIdleEntries: maxIdleEntries === 0 ? 0 : () => Math.max(1, activeHosts.size) + maxIdleEntries - 1,
     isPinned: id => {
-      // OMP releases summaries explicitly; until then they use no foreground idle slot.
-      if (isCompactionSummaryRoutingId(id)) return true;
       if (id !== undefined) for (const host of activeHosts) if (host.currentOwnerId === id) return true;
       return false;
     },
@@ -1079,11 +1083,15 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     prepareRuntime,
     offlineFallbackModels,
     requireAcpAuth,
-    opts => spawnConnection({
-      ...opts,
-      accountGeminiHome: opts.accountGeminiHome ?? currentAccountGeminiHome(),
-      ompNativeTools: toolPolicy.nativeTools,
-    }),
+    opts => {
+      // Shared discovery can finish preparing after its last waiter has left.
+      if (engine.disposed) throw new Error("Antigravity ACP adapter is closed.");
+      return spawnConnection({
+        ...opts,
+        accountGeminiHome: opts.accountGeminiHome ?? currentAccountGeminiHome(),
+        ompNativeTools: toolPolicy.nativeTools,
+      });
+    },
     {
       scope: credentialScope,
       accountHome: apiKey => accountHomeForId(accountIdForCredential(apiKey)),
@@ -1454,6 +1462,82 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
 
   roleModels.push(WEB_SEARCH_MODEL);
 
+  type HostOptions = Omit<OmpStreamOptions, "ompSessionContinuity" | "ompNavigation"> & {
+    providerSessionState?: Map<string, OmpProviderSessionState>;
+  };
+
+  async function prepareChatModel(id: string, options: OmpStreamOptions) {
+    const { signal, apiKey } = options;
+    signal?.throwIfAborted();
+    catalogStore.useCredential(apiKey);
+    await requireAcpAuth(apiKey);
+    signal?.throwIfAborted();
+    await diagnostics.measure("runtime.prepare", prepareRuntime);
+    signal?.throwIfAborted();
+    if (!catalogStore.upstreamModels.has(id) && !catalogStore.hasUpstreamCatalog) {
+      if (!options.oneOff) await syncFollowedPermissions();
+      // Publish first-use discovery to attached hosts as well as the lookup map.
+      initialModels = await catalogStore.refresh(contextSettings, apiKey);
+      registerAllHostProviders();
+      if (initialModels.length > 0) void syncOmpModelWhitelist();
+    }
+    signal?.throwIfAborted();
+    const original = catalogStore.upstreamModels.get(id);
+    if (!original) throw new Error(`Antigravity model was not discovered: ${id}. Run /antigravity-acp refresh.`);
+    return selectRuntimeModel(original, options.reasoning);
+  }
+
+  async function forwardStream(id: string, stream: PiEventWriter["stream"], output: PiEventWriter) {
+    for await (const event of stream) {
+      const message = "message" in event ? event.message : "partial" in event ? event.partial : undefined;
+      if (message?.usage) applyApiCostEstimate(id, message.usage, message.timestamp ?? Date.now());
+      output.stream.push(event);
+    }
+    output.stream.end();
+  }
+
+  function startOneOff(id: string, context: Context, options: HostOptions, output: PiEventWriter) {
+    const controller = new AbortController();
+    const signal = options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal;
+    const {
+      providerSessionState: _state, sessionId: _id, parentSessionId: _parent,
+      ompSessionContinuity: _continuity, ompNavigation: _navigation, ...request
+    }: HostOptions & OmpStreamOptions = options;
+    request.signal = signal;
+    request.accountId = parseAccountAuthMarker(options.apiKey) ?? currentAccountId;
+    // Defer preparation until the engine can cancel and await the entire task.
+    const task = Promise.resolve().then(async () => {
+      let runtime: AntigravityRuntime | undefined;
+      const exits: Promise<unknown>[] = [];
+      try {
+        if (engine.disposed) throw new Error("Antigravity ACP adapter is closed.");
+        const model = await waitForPreparation(prepareChatModel(id, request), signal);
+        signal.throwIfAborted();
+        runtime = new AntigravityRuntime(opts => {
+          signal.throwIfAborted();
+          const connection = spawnConnection({
+            ...opts, ompNativeTools: "disabled", ompCleanup: cleanup, ompDiagnostics: diagnostics,
+            ompUsageMode: contextSettings.defaults.usageMode ?? DEFAULT_USAGE_MODE,
+          }, true);
+          exits.push(connection.process.exited);
+          return connection;
+        }, "default");
+        configureRuntime(runtime);
+        const writer = runtime.stream(model, context, request);
+        await forwardStream(id, writer.stream, output);
+      } catch (error) {
+        output.fail(classifyAcpFailure(error), signal.aborted);
+      } finally {
+        // Only the request owns this runtime. Never close it from the prompt
+        // queue or from an MCP callback that the queue itself is awaiting.
+        try { await runtime?.close(); }
+        finally { await Promise.allSettled(exits); }
+      }
+    }).finally(() => roleTurns.delete(controller));
+    roleTurns.set(controller, task);
+    void task.catch(error => console.warn("[antigravity-acp] One-off cleanup failed:", error));
+  }
+
   // Each registration gets a fresh config snapshot but the same stream and
   // oauth identities, even if a host wraps/mutates the config it receives.
   const provider = {
@@ -1482,15 +1566,17 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     streamSimple(
       model: { id: string },
       context: { tools?: Tool[]; systemPrompt?: string | string[]; messages: Message[] },
-      options?: Omit<OmpStreamOptions, "ompSessionContinuity" | "ompNavigation"> & { providerSessionState?: Map<string, OmpProviderSessionState> },
+      options: HostOptions = {},
     ) {
       const instructions = Array.isArray(context.systemPrompt) ? context.systemPrompt.join("\n\n") : context.systemPrompt;
       const inputTools = toolDeclarations(restoreOmpToolDescriptions(context.tools ?? [], instructions));
       let tools: Tool[];
       const cached = cachedToolProjection;
-      const revision = toolProjectionMemo(inputTools, () => String(++toolRevision));
-      // Validate live definitions, including mutation of the same array.
-      if (cached && cached.revision === revision) {
+      // A standalone catalog must not replace the foreground tool audit.
+      const revision = options.oneOff === true ? undefined : toolProjectionMemo(inputTools, () => String(++toolRevision));
+      if (revision === undefined) {
+        tools = inputTools;
+      } else if (cached && cached.revision === revision) {
         tools = cached.tools;
         lastToolAudit = cached.audit;
       } else {
@@ -1515,7 +1601,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
         // channel once per session; no duplicate paragraph belongs here.
         systemPrompt: instructions,
       };
-      if (process.env.OMP_ACP_TRACE === "1") {
+      if (options.oneOff !== true && process.env.OMP_ACP_TRACE === "1") {
         console.error("[ACP tools]", JSON.stringify(lastToolAudit));
       }
       // OMP needs a stream synchronously. Defer runtime setup behind it so
@@ -1526,18 +1612,21 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
         return deferred.stream;
       }
       try {
-        accountIdForCredential(options?.apiKey);
+        accountIdForCredential(options.apiKey);
       } catch (error) {
         deferred.fail(classifyAcpFailure(error), false);
         return deferred.stream;
       }
-      const routingId = options?.sessionId;
-      const route = resolveSessionRoute(routingId, options?.parentSessionId);
+      if (options.oneOff === true) {
+        startOneOff(model.id, routedContext, options, deferred);
+        return deferred.stream;
+      }
+      const routingId = options.sessionId;
+      const route = resolveSessionRoute(routingId, options.parentSessionId);
       const ownerId = route.kind === "shadow" ? route.parentRoutingId : route.routingId || undefined;
-      const foreground = route.kind === "main" && !isCompactionSummaryRoutingId(routingId);
       let replacedOwner: OmpProviderSessionState | undefined;
-      const ticket = lifecycle.capture(routingId, options?.providerSessionState,
-        previous => { replacedOwner = previous; }, { foreground });
+      const ticket = lifecycle.capture(routingId, options.providerSessionState,
+        previous => { replacedOwner = previous; });
       const routingAttempt: RoutingAttempt | undefined = routing.noteStream(routingId, ticket.scope, replacedOwner);
       const ompNavigation = lifecycle.captureNavigation(ticket, routedContext, streamNavigationSource(activeHosts, routing, routingAttempt));
       const ompSessionContinuity = lifecycle.continuity(ticket);
@@ -1545,55 +1634,33 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       activeStreams++;
       void (async () => {
         try {
-          if (options?.signal?.aborted) throw new Error("ACP request cancelled before startup");
+          if (options.signal?.aborted) throw new Error("ACP request cancelled before startup");
           await lifecycle.ready(ticket);
           if (ompNavigation && !ompNavigation.isCurrent()) throw new Error("OMP request superseded by navigation before ACP startup");
-          catalogStore.useCredential(options?.apiKey);
-          await requireAcpAuth(options?.apiKey);
-          await diagnostics.measure("runtime.prepare", prepareRuntime);
-          if (options?.signal?.aborted) throw new Error("ACP request cancelled during startup");
-          // Discovery uses the same request credential inference will send;
-          // the server validates it through its advertised api-key method.
-          if (!catalogStore.upstreamModels.has(model.id) && !catalogStore.hasUpstreamCatalog) {
-            await syncFollowedPermissions();
-            // Publish first-turn discovery to every attached host instead
-            // of only filling the lookup map; otherwise the model selector
-            // keeps the offline effort list until the next restart.
-            initialModels = await catalogStore.refresh(contextSettings, options?.apiKey);
-            registerAllHostProviders();
-            if (initialModels.length > 0) void syncOmpModelWhitelist();
-          }
-          if (options?.signal?.aborted) throw new Error("ACP request cancelled during startup");
-          const original = catalogStore.upstreamModels.get(model.id);
-          if (!original) throw new Error(`Antigravity model was not discovered: ${model.id}. Run /antigravity-acp refresh.`);
+          const selected = await prepareChatModel(model.id, options);
           await lifecycle.ready(ticket);
           const lease = await acquireRuntimeChecked(ownerId);
           const { runtime, provider } = lease.value;
           try {
             lifecycle.attach(ticket, lease.value);
             await runtime.setPermissionMode(currentPermissionProfile().wireMode);
-            const stream = provider.streamSimple(selectRuntimeModel(original, options?.reasoning), routedContext, {
+            const stream = provider.streamSimple(selected, routedContext, {
               ...options, sessionId: routingId,
-              accountId: parseAccountAuthMarker(options?.apiKey) ?? currentAccountId,
+              accountId: parseAccountAuthMarker(options.apiKey) ?? currentAccountId,
               ompSessionContinuity, ompNavigation,
             });
-            for await (const event of stream) {
-              const message = "message" in event ? event.message : "partial" in event ? event.partial : undefined;
-              if (message?.usage) applyApiCostEstimate(model.id, message.usage, message.timestamp ?? Date.now());
-              deferred.stream.push(event);
-            }
+            await forwardStream(model.id, stream, deferred);
             if (process.env.OMP_ACP_TRACE === "1") {
               try {
                 const snapshot = await runtime.snapshot();
                 console.error("[ACP bridge]", JSON.stringify(snapshot.processes.map((item: { mcpHttp: boolean; omittedTools: unknown[] }) => ({ mcpHttp: item.mcpHttp, omittedTools: item.omittedTools }))));
               } catch { /* Trace output must never fail a completed turn. */ }
             }
-            deferred.stream.end();
             routing.noteSuccess(routingAttempt);
           } finally { lease.release(); }
         } catch (error) {
           routingFailed = true;
-          deferred.fail(classifyAcpFailure(error), options?.signal?.aborted === true);
+          deferred.fail(classifyAcpFailure(error), options.signal?.aborted === true);
         } finally {
           if (routingFailed) routing.noteFailure(routingAttempt);
           lifecycle.finish(ticket);
