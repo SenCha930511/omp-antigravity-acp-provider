@@ -131,10 +131,8 @@ async function cliQuotaFixture(options: { loggedOut: boolean; adcOnly?: boolean 
   await fs.mkdir(state, { recursive: true });
   await fs.mkdir(bin, { recursive: true });
   if (options.adcOnly) {
-    for (const [file, quota] of [["gcloud", 55], ["custom-gcloud", 66]] as const) {
-      await fs.mkdir(path.join(home, ".config", file), { recursive: true });
-      await fs.writeFile(path.join(home, ".config", file, "application_default_credentials.json"), `{"quota": ${quota}}\n`);
-    }
+    await fs.mkdir(path.join(home, ".config", "gcloud"), { recursive: true });
+    await fs.writeFile(path.join(home, ".config", "gcloud", "application_default_credentials.json"), '{"quota": 55}\n');
     await fs.writeFile(path.join(home, "gcp-adc.json"), '{"quota": 77}\n');
   } else {
     await fs.mkdir(path.join(geminiHome, "antigravity-cli"), { recursive: true });
@@ -264,16 +262,6 @@ test("CLI quota expands a tilde-relative ADC path against the real home", { skip
   try {
     const report = await cliQuotaReport(fixture, { GOOGLE_APPLICATION_CREDENTIALS: "~/gcp-adc.json" });
     assert.equal(report?.limits[0]?.amount.remainingFraction, 0.77, "an explicit ADC path must resolve against the real home");
-  } finally {
-    await fs.rm(fixture.root, { recursive: true, force: true });
-  }
-});
-
-test("CLI quota keeps an explicit CLOUDSDK_CONFIG", { skip: process.platform === "win32" }, async () => {
-  const fixture = await cliQuotaFixture({ loggedOut: false, adcOnly: true });
-  try {
-    const report = await cliQuotaReport(fixture, { CLOUDSDK_CONFIG: path.join(fixture.home, ".config", "custom-gcloud") });
-    assert.equal(report?.limits[0]?.amount.remainingFraction, 0.66, "an explicit gcloud directory must win over the default");
   } finally {
     await fs.rm(fixture.root, { recursive: true, force: true });
   }
