@@ -83,6 +83,7 @@ import {
   clearAntigravityLegacyGlobalCredentials,
   clearAntigravityLogoutMarker,
   createAntigravityProvider,
+  gcloudConfigDir,
   isAntigravityLoggedOut,
   isInvalidAccountAuthMarker,
   inspectRuntimeSetup,
@@ -136,8 +137,7 @@ const defaultConnectionFactory = (options: ConstructorParameters<typeof TierConn
 // in-place rotation or atomic replacement must also retire the old identity.
 function adcFileIdentity(env: NodeJS.ProcessEnv, home: string) {
   const explicit = env.GOOGLE_APPLICATION_CREDENTIALS?.trim();
-  const config = env.CLOUDSDK_CONFIG?.trim()
-    || (process.platform === "win32" && env.APPDATA ? path.join(env.APPDATA, "gcloud") : path.join(home, ".config", "gcloud"));
+  const config = gcloudConfigDir(env, home);
   const file = explicit || path.join(config, "application_default_credentials.json");
   const resolved = path.resolve(file === "~" || file.startsWith("~/") || file.startsWith("~\\")
     ? path.join(home, file.slice(2)) : file);
@@ -1220,7 +1220,13 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       if (syncAntigravityAccountCliToken(home, { respectLogoutMarker: true })) invalidateWarmup();
       const email = usingApiKey ? undefined : await antigravityAccountEmail("cli", home).catch(() => undefined);
       if (signal?.aborted || cacheKey !== quotaCacheKey()) return undefined;
-      return { snapshot: await fetchCliQuota(source.cliPath, signal, isolatedLoginEnv(home, profileEnvFor(home))), email };
+      // agy reads its CLI login from HOME, so the probe runs pinned to the
+      // profile. Pinning HOME also moves gcloud's default directory, so ADC
+      // keeps resolving from the real one.
+      const profileEnv = profileEnvFor(home);
+      const probeEnv = isolatedLoginEnv(home, profileEnv);
+      probeEnv.CLOUDSDK_CONFIG = gcloudConfigDir(profileEnv);
+      return { snapshot: await fetchCliQuota(source.cliPath, signal, probeEnv), email };
     }
     // Quota keeps the local-login credential route: OMP's usage provider has no
     // credential parameter, so an OMP-stored API key is not forwarded here.
