@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.5.4 — 2026-12-27
+## 0.5.5 — 2026-12-27
 
 - Pass an absolute `--gemini-dir` derived from `GEMINI_HOME` on every `agy` CLI launch. The top-level `agy` CLI ignores `GEMINI_HOME`, so profile isolation and the generated `omp-acp-bridge` agent previously landed in the real home. Windows batch launches quote every argument and refuse quotes, percent signs and newlines. Fixes [#129](https://github.com/SenCha930511/omp-antigravity-acp-provider/issues/129). Added in [#135](https://github.com/SenCha930511/omp-antigravity-acp-provider/pull/135).
 - Read CLI quota from the selected profile's own login, and never start the quota probe for a logged-out profile, including one that can still reach gcloud Application Default Credentials or has `GEMINI_API_KEY` set. Fixes [#129](https://github.com/SenCha930511/omp-antigravity-acp-provider/issues/129). Added in [#135](https://github.com/SenCha930511/omp-antigravity-acp-provider/pull/135).
