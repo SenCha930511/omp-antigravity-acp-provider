@@ -22,6 +22,7 @@ export {
   resolveAntigravityAccountCliTokenSource,
   resolveAntigravityCliTokenPath,
   resolveAntigravityCliTokenSource,
+  withAdcFromBaseHome,
 } from "./acp/antigravity.ts";
 export { sessionModes } from "./acp/session-state.ts";
 export { describeCredentialStorage } from "./acp/credential-storage.ts";

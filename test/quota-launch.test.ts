@@ -118,8 +118,7 @@ test("quota ACP sessions use the verified launch record from the selected plan",
 // interactive sign-in. The operator's own home holds a different account. An
 // ADC login resolves under `CLOUDSDK_CONFIG`, or under the home's
 // `.config/gcloud` when that variable is unset, and a leading `~` in
-// `GOOGLE_APPLICATION_CREDENTIALS` expands against HOME. Each credential file
-// names the quota it reports.
+// `GOOGLE_APPLICATION_CREDENTIALS` expands against HOME.
 interface CliQuotaFixture { root: string; state: string; bin: string; geminiHome: string; home: string }
 
 async function cliQuotaFixture(options: { loggedOut: boolean; adcOnly?: boolean }): Promise<CliQuotaFixture> {

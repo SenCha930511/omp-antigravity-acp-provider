@@ -95,6 +95,7 @@ import {
   prepareManagedRuntime,
   registerSessionStoreMutationObserver,
   resolveAntigravityAcpDirectory,
+  resolveAntigravityAccountAcpDirectory,
   resolveAntigravityCliTokenSource,
   sharedDaemonCredentialFingerprint,
   stopSharedDaemons,
@@ -102,6 +103,7 @@ import {
   updateAntigravityAcpRuntime,
   updateManagedAgyCli,
   usableApiKey,
+  withAdcFromBaseHome,
   type OmpStreamOptions,
 } from "./runtime.mjs";
 
@@ -1210,6 +1212,9 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     const source = plan ? quotaSourceForPlan(plan) : undefined;
     if (!plan || !source) return undefined;
     if (source.kind === "cli") {
+      // gcloud ADC stays reachable from the real home, so a recorded logout
+      // must end the read before any credential is consulted.
+      if ([path.join(home, "antigravity-acp"), resolveAntigravityAccountAcpDirectory(home)].some(isAntigravityLoggedOut)) return undefined;
       // The probe runs agy against the isolated antigravity-acp profile. A
       // CLI-only login reaches that profile only through this token sync, which
       // prepareRuntime runs after an ACP login check or during sign-in; without
@@ -1220,13 +1225,8 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       if (syncAntigravityAccountCliToken(home, { respectLogoutMarker: true })) invalidateWarmup();
       const email = usingApiKey ? undefined : await antigravityAccountEmail("cli", home).catch(() => undefined);
       if (signal?.aborted || cacheKey !== quotaCacheKey()) return undefined;
-      // agy reads its CLI login from HOME, so the probe runs pinned to the
-      // profile. Pinning HOME also moves gcloud's default directory, so ADC
-      // keeps resolving from the real one.
       const profileEnv = profileEnvFor(home);
-      const probeEnv = isolatedLoginEnv(home, profileEnv);
-      probeEnv.CLOUDSDK_CONFIG = gcloudConfigDir(profileEnv);
-      return { snapshot: await fetchCliQuota(source.cliPath, signal, probeEnv), email };
+      return { snapshot: await fetchCliQuota(source.cliPath, signal, withAdcFromBaseHome(isolatedLoginEnv(home, profileEnv), profileEnv)), email };
     }
     // Quota keeps the local-login credential route: OMP's usage provider has no
     // credential parameter, so an OMP-stored API key is not forwarded here.

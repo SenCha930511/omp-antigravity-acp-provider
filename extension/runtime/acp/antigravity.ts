@@ -236,6 +236,16 @@ export function gcloudConfigDir(env: NodeJS.ProcessEnv, home = effectiveHome(env
 		|| (process.platform === "win32" && env.APPDATA ? path.join(env.APPDATA, "gcloud") : path.join(home, ".config", "gcloud"));
 }
 
+/** Keeps gcloud ADC reachable for a child whose HOME is pinned elsewhere, such
+ * as the CLI quota probe: a leading `~` and gcloud's default directory resolve
+ * against `baseEnv`'s home instead of the child's. */
+export function withAdcFromBaseHome(env: NodeJS.ProcessEnv, baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	const credentials = baseEnv.GOOGLE_APPLICATION_CREDENTIALS?.trim();
+	if (credentials) env.GOOGLE_APPLICATION_CREDENTIALS = expandHome(credentials, effectiveHome(baseEnv));
+	env.CLOUDSDK_CONFIG = gcloudConfigDir(baseEnv);
+	return env;
+}
+
 /** True when the ACP tree configures a GCP project (or `GOOGLE_CLOUD_PROJECT`
  * is set) and gcloud Application Default Credentials exist on disk. Only file
  * presence is checked; the server validates the credential itself. */
