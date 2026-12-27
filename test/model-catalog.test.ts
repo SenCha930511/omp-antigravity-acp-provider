@@ -9,6 +9,7 @@ import type { TierConnection } from "../extension/tier-connection.ts";
 import type { SessionCleanup } from "../extension/session-cleanup.ts";
 import { offlineFallbackModels } from "../extension/index.ts";
 import { advertisedRecord, choices, resolveSelection } from "../extension/selectors.ts";
+import { classifyAcpFailure, isAcpFailure } from "../extension/acp-errors.ts";
 
 const state = (models: string[], levels = ["low", "medium", "high"]) => ({ configOptions: [
   { id: "model", category: "model", type: "select", currentValue: models[0], options: models.map(value => ({ value, name: value })) },
@@ -177,6 +178,23 @@ test("local routes reject removed models and malformed payloads", () => {
   assert.throws(() => resolveSelection(state(["other"]), thoughtRoute("removed", "high")), /no longer advertises/);
   assert.throws(() => parseThoughtRoute("__omp_acp_thought__:bad-data"), /Invalid local/);
   assert.deepEqual(resolveSelection(state(["claude"]), thoughtRoute("claude", "max")), { modelId: "claude", effort: "max" });
+});
+
+test("a local route on an empty model selector is a server failure, not a removed model", () => {
+  const classify = (models: string[]) => {
+    try {
+      resolveSelection(state(models), thoughtRoute("gemini-4-neon", "high"));
+    } catch (error) {
+      return classifyAcpFailure(error);
+    }
+    throw new Error("expected resolveSelection to throw");
+  };
+  const empty = classify([]);
+  assert.ok(isAcpFailure(empty));
+  assert.equal(empty.code, "server");
+  const missing = classify(["other"]);
+  assert.ok(isAcpFailure(missing));
+  assert.equal(missing.code, "model");
 });
 
 test("CatalogStore closes discovery session before discarding and closing the connection", async () => {
