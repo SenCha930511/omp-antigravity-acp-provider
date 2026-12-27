@@ -225,9 +225,51 @@ export function inspectAntigravityAuth(
 	return { status: "missing", tokenFile, settingsFile };
 }
 
+export type AntigravityCliQuotaAuth = "api-key-env" | "cli-oauth" | "gcp-adc" | "none";
+
+function settingsJsonCorrupt(settingsPath: string): boolean {
+	if (!regularFile(settingsPath)) return false;
+	try {
+		JSON.parse(fs.readFileSync(settingsPath, "utf8"));
+		return false;
+	} catch {
+		return true;
+	}
+}
+
+export function inspectAntigravityCliQuotaAuth(
+	geminiHome: string,
+	env: NodeJS.ProcessEnv = process.env,
+): AntigravityCliQuotaAuth {
+	const acpDirs = [resolveAntigravityAccountAcpDirectory(geminiHome), path.join(geminiHome, "antigravity-acp")];
+	if (acpDirs.some(directory => isAntigravityLoggedOut(directory))) return "none";
+	if (usableApiKey(env.GEMINI_API_KEY)) return "api-key-env";
+	let corrupt = false;
+	for (const directory of acpDirs) {
+		const tokenPath = path.join(directory, CLI_TOKEN_FILE);
+		if (!regularFile(tokenPath)) continue;
+		if (cliTokenRefreshToken(tokenPath)) return "cli-oauth";
+		corrupt = true;
+	}
+	if (corrupt) return "none";
+	for (const directory of acpDirs) {
+		if (settingsJsonCorrupt(path.join(directory, "settings.json"))) return "none";
+	}
+	for (const directory of acpDirs) {
+		if (gcpAdcAvailable(path.join(directory, "settings.json"), env)) return "gcp-adc";
+	}
+	return "none";
+}
+
 export function hasAntigravityAuth(): boolean {
 	const status = inspectAntigravityAuth().status;
 	return status === "api-key-env" || status === "oauth-refreshable" || status === "gcp-adc";
+}
+
+/** The directory that holds gcloud's `application_default_credentials.json`. */
+export function gcloudConfigDir(env: NodeJS.ProcessEnv, home = effectiveHome(env)): string {
+	return env.CLOUDSDK_CONFIG?.trim()
+		|| (process.platform === "win32" && env.APPDATA ? path.join(env.APPDATA, "gcloud") : path.join(home, ".config", "gcloud"));
 }
 
 /** True when the ACP tree configures a GCP project (or `GOOGLE_CLOUD_PROJECT`
@@ -244,9 +286,7 @@ function gcpAdcAvailable(settingsPath: string, env: NodeJS.ProcessEnv): boolean 
 	if (!project) return false;
 	const explicit = env.GOOGLE_APPLICATION_CREDENTIALS?.trim();
 	if (explicit) return regularFile(expandHome(explicit, effectiveHome(env)));
-	const configDir = env.CLOUDSDK_CONFIG?.trim()
-		|| (process.platform === "win32" && env.APPDATA ? path.join(env.APPDATA, "gcloud") : path.join(effectiveHome(env), ".config", "gcloud"));
-	return regularFile(path.join(configDir, "application_default_credentials.json"));
+	return regularFile(path.join(gcloudConfigDir(env), "application_default_credentials.json"));
 }
 
 /** Local logout. Google currently advertises logout as an agent command rather
@@ -376,6 +416,7 @@ export function inspectAccountEmail(geminiHome: string): string | undefined {
 	const files = [
 		path.join(acpDir, "acp_token.json"),
 		path.join(acpDir, "antigravity-oauth-token"),
+		path.join(resolveAntigravityAccountAcpDirectory(geminiHome), "antigravity-oauth-token"),
 		resolveAntigravityAccountCliTokenSource(geminiHome),
 	];
 	for (const file of files) {

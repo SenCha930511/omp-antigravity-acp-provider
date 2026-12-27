@@ -1620,6 +1620,7 @@ test("a credential disable forwarded by another host prevents destructive logout
   coordinator.handleCredentialDisabled({ provider: "antigravity-acp-provider" });
   fixture.removeMarker();
   t.mock.timers.tick(logoutFollow.delayMs);
+  await settleAsync();
   assert.equal(fixture.logoutCallCount(), 0, "soft-disable must preserve the saved login");
 
   fixture.storeMarker();
@@ -2215,4 +2216,21 @@ test("a live login lock from another process blocks a second login", async () =>
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
   }
+});
+
+test("sibling OmpAuthCoordinator in the same process cannot steal an active login lock", async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-auth-sibling-lock-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const first = authCoordinatorFixture({ stateDir: dir });
+  const second = authCoordinatorFixture({ stateDir: dir });
+  const lockFile = path.join(dir, "login-in-progress.json");
+  const attempt = await first.coordinator.beginFreshGoogleLogin();
+  try {
+    const before = await fs.readFile(lockFile, "utf8");
+    await assert.rejects(second.coordinator.beginFreshGoogleLogin(), /Another OMP session is already signing in/);
+    assert.equal(await fs.readFile(lockFile, "utf8"), before);
+  } finally {
+    first.coordinator.cancelFreshGoogleLogin(attempt);
+  }
+  assert.throws(() => fs.accessSync(lockFile));
 });

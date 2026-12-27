@@ -6,7 +6,7 @@ import { RelayDelivery, RetainedDelivery, pendingDeliveryProofs, hasUndeliveredR
 	type DeliveryBatch, type DeliveryDecision, type DeliveryEntry } from "./tools/delivery.ts";
 import { claimContinuation } from "../continuation-claim.ts";
 import { drainCancelledTurn, isSteerAbort, steerMode } from "../turn-cancellation.ts";
-import { createStructuredFingerprintMemo } from "./binding.ts";
+import { createHistoryFingerprintMemo, createStructuredFingerprintMemo } from "./binding.ts";
 import {
 	canonicalJson, contextImageCount, matchHistory, messageFingerprint, messagesFingerprint, mintTurnAnchor,
 	assistantMatcher, historyInputError, normalizeHistoryContent, visibleAssistantFingerprint,
@@ -57,7 +57,6 @@ import {
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
@@ -69,21 +68,20 @@ import {
 	resolveAntigravityAccountCliTokenSource,
 	resolveAntigravityAcpDirectory,
 	resolveAntigravityCliTokenSource,
-	type AntigravityAuthHealth,
 } from "./acp/antigravity.ts";
 import { AcpForkSetupError, AntigravityAcpConnection, classifyRecoveryFailure, type AntigravityConnectionOptions } from "./acp/connection.ts";
 import { AccountStore } from "../account-store.ts";
 import { isolatedLoginEnv } from "../account-env.ts";
-import { abortError, AntigravityAcpError, errorMessage } from "./acp/errors.ts";
+import { abortError, AntigravityAcpError } from "./acp/errors.ts";
 import { contextOverflow, parseUsageQuota, quotaExhaustion, type AntigravityQuotaSnapshot } from "../usage-accounting.ts";
 import { AcpSessionStore, invalidateHistory, nextDirectory, type SavedBranchCheckpoint, type SavedBranchHistory,
 	type SavedSessionRecord } from "../session-store.ts";
 import type { NavigationEvidence, OmpProviderSessionState, ServerManagedSessionMark } from "../omp-session-lifecycle.ts";
 import { sessionModels, sessionModes, type AcpModelInfo, type AcpNewSessionResponse, type SessionState } from "./acp/session-state.ts";
 import {
-	MANAGED_AUTH_MARKER,
 	PERMISSION_RESULT_KIND,
 	PERMISSION_TOOL_NAME,
+	accountAuthMarker,
 	isInvalidAccountAuthMarker,
 	parseAccountAuthMarker,
 	sharedDaemonCredentialFingerprint,
@@ -110,16 +108,11 @@ import {
 	currentSystemInstructions, estimateContextTokens, stableSystemInstructions,
 	type PromptParts, type TransferBlock,
 } from "./prompt.ts";
-import { isCompactionSummaryRoutingId, resolveSessionRoute, type SessionRoute } from "./routing.ts";
+import { resolveSessionRoute, type SessionRoute } from "./routing.ts";
 import { PiEventWriter } from "./stream/pi-events.ts";
 import { usageFromPrompt, type PromptUsageResult } from "../usage.ts";
 import { RuntimeMetrics } from "./status.ts";
-
-function createQuotaWorkingDirectory(): string {
-	const dir = fs.mkdtempSync(join(tmpdir(), "omp-antigravity-acp-quota-"));
-	try { fs.chmodSync(dir, 0o700); } catch { /* Best effort on Windows. */ }
-	return dir;
-}
+import { createQuotaWorkingDirectory } from "./acp/quota.ts";
 
 interface OmpQuotaRequest {
 	epoch: number;
@@ -139,8 +132,14 @@ const INTERACTIVE_TOOL_NAMES: Record<string, true> = { ask: true };
 
 // OMP passes its routing identity beside the Pi stream options. The complete Pi
 // option object stays intact; only these adapter-only fields are read here.
-export interface OmpStreamOptions extends Omit<SimpleStreamOptions, "reasoning"> {
+export interface OmpStreamOptions extends Omit<SimpleStreamOptions, "reasoning" | "toolChoice"> {
 	reasoning?: ThinkingLevel | string;
+	oneOff?: boolean;
+	/** OMP accepts more selectors than Pi. Only explicit disablement changes projection. */
+	toolChoice?: SimpleStreamOptions["toolChoice"] | "any" | "required"
+		| { type: "function" | "tool"; name: string }
+		| { type: "function"; function: { name: string } }
+		| { type: "computer" };
 	/** Owning main routing id for an OMP side (`/btw`) request. */
 	parentSessionId?: string;
 	/** OMP prompt cache key; carried through unchanged. */
@@ -237,6 +236,8 @@ interface Binding {
 	ompCompactedCandidates?: Set<string>;
 	key: string;
 	route: SessionRoute;
+	/** Owns the underlying prompt, which may outlive a delivered tool answer. */
+	oneOff?: AbortController;
 	accountId?: string;
 	/** Present only for a shadow binding. */
 	shadow?: ShadowCheckpoint;
@@ -639,6 +640,19 @@ function wantsManualLogin(): boolean {
 	return process.platform === "linux" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY;
 }
 
+function isRefreshableCliTokenBytes(bytes: Buffer): boolean {
+	try {
+		const parsed: unknown = JSON.parse(bytes.toString("utf8"));
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+		const token = (parsed as Record<string, unknown>).token;
+		if (!token || typeof token !== "object" || Array.isArray(token)) return false;
+		const refreshToken = (token as Record<string, unknown>).refresh_token;
+		return typeof refreshToken === "string" && refreshToken.length > 0;
+	} catch {
+		return false;
+	}
+}
+
 /** Copies an isolated profile/account CLI token into both ACP app-data trees
  * (the legacy `<home>/antigravity-acp` and agy 1.6+ `<home>/.gemini/antigravity-acp`).
  * Skips targets newer than the source so a refresh written by the server is not
@@ -648,57 +662,122 @@ export function syncAntigravityAccountCliToken(geminiHome: string, options: { re
 	const respectLogoutMarker = options.respectLogoutMarker === true;
 	const loggedOut = () => respectLogoutMarker && directories.some(directory => isAntigravityLoggedOut(directory));
 	if (loggedOut()) return false;
-	const source = resolveAntigravityAccountCliTokenSource(geminiHome);
-	let sourceMtimeMs: number;
-	let token: Buffer;
-	try {
-		const stat = fs.statSync(source);
-		if (!stat.isFile()) return false;
-		sourceMtimeMs = stat.mtimeMs;
-		token = fs.readFileSync(source);
-	} catch {
-		return false;
-	}
-	let copied = false;
+	const regularStat = (file: string): fs.Stats | undefined => {
+		try {
+			const stat = fs.statSync(file);
+			return stat.isFile() ? stat : undefined;
+		} catch {
+			return undefined;
+		}
+	};
 	const installed: string[] = [];
 	const removeInstalled = () => {
 		for (const installedTarget of installed) {
-			try { fs.rmSync(installedTarget, { force: true }); } catch { /* Best effort. */ }
+			try { fs.rmSync(installedTarget, { force: true }); } catch {}
 		}
 		installed.length = 0;
 	};
-	for (const directory of directories) {
-		if (loggedOut()) {
-			removeInstalled();
-			return false;
-		}
-		const target = join(directory, "antigravity-oauth-token");
+	const writeTokenAtomic = (directory: string, target: string, bytes: Buffer, stat: fs.Stats): boolean => {
+		fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+		const temporary = `${target}.${randomUUID()}.tmp`;
 		try {
-			if (fs.statSync(target).mtimeMs >= sourceMtimeMs) continue;
-		} catch { /* A missing target is always replaced. */ }
-		try {
-			fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-			const temporary = `${target}.${randomUUID()}.tmp`;
-			try {
-				fs.writeFileSync(temporary, token, { mode: 0o600 });
-				fs.renameSync(temporary, target);
-				installed.push(target);
-				copied = true;
-				// Logout writes its marker before deleting credentials. If it
-				// landed while this copy was in flight, the marker wins and every
-				// file installed by this sync is removed.
-				if (loggedOut()) {
-					removeInstalled();
-					return false;
-				}
-			} finally {
-				fs.rmSync(temporary, { force: true });
+			fs.writeFileSync(temporary, bytes, { mode: 0o600 });
+			try { fs.utimesSync(temporary, stat.atime, stat.mtime); } catch {}
+			fs.renameSync(temporary, target);
+			installed.push(target);
+			if (loggedOut()) {
+				removeInstalled();
+				return false;
 			}
-		} catch { /* Verification below reports a missing login. */ }
+			return true;
+		} finally {
+			fs.rmSync(temporary, { force: true });
+		}
+	};
+	const source = resolveAntigravityAccountCliTokenSource(geminiHome);
+	let sourceStat: fs.Stats | undefined;
+	let token: Buffer | undefined;
+	try {
+		const stat = fs.statSync(source);
+		if (stat.isFile()) {
+			const bytes = fs.readFileSync(source);
+			if (isRefreshableCliTokenBytes(bytes)) {
+				sourceStat = stat;
+				token = bytes;
+			}
+		}
+	} catch {}
+	let copied = false;
+	let syncedTargets = 0;
+	if (sourceStat !== undefined && token !== undefined) {
+		for (const directory of directories) {
+			if (loggedOut()) {
+				removeInstalled();
+				return false;
+			}
+			const target = join(directory, "antigravity-oauth-token");
+			try {
+				const targetStat = fs.statSync(target);
+				if (targetStat.isFile()) {
+					const existingBytes = fs.readFileSync(target);
+					if (isRefreshableCliTokenBytes(existingBytes)) {
+						if (targetStat.mtimeMs > sourceStat.mtimeMs) continue;
+						if (targetStat.mtimeMs === sourceStat.mtimeMs && existingBytes.equals(token)) {
+							syncedTargets += 1;
+							continue;
+						}
+					}
+				}
+			} catch {}
+			try {
+				if (!writeTokenAtomic(directory, target, token, sourceStat)) return false;
+				copied = true;
+				syncedTargets += 1;
+			} catch {}
+		}
 	}
 	if (loggedOut()) {
 		removeInstalled();
 		return false;
+	}
+	if (syncedTargets === directories.length) return copied;
+	const legacyAcpDir = directories[0]!;
+	const homeAcpDir = directories[1]!;
+	const legacyAcpToken = join(legacyAcpDir, "antigravity-oauth-token");
+	const homeAcpToken = join(homeAcpDir, "antigravity-oauth-token");
+	const readEntry = (dir: string, file: string) => {
+		const stat = regularStat(file);
+		if (!stat) return undefined;
+		try {
+			const bytes = fs.readFileSync(file);
+			return { dir, file, stat, bytes, valid: isRefreshableCliTokenBytes(bytes) };
+		} catch {
+			return undefined;
+		}
+	};
+	const legacy = readEntry(legacyAcpDir, legacyAcpToken);
+	const home = readEntry(homeAcpDir, homeAcpToken);
+	type MirrorSide = NonNullable<typeof legacy>;
+	let pair: { src: MirrorSide; dstDir: string; dst: string; dstBytes?: Buffer } | undefined;
+	if (legacy?.valid && !home?.valid) {
+		pair = { src: legacy, dstDir: homeAcpDir, dst: homeAcpToken, dstBytes: home?.bytes };
+	} else if (home?.valid && !legacy?.valid) {
+		pair = { src: home, dstDir: legacyAcpDir, dst: legacyAcpToken, dstBytes: legacy?.bytes };
+	} else if (legacy?.valid && home?.valid) {
+		if (legacy.stat.mtimeMs > home.stat.mtimeMs) {
+			pair = { src: legacy, dstDir: homeAcpDir, dst: homeAcpToken, dstBytes: home.bytes };
+		} else if (home.stat.mtimeMs > legacy.stat.mtimeMs) {
+			pair = { src: home, dstDir: legacyAcpDir, dst: legacyAcpToken, dstBytes: legacy.bytes };
+		}
+	}
+	if (pair && !loggedOut()) {
+		const { src, dstDir, dst, dstBytes } = pair;
+		const unchanged = dstBytes !== undefined && dstBytes.equals(src.bytes);
+		if (!unchanged) {
+			try {
+				if (!writeTokenAtomic(dstDir, dst, src.bytes, src.stat)) return false;
+			} catch {}
+		}
 	}
 	return copied;
 }
@@ -712,19 +791,31 @@ function syncCliTokenToAcp(env: NodeJS.ProcessEnv, accountHome?: string): void {
 		return;
 	}
 	const source = resolveAntigravityCliTokenSource(env);
-	const directories = [resolveAntigravityAcpDirectory(env)];
+	const directory = resolveAntigravityAcpDirectory(env);
 	try {
+		const sourceStat = fs.statSync(source);
+		if (!sourceStat.isFile()) return;
 		const token = fs.readFileSync(source);
-		for (const directory of directories) {
-			fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-			const target = join(directory, "antigravity-oauth-token");
-			const temporary = `${target}.${randomUUID()}.tmp`;
-			try {
-				fs.writeFileSync(temporary, token, { mode: 0o600 });
-				fs.renameSync(temporary, target);
-			} finally {
-				fs.rmSync(temporary, { force: true });
+		if (!isRefreshableCliTokenBytes(token)) return;
+		const target = join(directory, "antigravity-oauth-token");
+		try {
+			const targetStat = fs.statSync(target);
+			if (targetStat.isFile()) {
+				const existingBytes = fs.readFileSync(target);
+				if (isRefreshableCliTokenBytes(existingBytes)) {
+					if (targetStat.mtimeMs > sourceStat.mtimeMs) return;
+					if (targetStat.mtimeMs === sourceStat.mtimeMs && existingBytes.equals(token)) return;
+				}
 			}
+		} catch {}
+		fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+		const temporary = `${target}.${randomUUID()}.tmp`;
+		try {
+			fs.writeFileSync(temporary, token, { mode: 0o600 });
+			try { fs.utimesSync(temporary, sourceStat.atime, sourceStat.mtime); } catch {}
+			fs.renameSync(temporary, target);
+		} finally {
+			fs.rmSync(temporary, { force: true });
 		}
 	} catch { /* Verification below reports a missing login. */ }
 }
@@ -816,21 +907,18 @@ export class AntigravityRuntime {
 		return { prefix, prefixFingerprint, systemDeltaAccepted, rebase };
 	}
           private ompToolsFingerprint(tools: NonNullable<Context["tools"]>): string { return this.ompToolsMemo(tools, () => piToolFingerprint(tools)); }
-          private ompRelayConfig() {
+          private ompRelayConfig(): ReturnType<typeof resolveRelayConfig> {
             const base = resolveRelayConfig();
             return this.ompRelayThresholdMs === undefined
               ? base
               : { ...base, thresholdMs: this.ompRelayThresholdMs, fingerprint: `${base.fingerprint}:test:${this.ompRelayThresholdMs}` };
           }
-          private ompRelayCollision(tools: NonNullable<Context["tools"]>): string | undefined {
-            if (!this.ompRelayConfig().enabled) return undefined;
+          private ompRelayCollision(tools: NonNullable<Context["tools"]>, relayConfig: ReturnType<typeof resolveRelayConfig>): string | undefined {
+            if (!relayConfig.enabled) return undefined;
             return tools.find(tool => projectedMcpName(tool.name) === TOOL_RELAY_CONTROL_NAME)?.name;
           }
-          private ompTurnTools(route: SessionRoute, tools: Context["tools"]): NonNullable<Context["tools"]> {
-            return isCompactionSummaryRoutingId(route.routingId) ? [] : tools ?? [];
-          }
-          private ompCanSyncTools(binding: Binding, tools: NonNullable<Context["tools"]>): boolean {
-            if (binding.relayFingerprint !== this.ompRelayConfig().fingerprint) return false;
+          private ompCanSyncTools(binding: Binding, tools: NonNullable<Context["tools"]>, relayConfig = this.ompRelayConfig()): boolean {
+            if (binding.relayFingerprint !== relayConfig.fingerprint) return false;
             if (binding.initialize.agentCapabilities?.mcpCapabilities?.http === true) {
               // A parked continuation can sync the projection without registering
               // a server. Check the actual descriptor even on a fingerprint hit.
@@ -842,8 +930,8 @@ export class AntigravityRuntime {
             }
             return true;
           }
-          private ompSyncTools(binding: Binding, tools: NonNullable<Context["tools"]>): void {
-            const relayCollision = this.ompRelayCollision(tools);
+          private ompSyncTools(binding: Binding, tools: NonNullable<Context["tools"]>, relayConfig = this.ompRelayConfig()): void {
+            const relayCollision = this.ompRelayCollision(tools, relayConfig);
             if (relayCollision) throw new AntigravityAcpError("invalid_input", "Tool " + relayCollision + " collides with the relay control tool " + TOOL_RELAY_CONTROL_NAME + "; rename it or disable OMP_ACP_TOOL_RELAY_MS");
             const nextFp = this.ompToolsFingerprint(tools);
             if (binding.toolFingerprint === nextFp) return;
@@ -858,7 +946,7 @@ export class AntigravityRuntime {
             const routed = binding.connection as AntigravityAcpConnection & OmpRoutedConnection;
             routed.setOmpProjectedToolNames?.(binding.bridge?.projectedToolNames ?? []);
             binding.toolFingerprint = nextFp;
-            binding.relayFingerprint = this.ompRelayConfig().fingerprint;
+            binding.relayFingerprint = relayConfig.fingerprint;
             // A first-turn tool/permission yield has no committed messages yet.
             if (binding.messageCount > 0 || binding.turnCompletion) binding.ompToolsRefreshPending = true;
           }
@@ -983,6 +1071,9 @@ export class AntigravityRuntime {
 		const next = this.accountStore.selectAccount([...tried]);
 		if (!next) return false;
 		options.accountId = next;
+		if (parseAccountAuthMarker(options.apiKey)) {
+			options.apiKey = accountAuthMarker(next);
+		}
 		this.accountStore.markUsed(next);
 		return true;
 	}
@@ -993,12 +1084,13 @@ export class AntigravityRuntime {
 		try { this.accountStore.markQuotaExhausted(current); } catch { /* a registry write failure must not mask the quota error */ }
 	}
 
-	private hasRotationCandidate(options: OmpStreamOptions): boolean {
+	private hasRotationCandidate(options: OmpStreamOptions, tried?: ReadonlySet<string>): boolean {
 		if (!this.accountStore) return false;
 		const current = options.accountId ?? this.currentAccountId;
-		if (current === "primary") return this.accountStore.selectAccount([]) !== undefined;
+		if (current === "primary") return this.accountStore.selectAccount([...(tried ?? [])]) !== undefined;
 		if (this.accountStore.list().length < 2) return false;
-		return this.accountStore.selectAccount(current ? [current] : []) !== undefined;
+		const excluded = [...(tried ?? []), ...(current && current !== "primary" ? [current] : [])];
+		return this.accountStore.selectAccount(excluded) !== undefined;
 	}
 
 	private accountGeminiHomeFor(accountId: string | undefined): string | undefined {
@@ -1050,7 +1142,7 @@ export class AntigravityRuntime {
 			const resolvedContext: Context = {
 				messages: transcript.messages,
 				systemPrompt: getCurrentSystemPrompt(transcript.messages),
-				tools: getCurrentTools(transcript.messages),
+				tools: options.oneOff === true && options.toolChoice === "none" ? [] : getCurrentTools(transcript.messages),
 			};
 			// The fingerprint hint depends on the routed instruction channel, so
 			// each run path sets it once the binding's routing is known.
@@ -1061,15 +1153,19 @@ export class AntigravityRuntime {
 			const rotationHint = parseAccountAuthMarker(options.apiKey) ?? options.accountId ?? this.currentAccountId;
 			const requestedAccountId = this.selectAccountForRequest(rotationHint, rotationTried);
 			const requestOptions: OmpStreamOptions = { ...options, accountId: requestedAccountId };
-			const route = resolveSessionRoute(options.sessionId, options.parentSessionId);
+			if (options.oneOff === true) {
+				requestOptions.sessionId = requestOptions.parentSessionId = undefined;
+				requestOptions.ompNavigation = requestOptions.ompSessionContinuity = undefined;
+			}
+			const route = resolveSessionRoute(requestOptions.sessionId, requestOptions.parentSessionId);
 			// Report positions in the caller's transcript. Only the runtime's
 			// continuation coordinates use the collapsed system message.
 			const invalid = historyInputError(context.messages);
 			const dispatch = invalid
 				? this.rejectInvalidHistory(invalid, route, resolvedContext, requestOptions)
 				: route.kind === "shadow"
-					? this.runShadow(route, model, resolvedContext, requestOptions, writer)
-					: this.runQueued(model, resolvedContext, requestOptions, writer);
+					? this.runShadow(route, model, resolvedContext, requestOptions, writer, rotationTried)
+					: this.runQueued(model, resolvedContext, requestOptions, writer, rotationTried);
 			const replayAcrossAccounts = async (firstError: unknown): Promise<void> => {
 				let error: unknown = firstError;
 				const bound = (this.accountStore?.list().length ?? 1) + 1;
@@ -1081,8 +1177,8 @@ export class AntigravityRuntime {
 						throw error;
 					}
 					try {
-						if (route.kind === "shadow") await this.runShadow(route, model, resolvedContext, requestOptions, writer);
-						else await this.runQueued(model, resolvedContext, requestOptions, writer);
+						if (route.kind === "shadow") await this.runShadow(route, model, resolvedContext, requestOptions, writer, rotationTried);
+						else await this.runQueued(model, resolvedContext, requestOptions, writer, rotationTried);
 						return;
 					} catch (next) {
 						error = next;
@@ -1091,6 +1187,10 @@ export class AntigravityRuntime {
 				throw new AntigravityAcpError("quota", "Antigravity quota exhausted on every account");
 			};
 			void dispatch.catch((error: unknown) => {
+				if (options.oneOff === true && (writer.finished || options.signal?.aborted)) {
+					if (!writer.finished) writer.fail(error, true);
+					return;
+				}
 				if (error instanceof AcpAuthReplay || isQuotaFailure(error)) {
 					void replayAcrossAccounts(error).catch((replayError: unknown) => writer.fail(replayError, options.signal?.aborted === true || isAbort(replayError)));
 					return;
@@ -1377,18 +1477,6 @@ export class AntigravityRuntime {
 		}
 	}
 
-	async authHealth(apiKey?: string): Promise<AntigravityAuthHealth & { networkValid?: boolean; error?: string }> {
-		const local = this.accountStore
-			? inspectAntigravityAuth(join(this.accountStore.primaryProfileHome(), "antigravity-acp"), this.accountStore.primaryProfileEnv())
-			: inspectAntigravityAuth();
-		try {
-			await this.discoverModels(apiKey ?? (hasUsableLocalAuth(local) ? MANAGED_AUTH_MARKER : undefined));
-			return { ...local, networkValid: true };
-		} catch (error) {
-			return { ...local, networkValid: false, error: errorMessage(error) };
-		}
-	}
-
 	async logout(options: { clearSharedState?: boolean } = {}): Promise<void> {
 		this.disposed = true;
 		this.quotaCache = undefined;
@@ -1443,7 +1531,7 @@ export class AntigravityRuntime {
 
 	async snapshot(includeStderr = false): Promise<RuntimeSnapshot> {
 		const entries = [...this.bindings.entries()];
-		const processes = await Promise.all(
+		const settled = await Promise.allSettled(
 			entries.map(async ([key, pending]) => {
 				const binding = await pending;
 				const pid = binding.connection.process.pid;
@@ -1468,6 +1556,7 @@ export class AntigravityRuntime {
 				};
 			}),
 		);
+		const processes = settled.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
 		return {
 			bindings: processes.length,
 			permissionMode: this.permissionMode,
@@ -1487,6 +1576,12 @@ export class AntigravityRuntime {
 		// queues whose binding has already been removed by a child exit.
 		const closingTurns = [...this.queues.values()];
 		for (const binding of this.resolvedBindings) {
+			// A one-off tool answer ends the stream before ACP acknowledges
+			// cancellation. Let prompt() enforce its cancellation deadline.
+			if (binding.oneOff && binding.turnCompletion) {
+				cancelOneOff(binding);
+				await binding.turnCompletion;
+			}
 			if (binding.ompForkInvalidation) await binding.ompForkInvalidation;
 		}
 		for (const binding of this.resolvedBindings) {
@@ -1560,8 +1655,10 @@ export class AntigravityRuntime {
 			messageId, includeSystemPrompt: binding.ompReplaceableSystemPrompt }, signal);
 	}
 
-	private async ompUnload(connection: AntigravityAcpConnection, id: string): Promise<void> {
-		if (await connection.closeSupersededSession?.(id)) await connection.releaseUnloadedSession?.(id);
+	private async ompUnload(connection: AntigravityAcpConnection, id: string): Promise<boolean> {
+		if (!await connection.closeSupersededSession?.(id)) return false;
+		await connection.releaseUnloadedSession?.(id);
+		return true;
 	}
 
 	private async ompSwitchBranch(
@@ -1703,7 +1800,12 @@ export class AntigravityRuntime {
 			binding.ompHotReplacingInstructions = false;
 			const compactedIds = binding.ompCompactedCandidates;
 			binding.ompCompactedCandidates = undefined;
-			if (temporary) await this.ompUnload(connection, source);
+			if (temporary) {
+				const unloaded = await this.ompUnload(connection, source);
+				if (!unloaded && protectedIds.includes(source)) {
+					await connection.releaseSupersededSharedLease?.(source).catch(() => {});
+				}
+			}
 			if (!published) {
 				await Promise.allSettled([resources.bridge?.close(), resources.relayBridge?.close()]);
 				if (!uncertain) {
@@ -1880,6 +1982,7 @@ export class AntigravityRuntime {
 			);
 		}
 		writer.done("toolUse");
+		if (binding.oneOff) cancelOneOff(binding);
 		const notifyYield = binding.ompYieldFinish;
 		binding.ompYieldFinish = undefined;
 		notifyYield?.();
@@ -1929,7 +2032,7 @@ export class AntigravityRuntime {
 				throw new AntigravityAcpError("invalid_input", "ACP request/continuation is already in progress for this session");
 			}
 		}
-		const tools = this.ompTurnTools(binding.route, context.tools);
+		const tools = context.tools ?? [];
 		const pendingTurn = binding.ompPendingForkTurn;
 		const settling = promptLive && pendingTurn?.explicitAbort && !hasContinuation && !binding.ompSeeding &&
 			!binding.needsReconstruction;
@@ -2075,7 +2178,7 @@ export class AntigravityRuntime {
 	private async rejectInvalidHistory(
 		error: AntigravityAcpError, route: SessionRoute, context: Context, options: OmpStreamOptions,
 	): Promise<never> {
-		if (route.kind === "shadow") throw error;
+		if (options.oneOff === true || route.kind === "shadow") throw error;
 		this.assertNavigation(options.ompNavigation);
 		const key = options.sessionId ? `sid:${options.sessionId}` : this.findContinuationKey(context);
 		const waiting = key && this.ompFindLiveBinding(key);
@@ -2091,13 +2194,14 @@ export class AntigravityRuntime {
 
 	private async runQueued(
 		model: AntigravityModel, context: Context, options: OmpStreamOptions, writer: PiEventWriter,
+		rotationTried?: ReadonlySet<string>,
 	): Promise<void> {
 		this.assertActive();
 		const epoch = this.bindingEpoch;
 		if (this.ensureAgent) await ensureAntigravityAcpReady();
-		const key = options.sessionId
-			? `sid:${options.sessionId}`
-			: (this.findContinuationKey(context) ?? `ephemeral:${crypto.randomUUID()}`);
+		const existingKey = options.sessionId ? `sid:${options.sessionId}`
+			: options.oneOff === true ? undefined : this.findContinuationKey(context);
+		const key = existingKey ?? `ephemeral:${crypto.randomUUID()}`;
 		const acpModelId = resolveAcpModelId(model, options.reasoning);
 
 		// Once a prompt returns, its checkpoint may still be saving. Requests
@@ -2152,16 +2256,16 @@ export class AntigravityRuntime {
 				binding = liveBinding;
 			} else {
 				const mainRoute: SessionRoute = { kind: "main", routingId: options.sessionId ?? "" };
-				binding = await this.getBinding(key, mainRoute, model, acpModelId, writer, this.ompTurnTools(mainRoute, context.tools),
+				binding = await this.getBinding(key, mainRoute, model, acpModelId, writer, context.tools,
 					{ text: currentSystemInstructions(context), fingerprint: instructionFingerprint(context) }, options,
-					reason => { coldRebuild ??= { reason }; }, { context, rewind });
+					reason => { coldRebuild ??= { reason }; }, options.oneOff === true ? undefined : { context, rewind });
 			}
 			// Reuse the proof only on the synchronous path that evaluated this
 			// exact binding. A restore or snapshot requires a fresh evaluation.
 			const resolvedEvaluation = liveBinding && target === liveBinding && evaluation
 				? evaluation
 				: this.ompEvaluateCommittedPrefix(binding, context);
-			await this.runAdmittedMainTurn(binding, resolvedEvaluation, model, context, options, writer, epoch, acpModelId, queue, rewind, coldRebuild);
+			await this.runAdmittedMainTurn(binding, resolvedEvaluation, model, context, options, writer, epoch, acpModelId, queue, rewind, coldRebuild, rotationTried);
 		} finally {
 			release();
 			if (this.queues.get(key) === queue) {
@@ -2177,11 +2281,12 @@ export class AntigravityRuntime {
 		options: OmpStreamOptions, writer: PiEventWriter, epoch: number, acpModelId: string,
 		admissionCompletion: Promise<void>, rewind: boolean,
 		coldRebuild?: ColdRebuildAttribution,
+		rotationTried?: ReadonlySet<string>,
 	): Promise<void> {
 		const { key, route } = binding;
 		const persistent = Boolean(options.sessionId);
-		const sessionKind = isCompactionSummaryRoutingId(route.routingId) ? "ephemeral" : "main";
-		const tools = this.ompTurnTools(route, context.tools);
+		const sessionKind = binding.oneOff ? "one-off" : "main";
+		const tools = context.tools ?? [];
 		const instructions = currentSystemInstructions(context);
 		const setup = { text: instructions, fingerprint: instructionFingerprint(context) };
 		const { prefix, prefixFingerprint } = evaluation;
@@ -2227,7 +2332,7 @@ export class AntigravityRuntime {
 			}
 			let ompRetryResend = !rewind && binding.messageCount > 0 && context.messages.length === binding.messageCount &&
 				prefixFingerprint === binding.historyFingerprint;
-			let rebuild = this.classifyMainRebuild(binding, context, tools, ompRetryResend, prefixFingerprint);
+			let rebuild = binding.oneOff ? undefined : this.classifyMainRebuild(binding, context, tools, ompRetryResend, prefixFingerprint);
 			let firstMismatch = evaluation.rebase.firstMismatch;
 			const record = binding.ompRecord;
 			const history = binding.ompHistory;
@@ -2258,7 +2363,7 @@ export class AntigravityRuntime {
 			// Replacing instructions can repair policy drift, never a rejected
 			// branch identity or an incomplete history.
 			const policyEdit = !mustSwitch && rebuild === "instructions-changed";
-			if (rebuild === undefined || policyEdit) this.ompSyncTools(binding, tools);
+			if (!binding.oneOff && (rebuild === undefined || policyEdit)) this.ompSyncTools(binding, tools);
 			// Only consume the completions covered by this plan. More can arrive
 			// during resume, model selection or the in-flight checkpoint write.
 			let compactionRevAtPlan = binding.ompCompactionCompletedRev;
@@ -2372,8 +2477,7 @@ export class AntigravityRuntime {
 				binding.ompRecoveryFallback = fallback;
 				binding.ompAdmissionCompletion = admissionCompletion;
 			}
-			const observer = persistent && !isCompactionSummaryRoutingId(route.routingId)
-				? options.ompSessionContinuity : undefined;
+			const observer = persistent ? options.ompSessionContinuity : undefined;
 			binding.writer = writer;
 			if (binding.modelId !== acpModelId) {
 				try {
@@ -2425,7 +2529,8 @@ export class AntigravityRuntime {
 			const parts = adaptPromptToCapabilities(
 				buildPromptParts(context, fresh, unseenStart, {
 					contextWindow: model.contextWindow, maxTokens: model.maxTokens, policy: model.ompContextPolicy,
-					sessionRouting: sessionAppend, sessionGuidance, reapplyInstructions, promptKind: sessionKind, deliveryBlocks: deliveryBatch?.blocks,
+					sessionRouting: sessionAppend, sessionGuidance, reapplyInstructions,
+					promptKind: binding.oneOff && !bridgeConfigured ? "one-off-text" : sessionKind, deliveryBlocks: deliveryBatch?.blocks,
 					coldRebuild,
 					historyReplay: unseenStart < retainedEnd && (recovery === "fork" || strictPrefix || (fresh &&
 						binding.ompRecord?.ompDirectory?.parked.some(b => b.ompPendingDeliveries?.length)))
@@ -2442,7 +2547,7 @@ export class AntigravityRuntime {
 				throw error;
 			}
 			if (options.signal?.aborted) throw abortError();
-			const forkTurn: PendingForkTurn | undefined = persistent && sessionKind === "main" ? {
+			const forkTurn: PendingForkTurn | undefined = persistent ? {
 				messageId: undefined, finalOutput: "none", anchorInvalidated: false, sawMutedOrHiddenActivity: false, explicitAbort: false,
 			} : undefined;
 			binding.ompPendingForkTurn = forkTurn;
@@ -2493,21 +2598,23 @@ export class AntigravityRuntime {
 			binding.ompUnabsorbedToolBoundary = false;
 			binding.ompUnabsorbedToolBoundaryFingerprint = undefined;
 			binding.ompUnabsorbedToolBoundaryNormalized = undefined;
-			binding.pendingContextCount = context.messages.length;
-			binding.pendingContextFingerprint = this.ompMessagesFingerprint(context.messages);
-			binding.pendingConversationFingerprint = this.ompMessagesFingerprint(context.messages.filter(message => message.role !== 'system'));
-			this.ompCaptureHistory(binding, context.messages, true);
-			binding.ompAdmission = {
-				routingId: route.routingId, navigationEpoch: options.ompNavigation?.epoch ?? 0, modelId: acpModelId,
-				messageCount: binding.pendingContextCount, historyFingerprint: binding.pendingContextFingerprint,
-				ompConversationFingerprint: binding.pendingConversationFingerprint, instructionsFingerprint: setup.fingerprint,
-				ompPrunedCheckpoint: binding.ompPendingPrunedCheckpoint, ompImageCheckpoint: binding.ompPendingImageCheckpoint,
-				expectedAssistantFingerprint: undefined, needsReconstruction: false, ompInvalidated: false,
-			};
-			binding.relay.beginTurn();
+			if (!binding.oneOff) {
+				binding.pendingContextCount = context.messages.length;
+				binding.pendingContextFingerprint = this.ompMessagesFingerprint(context.messages);
+				binding.pendingConversationFingerprint = this.ompMessagesFingerprint(context.messages.filter(message => message.role !== 'system'));
+				this.ompCaptureHistory(binding, context.messages, true);
+				binding.ompAdmission = {
+					routingId: route.routingId, navigationEpoch: options.ompNavigation?.epoch ?? 0, modelId: acpModelId,
+					messageCount: binding.pendingContextCount, historyFingerprint: binding.pendingContextFingerprint,
+					ompConversationFingerprint: binding.pendingConversationFingerprint, instructionsFingerprint: setup.fingerprint,
+					ompPrunedCheckpoint: binding.ompPendingPrunedCheckpoint, ompImageCheckpoint: binding.ompPendingImageCheckpoint,
+					expectedAssistantFingerprint: undefined, needsReconstruction: false, ompInvalidated: false,
+				};
+				binding.relay.beginTurn();
+			}
 			binding.ompExecuting = true;
 			binding.turnCompletion = admissionCompletion;
-			if (persistent && sessionKind === "main" && this.recordRecovery) {
+			if (persistent && this.recordRecovery) {
 				let replayedMessages = 0;
 				for (let i = unseenStart; i < retainedEnd; i++) if (context.messages[i]!.role !== "system") replayedMessages++;
 				this.recordRecovery({
@@ -2521,7 +2628,10 @@ export class AntigravityRuntime {
 				const turnSignal = options.signal;
 				const promptBinding = binding;
 				onTurnAbort = () => {
-					if (steerMode() === 'queue' && isSteerAbort(turnSignal) && !promptBinding.ompSeeding) {
+					if (promptBinding.oneOff) {
+						// Hidden input steps suppress binding.writer, not the request's terminal.
+						cancelOneOff(promptBinding, writer);
+					} else if (steerMode() === 'queue' && isSteerAbort(turnSignal) && !promptBinding.ompSeeding) {
 						promptBinding.connection.muteSteerChunks?.(promptBinding.session.sessionId);
 					} else {
 						if (forkTurn) forkTurn.explicitAbort = true;
@@ -2537,16 +2647,20 @@ export class AntigravityRuntime {
 			binding.lastCommittedContextTokensSource = undefined;
 			binding.ompCatalogModelId = model.id;
 
+			const promptSignal = binding.oneOff?.signal ?? options.signal;
 			const ompSeedUsage = parts.seedSteps?.length
-				? await this.runSeedSteps(binding, parts.seedSteps, "main", writer.failureContext, options.signal)
+				? await this.runSeedSteps(binding, parts.seedSteps, "main", writer.failureContext, promptSignal)
 				: undefined;
+			// The first tool batch can finish the request before prompt() returns.
+			// Carry billable steps forward, but not their stale context occupancy.
+			if (binding.oneOff && ompSeedUsage) writer.message.usage = mergeUsage(writer.message.usage, ompSeedUsage);
 			const routed = binding.connection as AntigravityAcpConnection & OmpRoutedConnection;
 			const request = { sessionId: binding.session.sessionId, prompt: parts.prompt };
 			this.assertNavigation(options.ompNavigation);
 			this.startUsageBoundary(binding);
 			const response = routed.promptWithMinUsageRev
-				? await routed.promptWithMinUsageRev(request, options.signal, () => binding.boundaryUsageRev, forkTurn)
-				: await binding.connection.prompt(request, options.signal);
+				? await routed.promptWithMinUsageRev(request, promptSignal, () => binding.boundaryUsageRev, forkTurn)
+				: await binding.connection.prompt(request, promptSignal);
 			if (onTurnAbort) options.signal?.removeEventListener("abort", onTurnAbort);
 			const activeWriter = binding.writer ?? writer;
 			if (binding.ompInvalidated) throw new AntigravityAcpError('protocol', 'ACP session ownership was lost');
@@ -2577,6 +2691,7 @@ export class AntigravityRuntime {
 			// obligations open for the next turn.
 			if (deliveryBatch && deliveryOwner && response.stopReason !== "refusal") deliveryOwner.delivery.commit(deliveryBatch);
 			activeWriter.message.rawStopReason = response.stopReason;
+			if (binding.oneOff) return finishPrompt(activeWriter, response.stopReason);
 			const completedModelId = binding.modelId;
 			binding.ompCompletedModelId = completedModelId;
 			binding.messageCount = binding.pendingContextCount || parts.messageCount;
@@ -2630,24 +2745,21 @@ export class AntigravityRuntime {
 			// Ephemeral sessions have no resume path. Retire them before the
 			// terminal event so callers observe cleanup as soon as the stream ends.
 			if (!persistent) await this.dropBinding(key, binding);
-			switch (response.stopReason) {
-				case "refusal":
-					throw new AcpFailure("refusal", "Antigravity refused the request");
-				case "max_tokens":
-				case "max_turn_requests":
-					activeWriter.done("length");
-					break;
-				default:
-					activeWriter.done("stop");
-			}
+			finishPrompt(activeWriter, response.stopReason);
 		} catch (error) {
+			// Cancellation after toolUse is teardown, not a failed conversation
+			// to checkpoint, replay on another account or send back to OMP.
+			if (binding.oneOff?.signal.aborted) {
+				if (!writer.finished) writer.fail(abortError(), true);
+				return;
+			}
 			// A failed pre-dispatch attempt did not supersede the last clean checkpoint.
 			// Keep the live binding from hiding the accepted prefix from queued waiters.
 			if (previousPrefix) Object.assign(binding, previousPrefix);
 			const replayWriter = binding.writer ?? writer;
 			const authReplay = ompDispatched && !binding.ompInvalidated && !binding.abortRequested && !isAbort(error) &&
 				replayWriter === writer && replayWriter.message.content.length === 0 &&
-				(isQuotaFailure(error) ? this.hasRotationCandidate(options) : (!this.authReplayedWriters.has(writer) && isProcessReplayFailure(error)));
+				(isQuotaFailure(error) ? this.hasRotationCandidate(options, rotationTried) : (!this.authReplayedWriters.has(writer) && isProcessReplayFailure(error)));
 			if (isQuotaFailure(error)) this.noteQuotaExhausted(options);
 			if (!authReplay) binding.writer?.fail(error, isAbort(error));
 			if (!ompDispatched) {
@@ -2693,7 +2805,7 @@ export class AntigravityRuntime {
 				binding.writer = undefined;
 				this.retainDelivery(binding);
 				await this.invalidateBinding(binding);
-				this.authReplayedWriters.add(writer);
+				if (!isQuotaFailure(error)) this.authReplayedWriters.add(writer);
 				throw new AcpAuthReplay(error);
 			} else if (ompDispatched && !binding.ompInvalidated) {
 				// The prompt may have reached the server before a quota refusal.
@@ -2705,7 +2817,7 @@ export class AntigravityRuntime {
 		} finally {
 			if (onTurnAbort) options.signal?.removeEventListener("abort", onTurnAbort);
 			binding.ompExecuting = false;
-			if (ompDispatched) binding.relay.endTurn();
+			if (ompDispatched && !binding.oneOff) binding.relay.endTurn();
 			binding.ompPendingForkTurn = undefined;
 			if (binding.ompForkInvalidation) await binding.ompForkInvalidation;
 			if (deliveryBatch && deliveryOwner) deliveryOwner.delivery.abandon(deliveryBatch);
@@ -2737,6 +2849,7 @@ export class AntigravityRuntime {
 		context: Context,
 		options: OmpStreamOptions,
 		writer: PiEventWriter,
+		rotationTried?: ReadonlySet<string>,
 	): Promise<void> {
 		this.assertActive();
 		const epoch = this.bindingEpoch;
@@ -2893,6 +3006,7 @@ export class AntigravityRuntime {
 			}
 			activeWriter.message.rawStopReason = response.stopReason;
 			if (response.stopReason === "cancelled") throw abortError();
+			if (response.stopReason === "refusal") throw new AcpFailure("refusal", "Antigravity refused the request");
 			// The ACP session now holds exactly this side context; the next turn
 			// may reuse it while the leading main history is unchanged.
 			binding.shadow = {
@@ -2905,23 +3019,14 @@ export class AntigravityRuntime {
 			binding.ompImageCheckpoint = captureImageHistoryCheckpoint(
 				context.messages.slice(0, layout.mainLength) as unknown as readonly SideMessage[], shadowMessageFingerprint);
 			binding.ompInFlight = false;
-			switch (response.stopReason) {
-				case "refusal":
-					throw new AcpFailure("refusal", "Antigravity refused the request");
-				case "max_tokens":
-				case "max_turn_requests":
-					activeWriter.done("length");
-					break;
-				default:
-					activeWriter.done("stop");
-			}
+			finishPrompt(activeWriter, response.stopReason);
 		} catch (error) {
 			if (binding.ompTerminalStopReason === undefined) binding.ompCompactionAppliedRev = previousCompactionRev;
 			binding.ompInFlight = false;
 			const replayWriter = binding.writer ?? writer;
 			const authReplay = !binding.ompInvalidated && !binding.abortRequested && !isAbort(error) &&
 				replayWriter === writer && replayWriter.message.content.length === 0 &&
-				(isQuotaFailure(error) ? this.hasRotationCandidate(options) : (!this.authReplayedWriters.has(writer) && isProcessReplayFailure(error)));
+				(isQuotaFailure(error) ? this.hasRotationCandidate(options, rotationTried) : (!this.authReplayedWriters.has(writer) && isProcessReplayFailure(error)));
 			if (isQuotaFailure(error)) this.noteQuotaExhausted(options);
 			if (!authReplay) {
 				deferredFailure = { writer: binding.writer, error, aborted: isAbort(error) };
@@ -2933,7 +3038,7 @@ export class AntigravityRuntime {
 				// writer first so late chunks cannot reach the reused writer.
 				binding.writer = undefined;
 				await this.invalidateBinding(binding).catch(() => undefined);
-				this.authReplayedWriters.add(writer);
+				if (!isQuotaFailure(error)) this.authReplayedWriters.add(writer);
 				throw new AcpAuthReplay(error);
 			}
 			binding.shadow = {
@@ -2953,7 +3058,6 @@ export class AntigravityRuntime {
 			binding.ompSeeding = false;
 			binding.ompSeedGuard = undefined;
 			cancelPiTools(binding, "Side turns do not execute tools");
-			this.activeShadowKeys.delete(key);
 			if (deferredFailure) deferredFailure.writer?.fail(deferredFailure.error, deferredFailure.aborted);
 		}
 		} finally {
@@ -3012,9 +3116,16 @@ export class AntigravityRuntime {
 		binding.ompSeedGuard = guard;
 		try {
 			let response: PromptResponse;
+			let pending: Promise<PromptResponse> | undefined;
 			try {
-				response = await guard.run(seedSignal => binding.connection.prompt({ sessionId, prompt }, seedSignal));
+				response = await guard.run(seedSignal => {
+					pending = binding.connection.prompt({ sessionId, prompt }, seedSignal);
+					return pending;
+				});
 			} catch (error) {
+				// The guard rejects as soon as it cancels a step. Let the transport
+				// finish session/cancel or enforce its deadline before dropping it.
+				if (binding.oneOff) await pending?.catch(() => undefined);
 				if (signal?.aborted || binding.abortRequested) throw abortError();
 				await checkEvidence(false);
 				throw error;
@@ -3089,8 +3200,8 @@ export class AntigravityRuntime {
 
 	private findContinuationKey(context: Context): string | undefined {
 		for (const binding of this.resolvedBindings) {
-			// A side channel never parks a tool result or a permission answer.
-			if (binding.route.kind === "shadow") continue;
+			// Only ordinary main turns park tools or permissions for continuation.
+			if (binding.oneOff || binding.route.kind === "shadow") continue;
 			if (binding.permission && findPermissionResult(context, binding.permission.id)) return binding.key;
 			if (
 				binding.pendingTools.size > 0 &&
@@ -3105,7 +3216,7 @@ export class AntigravityRuntime {
 	}
 
 	private async ompCreateTools(
-		initialize: InitializeResponse, tools: NonNullable<Context["tools"]>, owner: () => Binding | undefined,
+		initialize: InitializeResponse, tools: NonNullable<Context["tools"]>, owner: () => Binding | undefined, oneOff = false,
 	) {
 		const omittedTools = initialize.agentCapabilities?.mcpCapabilities?.http === true
 			? planToolProjection(tools)
@@ -3113,7 +3224,7 @@ export class AntigravityRuntime {
 		const config = this.ompRelayConfig();
 		const relay = new ToolRelay(config);
 		const delivery = new RelayDelivery(relay);
-		const collision = this.ompRelayCollision(tools);
+		const collision = !oneOff && this.ompRelayCollision(tools, config);
 		if (collision) throw new AntigravityAcpError("invalid_input", `Tool ${collision} collides with the relay control tool ${TOOL_RELAY_CONTROL_NAME}; rename it or disable OMP_ACP_TOOL_RELAY_MS`);
 		const mcpServers: McpServer[] = [];
 		let bridge: PiMcpBridge | undefined;
@@ -3126,14 +3237,14 @@ export class AntigravityRuntime {
 			if (tools.length && initialize.agentCapabilities?.mcpCapabilities?.http === true) {
 				bridge = new PiMcpBridge({ tools, onCall: async invocation => {
 					const binding = active();
-					if (!binding) return this.requestPiTool(undefined, invocation);
+					if (!binding || oneOff) return this.requestPiTool(binding, invocation);
 					const result = await relay.call(invocation, () => this.requestPiTool(active(), invocation));
 					delivery.observe(invocation, relayNoticeCallId(result));
 					return result;
 				} });
 				const server = await bridge.start();
 				if (server) mcpServers.push(server);
-				if (config.enabled) {
+				if (config.enabled && !oneOff) {
 					relayBridge = new PiMcpBridge({ tools: [relayControlTool], onCall: async invocation => {
 						const callId = invocation.arguments.call_id;
 						if (!active() || typeof callId !== "string" || !callId) {
@@ -3177,7 +3288,7 @@ export class AntigravityRuntime {
 	}
 
 	private async ompReadDirectory(id: string): Promise<SavedSessionRecord | undefined> {
-		if (typeof this.sessionStore?.readDirectory !== "function" || isCompactionSummaryRoutingId(id)) return this.sessionStore?.get(id);
+		if (typeof this.sessionStore?.readDirectory !== "function") return this.sessionStore?.get(id);
 		return this.sessionStore.readDirectory(id);
 	}
 
@@ -3235,7 +3346,7 @@ export class AntigravityRuntime {
 		writer: PiEventWriter,
 		tools: NonNullable<Context["tools"]>,
 		instructions: BindingInstructions,
-		{ apiKey, signal, ompSessionContinuity, ompNavigation, accountId: requestedAccountId }: OmpStreamOptions,
+		{ apiKey, signal, oneOff, ompSessionContinuity, ompNavigation, accountId: requestedAccountId }: OmpStreamOptions,
 		onColdStart?: (reason: ColdStartReason) => void,
 		request?: { context: Context; rewind: boolean; cold?: boolean },
 	): Promise<Binding> {
@@ -3243,6 +3354,7 @@ export class AntigravityRuntime {
 		let binding: Binding | undefined;
 		let bridge: PiMcpBridge | undefined;
 		let relayBridge: PiMcpBridge | undefined;
+		if (oneOff === true && signal?.aborted) throw abortError();
 		const piSessionId = key.startsWith("sid:") ? key.slice(4) : undefined;
 		let session: AcpNewSessionResponse | undefined;
 		let restored = false;
@@ -3315,14 +3427,14 @@ export class AntigravityRuntime {
 			// binding routes the ephemeral tool guidance, never the main one.
 			const routed = connection as AntigravityAcpConnection & OmpRoutedConnection;
 			routed.setOmpSystemInstructions?.(instructions.text);
-			routed.setOmpSessionKind?.(route.kind === "shadow" || isCompactionSummaryRoutingId(route.routingId) ? "ephemeral" : "main");
+			routed.setOmpSessionKind?.(oneOff === true ? "one-off" : route.kind === "shadow" ? "ephemeral" : "main");
 			await authenticateForCredential(connection, initialize, apiKey, signal);
 			this.assertEpoch(epoch);
-			const toolState = await this.ompCreateTools(initialize, tools, () => binding);
+			const toolState = await this.ompCreateTools(initialize, tools, () => binding, oneOff === true);
 			({ bridge, relayBridge } = toolState);
 			const { mcpServers } = toolState;
 			routed.setOmpProjectedToolNames?.(bridge?.projectedToolNames ?? []);
-			const supportsHotReplace = route.kind === "main" && Boolean(piSessionId) && !isCompactionSummaryRoutingId(route.routingId) &&
+			const supportsHotReplace = route.kind === "main" && Boolean(piSessionId) &&
 				supportsReplaceableSystemPrompt(initialize) &&
 				typeof routed.setOmpDeferSystemPromptToResume === "function";
 			let replaceableSystemPrompt = false;
@@ -3466,6 +3578,7 @@ export class AntigravityRuntime {
             pendingConversationFingerprint: this.ompMessagesFingerprint([]),
 				key,
 				route,
+				oneOff: oneOff === true ? new AbortController() : undefined,
 				accountId: requestedAccountId,
 				cwd,
 				connection,
@@ -3484,8 +3597,7 @@ export class AntigravityRuntime {
 				ompToolsRefreshPending: false,
 				boundaryUsageRev: 0,
 				lastToolBoundaryUsageSource: "none",
-				serverManagedObserver: piSessionId && !isCompactionSummaryRoutingId(piSessionId)
-					? ompSessionContinuity : undefined,
+				serverManagedObserver: piSessionId ? ompSessionContinuity : undefined,
 				needsReconstruction: false,
 				modelId: acpModelId,
 				messageCount: restored && saved ? saved.messageCount : 0,
@@ -3680,7 +3792,7 @@ export class AntigravityRuntime {
 	}
 
 	private requiresDirectory(binding: Binding): boolean {
-		return binding.route.kind === "main" && !!binding.piSessionId && !isCompactionSummaryRoutingId(binding.piSessionId) &&
+		return binding.route.kind === "main" && !!binding.piSessionId &&
 			typeof this.sessionStore?.commitDirectory === "function";
 	}
 
@@ -3799,6 +3911,12 @@ export class AntigravityRuntime {
 				isError: true,
 			});
 		}
+		if (binding.pendingTools.has(invocation.id)) {
+			return Promise.resolve({
+				content: [{ type: "text", text: "Duplicate tool call ID" }],
+				isError: true,
+			});
+		}
 		return new Promise<CallToolResult>((resolve) => {
 			let release: (() => void) | undefined;
 			try {
@@ -3827,17 +3945,12 @@ export class AntigravityRuntime {
 		});
 	}
 
-	private ompHasPermissionLoop(binding: Binding | undefined): binding is Binding {
-		return binding !== undefined && binding.route.kind !== "shadow" &&
-			!isCompactionSummaryRoutingId(binding.route.routingId);
-	}
-
 	private requestPermission(
 		binding: Binding | undefined,
 		request: RequestPermissionRequest,
 	): Promise<RequestPermissionResponse> {
 		if (binding?.ompSeedGuard && request.sessionId === binding.session.sessionId) binding.ompSeedGuard.rejectTool();
-		if (!this.ompHasPermissionLoop(binding) || !binding.ompExecuting ||
+		if (!binding?.ompExecuting || binding.oneOff || binding.route.kind === "shadow" ||
 			!binding.writer || binding.writer.finished || binding.permission || binding.pendingTools.size > 0 || binding.abortRequested ||
 			request.sessionId !== binding.session.sessionId) {
 			return Promise.resolve({ outcome: { outcome: "cancelled" } });
@@ -3958,7 +4071,7 @@ export class AntigravityRuntime {
             } finally {
               await Promise.allSettled([binding.connection.close(), binding.bridge?.close() ?? Promise.resolve(), binding.relayBridge?.close() ?? Promise.resolve()]);
               await binding.ompReleaseLease?.(true);
-              if (current && (await current) === binding && this.bindings.get(key) === current) this.bindings.delete(key);
+              if (current && (await current.catch(() => undefined)) === binding && this.bindings.get(key) === current) this.bindings.delete(key);
             }
           })();
           binding.ompDropPromise = dropping;
@@ -4090,10 +4203,6 @@ function adaptPromptToCapabilities(parts: PromptParts, initialize: InitializeRes
 	};
 }
 
-function hasUsableLocalAuth(health: AntigravityAuthHealth): boolean {
-	return health.status === "api-key-env" || health.status === "oauth-refreshable" || health.status === "gcp-adc";
-}
-
 function supportsResumeCapability(initialize: InitializeResponse): boolean {
 	// ACP v1 advertises resume as a capability object, not a literal boolean.
 	return Boolean(initialize.agentCapabilities?.sessionCapabilities?.resume);
@@ -4184,13 +4293,15 @@ interface SideLayout {
 	trailingQuestion: boolean;
 }
 
+const shadowMessageFingerprintMemo = createHistoryFingerprintMemo();
+
 function shadowMessageFingerprint(message: SideMessage): string {
 	const content = message.role === "system" ? message.content : normalizeHistoryContent(message.content);
 	if (content === undefined) throw new AntigravityAcpError("invalid_input", "Invalid side history content");
 	const value = message.role === "toolResult"
 		? { role: message.role, toolCallId: message.toolCallId, toolName: message.toolName, content, isError: message.isError }
 		: { role: message.role, content };
-	return createHash("sha256").update(canonicalJson(value)).digest("hex");
+	return shadowMessageFingerprintMemo(message, value, () => createHash("sha256").update(canonicalJson(value)).digest("hex"));
 }
 
 function sideLayout(side: readonly SideMessage[]): SideLayout {
@@ -4316,6 +4427,20 @@ function cancelPermission(binding: Binding): void {
 
 function instructionFingerprint(context: Context): string {
 	return createHash("sha256").update(stableSystemInstructions(context)).digest("hex");
+}
+
+function finishPrompt(writer: PiEventWriter, reason: PromptResponse["stopReason"]): void {
+	if (reason === "refusal") throw new AcpFailure("refusal", "Antigravity refused the request");
+	writer.done(reason === "max_tokens" || reason === "max_turn_requests" ? "length" : "stop");
+}
+
+function cancelOneOff(binding: Binding, writer = binding.writer): void {
+	if (!binding.oneOff || binding.oneOff.signal.aborted) return;
+	abortTurn(binding);
+	// A default AbortError means steering on normal sessions. Here even a
+	// reason-less caller abort must reach session/cancel immediately.
+	binding.oneOff.abort(new Error("One-off request ended"));
+	if (writer && !writer.finished) writer.fail(abortError(), true);
 }
 
 function abortTurn(binding: Binding): void {

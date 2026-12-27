@@ -155,6 +155,7 @@ function cutDescription(text: string, max: number): string | undefined {
 }
 
 function trimDescription(text: string, cap: number): string | undefined {
+	if (cap < MIN_TEXT && text === "") return undefined;
 	if (Buffer.byteLength(text, "utf8") <= cap) return text;
 	return cap < MIN_TEXT ? undefined : cutDescription(text, cap);
 }
@@ -258,9 +259,9 @@ export class PiMcpBridge {
 		this.tools = projectTools(tools, this.omissions);
 		this.toolsByName = new Map(this.tools.map((tool) => [tool.mcpName, tool]));
 		this.fingerprint = projectionFingerprint(this.tools, this.omissions);
+		if (this.fingerprint === prevFingerprint) return;
 		this.revision++;
 		this.fitted = undefined;
-		if (this.fingerprint === prevFingerprint) return;
 		for (const sub of this.sseSubscribers) {
 			if (sub.destroyed || !sub.writable || sub.writableNeedDrain || sub.writableLength > 65_536) {
 				this.sseSubscribers.delete(sub);
@@ -458,7 +459,7 @@ function projectTool(tool: Tool, names: Set<string>): BridgeTool | ToolOmission;
 function projectTool(tool: ToolProjectionInput, names: Set<string>): (Omit<BridgeTool, "originalSchema"> & { originalSchema: unknown }) | ToolOmission;
 function projectTool(tool: ToolProjectionInput, names: Set<string>): (Omit<BridgeTool, "originalSchema"> & { originalSchema: unknown }) | ToolOmission {
 	const mcpName = projectedMcpName(tool.name);
-	if (!mcpName || names.has(mcpName)) {
+	if (names.has(mcpName)) {
 		return { name: tool.name, reason: "duplicate or invalid projected name" };
 	}
 	const originalSchema = bridgeExecutionSchema(tool);

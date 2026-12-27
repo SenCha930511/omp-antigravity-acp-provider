@@ -920,3 +920,31 @@ test("stableSystemInstructions ignores volatile reminders and tool lists but pre
   assert.notEqual(policy, base);
   assert.match(policy, /NEW_SECURITY_POLICY/);
 });
+
+test("oversized array-content text block with heavy JSON escaping splits under ACP_STEP_TEXT_BYTES", () => {
+  const heavy = "\x01".repeat(60_000);
+  const output = buildPromptParts({
+    messages: [user([{ type: "text", text: heavy }]), user("NEXT")],
+  }, true, undefined, { contextWindow: 1_000_000 });
+  const steps = [...(output.seedSteps ?? []), output.prompt];
+  assert.ok(steps.length >= 2);
+  for (const step of steps) {
+    assert.ok(promptTextBytes(step) <= ACP_STEP_TEXT_BYTES);
+  }
+});
+
+test("ephemeral in-progress request emits the no-tools notice exactly once", () => {
+  const output = buildPromptParts({
+    messages: [
+      user("SIDE_QUESTION"),
+      { role: "assistant", content: [{ type: "toolCall", id: "call-1", name: "read", arguments: {} }] },
+      { role: "toolResult", toolName: "read", toolCallId: "call-1", content: [{ type: "text", text: "OK" }] },
+    ],
+  }, true, undefined, { promptKind: "ephemeral", contextWindow: 1_000_000 });
+  const promptText = output.prompt.map(block => block.type === "text" ? block.text : "").join("\n");
+  const idx = promptText.indexOf("# Current OMP user request");
+  assert.ok(idx >= 0, `expected request boundary, got: ${JSON.stringify(output.prompt.map(b => b.type))}`);
+  const requestSection = promptText.slice(idx);
+  const notice = "No tools may be called in this side turn; tool calls are discarded without execution. Reply with plain text only.";
+  assert.equal(requestSection.split(notice).length - 1, 1);
+});

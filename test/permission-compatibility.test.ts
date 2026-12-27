@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { AssistantMessage, Message, StreamEvent, ToolCall } from "@earendil-works/pi-ai";
+import type { AssistantMessage, AssistantMessageEvent, Message, ToolCall } from "@earendil-works/pi-ai";
 
 import { resolveAcpPermissionProfile } from "../extension/runtime/launch.ts";
 import { AntigravityRuntime, TierConnection, Type } from "../extension/runtime.mjs";
@@ -128,7 +128,7 @@ for (const fixture of [
       fs.rmSync(directory, { recursive: true, force: true });
     });
 
-    const events: StreamEvent[] = [];
+    const events: AssistantMessageEvent[] = [];
     for await (const event of runtime.stream(model, { messages: [user("WIRE_TOOL_TEST")], tools: [read] }, {
       sessionId: `permission-${fixture.requested}`,
     }).stream) {

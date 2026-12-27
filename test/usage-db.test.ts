@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { createRequire as createModuleRequire } from "node:module";
 import { DatabaseSync } from "node:sqlite";
+import { buildSync } from "esbuild";
 import {
   conversationDbPath,
   createUsageDatabaseOpenerResolver,
@@ -219,6 +221,34 @@ test("an existing store is read without creating or mutating files", async () =>
     assert.equal(peekMaxModelStepIdx(missing), -1);
     assert.equal(readModelStepsAfter(missing, 0), undefined);
     await assert.rejects(fs.stat(missing), /ENOENT/u, "accounting must never create a session store");
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("peekMaxModelStepIdx returns undefined when no SQLite opener is available even for a missing file", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-usage-db-no-opener-"));
+  try {
+    const sourceFile = path.resolve("extension/usage-db.ts");
+    const compiled = buildSync({
+      entryPoints: [sourceFile],
+      bundle: true,
+      write: false,
+      platform: "node",
+      format: "cjs",
+      target: "node22",
+      logLevel: "silent",
+    });
+    const fakeProcess = {
+      ...process,
+      versions: { ...process.versions, bun: undefined },
+      getBuiltinModule: () => undefined,
+    };
+    const sandbox: { exports: unknown } = { exports: {} };
+    new Function("require", "module", "exports", "process", compiled.outputFiles[0]!.text)(
+      createModuleRequire(import.meta.url), sandbox, sandbox.exports, fakeProcess);
+    const mod = sandbox.exports as { peekMaxModelStepIdx(file: string): number | undefined };
+    assert.equal(mod.peekMaxModelStepIdx(path.join(dir, "missing.db")), undefined);
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
   }

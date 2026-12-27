@@ -83,3 +83,24 @@ test("empty and null input return an empty string", () => {
   assert.equal(redactSensitiveText(null), "");
   assert.equal(redactSensitiveText(undefined), "");
 });
+
+test("masks quoted values with backslash-escaped quotes and unclosed quotes through end of line", () => {
+  assert.equal(redactSensitiveText('Authorization: "Bearer abc\\"def"'), 'Authorization: "Bearer ***"');
+  assert.equal(redactSensitiveText("Authorization: 'Bearer abc\\'def'"), "Authorization: 'Bearer ***'");
+  assert.equal(redactSensitiveText('Authorization: Bearer "abc\\"def"'), "Authorization: Bearer ***");
+  assert.equal(redactSensitiveText('Authorization: Bearer "abc'), "Authorization: Bearer ***");
+  assert.equal(redactSensitiveText('Bearer "abc\\"def"'), "Bearer ***");
+  assert.equal(redactSensitiveText('access_token: "abc\\"def"'), "access_token: ***");
+});
+
+test("masks quoted Authorization containing inner apostrophe and double-encoded access_token containing escaped quotes", () => {
+  const header = redactSensitiveText('Authorization: "Bearer abc\'def"');
+  assert.equal(header, 'Authorization: "Bearer ***"');
+  assert.doesNotMatch(header, /abc|def/);
+
+  const nested = redactSensitiveText(JSON.stringify({
+    payload: JSON.stringify({ access_token: 'tok"tail-secret' }),
+  }));
+  assert.equal(nested, '{"payload":"{\\"access_token\\":\\"***\\"}"}');
+  assert.doesNotMatch(nested, /tail-secret|tok\\?"/);
+});

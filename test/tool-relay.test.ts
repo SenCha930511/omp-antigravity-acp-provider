@@ -4,6 +4,7 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 
 import {
   ToolRelay,
+  canonicalArguments,
   resolveRelayConfig,
   type RelayClock,
   projectedMcpName,
@@ -257,4 +258,8 @@ test("the relay control name is reserved from projected user tools", () => {
   assert.equal(projectedMcpName("read"), "omp_read");
   assert.equal(projectedMcpName("await_result"), TOOL_RELAY_CONTROL_NAME);
   assert.equal(projectedMcpName("bad name!"), "omp_bad_name_");
+});
+
+test("canonicalArguments omits keys with undefined values", () => {
+  assert.equal(canonicalArguments({ a: undefined }), canonicalArguments({}));
 });

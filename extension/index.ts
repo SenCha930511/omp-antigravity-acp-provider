@@ -31,14 +31,15 @@ import {
 import { SessionRuntimePool } from "./runtime-pool.ts";
 import { AccountStore } from "./account-store.ts";
 import { createAccountCredentialSource } from "./account-credential-source.ts";
-import { isCompactionSummaryRoutingId, ownerRoutingId, resolveSessionRoute } from "./runtime/routing.ts";
+import { ownerRoutingId, resolveSessionRoute } from "./runtime/routing.ts";
+import { waitForPreparation } from "./turn-cancellation.ts";
 import { createStructuredFingerprintMemo } from "./runtime/binding.ts";
 import { Diagnostics, instrumentRuntime } from "./diagnostics.ts";
 import { stableTools } from "./tool-order.ts";
 import type { Context, Message, Tool } from "@earendil-works/pi-ai";
 import { toolDeclarations, normalizeOmpSystemDeltas } from "./omp-context.ts";
 import { restoreOmpToolDescriptions } from "./tool-catalog.ts";
-import { withBridgeAgent } from "./runtime/bridge-agent.ts";
+import { withBridgeAgent, withCliGeminiDir } from "./runtime/bridge-agent.ts";
 import { OmpSessionLifecycle, type OmpProviderSessionState } from "./omp-session-lifecycle.ts";
 import { DEFAULT_USAGE_MODE, loadContextSettings, type ContextSettings } from "./context-settings.ts";
 import { PARTNER_FALLBACK_MODELS, projectCatalog, selectRuntimeModel, type PublicCatalogModel } from "./model-catalog.ts";
@@ -57,7 +58,7 @@ import {
   logoutFollow,
   type OmpCommandContext,
 } from "./auth-sync.ts";
-import { withAccountEnv } from "./account-env.ts";
+import { quotaProbeEnv, withAccountEnv } from "./account-env.ts";
 import { CatalogStore, type ConfiguredCatalogModel } from "./catalog-store.ts";
 import { ensureProviderModelsEnabledInDir } from "./omp-model-whitelist.ts";
 import type { CommandControllerDeps, ToolAuditSummary } from "./commands.ts";
@@ -83,8 +84,10 @@ import {
   clearAntigravityLegacyGlobalCredentials,
   clearAntigravityLogoutMarker,
   createAntigravityProvider,
+  gcloudConfigDir,
   isAntigravityLoggedOut,
   isInvalidAccountAuthMarker,
+  inspectAntigravityCliQuotaAuth,
   inspectRuntimeSetup,
   inspectSharedDaemons,
   loadConfig,
@@ -136,8 +139,7 @@ const defaultConnectionFactory = (options: ConstructorParameters<typeof TierConn
 // in-place rotation or atomic replacement must also retire the old identity.
 function adcFileIdentity(env: NodeJS.ProcessEnv, home: string) {
   const explicit = env.GOOGLE_APPLICATION_CREDENTIALS?.trim();
-  const config = env.CLOUDSDK_CONFIG?.trim()
-    || (process.platform === "win32" && env.APPDATA ? path.join(env.APPDATA, "gcloud") : path.join(home, ".config", "gcloud"));
+  const config = gcloudConfigDir(env, home);
   const file = explicit || path.join(config, "application_default_credentials.json");
   const resolved = path.resolve(file === "~" || file.startsWith("~/") || file.startsWith("~\\")
     ? path.join(home, file.slice(2)) : file);
@@ -499,6 +501,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     throw new Error("Antigravity ACP is not signed in. Run /login (or /antigravity-acp login) before sending a message.");
   }
   const currentRoleCredentialKey = (apiKey?: string): string => roleCredentialKey(apiKey, currentAccountGeminiHome());
+  // Independent requests live through teardown, not just until OMP gets a result.
   const roleTurns = new Map<AbortController, Promise<unknown>>();
   let managedUpdateActive = false;
   let activeStreams = 0;
@@ -590,7 +593,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     // The verified plan target is spawned through the owned supervisor, so the
     // process tree, Windows batch wrappers and node resolution stay owned.
     const target = resolveLaunchTarget(plan, { autoApproveProcess });
-    const launch = withBridgeAgent(plan, target, options.ompNativeTools, env);
+    const launch = withBridgeAgent(plan, withCliGeminiDir(plan, target, env), options.ompNativeTools, env);
     return {
       options: { ...options, launch, ...(sharedDaemon ? { sharedDaemon } : {}), env },
       signature: { ...identity, target: `launch:${launch.command}\u0000${launch.args.join("\u0000")}` },
@@ -694,10 +697,11 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
   async function runWarmup(generation: number, controller: AbortController): Promise<void> {
     const stale = () => controller.signal.aborted || generation !== warmupGeneration;
     try {
+      const home = currentAccountGeminiHome();
       // A missing login is a user action; warmup must not surface it.
       if (!(await authReady(authRuntimeSource, {
-        primaryHome: accountStore.primaryProfileHome(),
-        env: accountStore.primaryProfileEnv(),
+        primaryHome: home,
+        env: profileEnvFor(home),
       }))) return;
       if (stale()) return;
       // Serialized behind the same preparation every request uses, so warmup
@@ -709,7 +713,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
         prepared = prepareSpawn({
           cwd: process.cwd(),
           ompNativeTools: toolPolicy.nativeTools,
-          accountGeminiHome: currentAccountGeminiHome(),
+          accountGeminiHome: home,
         });
       } catch {
         // No usable provider target: stay silent and let inference report it.
@@ -844,6 +848,13 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     if (live) return live.runtime.hasWarmServerManagedContext(id, modelId, cwd, wireMode, scope);
     return retained?.catalogModelId === modelId && retained.cwd === cwd && retained.wireMode === wireMode;
   }, (id, scope) => runtimes.peek(id)?.runtime.invalidateNavigation(id, scope));
+  function configureRuntime(runtime: AntigravityRuntime) {
+    instrumentRuntime(runtime, diagnostics);
+    runtime.setAccountStore(accountStore);
+    runtime.setCurrentAccount(currentAccountId);
+    runtime.setLoginCliPath(() => selectedLaunchPlan?.cliPath);
+  }
+
   const runtimes = new SessionRuntimePool(() => {
     // A delayed spawn on a leased bundle must use the policy it was created for.
     const bundleAutoApprove = currentPermissionProfile().autoApproveProcess;
@@ -871,10 +882,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       });
       return connection;
     }, currentPermissionProfile().wireMode, sessionStore);
-    instrumentRuntime(runtime, diagnostics);
-    runtime.setAccountStore(accountStore);
-    runtime.setCurrentAccount(currentAccountId);
-    runtime.setLoginCliPath(() => selectedLaunchPlan?.cliPath);
+    configureRuntime(runtime);
     return {
       runtime,
       autoApproveProcess: bundleAutoApprove,
@@ -885,8 +893,6 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     timeoutMs: idleTimeoutMs,
     maxIdleEntries: maxIdleEntries === 0 ? 0 : () => Math.max(1, activeHosts.size) + maxIdleEntries - 1,
     isPinned: id => {
-      // OMP releases summaries explicitly; until then they use no foreground idle slot.
-      if (isCompactionSummaryRoutingId(id)) return true;
       if (id !== undefined) for (const host of activeHosts) if (host.currentOwnerId === id) return true;
       return false;
     },
@@ -941,10 +947,11 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     if (model.id !== IMAGE_MODEL.id) throw new Error(`Unsupported Antigravity image model: ${model.id}`);
     const controller = new AbortController();
     const signal = options?.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
+    const home = currentAccountGeminiHome();
     const turn = generateAcpImage(request, { ...options, signal }, {
       async prepare(apiKey) { await requireAcpAuth(apiKey); await prepareRuntime(); },
-      spawn: opts => spawnConnection({ ...opts, accountGeminiHome: currentAccountGeminiHome(), ompCleanup: cleanup }, true),
-      acpDir: path.resolve(resolveAntigravityAcpDirectory()),
+      spawn: opts => spawnConnection({ ...opts, accountGeminiHome: home, ompCleanup: cleanup }, true),
+      acpDir: path.resolve(resolveAntigravityAcpDirectory(profileEnvFor(home))),
       credentialKey: currentRoleCredentialKey,
       ...(warmupEnabled ? { reuse: warmImagePool } : {}),
     }).finally(() => roleTurns.delete(controller));
@@ -1002,16 +1009,18 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       // Local logout clears only adapter-owned profiles and accounts. The
       // legacy global ACP tree and agy CLI token belong to pre-profile logins
       // and are removed only by an explicit `logout --global`.
-      for (const a of accountStore.list()) clearAntigravityAccountCredentials(accountStore.homeOf(a.id));
+      const accounts = accountStore.list();
+      const accountIds = new Set(accounts.map(a => a.id));
+      for (const a of accounts) clearAntigravityAccountCredentials(accountStore.homeOf(a.id));
       clearAntigravityAccountCredentials(accountStore.primaryProfileHome());
       if (request?.kind === "logout" && request.global === true) clearAntigravityLegacyGlobalCredentials();
       try {
         for (const name of fs.readdirSync(accountStore.accountsRoot)) {
-          if (accountStore.list().some(a => a.id === name)) continue;
+          if (accountIds.has(name)) continue;
           fs.rmSync(path.join(accountStore.accountsRoot, name), { recursive: true, force: true });
         }
       } catch {}
-      for (const a of accountStore.list()) accountStore.remove(a.id);
+      for (const a of accounts) accountStore.remove(a.id);
       currentAccountId = undefined;
       for (const b of runtimes.values()) b.runtime.setCurrentAccount(undefined);
     },
@@ -1074,11 +1083,15 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     prepareRuntime,
     offlineFallbackModels,
     requireAcpAuth,
-    opts => spawnConnection({
-      ...opts,
-      accountGeminiHome: opts.accountGeminiHome ?? currentAccountGeminiHome(),
-      ompNativeTools: toolPolicy.nativeTools,
-    }),
+    opts => {
+      // Shared discovery can finish preparing after its last waiter has left.
+      if (engine.disposed) throw new Error("Antigravity ACP adapter is closed.");
+      return spawnConnection({
+        ...opts,
+        accountGeminiHome: opts.accountGeminiHome ?? currentAccountGeminiHome(),
+        ompNativeTools: toolPolicy.nativeTools,
+      });
+    },
     {
       scope: credentialScope,
       accountHome: apiKey => accountHomeForId(accountIdForCredential(apiKey)),
@@ -1194,6 +1207,32 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     return promise.finally(() => signal.removeEventListener("abort", settle));
   }
 
+  function mirrorGcpSettingsForCliQuota(home: string): void {
+    const legacyDir = path.join(home, "antigravity-acp");
+    if (isAntigravityLoggedOut(legacyDir)) return;
+    const source = path.join(legacyDir, "settings.json");
+    const targetDir = path.join(home, ".gemini", "antigravity-acp");
+    const target = path.join(targetDir, "settings.json");
+    if (fs.existsSync(target)) return;
+    try {
+      const bytes = fs.readFileSync(source);
+      const parsed: unknown = JSON.parse(bytes.toString("utf8"));
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      const gcp = (parsed as Record<string, unknown>).gcp;
+      if (!gcp || typeof gcp !== "object" || Array.isArray(gcp)) return;
+      const project = (gcp as Record<string, unknown>).project;
+      if (typeof project !== "string" || !project.trim()) return;
+      fs.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+      const temporary = `${target}.${randomUUID()}.tmp`;
+      try {
+        fs.writeFileSync(temporary, bytes, { mode: 0o600 });
+        fs.renameSync(temporary, target);
+      } finally {
+        fs.rmSync(temporary, { force: true });
+      }
+    } catch {}
+  }
+
   async function loadQuotaSnapshot(signal?: AbortSignal): Promise<QuotaSnapshotWithIdentity | undefined> {
     const usingApiKey = Boolean(usableApiKey(process.env.GEMINI_API_KEY));
     const home = currentAccountGeminiHome();
@@ -1210,17 +1249,21 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     const source = plan ? quotaSourceForPlan(plan) : undefined;
     if (!plan || !source) return undefined;
     if (source.kind === "cli") {
-      // The probe runs agy against the isolated antigravity-acp profile. A
-      // CLI-only login reaches that profile only through this token sync, which
-      // prepareRuntime runs after an ACP login check or during sign-in; without
-      // it here, every probe would start agy's interactive sign-in instead of
-      // reporting quota.
-      // This read already bypassed the report cache and will query the new
-      // account. Do not abort its own signal when importing the CLI login.
+      const profileEnv = profileEnvFor(home);
       if (syncAntigravityAccountCliToken(home, { respectLogoutMarker: true })) invalidateWarmup();
+      const cliAuth = inspectAntigravityCliQuotaAuth(home, profileEnv);
+      if (cliAuth === "none") return undefined;
+      if (cliAuth === "gcp-adc") mirrorGcpSettingsForCliQuota(home);
       const email = usingApiKey ? undefined : await antigravityAccountEmail("cli", home).catch(() => undefined);
       if (signal?.aborted || cacheKey !== quotaCacheKey()) return undefined;
-      return { snapshot: await fetchCliQuota(source.cliPath, signal, profileEnvFor(home)), email };
+      return {
+        snapshot: await fetchCliQuota(
+          source.cliPath,
+          signal,
+          quotaProbeEnv(home, profileEnv, { preserveGcpAdc: cliAuth === "gcp-adc" }),
+        ),
+        email,
+      };
     }
     // Quota keeps the local-login credential route: OMP's usage provider has no
     // credential parameter, so an OMP-stored API key is not forwarded here.
@@ -1419,6 +1462,82 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
 
   roleModels.push(WEB_SEARCH_MODEL);
 
+  type HostOptions = Omit<OmpStreamOptions, "ompSessionContinuity" | "ompNavigation"> & {
+    providerSessionState?: Map<string, OmpProviderSessionState>;
+  };
+
+  async function prepareChatModel(id: string, options: OmpStreamOptions) {
+    const { signal, apiKey } = options;
+    signal?.throwIfAborted();
+    catalogStore.useCredential(apiKey);
+    await requireAcpAuth(apiKey);
+    signal?.throwIfAborted();
+    await diagnostics.measure("runtime.prepare", prepareRuntime);
+    signal?.throwIfAborted();
+    if (!catalogStore.upstreamModels.has(id) && !catalogStore.hasUpstreamCatalog) {
+      if (!options.oneOff) await syncFollowedPermissions();
+      // Publish first-use discovery to attached hosts as well as the lookup map.
+      initialModels = await catalogStore.refresh(contextSettings, apiKey);
+      registerAllHostProviders();
+      if (initialModels.length > 0) void syncOmpModelWhitelist();
+    }
+    signal?.throwIfAborted();
+    const original = catalogStore.upstreamModels.get(id);
+    if (!original) throw new Error(`Antigravity model was not discovered: ${id}. Run /antigravity-acp refresh.`);
+    return selectRuntimeModel(original, options.reasoning);
+  }
+
+  async function forwardStream(id: string, stream: PiEventWriter["stream"], output: PiEventWriter) {
+    for await (const event of stream) {
+      const message = "message" in event ? event.message : "partial" in event ? event.partial : undefined;
+      if (message?.usage) applyApiCostEstimate(id, message.usage, message.timestamp ?? Date.now());
+      output.stream.push(event);
+    }
+    output.stream.end();
+  }
+
+  function startOneOff(id: string, context: Context, options: HostOptions, output: PiEventWriter) {
+    const controller = new AbortController();
+    const signal = options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal;
+    const {
+      providerSessionState: _state, sessionId: _id, parentSessionId: _parent,
+      ompSessionContinuity: _continuity, ompNavigation: _navigation, ...request
+    }: HostOptions & OmpStreamOptions = options;
+    request.signal = signal;
+    request.accountId = parseAccountAuthMarker(options.apiKey) ?? currentAccountId;
+    // Defer preparation until the engine can cancel and await the entire task.
+    const task = Promise.resolve().then(async () => {
+      let runtime: AntigravityRuntime | undefined;
+      const exits: Promise<unknown>[] = [];
+      try {
+        if (engine.disposed) throw new Error("Antigravity ACP adapter is closed.");
+        const model = await waitForPreparation(prepareChatModel(id, request), signal);
+        signal.throwIfAborted();
+        runtime = new AntigravityRuntime(opts => {
+          signal.throwIfAborted();
+          const connection = spawnConnection({
+            ...opts, ompNativeTools: "disabled", ompCleanup: cleanup, ompDiagnostics: diagnostics,
+            ompUsageMode: contextSettings.defaults.usageMode ?? DEFAULT_USAGE_MODE,
+          }, true);
+          exits.push(connection.process.exited);
+          return connection;
+        }, "default");
+        configureRuntime(runtime);
+        const writer = runtime.stream(model, context, request);
+        await forwardStream(id, writer.stream, output);
+      } catch (error) {
+        output.fail(classifyAcpFailure(error), signal.aborted);
+      } finally {
+        // Only the request owns this runtime. Never close it from the prompt
+        // queue or from an MCP callback that the queue itself is awaiting.
+        try { await runtime?.close(); }
+        finally { await Promise.allSettled(exits); }
+      }
+    }).finally(() => roleTurns.delete(controller));
+    roleTurns.set(controller, task);
+    void task.catch(error => console.warn("[antigravity-acp] One-off cleanup failed:", error));
+  }
+
   // Each registration gets a fresh config snapshot but the same stream and
   // oauth identities, even if a host wraps/mutates the config it receives.
   const provider = {
@@ -1447,15 +1566,17 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     streamSimple(
       model: { id: string },
       context: { tools?: Tool[]; systemPrompt?: string | string[]; messages: Message[] },
-      options?: Omit<OmpStreamOptions, "ompSessionContinuity" | "ompNavigation"> & { providerSessionState?: Map<string, OmpProviderSessionState> },
+      options: HostOptions = {},
     ) {
       const instructions = Array.isArray(context.systemPrompt) ? context.systemPrompt.join("\n\n") : context.systemPrompt;
       const inputTools = toolDeclarations(restoreOmpToolDescriptions(context.tools ?? [], instructions));
       let tools: Tool[];
       const cached = cachedToolProjection;
-      const revision = toolProjectionMemo(inputTools, () => String(++toolRevision));
-      // Validate live definitions, including mutation of the same array.
-      if (cached && cached.revision === revision) {
+      // A standalone catalog must not replace the foreground tool audit.
+      const revision = options.oneOff === true ? undefined : toolProjectionMemo(inputTools, () => String(++toolRevision));
+      if (revision === undefined) {
+        tools = inputTools;
+      } else if (cached && cached.revision === revision) {
         tools = cached.tools;
         lastToolAudit = cached.audit;
       } else {
@@ -1480,7 +1601,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
         // channel once per session; no duplicate paragraph belongs here.
         systemPrompt: instructions,
       };
-      if (process.env.OMP_ACP_TRACE === "1") {
+      if (options.oneOff !== true && process.env.OMP_ACP_TRACE === "1") {
         console.error("[ACP tools]", JSON.stringify(lastToolAudit));
       }
       // OMP needs a stream synchronously. Defer runtime setup behind it so
@@ -1491,18 +1612,21 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
         return deferred.stream;
       }
       try {
-        accountIdForCredential(options?.apiKey);
+        accountIdForCredential(options.apiKey);
       } catch (error) {
         deferred.fail(classifyAcpFailure(error), false);
         return deferred.stream;
       }
-      const routingId = options?.sessionId;
-      const route = resolveSessionRoute(routingId, options?.parentSessionId);
+      if (options.oneOff === true) {
+        startOneOff(model.id, routedContext, options, deferred);
+        return deferred.stream;
+      }
+      const routingId = options.sessionId;
+      const route = resolveSessionRoute(routingId, options.parentSessionId);
       const ownerId = route.kind === "shadow" ? route.parentRoutingId : route.routingId || undefined;
-      const foreground = route.kind === "main" && !isCompactionSummaryRoutingId(routingId);
       let replacedOwner: OmpProviderSessionState | undefined;
-      const ticket = lifecycle.capture(routingId, options?.providerSessionState,
-        previous => { replacedOwner = previous; }, { foreground });
+      const ticket = lifecycle.capture(routingId, options.providerSessionState,
+        previous => { replacedOwner = previous; });
       const routingAttempt: RoutingAttempt | undefined = routing.noteStream(routingId, ticket.scope, replacedOwner);
       const ompNavigation = lifecycle.captureNavigation(ticket, routedContext, streamNavigationSource(activeHosts, routing, routingAttempt));
       const ompSessionContinuity = lifecycle.continuity(ticket);
@@ -1510,55 +1634,33 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       activeStreams++;
       void (async () => {
         try {
-          if (options?.signal?.aborted) throw new Error("ACP request cancelled before startup");
+          if (options.signal?.aborted) throw new Error("ACP request cancelled before startup");
           await lifecycle.ready(ticket);
           if (ompNavigation && !ompNavigation.isCurrent()) throw new Error("OMP request superseded by navigation before ACP startup");
-          catalogStore.useCredential(options?.apiKey);
-          await requireAcpAuth(options?.apiKey);
-          await diagnostics.measure("runtime.prepare", prepareRuntime);
-          if (options?.signal?.aborted) throw new Error("ACP request cancelled during startup");
-          // Discovery uses the same request credential inference will send;
-          // the server validates it through its advertised api-key method.
-          if (!catalogStore.upstreamModels.has(model.id) && !catalogStore.hasUpstreamCatalog) {
-            await syncFollowedPermissions();
-            // Publish first-turn discovery to every attached host instead
-            // of only filling the lookup map; otherwise the model selector
-            // keeps the offline effort list until the next restart.
-            initialModels = await catalogStore.refresh(contextSettings, options?.apiKey);
-            registerAllHostProviders();
-            if (initialModels.length > 0) void syncOmpModelWhitelist();
-          }
-          if (options?.signal?.aborted) throw new Error("ACP request cancelled during startup");
-          const original = catalogStore.upstreamModels.get(model.id);
-          if (!original) throw new Error(`Antigravity model was not discovered: ${model.id}. Run /antigravity-acp refresh.`);
+          const selected = await prepareChatModel(model.id, options);
           await lifecycle.ready(ticket);
           const lease = await acquireRuntimeChecked(ownerId);
           const { runtime, provider } = lease.value;
           try {
             lifecycle.attach(ticket, lease.value);
             await runtime.setPermissionMode(currentPermissionProfile().wireMode);
-            const stream = provider.streamSimple(selectRuntimeModel(original, options?.reasoning), routedContext, {
+            const stream = provider.streamSimple(selected, routedContext, {
               ...options, sessionId: routingId,
-              accountId: parseAccountAuthMarker(options?.apiKey) ?? currentAccountId,
+              accountId: parseAccountAuthMarker(options.apiKey) ?? currentAccountId,
               ompSessionContinuity, ompNavigation,
             });
-            for await (const event of stream) {
-              const message = "message" in event ? event.message : "partial" in event ? event.partial : undefined;
-              if (message?.usage) applyApiCostEstimate(model.id, message.usage, message.timestamp ?? Date.now());
-              deferred.stream.push(event);
-            }
+            await forwardStream(model.id, stream, deferred);
             if (process.env.OMP_ACP_TRACE === "1") {
               try {
                 const snapshot = await runtime.snapshot();
                 console.error("[ACP bridge]", JSON.stringify(snapshot.processes.map((item: { mcpHttp: boolean; omittedTools: unknown[] }) => ({ mcpHttp: item.mcpHttp, omittedTools: item.omittedTools }))));
               } catch { /* Trace output must never fail a completed turn. */ }
             }
-            deferred.stream.end();
             routing.noteSuccess(routingAttempt);
           } finally { lease.release(); }
         } catch (error) {
           routingFailed = true;
-          deferred.fail(classifyAcpFailure(error), options?.signal?.aborted === true);
+          deferred.fail(classifyAcpFailure(error), options.signal?.aborted === true);
         } finally {
           if (routingFailed) routing.noteFailure(routingAttempt);
           lifecycle.finish(ticket);

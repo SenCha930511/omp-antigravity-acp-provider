@@ -22,8 +22,10 @@ const report: Record<string, unknown> = {
   acpDirectory: resolveAntigravityAcpDirectory(),
   sqlite: {},
   live: undefined,
+  toolLive: undefined,
   slowTool: undefined,
   schema: undefined,
+  maxTokens: undefined,
   clientInfo: undefined,
 };
 

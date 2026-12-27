@@ -96,11 +96,17 @@ function spawnUpstreamAgent(
 	cwd: string,
 ): ChildProcessWithoutNullStreams {
 	const windowsBatch = process.platform === "win32" && /\.(?:cmd|bat)$/iu.test(command);
+	// cmd.exe takes this command line verbatim. Quoting every argument keeps the
+	// whitespace and metacharacters of a profile path literal, and the batch's %*
+	// forwards the quotes untouched. Quotes, percent signs and newlines cannot be
+	// made safe that way, and the wrapper's custom-agent branch expands `!`, so
+	// refuse them instead of launching agy against a different path.
+	const batchUnsafe = process.env.OMP_ACP_AGENT ? /["%!\r\n]/u : /["%\r\n]/u;
+	if (windowsBatch && (batchUnsafe.test(command) || args.some((arg) => batchUnsafe.test(arg)))) {
+		throw new Error("Windows batch paths and arguments may not contain quotes, percent signs, or newlines");
+	}
 	if (windowsBatch) {
-		if (/["%\r\n]/u.test(command)) {
-			throw new Error("Windows batch executable paths may not contain quotes, percent signs, or newlines");
-		}
-		return spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/e:on", "/v:off", "/c", `call "${command}"`, ...args], {
+		return spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/e:on", "/v:off", "/c", `call "${command}"`, ...args.map((arg) => `"${arg}"`)], {
 			cwd,
 			stdio: ["pipe", "pipe", "pipe"],
 			windowsHide: true,
@@ -168,7 +174,7 @@ async function main(): Promise<void> {
 
 	let mux: AcpMuxServer;
 	const stderr = new BoundedStderrTail(STDERR_LIMIT, {
-		onLine: (line) => mux?.broadcastStderrLine(line.slice(0, SHARED_DAEMON_STDERR_LINE_MAX_BYTES)),
+		onLine: (line) => mux?.broadcastStderrLine(truncateUtf8(line, SHARED_DAEMON_STDERR_LINE_MAX_BYTES)),
 	});
 	let ready = false;
 	let shuttingDown = false;
@@ -181,6 +187,7 @@ async function main(): Promise<void> {
 	try {
 		agent = spawnUpstreamAgent(parsed.command, parsed.commandArgs, parsed.cwd);
 	} catch (error) {
+		if (socketPath && path.dirname(socketPath) !== daemonDir) removeDaemonSocket(socketPath);
 		writeStartupError(errorPath, error instanceof Error ? error.message : String(error));
 		process.exit(64);
 		return;
@@ -373,8 +380,12 @@ async function main(): Promise<void> {
 							pid: process.pid,
 							...(agent.pid === undefined ? {} : { upstreamPid: agent.pid }),
 						})}\n`;
-						socket.end(reply, () => shutdown(0));
-						setImmediate(() => shutdown(0));
+						const fallback = setTimeout(() => shutdown(0), 100);
+						fallback.unref();
+						socket.end(reply, () => {
+							clearTimeout(fallback);
+							shutdown(0);
+						});
 						return;
 					}
 					if (control !== undefined) {
@@ -485,6 +496,19 @@ async function main(): Promise<void> {
 	} else {
 		server.listen(0, "127.0.0.1", onListening);
 	}
+}
+
+function truncateUtf8(text: string, maxBytes: number): string {
+	if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+	let used = 0;
+	let end = 0;
+	for (const ch of text) {
+		const size = Buffer.byteLength(ch, "utf8");
+		if (used + size > maxBytes) break;
+		used += size;
+		end += ch.length;
+	}
+	return text.slice(0, end);
 }
 
 void main();

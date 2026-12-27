@@ -214,9 +214,9 @@ export function decodeModelUsageStats(metadata: Uint8Array): StepUsage | undefin
 }
 
 export function peekMaxModelStepIdx(dbPath: string): number | undefined {
-  if (!existsSync(dbPath)) return -1;
   const openDb = resolveUsageDatabaseOpener();
   if (openDb === undefined) return undefined;
+  if (!existsSync(dbPath)) return -1;
   try {
     const db = openDb(dbPath);
     try {

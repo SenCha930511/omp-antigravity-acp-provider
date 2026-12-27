@@ -4,12 +4,17 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 if (!process.argv.includes("--live")) throw new Error("Pass --live explicitly; this probe creates an ACP session and may consume quota.");
 
-const wrapper = path.join(os.homedir(), ".omp/plugins/node_modules/omp-antigravity-acp-provider");
-const version = JSON.parse(fs.readFileSync(path.join(wrapper, "package.json"), "utf8")).version;
-const root = path.join(wrapper, ".runtime", version, "node_modules/omp-antigravity-acp-provider");
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+let root = process.env.OMP_ACP_DIAGNOSTIC_ROOT ?? repoRoot;
+let version = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version;
+if (process.argv.includes("--installed")) {
+  const wrapper = path.join(os.homedir(), ".omp/plugins/node_modules/omp-antigravity-acp-provider");
+  version = JSON.parse(fs.readFileSync(path.join(wrapper, "package.json"), "utf8")).version;
+  root = path.join(wrapper, ".runtime", version, "node_modules/omp-antigravity-acp-provider");
+}
 const { TierConnection, ensureAntigravityAcpReady } = await import(pathToFileURL(path.join(root, "extension/runtime.mjs")).href);
 
 const report: any = { installedVersion: version, answer: "", rawEvents: {}, setModel: {}, stateAfter: {}, promptResult: null };

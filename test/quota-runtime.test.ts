@@ -152,6 +152,102 @@ test("a pre-aborted read never starts the CLI, and a missing CLI rejects", { ski
   }
 });
 
+test("CLI quota fails fast and kills the process group on an interactive OAuth prompt", { skip: process.platform === "win32" }, async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "omp-cli-quota-oauth-prompt-"));
+  const cli = path.join(directory, "agy");
+  const helperFile = path.join(directory, "helper");
+  fs.writeFileSync(cli, [
+    "#!/bin/sh",
+    "sleep 30 &",
+    `echo $! > '${helperFile}'`,
+    "echo 'Authentication required. Please visit the URL to log in:' >&2",
+    "echo '  https://accounts.google.com/o/oauth2/auth?client_id=fixture' >&2",
+    "sleep 30",
+    "",
+  ].join("\n"));
+  fs.chmodSync(cli, 0o755);
+  const startedAt = Date.now();
+  try {
+    await assert.rejects(fetchCliQuota(cli), /interactive sign-in/i);
+    const elapsed = Date.now() - startedAt;
+    assert.ok(elapsed < 5_000, `expected fast rejection on interactive OAuth prompt, took ${elapsed}ms`);
+    if (fs.existsSync(helperFile)) {
+      const helper = Number(fs.readFileSync(helperFile, "utf8").trim());
+      let alive = true;
+      for (let i = 0; i < 50 && alive; i++) {
+        try { process.kill(helper, 0); await new Promise(resolve => setTimeout(resolve, 20)); } catch { alive = false; }
+      }
+      if (alive) process.kill(helper, "SIGKILL");
+      assert.equal(alive, false, "the sleeping child must be killed with the probe process group");
+    }
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("CLI quota OAuth prompt detection handles large stderr chunks, v2 URLs, stdout prompts, and ignores benign mentions", { skip: process.platform === "win32" }, async () => {
+  const cases: Array<{ name: string; script: string; expectReject: boolean }> = [
+    {
+      name: "prompt followed by >= 5000 bytes in one stderr chunk",
+      script: [
+        "#!/bin/sh",
+        `node -e 'process.stderr.write("Authentication required. Please visit the URL to log in:\\n" + "x".repeat(5200))'`,
+        "sleep 30",
+        "",
+      ].join("\n"),
+      expectReject: true,
+    },
+    {
+      name: "v2 oauth url with code_challenge",
+      script: [
+        "#!/bin/sh",
+        "echo 'https://accounts.google.com/o/oauth2/v2/auth?client_id=abc&code_challenge=xyz' >&2",
+        "sleep 30",
+        "",
+      ].join("\n"),
+      expectReject: true,
+    },
+    {
+      name: "prompt written to stdout",
+      script: [
+        "#!/bin/sh",
+        "echo 'Authentication required. Please visit the URL to log in:'",
+        "sleep 30",
+        "",
+      ].join("\n"),
+      expectReject: true,
+    },
+    {
+      name: "benign debug mention without code_challenge or prompt wording",
+      script: [
+        "#!/bin/sh",
+        "echo 'debug: token endpoint uses accounts.google.com/o/oauth2/auth for oauth' >&2",
+        "printf 'Gemini Models\\tWeekly Limit Remaining\\t50%%\\n'",
+        "",
+      ].join("\n"),
+      expectReject: false,
+    },
+  ];
+  for (const subcase of cases) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "omp-cli-quota-prompt-case-"));
+    const cli = path.join(directory, "agy");
+    fs.writeFileSync(cli, subcase.script);
+    fs.chmodSync(cli, 0o755);
+    const startedAt = Date.now();
+    try {
+      if (subcase.expectReject) {
+        await assert.rejects(fetchCliQuota(cli), /interactive sign-in/i, subcase.name);
+        assert.ok(Date.now() - startedAt < 5_000, `${subcase.name}: expected fast rejection`);
+      } else {
+        const snapshot = await fetchCliQuota(cli);
+        assert.equal(snapshot.groups[0]?.buckets[0]?.remainingFraction, 0.5, subcase.name);
+      }
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  }
+});
+
 test("Windows .cmd quota goes through cmd.exe without shell mode or losing arguments", () => {
   const cli = "C:\\Program Files (x86)\\Team & Tools\\agy.cmd";
   const args = ["--app_data_dir=antigravity-acp", "-p", "/usage"];

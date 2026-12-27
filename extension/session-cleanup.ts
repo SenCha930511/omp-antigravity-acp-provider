@@ -30,10 +30,6 @@ interface Record {
 }
 interface Registry { version: 1; sessions: Record[] }
 const tails = new Map<string, Promise<unknown>>();
-const cleaners = new Map<string, SessionCleanup>();
-export function activeCleaner(stateDir: string): SessionCleanup | undefined {
-  return cleaners.get(path.resolve(stateDir));
-}
 function validate(p: CleanupPolicy): CleanupPolicy {
   if (!p || !["off", "conservative", "timeout", "balanced"].includes(p.mode) || !Number.isFinite(p.idleDays) || p.idleDays < 1 / 24 || p.idleDays > 3650) throw new Error("Cleanup requires off|conservative|timeout|balanced and idleDays between 1/24 and 3650");
   for (const k of ["maxSessions", "maxBytes", "batchSize"] as const) if (p[k] !== undefined && (!Number.isSafeInteger(p[k]) || p[k]! < (k === "batchSize" ? 1 : 0) || (k === "batchSize" && p[k]! > 100))) throw new Error(`Invalid cleanup ${k}`);
@@ -56,6 +52,7 @@ export class SessionCleanup {
   private nextBatch?: NodeJS.Timeout;
   private collecting?: Promise<number>;
   private readonly touched = new Map<string, number>();
+  private readonly lastTouchPersisted = new Map<string, number>();
   private readonly storeRetired = new Map<string, string>();
   private readonly storeDiscarded = new Map<string, number>();
   private readonly intents: Array<(r: Registry) => void | Promise<void>> = [];
@@ -66,12 +63,11 @@ export class SessionCleanup {
     now: Date.now,
     sleep: ms => new Promise<void>(resolve => { const timer = setTimeout(resolve, ms); timer.unref?.(); }),
   };
-  private report = { owned: 0, active: 0, mapped: 0, unmapped: 0, ownedBytes: 0, overBudget: false, removed: 0, reclaimedBytes: 0, retainedForRecovery: 0, failures: 0, deferred: 0 };
+  private report = { owned: 0, active: 0, mapped: 0, unmapped: 0, ownedBytes: 0, overBudget: false, removed: 0, removedMapped: 0, reclaimedBytes: 0, retainedForRecovery: 0, failures: 0, deferred: 0 };
   constructor(private readonly stateDir: string, readonly acpDir = resolveAntigravityAcpDirectory(), private readonly now = Date.now, private readonly isLive = live) {
     this.policyPath = path.join(stateDir, "cleanup.json");
     this.sessionStore = new AcpSessionStore(path.join(stateDir, "sessions.json"));
     this.registryPath = path.join(stateDir, `cleanup-sessions-${createHash("sha256").update(path.resolve(acpDir)).digest("hex").slice(0, 16)}.json`);
-    cleaners.set(path.resolve(stateDir), this);
     registerSessionStoreCleanup(stateDir, this);
   }
   configure(mode: CleanupMode, idleDays?: number) {
@@ -85,7 +81,7 @@ export class SessionCleanup {
     // A managed root independent of cwd also covers OMP named profiles.
     const root = path.resolve(this.stateDir, "..", "sessions");
     const relative = path.relative(root, file);
-    if (!relative || relative.startsWith("..") || path.isAbsolute(relative) || !file.endsWith(".jsonl")) return;
+    if (!relative || relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative) || !file.endsWith(".jsonl")) return;
     const stat = await sourceRoot(root);
     let current = root;
     for (const part of relative.split(path.sep)) {
@@ -115,20 +111,21 @@ export class SessionCleanup {
         }
       }
     });
-    if (released) await this.transaction(registry => this.unmapReleased(registry));
+    if (released) await this.transaction((registry, assertLocked) => this.unmapReleased(registry, assertLocked));
   }
   status() { return { ...loadCleanupPolicy(this.policyPath), ...this.report, warning: this.report.overBudget ? "Soft budget exceeded; active and recently used sessions remain protected" : undefined, pendingLifecycleUpdates: this.intents.length, file: this.policyPath, scope: "adapter-owned local ACP data" }; }
   start() { if (this.timer) return; void this.collect(); this.timer = setInterval(() => { void this.collect(); }, 15 * 60_000); this.timer.unref(); }
   async stop() { clearInterval(this.timer); clearTimeout(this.nextBatch); this.timer = undefined; this.nextBatch = undefined; await this.flushStoreNotes(); await this.collecting; await tails.get(this.registryPath)?.catch(() => {}); }
-  private transaction<T>(action: (r: Registry) => T | Promise<T>): Promise<T> {
+  private transaction<T>(action: (r: Registry, assertLocked: () => void) => T | Promise<T>): Promise<T> {
     const pending = (tails.get(this.registryPath) ?? Promise.resolve()).catch(() => {}).then(async () => {
       await afs.mkdir(path.dirname(this.registryPath), { recursive: true, mode: 0o700 });
       let compromised: Error | undefined;
+      const assertLocked = () => { if (compromised) throw compromised; };
       const release = await lock(this.registryPath, { realpath: false, stale: 600_000, retries: 0,
         onCompromised: (error: Error) => { compromised = error; } });
       let primaryFailed = false;
       try {
-        if (compromised) throw compromised;
+        assertLocked();
         let r: Registry = { version: 1, sessions: [] };
         try { r = JSON.parse(await afs.readFile(this.registryPath, "utf8")); } catch (e) { if (!isMissingFileError(e)) throw e; }
         if (r.version !== 1 || !Array.isArray(r.sessions) || !r.sessions.every(v => UUID.test(v.id) && typeof v.owned === "boolean" && Number.isFinite(v.lastUsed) && Array.isArray(v.leases) &&
@@ -162,11 +159,18 @@ export class SessionCleanup {
         applyStoreNotes();
         const actions = this.intents.slice();
         for (const apply of actions) await apply(r);
-        for (const v of r.sessions) if (this.touched.has(v.id)) v.lastUsed = Math.max(v.lastUsed, this.touched.get(v.id)!);
-        if (compromised) throw compromised;
-        const result = await action(r);
+        const appliedTouched = new Map<string, number>();
+        for (const v of r.sessions) {
+          const at = this.touched.get(v.id);
+          if (at !== undefined) {
+            v.lastUsed = Math.max(v.lastUsed, at);
+            appliedTouched.set(v.id, at);
+          }
+        }
+        assertLocked();
+        const result = await action(r, assertLocked);
         applyStoreNotes();
-        if (compromised) throw compromised;
+        assertLocked();
         await this.writeRegistry(r);
         this.intents.splice(0, actions.length);
         for (const [id, keyGroup] of transactionRetirements) {
@@ -176,8 +180,22 @@ export class SessionCleanup {
           if (this.storeDiscarded.get(id) === at) this.storeDiscarded.delete(id);
         }
         const retained = new Set(r.sessions.map(v => v.id));
-        for (const id of this.touched.keys()) if (!retained.has(id)) this.touched.delete(id);
-        if (compromised) throw compromised;
+        for (const [id, at] of appliedTouched) {
+          if (retained.has(id)) {
+            const prev = this.lastTouchPersisted.get(id);
+            if (prev === undefined || at > prev) this.lastTouchPersisted.set(id, at);
+          }
+        }
+        for (const id of this.touched.keys()) {
+          if (!retained.has(id)) {
+            this.touched.delete(id);
+            this.lastTouchPersisted.delete(id);
+          }
+        }
+        for (const id of this.lastTouchPersisted.keys()) {
+          if (!retained.has(id)) this.lastTouchPersisted.delete(id);
+        }
+        assertLocked();
         return result;
       } catch (error) {
         primaryFailed = true;
@@ -199,18 +217,25 @@ export class SessionCleanup {
   }
   async acquire(id: string, owned: boolean, serverPid: number, lockWaitMs = 0): Promise<string> {
     if (!UUID.test(id) || !Number.isSafeInteger(serverPid) || serverPid <= 0) throw new Error("Invalid ACP cleanup lease");
+    let persistedAt = 0;
     const action = (r: Registry): string => {
       let v = r.sessions.find(v => v.id === id);
       if (!v) { v = { id, owned, lastUsed: this.now(), leases: [] }; r.sessions.push(v); }
       if (v.disposableFor) throw new Error("ACP session was finally released; reconstruct a new session from OMP history");
       const token = randomUUID(); v.leases.push({ token, pid: process.pid, serverPid }); v.lastUsed = this.now(); delete v.orphanedAt;
+      persistedAt = v.lastUsed;
       this.touched.set(id, v.lastUsed); return token;
     };
     // Only the recovery path passes a budget; every other caller keeps the
     // raw ELOCKED identity and fails fast instead of queueing behind contention.
     const deadline = this.acquireRetry.now() + lockWaitMs;
     for (;;) {
-      try { return await this.transaction(action); }
+      try {
+        const token = await this.transaction(action);
+        const prev = this.lastTouchPersisted.get(id);
+        if (prev === undefined || persistedAt > prev) this.lastTouchPersisted.set(id, persistedAt);
+        return token;
+      }
       catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ELOCKED" || lockWaitMs <= 0) throw error;
         if (this.acquireRetry.now() >= deadline) throw new Error("Timed out acquiring the ACP cleanup lease", { cause: error });
@@ -235,7 +260,13 @@ export class SessionCleanup {
     this.intents.push(action); try { await this.transaction(() => {}); } catch (e) { this.report.failures++; throw e; }
   }
   async release(token: string, background = false) { await this.intent(r => { for (const v of r.sessions) v.leases = v.leases.filter(l => l.token !== token); }); if (background) { void this.collect(); return 0; } return this.collect(); }
-  async touch(id: string) { const last = this.touched.get(id); this.touched.set(id, this.now()); if (last !== undefined && this.now() - last < 60_000) return; await this.transaction(() => {}); }
+  async touch(id: string) {
+    const now = this.now();
+    this.touched.set(id, now);
+    const persisted = this.lastTouchPersisted.get(id);
+    if (persisted !== undefined && now - persisted < 60_000) return;
+    await this.transaction(() => {});
+  }
   noteStoreRetired(key: string, id: string) { this.storeRetired.set(id, group(key)); }
   noteStoreDiscarded(id: string) { this.storeDiscarded.set(id, this.now()); }
   async flushStoreNotes() {
@@ -295,10 +326,10 @@ export class SessionCleanup {
         record.disposableFor = group(id);
       }
     });
-    await this.transaction(registry => this.unmapReleased(registry));
+    await this.transaction((registry, assertLocked) => this.unmapReleased(registry, assertLocked));
     void this.collect();
   }
-  private async unmapReleased(registry: Registry) {
+  private async unmapReleased(registry: Registry, assertLocked: () => void) {
     const mappings = await this.sessionStore.listMappings();
     const disposable = new Map<string, string>();
     for (const record of registry.sessions) {
@@ -308,6 +339,7 @@ export class SessionCleanup {
     }
     const released = mappings.filter(m => !m.ambiguous && disposable.get(m.acpSessionId) === group(m.piSessionId));
     if (!released.length) return;
+    assertLocked();
     // A contended release can be replayed by this very sweep. Commit those
     // intents before the second file changes, even if the sweep later fails.
     if (this.intents.length) await this.writeRegistry(registry);
@@ -359,12 +391,12 @@ export class SessionCleanup {
   private async collectOnce() {
     const policy = loadCleanupPolicy(this.policyPath);
     const sizes = await this.measureSizes();
-    return this.transaction(async registry => {
+    return this.transaction(async (registry, assertLocked) => {
       // Use the same complete validation as checkpoint restoration. An array
       // alone cannot prove that a damaged mapping no longer protects data.
       // Durable final-release evidence also repairs a crash between registry
       // persistence and conditional mapping removal, including in off mode.
-      if (registry.sessions.some(v => v.disposableFor)) await this.unmapReleased(registry);
+      if (registry.sessions.some(v => v.disposableFor)) await this.unmapReleased(registry, assertLocked);
       const mappings = await this.sessionStore.listMappings();
       const mapped = new Map(mappings.map(m => [m.acpSessionId, m]));
       const report = { owned: 0, active: 0, mapped: 0, unmapped: 0, ownedBytes: 0, overBudget: false, removed: 0, removedMapped: 0, reclaimedBytes: 0, retainedForRecovery: 0, failures: this.report.failures, deferred: 0 };
@@ -380,7 +412,7 @@ export class SessionCleanup {
           try {
             const source = v.ompSource, root = path.resolve(this.stateDir, "..", "sessions");
             const relative = path.relative(root, source.file);
-            if (source.root !== root || !relative || relative.startsWith("..") || path.isAbsolute(relative)) throw new Error("Invalid source scope");
+            if (source.root !== root || !relative || relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)) throw new Error("Invalid source scope");
             const stat = await sourceRoot(root);
             if (stat.dev !== source.device || stat.ino !== source.inode) throw new Error("OMP storage changed; preserving session");
             let missing = false;
@@ -470,7 +502,7 @@ export class SessionCleanup {
           dirs ??= await this.verifyRoot(); const targets = this.targets(v.id, dirs);
           for (const target of targets) await this.inspect(target);
           for (const target of targets) await afs.rm(target, { recursive: true, force: true });
-          registry.sessions = registry.sessions.filter(r => r !== v); this.touched.delete(v.id);
+          registry.sessions = registry.sessions.filter(r => r !== v); this.touched.delete(v.id); this.lastTouchPersisted.delete(v.id);
           report.removed++; report.owned--; report.ownedBytes -= size; report.reclaimedBytes += size;
           if (mapping) { report.mapped--; report.removedMapped++; } else report.unmapped--;
         } catch { report.failures++; }

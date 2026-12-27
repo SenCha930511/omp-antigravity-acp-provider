@@ -80,7 +80,7 @@ interface Route {
 }
 
 function createFetch(routes: Record<string, Route>, calls: string[] = []): typeof fetch {
-  return async (input, init) => {
+  return async (input) => {
     const url = typeof input === "string"
       ? input
       : input instanceof URL

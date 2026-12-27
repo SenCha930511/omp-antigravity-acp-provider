@@ -9,11 +9,13 @@ export { MANAGED_AUTH_MARKER, accountAuthMarker, isInvalidAccountAuthMarker, isM
 export { loadConfig, migrateLegacyConfig, savePermissionMode } from "./config.ts";
 export {
   inspectAntigravityAuth,
+  inspectAntigravityCliQuotaAuth,
   hasAntigravityAuth,
   clearAntigravityCredentials,
   clearAntigravityAccountCredentials,
   clearAntigravityLegacyGlobalCredentials,
   clearAntigravityLogoutMarker,
+  gcloudConfigDir,
   isAntigravityLoggedOut,
   resolveAntigravityAcpDirectory,
   resolveAntigravityAccountAcpDirectory,
@@ -21,8 +23,10 @@ export {
   resolveAntigravityAccountCliTokenSource,
   resolveAntigravityCliTokenPath,
   resolveAntigravityCliTokenSource,
+  type AntigravityCliQuotaAuth,
 } from "./acp/antigravity.ts";
 export { sessionModes } from "./acp/session-state.ts";
+export { createQuotaWorkingDirectory } from "./acp/quota.ts";
 export { describeCredentialStorage } from "./acp/credential-storage.ts";
 export { FALLBACK_MODELS, projectModels } from "./models.ts";
 export { AcpSessionStore, registerSessionStoreMutationObserver, SESSION_STORE_TTL_MS } from "../session-store.ts";

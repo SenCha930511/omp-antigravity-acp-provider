@@ -279,55 +279,52 @@ test("a failing close observer cannot block disposal or replace the scoped teard
   assert.deepEqual(f.closeEvents.map(event => event.reason), ["session-shutdown"]);
 });
 
-test("even a mixed side/compaction ID is admitted and retired under its own routing owner", async () => {
-  const f = fixture(ownerRoutingId), main = f.scope();
+test("legacy suffixes do not detach a side request from its warm parent", async () => {
+  const f = fixture(ownerRoutingId), host = f.scope();
   const id = "main:side:foo:compact:summary";
-  for (const summary of [id, "main:compact:summary:prefix", "compact:summary"]) {
-    assert.deepEqual(resolveSessionRoute(summary, "main"), { kind: "main", routingId: summary });
-    assert.equal(sessionOwnerId(summary, "main"), summary);
-    assert.equal(ownerRoutingId(summary), summary);
-  }
-  f.bind("main", main);
-  const releasing = f.scope(), closing = f.scope();
-  f.bind(id, releasing).scope.releaseSession!(id);
+  assert.deepEqual(resolveSessionRoute(id), { kind: "shadow", routingId: id, parentRoutingId: "main" });
+  assert.equal(ownerRoutingId(id), "main");
+  assert.equal(sessionOwnerId(id, "declared"), "declared");
+  const parent = f.bind("main", host);
+  const side = f.lifecycle.capture(id, host);
+  f.lifecycle.attach(side, parent.bundle!);
+  f.lifecycle.finish(side);
+  side.scope.releaseSession!(id);
   await f.lifecycle.waitClosing();
   assert.deepEqual(f.released, [id]);
-  assert.deepEqual(f.closed, [id]);
-  assert.ok(f.bundles.has("main"));
-
-  f.bind(id, closing).scope.close();
-  await f.lifecycle.waitClosing();
-  assert.deepEqual(f.released, [id], "ordinary scope close preserves saved mappings");
-  assert.deepEqual(f.closed, [id, id]);
-  assert.ok(f.bundles.has("main"));
-  await f.lifecycle.closeAll();
+  assert.deepEqual(f.closed, []);
+  assert.equal(f.bundles.get("main"), parent.bundle);
+  await parent.scope.close();
+  assert.deepEqual(f.closed, ["main"]);
 });
 
 for (const rotateTwice of [false, true]) {
-  test(`compaction summary cannot claim the transcript across ${rotateTwice ? "repeated" : "one"} /fresh rotation`, async () => {
+  test(`a side request leaves the transcript for the next foreground route across ${rotateTwice ? "repeated" : "one"} /fresh rotation`, async () => {
     const f = fixture(ownerRoutingId), host = f.scope(), routing = new TranscriptRouting();
-    function dispatch(id: string, foreground: boolean) {
+    const id = "rotated:compact:foreground", sideId = `${id}:side:1`;
+    function dispatch(route: string) {
       let predecessor: OmpProviderSessionState | undefined;
-      const ticket = f.lifecycle.capture(id, host, previous => { predecessor = previous; }, { foreground });
-      routing.noteStream(id, ticket.scope, predecessor);
-      f.bundles.set(id, {});
-      f.lifecycle.attach(ticket, f.bundles.get(id)!);
+      const ticket = f.lifecycle.capture(route, host, previous => { predecessor = previous; });
+      routing.noteStream(route, ticket.scope, predecessor);
+      const owner = sessionOwnerId(route)!;
+      if (!f.bundles.has(owner)) f.bundles.set(owner, {});
+      f.lifecycle.attach(ticket, f.bundles.get(owner)!);
       f.lifecycle.finish(ticket);
       return ticket.scope;
     }
-    const old = dispatch("header", true);
+    const old = dispatch("header");
     assert.equal(routing.take("header", "chat.jsonl"), "header");
-    old.close();
-    const temporary = dispatch("header:compact:summary", false);
-    temporary.releaseSession!("header:compact:summary");
+    await old.close();
+    const side = dispatch(sideId);
+    side.releaseSession!(sideId);
     await f.lifecycle.waitClosing();
-    if (rotateTwice) temporary.close();
-    const foreground = dispatch("rotated", true);
-    assert.equal(routing.take("header", "chat.jsonl"), "rotated");
+    if (rotateTwice) await side.close();
+    const foreground = dispatch(id);
+    assert.equal(routing.take("header", "chat.jsonl"), id);
     assert.equal(routing.ownerOfTranscript("header"), foreground);
     await f.lifecycle.closeSession(routing.forget("header", "chat.jsonl"));
-    assert.deepEqual(f.closed, ["header", "header:compact:summary", "rotated"]);
-    assert.deepEqual(f.released, ["header:compact:summary"]);
+    assert.deepEqual(f.closed, ["header", id]);
+    assert.deepEqual(f.released, [sideId]);
   });
 }
 
@@ -375,10 +372,11 @@ test("idle retention checks TTL synchronously and cannot be claimed by a foreign
   assert.equal(managed({ ...query, model: { ...serverModel, id: "another-model" } }), false);
   assert.equal(managed({ ...query, model: { ...serverModel, api: "other-api" } }), false);
   assert.equal(managed({ ...query, model: { ...serverModel, provider: "other-provider" } }), false);
-  for (const sessionId of ["main:side:short", "main:compact:short"]) {
-    const excluded = f.bind(sessionId, host);
-    f.lifecycle.continuity(excluded).setServerManagedMark(sessionId, mark());
-    assert.equal(managed({ ...query, sessionId }), false);
+  for (const [sessionId, foreground] of [["main:side:short", false], ["main:compact:short", true]] as const) {
+    const current = f.bind(sessionId, host);
+    f.lifecycle.continuity(current).setServerManagedMark(sessionId, mark());
+    assert.equal(managed({ ...query, sessionId }), foreground);
+    assert.equal(f.lifecycle.captureNavigation(current, { messages: [] })?.isCurrent() ?? false, foreground);
   }
   const unrelated = f.bind("other", f.scope());
   assert.equal(unrelated.scope.managesServerContext!(query), false);

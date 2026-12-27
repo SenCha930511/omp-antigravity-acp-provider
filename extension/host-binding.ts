@@ -3,7 +3,7 @@ import { createAntigravityArgumentCompletions, createAntigravityCommandHandler, 
 import { readNavigationLeaf, type NavigationSource, type OmpProviderSessionState, type OmpSessionLifecycle, type TreePreparation } from "./omp-session-lifecycle.ts";
 import { sourceId } from "./omp-session-source.ts";
 import type { SessionRuntimePool } from "./runtime-pool.ts";
-import { isCompactionSummaryRoutingId, ownerRoutingId } from "./runtime/routing.ts";
+import { ownerRoutingId } from "./runtime/routing.ts";
 import type { AcpSessionStore, SessionCleanup } from "./runtime.mjs";
 import type { RoutingAttempt, TranscriptRouting } from "./transcript-routing.ts";
 
@@ -190,7 +190,7 @@ export function attachHostBinding(engine: AdapterEngine, pi: OmpHostApi) {
   async function trackSource(ctx: OmpCommandContext) {
     const transcript = observe(ctx), manager = ctx?.sessionManager, file = manager?.getSessionFile?.();
     if (!transcript || !file || !manager || !activeHosts.has(host)) return;
-    if (!host.journal && !isCompactionSummaryRoutingId(transcript)) {
+    if (!host.journal) {
       host.journal = { transcriptId: transcript, file, manager, token: {} };
     }
     const id = routing.take(transcript, file);
@@ -207,7 +207,7 @@ export function attachHostBinding(engine: AdapterEngine, pi: OmpHostApi) {
   }
   async function handleTransition(event: unknown, ctx: OmpCommandContext) {
     const transcript = ctx.sessionManager?.getSessionId?.(), file = ctx.sessionManager?.getSessionFile?.();
-    if (transcript?.includes(":side:") || isCompactionSummaryRoutingId(transcript)) return;
+    if (transcript?.includes(":side:")) return;
     pendingTree = undefined;
     host.journal = undefined;
     routing.clearPending({ excludeIds: otherTranscriptIds(activeHosts, host) });
@@ -263,7 +263,16 @@ export function attachHostBinding(engine: AdapterEngine, pi: OmpHostApi) {
   });
   pi.on("session_shutdown", (_event, ctx) => {
     pendingTree = undefined;
-    return shutdownHost(engine, host, ctx);
+    if (activeHosts.size > 1) return shutdownHost(engine, host, ctx);
+    // OMP stops waiting after 2 s. Bound only the handler, not the engine's
+    // teardown: a slow agy exit must still release its leases and flush notes.
+    const deadline = Promise.withResolvers<void>();
+    const timer = setTimeout(deadline.resolve, 1_500);
+    timer.unref?.();
+    const closing = shutdownHost(engine, host, ctx);
+    return Promise.race([closing, deadline.promise]).then(() => {
+      void closing.catch(error => console.warn("[antigravity-acp] Late shutdown failure:", error));
+    }).finally(() => clearTimeout(timer));
   });
   pi.on("session_start", async (_event, ctx) => {
     if (engine.disposed) return;

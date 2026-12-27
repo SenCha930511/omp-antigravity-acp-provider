@@ -9,6 +9,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { lockFile } from "./runtime.mjs";
 import { isMissingFileError } from "./fs-atomic.ts";
+import { releaseAfter } from "./lock-release.ts";
 
 export const PROVIDER_MODEL_SELECTOR = "antigravity-acp-provider/*";
 
@@ -76,7 +77,7 @@ function stripInlineComment(raw: string): string | undefined {
 
 function unquote(value: string): string | undefined {
   const quote = value[0];
-  if (quote !== '"' && quote !== "'") return /^["']/.test(value) ? undefined : value;
+  if (quote !== '"' && quote !== "'") return value;
   let out = "";
   for (let index = 1; index < value.length; index++) {
     const char = value[index]!;
@@ -311,6 +312,7 @@ export async function ensureProviderModelsEnabled(file: string, provider?: strin
     retries: 2,
     onCompromised: error => { compromised = error; },
   });
+  let primaryFailed = false;
   try {
     const update = enableProviderInWhitelist(await fsPromises.readFile(target, "utf8"), provider);
     if (compromised) throw compromised;
@@ -325,7 +327,10 @@ export async function ensureProviderModelsEnabled(file: string, provider?: strin
       await fsPromises.rm(temporary, { force: true });
     }
     return { path: requested, changed: true, reason: update.reason, entries: update.entries };
+  } catch (error) {
+    primaryFailed = true;
+    throw error;
   } finally {
-    await release().catch(() => {});
+    await releaseAfter(release, primaryFailed, compromised);
   }
 }

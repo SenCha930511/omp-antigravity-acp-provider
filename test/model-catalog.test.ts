@@ -5,10 +5,12 @@ import os from "node:os";
 import path from "node:path";
 import { CatalogStore } from "../extension/catalog-store.ts";
 import { PARTNER_FALLBACK_MODELS, knownModelMetadata, projectCatalog, readModels, thoughtRoute, parseThoughtRoute, selectRuntimeModel } from "../extension/model-catalog.ts";
+import { modelLimits, projectModels } from "../extension/runtime/models.ts";
 import type { TierConnection } from "../extension/tier-connection.ts";
 import type { SessionCleanup } from "../extension/session-cleanup.ts";
 import { offlineFallbackModels } from "../extension/index.ts";
 import { advertisedRecord, choices, resolveSelection } from "../extension/selectors.ts";
+import { classifyAcpFailure, isAcpFailure } from "../extension/acp-errors.ts";
 
 const state = (models: string[], levels = ["low", "medium", "high"]) => ({ configOptions: [
   { id: "model", category: "model", type: "select", currentValue: models[0], options: models.map(value => ({ value, name: value })) },
@@ -179,6 +181,23 @@ test("local routes reject removed models and malformed payloads", () => {
   assert.deepEqual(resolveSelection(state(["claude"]), thoughtRoute("claude", "max")), { modelId: "claude", effort: "max" });
 });
 
+test("a local route on an empty model selector is a server failure, not a removed model", () => {
+  const classify = (models: string[]) => {
+    try {
+      resolveSelection(state(models), thoughtRoute("gemini-4-neon", "high"));
+    } catch (error) {
+      return classifyAcpFailure(error);
+    }
+    throw new Error("expected resolveSelection to throw");
+  };
+  const empty = classify([]);
+  assert.ok(isAcpFailure(empty));
+  assert.equal(empty.code, "server");
+  const missing = classify(["other"]);
+  assert.ok(isAcpFailure(missing));
+  assert.equal(missing.code, "model");
+});
+
 test("CatalogStore closes discovery session before discarding and closing the connection", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-catalog-close-"));
   const events: string[] = [];
@@ -336,5 +355,22 @@ test("partner and offline fallback rows declare the 300-second prompt cache life
   assert.ok(offline.length > 0);
   for (const model of offline) {
     assert.deepEqual(model.promptCache, { short: 300 }, model.id);
+  }
+});
+
+test("knownModelMetadata and modelLimits agree on gemini-pro-agent-foo and projectModels deduplicates colliding IDs", () => {
+  assert.deepEqual(knownModelMetadata("gemini-pro-agent-foo"), { contextWindow: 1_048_576, maxTokens: 65_536 });
+  assert.deepEqual(modelLimits("gemini-pro-agent-foo"), { contextWindow: 1_048_576, maxTokens: 65_536 });
+  const variants = [
+    { modelId: "gemini-4-argon-low", name: "Gemini 4 Argon (low)" },
+    { modelId: "gemini-4-argon-high", name: "Gemini 4 Argon (high)" },
+  ];
+  const canonical = { modelId: "gemini-4-argon", name: "Gemini 4 Argon" };
+  for (const models of [[...variants, canonical], [canonical, ...variants]]) {
+    const projected = projectModels(models);
+    assert.deepEqual(projected.map(m => m.id), ["gemini-4-argon"]);
+    assert.equal(projected[0]!.reasoning, true);
+    assert.equal(projected[0]!.thinkingLevelMap?.low, "gemini-4-argon-low");
+    assert.equal(projected[0]!.thinkingLevelMap?.high, "gemini-4-argon-high");
   }
 });

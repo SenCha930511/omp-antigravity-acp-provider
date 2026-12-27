@@ -7,6 +7,7 @@ import os from "node:os";
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { fileURLToPath } from "node:url";
 import { SessionCleanup, saveCleanupPolicy } from "../extension/session-cleanup.ts";
 import { AcpSessionStore } from "../extension/session-store.ts";
 import { findSources, sourceId } from "../extension/omp-session-source.ts";
@@ -436,8 +437,11 @@ testPosix("a competing process acquires its lease while cleanup is still walking
   // The child shares only the registry file: it has its own module state, so it
   // contends like another OMP process instead of queueing on this process's
   // transaction chain.
-  const peer = spawn("bun", [path.resolve("test/fixtures/cleanup-peer-acquire.ts"), path.join(f.root, "state"), f.acp, id],
-    { stdio: ["ignore", "pipe", "pipe"] });
+  const bundledPeer = fileURLToPath(new URL("./fixtures/cleanup-peer-acquire.mjs", import.meta.url));
+  const peerArgs = [path.join(f.root, "state"), f.acp, id];
+  const peer = fs.existsSync(bundledPeer)
+    ? spawn(process.execPath, [bundledPeer, ...peerArgs], { stdio: ["ignore", "pipe", "pipe"] })
+    : spawn("bun", [path.resolve("test/fixtures/cleanup-peer-acquire.ts"), ...peerArgs], { stdio: ["ignore", "pipe", "pipe"] });
   const exited = once(peer, "exit");
   let lease = "", failure = "";
   peer.stdout.setEncoding("utf8").on("data", (chunk: string) => { lease += chunk; });
@@ -854,7 +858,7 @@ testPosix("duplicate journal IDs stay ambiguous instead of naming a move target"
   assert.equal(scan.complete, false);
 });
 
-testPosix("a symlinked journal is rejected without canonical path comparison", { skip: process.platform === "win32" }, async t => {
+testPosix("a symlinked journal is rejected without canonical path comparison", async t => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "omp-source-symlink-")));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const real = path.join(root, "real.jsonl");
@@ -865,7 +869,7 @@ testPosix("a symlinked journal is rejected without canonical path comparison", {
   await assert.rejects(sourceId(link), /Symlinked OMP session/);
 });
 
-testPosix("trackSource rejects an intermediate symlinked bucket", { skip: process.platform === "win32" }, async t => {
+testPosix("trackSource rejects an intermediate symlinked bucket", async t => {
   const f = fixture(t), id = f.session();
   const token = await f.cleaner.acquire(id, true, 987654);
   await f.cleaner.release(token);
@@ -998,4 +1002,33 @@ testPosix("trackSource after /fresh rotation associates the rotated routing ID w
   assert.equal(await f.cleaner.collect(), 1);
   assert.equal(f.exists(postFresh), false);
   assert.equal(await store.get("rotated-id"), undefined);
+});
+
+testPosix("filenames starting with double dots inside sessions are accepted", async t => {
+  const f = fixture(t), id = f.session();
+  const token = await f.cleaner.acquire(id, true, 987654);
+  await f.cleaner.release(token);
+  const root = path.join(f.root, "sessions"), file = path.join(root, "workspace", "..foo.jsonl");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ type: "session", id: "dotdot-id" }) + "\n");
+  const store = new AcpSessionStore(path.join(f.root, "state/sessions.json"));
+  await store.save({ piSessionId: "dotdot-id", acpSessionId: id, acpModelId: "flash", cwd: f.root, messageCount: 1, historyFingerprint: "h", lastActive: Date.now() });
+  await f.cleaner.trackSource("dotdot-id", file);
+  assert.equal(await sourceId(file), "dotdot-id");
+});
+
+testPosix("continuous touch calls every 30s flush lastUsed after 60s", async t => {
+  const f = fixture(t), id = f.session();
+  const token = await f.cleaner.acquire(id, true, 987654);
+  await f.cleaner.release(token);
+  const state = path.join(f.root, "state");
+  const registryFile = path.join(state, fs.readdirSync(state).find(name => name.startsWith("cleanup-sessions-"))!);
+  const readLastUsed = () => JSON.parse(fs.readFileSync(registryFile, "utf8")).sessions.find((s: { id: string }) => s.id === id).lastUsed as number;
+  const initial = readLastUsed();
+  f.advance(30 / 86400);
+  await f.cleaner.touch(id);
+  assert.equal(readLastUsed(), initial);
+  f.advance(30 / 86400);
+  await f.cleaner.touch(id);
+  assert.equal(readLastUsed(), initial + 60_000);
 });

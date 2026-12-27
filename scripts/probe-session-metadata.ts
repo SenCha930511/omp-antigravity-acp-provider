@@ -5,16 +5,23 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 if (!process.argv.includes("--live")) throw new Error("Pass --live explicitly; this probe consumes quota and creates an ACP session.");
 
-const wrapper = path.join(os.homedir(), ".omp/plugins/node_modules/omp-antigravity-acp-provider");
-const version = JSON.parse(fs.readFileSync(path.join(wrapper, "package.json"), "utf8")).version;
-const root = path.join(wrapper, ".runtime", version, "node_modules/omp-antigravity-acp-provider");
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+let root = process.env.OMP_ACP_DIAGNOSTIC_ROOT ?? repoRoot;
+let version = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version;
+if (process.argv.includes("--installed")) {
+  const wrapper = path.join(os.homedir(), ".omp/plugins/node_modules/omp-antigravity-acp-provider");
+  version = JSON.parse(fs.readFileSync(path.join(wrapper, "package.json"), "utf8")).version;
+  root = path.join(wrapper, ".runtime", version, "node_modules/omp-antigravity-acp-provider");
+}
 const { TierConnection, AntigravityRuntime, Type } = await import(pathToFileURL(path.join(root, "extension/runtime.mjs")).href);
 const { projectCatalog, selectRuntimeModel } = await import(pathToFileURL(path.join(root, "extension/model-catalog.ts")).href);
 const cache = JSON.parse(fs.readFileSync(path.join(os.homedir(), ".omp/agent/antigravity-acp-provider/models-cache.json"), "utf8"));
-const model = selectRuntimeModel(projectCatalog(cache.models).find((m: any) => m.id === "gemini-4-argon"), "medium");
+const matched = projectCatalog(cache.models).find((m: any) => m.id === "gemini-4-argon");
+assert.ok(matched, "Missing gemini-4-argon in cached models");
+const model = selectRuntimeModel(matched, "medium");
 const report: any = { installedVersion: version, metadataSent: false, rawEvents: {}, toolTitles: [], ompCalls: [], answer: "" };
 const marker = "SYSTEM_APPEND_ONLY_6D49";
 const runtime = new AntigravityRuntime((options: any) => {

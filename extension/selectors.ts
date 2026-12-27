@@ -55,6 +55,9 @@ export function resolveSelection(state: SelectorState | undefined, requested: st
   if (values.includes(requested)) return { modelId: requested };
   const local = parseThoughtRoute(requested);
   if (local) {
+    // agy omits the model selector when its upstream catalog fetch fails, then
+    // advertises every model again on the next session.
+    if (values.length === 0) throw new Error(`ACP model selector is empty, so ${local.modelId} cannot be confirmed; Antigravity service temporarily unavailable`);
     if (!values.includes(local.modelId)) throw new Error(`ACP no longer advertises model ${local.modelId}`);
     return local;
   }
