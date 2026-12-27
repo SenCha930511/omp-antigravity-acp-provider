@@ -51,7 +51,7 @@ The adapter is a Node.js OMP plugin. The table lists the configuration each plat
 | --- | --- | --- |
 | macOS on arm64 | `agy` on `PATH`, an explicit `AGY_ACP_BIN`, the managed `agy` CLI in `~/.local/opt/agy-cli/`, or the legacy managed ACP `.par` in `~/.local/opt/agy-acp/current/`. Legacy keychain entries are checked with `/usr/bin/security` only for detection, diagnostics and `logout --global`. | Live: Gemini inference, MCP tools, steering, cancellation and continuation, local plugin linking. |
 | Linux | `agy` on `PATH`, an explicit `AGY_ACP_BIN`, the managed `agy` CLI in `~/.local/opt/agy-cli/`, or the legacy managed ACP `.par` in `~/.local/opt/agy-acp/current/`. Legacy Secret Service items (`antigravity-unified`, `antigravity`, `antigravity-acp`) are detected and removed with `secret-tool` when libsecret is installed. Isolated profiles store credentials in files. | Offline tests with synthetic fixtures. No live Linux plugin run in this environment. |
-| Windows | `agy.exe` on `PATH`, an explicit `AGY_ACP_BIN` pointing at your ACP command, the managed `agy` CLI in `%USERPROFILE%\.local\opt\agy-cli\`, the legacy managed ACP `.exe` in `%USERPROFILE%\.local\opt\agy-acp\current\`, or the generated `.cmd` wrapper. | Offline tests with synthetic `cmdkey` output. The supervisor wrapper and the full managed-runtime download have not been run on Windows. |
+| Windows | `agy.exe` on `PATH`, an explicit `AGY_ACP_BIN` pointing at your ACP command, the managed `agy` CLI in `%USERPROFILE%\.local\opt\agy-cli\`, the legacy managed ACP `.exe` in `%USERPROFILE%\.local\opt\agy-acp\current\`, or the generated `.cmd` wrapper. | Offline tests with synthetic `cmdkey` output. The full managed-runtime download has not been run on Windows. |
 
 ### Credentials and keyrings
 
@@ -68,7 +68,7 @@ On startup, the adapter copies legacy global file tokens and GCP ADC settings in
 
 `GEMINI_API_KEY` and a Gemini API key saved in OMP's auth store remain supported on every platform.
 
-On Windows, CLI discovery searches for `agy.exe`, `agy.cmd`, `agy.bat` and `agy`. Set `AGY_ACP_BIN` explicitly for an npm-generated `.cmd` shim. The `.cmd` supervisor wrapper has not been exercised on Windows.
+On Windows, CLI discovery searches for `agy.exe`, `agy.cmd`, `agy.bat` and `agy`. Set `AGY_ACP_BIN` explicitly for an npm-generated `.cmd` shim.
 
 ## Install: for human
 
