@@ -10,6 +10,7 @@ import {
   OMP_ACP_BRIDGE_AGENT,
   ensureBridgeAgent,
   withBridgeAgent,
+  withCliGeminiDir,
 } from "../extension/runtime/bridge-agent.ts";
 import { resolveLaunchSpawn, resolveRuntimeLaunchPlan, type DirectCommand, type RuntimeLaunchPlan } from "../extension/runtime/launch.ts";
 
@@ -104,6 +105,32 @@ test("withBridgeAgent adds --agent only for a CLI plan with native tools disable
     );
     const existing: DirectCommand = { command: "/fixture/agy", args: ["acp", "--agent", "custom"] };
     assert.equal(withBridgeAgent(cliPlan(), existing, "disabled", env), existing);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("withCliGeminiDir passes --gemini-dir from GEMINI_HOME on CLI launches", async () => {
+  const { root, gemini } = await fixture();
+  try {
+    const env = { GEMINI_HOME: gemini };
+    const target: DirectCommand = { command: "/fixture/agy", args: ["acp"] };
+    const launch = withCliGeminiDir(cliPlan(), target, env);
+    assert.deepEqual(launch, { command: "/fixture/agy", args: ["acp", "--gemini-dir", gemini] });
+    assert.deepEqual(target.args, ["acp"], "the resolved target must not be mutated");
+    assert.deepEqual(
+      withCliGeminiDir(cliPlan({ source: "managed" }), target, env),
+      { command: "/fixture/agy", args: ["acp", "--gemini-dir", gemini] },
+    );
+    assert.equal(withCliGeminiDir(cliPlan({ source: "managed-acp" }), target, env), target);
+    assert.equal(withCliGeminiDir(cliPlan({ source: "env" }), target, env), target);
+    assert.equal(withCliGeminiDir(cliPlan(), target, {}), target);
+    assert.equal(withCliGeminiDir(cliPlan(), target, { GEMINI_HOME: "   " }), target);
+    assert.deepEqual(
+      withCliGeminiDir(cliPlan(), target, { GEMINI_HOME: "relative-gemini" }),
+      { command: "/fixture/agy", args: ["acp", "--gemini-dir", path.resolve("relative-gemini")] },
+      "agy rejects a relative --gemini-dir, so the flag is always absolute",
+    );
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }

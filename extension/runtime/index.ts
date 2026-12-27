@@ -15,6 +15,7 @@ export {
   clearAntigravityAccountCredentials,
   clearAntigravityLegacyGlobalCredentials,
   clearAntigravityLogoutMarker,
+  gcloudConfigDir,
   isAntigravityLoggedOut,
   resolveAntigravityAcpDirectory,
   resolveAntigravityAccountAcpDirectory,

@@ -67,6 +67,17 @@ export function ensureBridgeAgent(env: NodeJS.ProcessEnv = process.env): string 
   return OMP_ACP_BRIDGE_AGENT;
 }
 
+// agy ignores GEMINI_HOME and resolves its default relative gemini dir against
+// the real home, so a CLI launch only honors the isolated home through the flag.
+export function withCliGeminiDir(
+  plan: RuntimeLaunchPlan,
+  target: DirectCommand,
+  env: NodeJS.ProcessEnv = process.env,
+): DirectCommand {
+  if (!isCliLaunchSource(plan.source) || !env.GEMINI_HOME?.trim()) return target;
+  return { command: target.command, args: [...target.args, "--gemini-dir", path.dirname(path.resolve(resolveAntigravityAcpDirectory(env)))] };
+}
+
 export function withBridgeAgent(
   plan: RuntimeLaunchPlan,
   target: DirectCommand,

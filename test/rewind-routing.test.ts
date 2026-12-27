@@ -23,10 +23,26 @@ test("warm replay treats completed tools as inert data and keeps current input o
 });
 
 test("history replay refuses incomplete, reordered or mismatched batches", () => {
-  for (const history of [[call], [call, result], [result, call, final], [call, { ...result, toolName: "write" }, final],
+  for (const history of [[call], [result, call, final], [call, { ...result, toolName: "write" }, final],
     [call, { ...result, toolCallId: "s" }, final], [call, result, result, final], [call, request, result, final]]) {
     assert.throws(() => replay(history), /tool/i);
   }
+});
+
+test("history replay accepts a user message after a completed batch, a turn ending on a tool result, and pruned results", () => {
+  const promptData = (history: TransferMessage[]) => {
+    const parts = replay(history);
+    const data = parts.prompt.find(b => b.type === "resource")?.resource?.text;
+    assert.ok(data);
+    return data;
+  };
+  assert.match(promptData([call, result]), /tool reply/);
+  const steered = promptData([call, result, { role: "user", content: "injected note" }, final]);
+  assert.match(steered, /tool reply/);
+  assert.match(steered, /injected note/);
+  const pruned = promptData([call, { ...result, prunedAt: 1 }, final]);
+  assert.match(pruned, /\[tool result pruned by OMP\]/);
+  assert.doesNotMatch(pruned, /tool reply/);
 });
 
 test("a warm suffix gets the same cap as cold history, independently of the absorbed prefix", () => {

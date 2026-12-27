@@ -241,9 +241,9 @@ export function inspectAntigravityCliQuotaAuth(
 	geminiHome: string,
 	env: NodeJS.ProcessEnv = process.env,
 ): AntigravityCliQuotaAuth {
-	if (usableApiKey(env.GEMINI_API_KEY)) return "api-key-env";
 	const acpDirs = [resolveAntigravityAccountAcpDirectory(geminiHome), path.join(geminiHome, "antigravity-acp")];
 	if (acpDirs.some(directory => isAntigravityLoggedOut(directory))) return "none";
+	if (usableApiKey(env.GEMINI_API_KEY)) return "api-key-env";
 	let corrupt = false;
 	for (const directory of acpDirs) {
 		const tokenPath = path.join(directory, CLI_TOKEN_FILE);
@@ -266,6 +266,12 @@ export function hasAntigravityAuth(): boolean {
 	return status === "api-key-env" || status === "oauth-refreshable" || status === "gcp-adc";
 }
 
+/** The directory that holds gcloud's `application_default_credentials.json`. */
+export function gcloudConfigDir(env: NodeJS.ProcessEnv, home = effectiveHome(env)): string {
+	return env.CLOUDSDK_CONFIG?.trim()
+		|| (process.platform === "win32" && env.APPDATA ? path.join(env.APPDATA, "gcloud") : path.join(home, ".config", "gcloud"));
+}
+
 /** True when the ACP tree configures a GCP project (or `GOOGLE_CLOUD_PROJECT`
  * is set) and gcloud Application Default Credentials exist on disk. Only file
  * presence is checked; the server validates the credential itself. */
@@ -280,9 +286,7 @@ function gcpAdcAvailable(settingsPath: string, env: NodeJS.ProcessEnv): boolean 
 	if (!project) return false;
 	const explicit = env.GOOGLE_APPLICATION_CREDENTIALS?.trim();
 	if (explicit) return regularFile(expandHome(explicit, effectiveHome(env)));
-	const configDir = env.CLOUDSDK_CONFIG?.trim()
-		|| (process.platform === "win32" && env.APPDATA ? path.join(env.APPDATA, "gcloud") : path.join(effectiveHome(env), ".config", "gcloud"));
-	return regularFile(path.join(configDir, "application_default_credentials.json"));
+	return regularFile(path.join(gcloudConfigDir(env), "application_default_credentials.json"));
 }
 
 /** Local logout. Google currently advertises logout as an agent command rather

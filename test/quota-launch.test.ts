@@ -11,7 +11,7 @@ import { inspectRuntimeLaunchPlan, resolveLaunchTarget, type DirectCommand } fro
 import type { TierConnection } from "../extension/runtime.mjs";
 
 interface QuotaUsageProvider {
-  fetchUsage: (params: { signal?: AbortSignal }, ctx?: object) => Promise<{ limits: unknown[] } | null>;
+  fetchUsage: (params: { signal?: AbortSignal }, ctx?: object) => Promise<{ limits: Array<{ amount: { remainingFraction: number } }> } | null>;
 }
 
 interface CapturedConnection {
@@ -111,22 +111,40 @@ test("quota ACP sessions use the verified launch record from the selected plan",
 });
 
 // A CLI-only login lives in agy's default profile, while the quota probe runs
-// agy against the isolated antigravity-acp profile. The fixture agy reports
-// quota only when that profile holds a token, as the real CLI does; without
-// one it would start its interactive sign-in.
-interface CliQuotaFixture { root: string; state: string; bin: string; geminiHome: string }
+// agy against the isolated antigravity-acp profile. agy 1.6.4 resolves a
+// top-level CLI login from HOME and ignores GEMINI_HOME, so the fixture agy
+// reads `$HOME/.gemini/antigravity-cli/antigravity-oauth-token` and reports
+// quota only when that home holds a token; without one it would start its
+// interactive sign-in. The operator's own home holds a different account. An
+// ADC login names a GCP project in the profile's `antigravity-acp/settings.json`
+// and resolves gcloud credentials under `CLOUDSDK_CONFIG`, or under the home's
+// `.config/gcloud` when that variable is unset; a leading `~` in
+// `GOOGLE_APPLICATION_CREDENTIALS` expands against HOME.
+interface CliQuotaFixture { root: string; state: string; bin: string; geminiHome: string; home: string }
 
-async function cliQuotaFixture(options: { loggedOut: boolean }): Promise<CliQuotaFixture> {
+async function cliQuotaFixture(options: { loggedOut: boolean; adcOnly?: boolean }): Promise<CliQuotaFixture> {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-cli-quota-sync-"));
   const state = path.join(root, "state");
   const bin = path.join(root, "bin");
   const geminiHome = path.join(root, "gemini");
+  const home = path.join(root, "home");
   const profileAcp = path.join(state, "profiles", "primary", "antigravity-acp");
   await fs.mkdir(state, { recursive: true });
   await fs.mkdir(bin, { recursive: true });
-  await fs.mkdir(path.join(geminiHome, "antigravity-cli"), { recursive: true });
-  await fs.writeFile(path.join(geminiHome, "antigravity-cli", "antigravity-oauth-token"),
-    JSON.stringify({ auth_method: "consumer", token: { refresh_token: "cli-fixture-refresh" } }));
+  if (options.adcOnly) {
+    await fs.mkdir(path.join(geminiHome, "antigravity-acp"), { recursive: true });
+    await fs.writeFile(path.join(geminiHome, "antigravity-acp", "settings.json"), '{"gcp":{"project":"fixture-project"}}\n');
+    await fs.mkdir(path.join(home, ".config", "gcloud"), { recursive: true });
+    await fs.writeFile(path.join(home, ".config", "gcloud", "application_default_credentials.json"), '{"quota": 55}\n');
+    await fs.writeFile(path.join(home, "gcp-adc.json"), '{"quota": 77}\n');
+  } else {
+    await fs.mkdir(path.join(geminiHome, "antigravity-cli"), { recursive: true });
+    await fs.writeFile(path.join(geminiHome, "antigravity-cli", "antigravity-oauth-token"),
+      JSON.stringify({ auth_method: "consumer", token: { refresh_token: "cli-fixture-refresh" } }));
+    await fs.mkdir(path.join(home, ".gemini", "antigravity-cli"), { recursive: true });
+    await fs.writeFile(path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
+      JSON.stringify({ auth_method: "consumer", token: { refresh_token: "personal-fixture-refresh" } }));
+  }
   if (options.loggedOut) {
     await fs.mkdir(path.join(geminiHome, "antigravity-acp"), { recursive: true });
     await fs.writeFile(path.join(geminiHome, "antigravity-acp", "logged-out"), "{}\n");
@@ -136,26 +154,48 @@ async function cliQuotaFixture(options: { loggedOut: boolean }): Promise<CliQuot
   await fs.writeFile(path.join(bin, "agy"), [
     "#!/bin/sh",
     'if [ "$1" = acp ] && [ "$2" = --version ]; then echo "agy acp 1.6.0"; exit 0; fi',
-    'if [ -f "$GEMINI_HOME/antigravity-acp/antigravity-oauth-token" ]; then',
+    '[ -n "${AGY_QUOTA_MARKER:-}" ] && echo invoked >> "$AGY_QUOTA_MARKER"',
+    'token="$HOME/.gemini/antigravity-cli/antigravity-oauth-token"',
+    'if grep -q cli-fixture-refresh "$token" 2>/dev/null; then',
     "  printf 'Gemini Models\\tWeekly Limit Remaining\\t40%%\\n'; exit 0",
     "fi",
+    'if grep -q personal-fixture-refresh "$token" 2>/dev/null; then',
+    "  printf 'Gemini Models\\tWeekly Limit Remaining\\t11%%\\n'; exit 0",
+    "fi",
+    `report() { printf 'Gemini Models\\tWeekly Limit Remaining\\t%s%%\\n' "$(grep -o '[0-9][0-9]*' "$1" | head -1)"; exit 0; }`,
+    'gac="${GOOGLE_APPLICATION_CREDENTIALS:-}"',
+    'case "$gac" in "~") gac="$HOME" ;; "~/"*) gac="$HOME/${gac#~/}" ;; esac',
+    'if [ -n "$gac" ] && [ -f "$gac" ]; then report "$gac"; fi',
+    'adc="${CLOUDSDK_CONFIG:-$HOME/.config/gcloud}/application_default_credentials.json"',
+    'if [ -f "$adc" ]; then report "$adc"; fi',
     'echo "Authentication required." >&2; exit 1',
     "",
   ].join("\n"));
   await fs.chmod(path.join(bin, "agy"), 0o755);
-  return { root, state, bin, geminiHome };
+  return { root, state, bin, geminiHome, home };
 }
 
-async function cliQuotaReport(fixture: CliQuotaFixture) {
+async function cliQuotaReport(fixture: CliQuotaFixture, env: NodeJS.ProcessEnv = {}) {
   const previous = {
     PATH: process.env.PATH,
     AGY_ACP_BIN: process.env.AGY_ACP_BIN,
     GEMINI_HOME: process.env.GEMINI_HOME,
+    HOME: process.env.HOME,
+    CLOUDSDK_CONFIG: process.env.CLOUDSDK_CONFIG,
+    GOOGLE_APPLICATION_CREDENTIALS: process.env.GOOGLE_APPLICATION_CREDENTIALS,
+    GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+    AGY_QUOTA_MARKER: process.env.AGY_QUOTA_MARKER,
     secretPresent: secretService.present,
   };
   process.env.PATH = `${fixture.bin}${path.delimiter}${process.env.PATH ?? ""}`;
   delete process.env.AGY_ACP_BIN;
   process.env.GEMINI_HOME = fixture.geminiHome;
+  process.env.HOME = fixture.home;
+  delete process.env.CLOUDSDK_CONFIG;
+  delete process.env.GOOGLE_APPLICATION_CREDENTIALS;
+  delete process.env.GEMINI_API_KEY;
+  delete process.env.AGY_QUOTA_MARKER;
+  Object.assign(process.env, env);
   secretService.present = async () => false;
   const hooks = new Map<string, (event: unknown, ctx: OmpCommandContext) => unknown>();
   let provider: { usage?: QuotaUsageProvider } | undefined;
@@ -173,6 +213,11 @@ async function cliQuotaReport(fixture: CliQuotaFixture) {
     if (previous.PATH === undefined) delete process.env.PATH; else process.env.PATH = previous.PATH;
     if (previous.AGY_ACP_BIN === undefined) delete process.env.AGY_ACP_BIN; else process.env.AGY_ACP_BIN = previous.AGY_ACP_BIN;
     if (previous.GEMINI_HOME === undefined) delete process.env.GEMINI_HOME; else process.env.GEMINI_HOME = previous.GEMINI_HOME;
+    if (previous.HOME === undefined) delete process.env.HOME; else process.env.HOME = previous.HOME;
+    if (previous.CLOUDSDK_CONFIG === undefined) delete process.env.CLOUDSDK_CONFIG; else process.env.CLOUDSDK_CONFIG = previous.CLOUDSDK_CONFIG;
+    if (previous.GOOGLE_APPLICATION_CREDENTIALS === undefined) delete process.env.GOOGLE_APPLICATION_CREDENTIALS; else process.env.GOOGLE_APPLICATION_CREDENTIALS = previous.GOOGLE_APPLICATION_CREDENTIALS;
+    if (previous.GEMINI_API_KEY === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = previous.GEMINI_API_KEY;
+    if (previous.AGY_QUOTA_MARKER === undefined) delete process.env.AGY_QUOTA_MARKER; else process.env.AGY_QUOTA_MARKER = previous.AGY_QUOTA_MARKER;
     secretService.present = previous.secretPresent;
     await hooks.get("session_shutdown")?.({}, {} as OmpCommandContext);
   }
@@ -188,6 +233,56 @@ test("CLI quota syncs the CLI login into the isolated profile before probing", {
       await fs.readFile(path.join(fixture.state, "profiles", "primary", "antigravity-acp", "antigravity-oauth-token"), "utf8"),
       expected,
     );
+  } finally {
+    await fs.rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("CLI quota reports the profile's account, not the personal CLI login", { skip: process.platform === "win32" }, async () => {
+  const fixture = await cliQuotaFixture({ loggedOut: false });
+  try {
+    const report = await cliQuotaReport(fixture);
+    assert.equal(report?.limits[0]?.amount.remainingFraction, 0.4, "quota must come from the profile's login");
+  } finally {
+    await fs.rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("CLI quota keeps gcloud ADC reachable for an ADC-only profile", { skip: process.platform === "win32" }, async () => {
+  const fixture = await cliQuotaFixture({ loggedOut: false, adcOnly: true });
+  try {
+    const report = await cliQuotaReport(fixture);
+    assert.equal(report?.limits[0]?.amount.remainingFraction, 0.55, "an ADC login must still produce a quota report");
+  } finally {
+    await fs.rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("CLI quota reports nothing for a logged-out profile even with gcloud ADC", { skip: process.platform === "win32" }, async () => {
+  const fixture = await cliQuotaFixture({ loggedOut: true, adcOnly: true });
+  try {
+    assert.equal(await cliQuotaReport(fixture), null, "a logout must end the read before any credential is consulted");
+  } finally {
+    await fs.rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("CLI quota does not start the probe for a logged-out profile with an API key", { skip: process.platform === "win32" }, async () => {
+  const fixture = await cliQuotaFixture({ loggedOut: true });
+  const marker = path.join(fixture.root, "agy-invoked");
+  try {
+    assert.equal(await cliQuotaReport(fixture, { GEMINI_API_KEY: "offline-fixture", AGY_QUOTA_MARKER: marker }), null, "a logout must end the read before the API-key route");
+    assert.equal(await fs.access(marker).then(() => true, () => false), false, "the probe must not start");
+  } finally {
+    await fs.rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("CLI quota expands a tilde-relative ADC path against the real home", { skip: process.platform === "win32" }, async () => {
+  const fixture = await cliQuotaFixture({ loggedOut: false, adcOnly: true });
+  try {
+    const report = await cliQuotaReport(fixture, { GOOGLE_APPLICATION_CREDENTIALS: "~/gcp-adc.json" });
+    assert.equal(report?.limits[0]?.amount.remainingFraction, 0.77, "an explicit ADC path must resolve against the real home");
   } finally {
     await fs.rm(fixture.root, { recursive: true, force: true });
   }
@@ -454,6 +549,7 @@ test("quotaProbeEnv and inspectAntigravityCliQuotaAuth model isolated CLI quota 
     await fs.mkdir(path.join(loggedOut, "antigravity-acp"), { recursive: true });
     await fs.writeFile(path.join(loggedOut, "antigravity-acp", "logged-out"), "{}\n");
     assert.equal(inspectAntigravityCliQuotaAuth(loggedOut, { HOME: adcHome }), "none");
+    assert.equal(inspectAntigravityCliQuotaAuth(loggedOut, { HOME: adcHome, GEMINI_API_KEY: "valid-key" }), "none", "a logout ends the read before the API-key route");
 
     const corruptToken = path.join(root, "corrupt-token");
     await fs.mkdir(path.join(corruptToken, "antigravity-acp"), { recursive: true });

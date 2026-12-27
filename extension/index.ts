@@ -39,7 +39,7 @@ import { stableTools } from "./tool-order.ts";
 import type { Context, Message, Tool } from "@earendil-works/pi-ai";
 import { toolDeclarations, normalizeOmpSystemDeltas } from "./omp-context.ts";
 import { restoreOmpToolDescriptions } from "./tool-catalog.ts";
-import { withBridgeAgent } from "./runtime/bridge-agent.ts";
+import { withBridgeAgent, withCliGeminiDir } from "./runtime/bridge-agent.ts";
 import { OmpSessionLifecycle, type OmpProviderSessionState } from "./omp-session-lifecycle.ts";
 import { DEFAULT_USAGE_MODE, loadContextSettings, type ContextSettings } from "./context-settings.ts";
 import { PARTNER_FALLBACK_MODELS, projectCatalog, selectRuntimeModel, type PublicCatalogModel } from "./model-catalog.ts";
@@ -84,6 +84,7 @@ import {
   clearAntigravityLegacyGlobalCredentials,
   clearAntigravityLogoutMarker,
   createAntigravityProvider,
+  gcloudConfigDir,
   isAntigravityLoggedOut,
   isInvalidAccountAuthMarker,
   inspectAntigravityCliQuotaAuth,
@@ -138,8 +139,7 @@ const defaultConnectionFactory = (options: ConstructorParameters<typeof TierConn
 // in-place rotation or atomic replacement must also retire the old identity.
 function adcFileIdentity(env: NodeJS.ProcessEnv, home: string) {
   const explicit = env.GOOGLE_APPLICATION_CREDENTIALS?.trim();
-  const config = env.CLOUDSDK_CONFIG?.trim()
-    || (process.platform === "win32" && env.APPDATA ? path.join(env.APPDATA, "gcloud") : path.join(home, ".config", "gcloud"));
+  const config = gcloudConfigDir(env, home);
   const file = explicit || path.join(config, "application_default_credentials.json");
   const resolved = path.resolve(file === "~" || file.startsWith("~/") || file.startsWith("~\\")
     ? path.join(home, file.slice(2)) : file);
@@ -593,7 +593,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     // The verified plan target is spawned through the owned supervisor, so the
     // process tree, Windows batch wrappers and node resolution stay owned.
     const target = resolveLaunchTarget(plan, { autoApproveProcess });
-    const launch = withBridgeAgent(plan, target, options.ompNativeTools, env);
+    const launch = withBridgeAgent(plan, withCliGeminiDir(plan, target, env), options.ompNativeTools, env);
     return {
       options: { ...options, launch, ...(sharedDaemon ? { sharedDaemon } : {}), env },
       signature: { ...identity, target: `launch:${launch.command}\u0000${launch.args.join("\u0000")}` },
