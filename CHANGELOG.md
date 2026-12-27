@@ -12,6 +12,7 @@
 - Run CLI quota probes with `HOME`, `USERPROFILE` and `GEMINI_HOME` pinned to the profile, start them only when the profile holds a CLI-usable credential, mirror the CLI token between `antigravity-acp` and `.gemini/antigravity-acp` with its timestamps preserved, and stop a probe that receives an interactive OAuth prompt. Added in [#123](https://github.com/SenCha930511/omp-antigravity-acp-provider/pull/123).
 - Let only the adapter's stored login marker drive login and logout synchronization, so OMP's temporary withdrawal and relisting of lent logins no longer re-registers the provider or signs a user out, which could leave in-process subagents unresponsive. Added in [#121](https://github.com/SenCha930511/omp-antigravity-acp-provider/pull/121).
 - Refresh development dependencies (`@modelcontextprotocol/sdk` 1.32.3, `typebox` 1.4.10). Added in [#127](https://github.com/SenCha930511/omp-antigravity-acp-provider/pull/127).
+- Upgrade the transitive `hono` dependency pulled in by `@modelcontextprotocol/sdk` from 4.13.18 to 4.13.28, including security fixes for `HEAD` response bodies, quadratic `validator()` parsing of crafted `Content-Type` headers, unescaped `renderToReadableStream()` output, and router matching. Added in [#117](https://github.com/SenCha930511/omp-antigravity-acp-provider/pull/117).
 
 ## 0.5.3 — 2026-12-23
 
