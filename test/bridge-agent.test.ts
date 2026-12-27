@@ -126,6 +126,11 @@ test("withCliGeminiDir passes --gemini-dir from GEMINI_HOME on CLI launches", as
     assert.equal(withCliGeminiDir(cliPlan({ source: "env" }), target, env), target);
     assert.equal(withCliGeminiDir(cliPlan(), target, {}), target);
     assert.equal(withCliGeminiDir(cliPlan(), target, { GEMINI_HOME: "   " }), target);
+    assert.deepEqual(
+      withCliGeminiDir(cliPlan(), target, { GEMINI_HOME: "relative-gemini" }),
+      { command: "/fixture/agy", args: ["acp", "--gemini-dir", path.resolve("relative-gemini")] },
+      "agy rejects a relative --gemini-dir, so the flag is always absolute",
+    );
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }

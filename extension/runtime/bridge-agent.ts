@@ -75,7 +75,7 @@ export function withCliGeminiDir(
   env: NodeJS.ProcessEnv = process.env,
 ): DirectCommand {
   if (!isCliLaunchSource(plan.source) || !env.GEMINI_HOME?.trim()) return target;
-  return { command: target.command, args: [...target.args, "--gemini-dir", path.dirname(resolveAntigravityAcpDirectory(env))] };
+  return { command: target.command, args: [...target.args, "--gemini-dir", path.dirname(path.resolve(resolveAntigravityAcpDirectory(env)))] };
 }
 
 export function withBridgeAgent(
