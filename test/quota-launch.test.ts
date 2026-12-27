@@ -154,6 +154,7 @@ async function cliQuotaFixture(options: { loggedOut: boolean; adcOnly?: boolean 
   await fs.writeFile(path.join(bin, "agy"), [
     "#!/bin/sh",
     'if [ "$1" = acp ] && [ "$2" = --version ]; then echo "agy acp 1.6.0"; exit 0; fi',
+    '[ -n "${AGY_QUOTA_MARKER:-}" ] && echo invoked >> "$AGY_QUOTA_MARKER"',
     'token="$HOME/.gemini/antigravity-cli/antigravity-oauth-token"',
     'if grep -q cli-fixture-refresh "$token" 2>/dev/null; then',
     "  printf 'Gemini Models\\tWeekly Limit Remaining\\t40%%\\n'; exit 0",
@@ -182,6 +183,8 @@ async function cliQuotaReport(fixture: CliQuotaFixture, env: NodeJS.ProcessEnv =
     HOME: process.env.HOME,
     CLOUDSDK_CONFIG: process.env.CLOUDSDK_CONFIG,
     GOOGLE_APPLICATION_CREDENTIALS: process.env.GOOGLE_APPLICATION_CREDENTIALS,
+    GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+    AGY_QUOTA_MARKER: process.env.AGY_QUOTA_MARKER,
     secretPresent: secretService.present,
   };
   process.env.PATH = `${fixture.bin}${path.delimiter}${process.env.PATH ?? ""}`;
@@ -190,6 +193,8 @@ async function cliQuotaReport(fixture: CliQuotaFixture, env: NodeJS.ProcessEnv =
   process.env.HOME = fixture.home;
   delete process.env.CLOUDSDK_CONFIG;
   delete process.env.GOOGLE_APPLICATION_CREDENTIALS;
+  delete process.env.GEMINI_API_KEY;
+  delete process.env.AGY_QUOTA_MARKER;
   Object.assign(process.env, env);
   secretService.present = async () => false;
   const hooks = new Map<string, (event: unknown, ctx: OmpCommandContext) => unknown>();
@@ -211,6 +216,8 @@ async function cliQuotaReport(fixture: CliQuotaFixture, env: NodeJS.ProcessEnv =
     if (previous.HOME === undefined) delete process.env.HOME; else process.env.HOME = previous.HOME;
     if (previous.CLOUDSDK_CONFIG === undefined) delete process.env.CLOUDSDK_CONFIG; else process.env.CLOUDSDK_CONFIG = previous.CLOUDSDK_CONFIG;
     if (previous.GOOGLE_APPLICATION_CREDENTIALS === undefined) delete process.env.GOOGLE_APPLICATION_CREDENTIALS; else process.env.GOOGLE_APPLICATION_CREDENTIALS = previous.GOOGLE_APPLICATION_CREDENTIALS;
+    if (previous.GEMINI_API_KEY === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = previous.GEMINI_API_KEY;
+    if (previous.AGY_QUOTA_MARKER === undefined) delete process.env.AGY_QUOTA_MARKER; else process.env.AGY_QUOTA_MARKER = previous.AGY_QUOTA_MARKER;
     secretService.present = previous.secretPresent;
     await hooks.get("session_shutdown")?.({}, {} as OmpCommandContext);
   }
@@ -255,6 +262,17 @@ test("CLI quota reports nothing for a logged-out profile even with gcloud ADC", 
   const fixture = await cliQuotaFixture({ loggedOut: true, adcOnly: true });
   try {
     assert.equal(await cliQuotaReport(fixture), null, "a logout must end the read before any credential is consulted");
+  } finally {
+    await fs.rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("CLI quota does not start the probe for a logged-out profile with an API key", { skip: process.platform === "win32" }, async () => {
+  const fixture = await cliQuotaFixture({ loggedOut: true });
+  const marker = path.join(fixture.root, "agy-invoked");
+  try {
+    assert.equal(await cliQuotaReport(fixture, { GEMINI_API_KEY: "offline-fixture", AGY_QUOTA_MARKER: marker }), null, "a logout must end the read before the API-key route");
+    assert.equal(await fs.access(marker).then(() => true, () => false), false, "the probe must not start");
   } finally {
     await fs.rm(fixture.root, { recursive: true, force: true });
   }
@@ -531,6 +549,7 @@ test("quotaProbeEnv and inspectAntigravityCliQuotaAuth model isolated CLI quota 
     await fs.mkdir(path.join(loggedOut, "antigravity-acp"), { recursive: true });
     await fs.writeFile(path.join(loggedOut, "antigravity-acp", "logged-out"), "{}\n");
     assert.equal(inspectAntigravityCliQuotaAuth(loggedOut, { HOME: adcHome }), "none");
+    assert.equal(inspectAntigravityCliQuotaAuth(loggedOut, { HOME: adcHome, GEMINI_API_KEY: "valid-key" }), "none", "a logout ends the read before the API-key route");
 
     const corruptToken = path.join(root, "corrupt-token");
     await fs.mkdir(path.join(corruptToken, "antigravity-acp"), { recursive: true });
