@@ -57,7 +57,7 @@ The adapter is a Node.js OMP plugin. The table lists the configuration each plat
 
 Google browser consent works on every platform. The adapter keeps the primary Google login in an isolated profile at `<stateDir>/profiles/primary` and each registered account in `<stateDir>/accounts/<id>`. `<stateDir>` is `~/.omp/agent/antigravity-acp-provider` unless OMP sets a different agent directory.
 
-Health checks and inference run with `GEMINI_HOME` set to the selected profile and `AGY_ACP_FORCE_FILE_STORAGE=1`, so the ACP server writes token files in the profile. They keep the real `HOME`, so gcloud Application Default Credentials resolve the user's gcloud config. `agy login` runs with `HOME`, `USERPROFILE` and `GEMINI_HOME` pinned to the profile and with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` and `AGY_ACP_FORCE_FILE_STORAGE=1`.
+Health checks and inference run with `GEMINI_HOME` set to the selected profile and `AGY_ACP_FORCE_FILE_STORAGE=1`, so the ACP server writes token files in the profile. They keep the real `HOME`, so gcloud Application Default Credentials resolve the user's gcloud config. `agy login` and the CLI `/usage` quota probe run with `HOME`, `USERPROFILE` and `GEMINI_HOME` pinned to the profile and with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` and `AGY_ACP_FORCE_FILE_STORAGE=1`.
 
 On startup, the adapter copies legacy global file tokens and GCP ADC settings into the primary profile without deleting the originals. A logout marker blocks this migration. A legacy login that exists only in a platform keychain, Secret Service or Credential Manager is not copied, so the adapter reports it and asks you to run `/login`. Platform stores are used only for legacy detection, diagnostics and explicit `logout --global` cleanup.
 

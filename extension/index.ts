@@ -57,7 +57,7 @@ import {
   logoutFollow,
   type OmpCommandContext,
 } from "./auth-sync.ts";
-import { withAccountEnv } from "./account-env.ts";
+import { isolatedLoginEnv, withAccountEnv } from "./account-env.ts";
 import { CatalogStore, type ConfiguredCatalogModel } from "./catalog-store.ts";
 import { ensureProviderModelsEnabledInDir } from "./omp-model-whitelist.ts";
 import type { CommandControllerDeps, ToolAuditSummary } from "./commands.ts";
@@ -1220,7 +1220,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
       if (syncAntigravityAccountCliToken(home, { respectLogoutMarker: true })) invalidateWarmup();
       const email = usingApiKey ? undefined : await antigravityAccountEmail("cli", home).catch(() => undefined);
       if (signal?.aborted || cacheKey !== quotaCacheKey()) return undefined;
-      return { snapshot: await fetchCliQuota(source.cliPath, signal, profileEnvFor(home)), email };
+      return { snapshot: await fetchCliQuota(source.cliPath, signal, isolatedLoginEnv(home, profileEnvFor(home))), email };
     }
     // Quota keeps the local-login credential route: OMP's usage provider has no
     // credential parameter, so an OMP-stored API key is not forwarded here.

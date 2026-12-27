@@ -13,10 +13,11 @@ export function withAccountEnv(baseEnv: NodeJS.ProcessEnv, geminiHome: string): 
 	};
 }
 
-/** Environment for `agy login`: the CLI resolves its token from HOME and its
- * app-data tree from GEMINI_HOME, so an isolated login pins both plus the
- * file-only stores. Health and inference keep the real HOME so GCP ADC still
- * resolves the user's gcloud config. */
+/** Environment for top-level agy CLI commands that address an isolated profile
+ * (`agy login` and the `/usage` quota probe): the CLI resolves its token from
+ * HOME and its app-data tree from GEMINI_HOME, so an isolated profile pins both
+ * plus the file-only stores. Health and inference keep the real HOME so GCP ADC
+ * still resolves the user's gcloud config. */
 export function isolatedLoginEnv(home: string, baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
 	return {
 		...baseEnv,
