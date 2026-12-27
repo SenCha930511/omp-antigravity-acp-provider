@@ -3,7 +3,7 @@ import { Buffer } from "node:buffer";
 import { AntigravityAcpError } from "./errors.ts";
 
 export const AGY_OAUTH_CLIENT_ID =
-	"1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
+	"884354919052-36trc1jjb3tguiac32ov6cod268c5blh.apps.googleusercontent.com";
 
 const MAX_BUFFER_BYTES = 64 * 1024;
 const AUTH_URL_PREFIX = "https://accounts.google.com/";
