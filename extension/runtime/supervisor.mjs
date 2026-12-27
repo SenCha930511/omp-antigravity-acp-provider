@@ -19,16 +19,18 @@ const agentArgs = genericCommand ? forwardedArgs : [entryOrCommand, ...forwarded
 
 const parentPid = process.ppid;
 const windowsBatch = process.platform === "win32" && /\.(?:cmd|bat)$/iu.test(agentCommand);
-if (windowsBatch && /["%\r\n]/u.test(agentCommand)) {
-	process.stderr.write("Antigravity ACP supervisor: Windows batch executable paths may not contain quotes, percent signs, or newlines\n");
+// cmd.exe takes this command line verbatim. Quoting every argument keeps the
+// whitespace and metacharacters of a profile path literal, and the batch's %*
+// forwards the quotes untouched. Quotes, percent signs and newlines cannot be
+// made safe that way, and the wrapper's custom-agent branch expands `!`, so
+// refuse them instead of launching agy against a different path.
+const batchUnsafe = process.env.OMP_ACP_AGENT ? /["%!\r\n]/u : /["%\r\n]/u;
+if (windowsBatch && (batchUnsafe.test(agentCommand) || agentArgs.some((arg) => batchUnsafe.test(arg)))) {
+	process.stderr.write("Antigravity ACP supervisor: Windows batch paths and arguments may not contain quotes, percent signs, or newlines\n");
 	process.exit(64);
 }
-// cmd.exe takes this command line verbatim, so an argument with whitespace (a
-// profile path under a home like C:\Users\Alice Smith) keeps its grouping only
-// while quoted; the batch's %* forwards the quotes untouched.
-const batchArgs = agentArgs.map((arg) => (/\s/u.test(arg) ? `"${arg}"` : arg));
 const agent = windowsBatch
-	? spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/e:on", "/v:off", "/c", `call "${agentCommand}"`, ...batchArgs], {
+	? spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/e:on", "/v:off", "/c", `call "${agentCommand}"`, ...agentArgs.map((arg) => `"${arg}"`)], {
 		stdio: ["pipe", "pipe", "pipe"],
 		windowsHide: true,
 		windowsVerbatimArguments: true,

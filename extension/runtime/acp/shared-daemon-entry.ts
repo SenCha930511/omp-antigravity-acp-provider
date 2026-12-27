@@ -96,15 +96,17 @@ function spawnUpstreamAgent(
 	cwd: string,
 ): ChildProcessWithoutNullStreams {
 	const windowsBatch = process.platform === "win32" && /\.(?:cmd|bat)$/iu.test(command);
+	// cmd.exe takes this command line verbatim. Quoting every argument keeps the
+	// whitespace and metacharacters of a profile path literal, and the batch's %*
+	// forwards the quotes untouched. Quotes, percent signs and newlines cannot be
+	// made safe that way, and the wrapper's custom-agent branch expands `!`, so
+	// refuse them instead of launching agy against a different path.
+	const batchUnsafe = process.env.OMP_ACP_AGENT ? /["%!\r\n]/u : /["%\r\n]/u;
+	if (windowsBatch && (batchUnsafe.test(command) || args.some((arg) => batchUnsafe.test(arg)))) {
+		throw new Error("Windows batch paths and arguments may not contain quotes, percent signs, or newlines");
+	}
 	if (windowsBatch) {
-		if (/["%\r\n]/u.test(command)) {
-			throw new Error("Windows batch executable paths may not contain quotes, percent signs, or newlines");
-		}
-		// cmd.exe takes this command line verbatim, so an argument with whitespace
-		// (a profile path under a home like C:\Users\Alice Smith) keeps its
-		// grouping only while quoted; the batch's %* forwards the quotes untouched.
-		const batchArgs = args.map((arg) => (/\s/u.test(arg) ? `"${arg}"` : arg));
-		return spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/e:on", "/v:off", "/c", `call "${command}"`, ...batchArgs], {
+		return spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/e:on", "/v:off", "/c", `call "${command}"`, ...args.map((arg) => `"${arg}"`)], {
 			cwd,
 			stdio: ["pipe", "pipe", "pipe"],
 			windowsHide: true,
