@@ -7,7 +7,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 
 const [log, script] = process.argv.slice(2);
 const { resume = true, standard = false, load = false, onResume = [], fork = false,
-  version = "1.5.27", onFork = [], onPrompt = [], newId } = JSON.parse(script);
+  version = "1.5.27", onFork = [], onPrompt = [], newId, ignoreCancel = false } = JSON.parse(script);
 const pending = new Map();
 const sessions = new Map();
 const availableModes = [{ id: "yolo", name: "Yolo" }, { id: "default", name: "Default" }];
@@ -180,7 +180,7 @@ async function handle({ id, method, params = {} }) {
       return;
     }
     case "session/cancel":
-      if (pending.has(sessionId)) {
+      if (!ignoreCancel && pending.has(sessionId)) {
         respond(pending.get(sessionId), { stopReason: "cancelled" });
         pending.delete(sessionId);
       }

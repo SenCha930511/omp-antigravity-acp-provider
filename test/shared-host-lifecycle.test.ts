@@ -3,10 +3,11 @@ import fs from "node:fs/promises";
 import { setImmediate } from "node:timers/promises";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
-import type { Tool } from "@earendil-works/pi-ai";
+import type { AssistantMessageEvent, Tool } from "@earendil-works/pi-ai";
 import { logoutFollow, MARKER, type OmpCommandContext } from "../extension/auth-sync.ts";
+import { CatalogStore } from "../extension/catalog-store.ts";
 import { Diagnostics } from "../extension/diagnostics.ts";
-import { AcpSessionStore, AntigravityRuntime, SessionCleanup } from "../extension/runtime.mjs";
+import { AcpSessionStore, AntigravityRuntime, SessionCleanup, TierConnection } from "../extension/runtime.mjs";
 import { sharedHostFixture } from "./fixtures/shared-host.ts";
 
 type Fixture = Awaited<ReturnType<typeof sharedHostFixture>>;
@@ -106,68 +107,212 @@ test("no-ID child shutdown forgets both /fresh identities without closing a shar
   assert.equal(trackSource.mock.calls.at(-1)?.arguments[0], "child", "a future host must not resolve the forgotten alias");
 });
 
-test("mixed-ID summaries close independently and only final release retires their saved mapping", async t => {
-  const f = await sharedHostFixture(t);
-  const foreground = await f.attach("main");
-  const main = await turn(f, foreground, "warm foreground");
-  const store = new AcpSessionStore(path.join(f.state, "sessions.json"));
-  const id = "main:side:foo:compact:summary";
-  const releasedHost = await f.attach("release-host");
-  const released = await turn(f, releasedHost, "isolated summary to release", id);
-  assert.notEqual(released, main);
-  const cleanup = released.options.ompCleanup!;
-  await cleanup.release(await cleanup.acquire(released.sessionId, true, process.pid));
-  assert.equal((await store.get(id))?.acpSessionId, released.sessionId);
-  releasedHost.owner.get(providerId)!.releaseSession!(id);
-  await releasedHost.event("session_shutdown");
-  assert.equal(released.closed, true);
-  assert.equal(main.closed, false);
-  assert.equal(await store.get(id), undefined);
+function oneOff(f: Fixture, text: string, options: object = {}, tools?: Tool[]) {
+  return f.latest().streamSimple({ id: "gemini-3.8-flash" }, {
+    messages: [{ role: "user", content: text, timestamp: 1 }], tools,
+  }, { oneOff: true, ...options });
+}
 
-  const closedHost = await f.attach("close-host");
-  const closed = await turn(f, closedHost, "isolated summary to close", id);
-  closedHost.owner.get(providerId)!.close();
-  await closedHost.event("session_shutdown");
-  assert.equal(closed.closed, true);
-  assert.equal((await store.get(id))?.acpSessionId, closed.sessionId);
-  assert.equal(await turn(f, foreground, "foreground still warm"), main);
-});
+async function result(stream: AsyncIterable<AssistantMessageEvent>) {
+  const events = await Array.fromAsync(stream);
+  const terminals = events.filter(event => event.type === "done" || event.type === "error");
+  assert.equal(terminals.length, 1);
+  const terminal = terminals[0]!;
+  return terminal.type === "done" ? terminal.message : terminal.error;
+}
 
-test("returning an isolated summary lease cannot evict a foreground runtime at the idle cap", async t => {
+test("concurrent one-offs sharing the foreground ID leave its scope, checkpoint and idle slot untouched", { timeout: 5000 }, async t => {
   const f = await sharedHostFixture(t);
   process.env.OMP_ACP_MAX_IDLE_RUNTIMES = "1";
   const host = await f.attach("main");
-  // A foreground request can finish before a transcript event pins its route.
   const main = await turn(f, host, "keep this conversation warm");
-  const summary = await turn(f, host, "summarize the prefix", "main:compact:split:prefix");
-  await setImmediate();
-  assert.equal(summary.closed, false, "the summary can be reused until OMP releases the route");
-  assert.equal(main.closed, false, "the summary must not spend the foreground runtime's idle slot");
+  const file = path.join(f.state, "sessions.json");
+  const store = new AcpSessionStore(file);
+  const saved = await store.get("main");
+  assert.equal(saved?.acpSessionId, main.sessionId);
+  const scope = host.owner.get(providerId);
+  const options = Object.freeze({ sessionId: "main", providerSessionState: host.owner });
+  const created = f.nextConnection();
+  const first = result(oneOff(f, "summary A", options));
+  const a = await created;
+  const entered = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  const prompt = a.prompt.bind(a);
+  a.prompt = async request => { entered.resolve(); await resume.promise; return prompt(request); };
+  try {
+    await entered.promise;
+    const second = await result(oneOff(f, "summary B", options));
+    assert.equal(second.stopReason, "stop", second.errorMessage);
+    const b = f.connections.find(c => c.prompts.some(p => p.includes("summary B")))!;
+    assert.equal(new Set([a.sessionId, b.sessionId, main.sessionId]).size, 3);
+    await b.process.exited;
+    assert.equal(a.closed, false);
+    assert.equal(main.closed, false);
+  } finally { resume.resolve(); }
+  assert.equal((await first).stopReason, "stop");
+  await a.process.exited;
+  assert.equal(host.owner.get(providerId), scope);
+  assert.deepEqual(await store.get("main"), saved);
+  assert.deepEqual(JSON.parse(await fs.readFile(file, "utf8")).map((row: { piSessionId: string }) => row.piSessionId), ["main"]);
   assert.equal(await turn(f, host, "continue in the same ACP conversation"), main);
 });
 
-test("a compaction summary exposes no OMP tools and uses the no-tools guidance", async t => {
+test("oneOff takes precedence over side and parent IDs and cannot borrow the chat standby", { timeout: 5000 }, async t => {
   const f = await sharedHostFixture(t);
-  const host = await f.attach("main");
-  const tool: Tool = { name: "shell", description: "run a command", parameters: { type: "object", properties: {} } };
-  const foreground = await turn(f, host, "warm foreground", "main", [tool]);
-  const summary = await turn(f, host, "summarize the prefix", "main:compact:split:tools", [tool]);
-  assert.notEqual(summary, foreground);
-  assert.ok((foreground.sessionRequests.at(-1)?.mcpServers.length ?? 0) > 0, "foreground exposes OMP tools");
-  assert.equal(summary.sessionRequests.at(-1)?.mcpServers.length, 0, "summary exposes no OMP tools");
-  assert.match(summary.prompts.at(-1) ?? "", /no tools may be called/i);
-  assert.doesNotMatch(summary.prompts.at(-1) ?? "", /omp_task/);
+  const host = await f.attach("main", { shared: true, warmup: true });
+  const ready = f.nextConnection();
+  await host.event("model_select", { provider: providerId });
+  const standby = await ready;
+  await setImmediate();
+  for (const sessionId of ["main:side:turn", undefined]) {
+    const message = await result(oneOff(f, "fixture-permission-probe", {
+      sessionId, parentSessionId: "main", providerSessionState: host.owner,
+    }));
+    assert.equal(message.stopReason, "stop", message.errorMessage);
+    const temporary = f.connections.at(-1)!;
+    assert.notEqual(temporary, standby);
+    assert.equal(temporary.options.sharedDaemon, undefined);
+    assert.equal(temporary.options.env?.OMP_ACP_DANGEROUSLY_SKIP_PERMISSIONS, undefined);
+    assert.deepEqual(await temporary.permissionProbes[0], { outcome: { outcome: "cancelled" } });
+    await temporary.process.exited;
+    assert.equal(host.owner.size, 0);
+  }
+  assert.equal(await turn(f, host, "use the warm standby"), standby);
 });
 
-test("a compaction summary cancels its permission request instead of parking it", async t => {
+for (const stage of ["newSession", "prompt"] as const) {
+  test(`a one-off ${stage} failure releases its connection without replacing the main checkpoint`, { timeout: 5000 }, async t => {
+    const f = await sharedHostFixture(t);
+    const host = await f.attach("main");
+    const main = await turn(f, host, "original");
+    const store = new AcpSessionStore(path.join(f.state, "sessions.json"));
+    const original = await store.get("main");
+    assert.equal(original?.acpSessionId, main.sessionId);
+    const created = f.nextConnection();
+    const attempt = result(oneOff(f, "temporary", { sessionId: "main", providerSessionState: host.owner }));
+    const temporary = await created;
+    temporary[stage] = async () => { throw new Error(`fixture ${stage} failure`); };
+    const error = await attempt;
+    assert.equal(error.stopReason, "error");
+    assert.match(error.errorMessage!, new RegExp(`fixture ${stage} failure`));
+    await temporary.process.exited;
+    assert.deepEqual(await store.get("main"), original);
+    assert.equal(await turn(f, host, "continue"), main);
+  });
+}
+
+for (const shutdown of [false, true]) {
+  test(`one-off waiting on discovery detaches on ${shutdown ? "engine shutdown" : "caller abort"}`, { timeout: 5000 }, async t => {
+    const f = await sharedHostFixture(t);
+    await fs.rm(path.join(f.state, "models-cache.json"));
+    const host = await f.attach("main");
+    const entered = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+    const discover = CatalogStore.prototype.discoverModels;
+    const paused = t.mock.method(CatalogStore.prototype, "discoverModels", async function (this: CatalogStore, apiKey?: string) {
+      entered.resolve();
+      await resume.promise;
+      return discover.call(this, apiKey);
+    });
+    const controller = new AbortController();
+    const attempt = result(oneOff(f, "abandoned summary", { signal: controller.signal }));
+    await entered.promise;
+    const survivor = shutdown ? undefined : result(oneOff(f, "other consumer"));
+    try {
+      if (shutdown) await noId(host);
+      else controller.abort();
+      assert.equal((await attempt).stopReason, "aborted");
+      assert.equal(f.connections.length, 0);
+    } finally { resume.resolve(); }
+    if (survivor) {
+      const answer = await survivor;
+      assert.equal(answer.stopReason, "stop", answer.errorMessage);
+      assert.equal(paused.mock.callCount(), 1);
+      assert.equal(f.connections.flatMap(c => c.prompts).length, 1);
+      assert.match(f.connections.flatMap(c => c.prompts)[0]!, /other consumer/);
+    } else {
+      await Promise.allSettled(paused.mock.calls.map(call => call.result));
+      assert.equal(f.connections.length, 0, "a retired engine must not start the delayed discovery connection");
+    }
+  });
+}
+
+test("last-host shutdown stops waiting for a slow one-off close without abandoning teardown", { timeout: 5000 }, async t => {
   const f = await sharedHostFixture(t);
-  const host = await f.attach("main");
-  const summary = await turn(f, host, "fixture-permission-probe", "main:compact:permission");
-  const probe = summary.permissionProbes.at(-1);
-  assert.ok(probe, "the fixture requested permission");
-  const outcome = await Promise.race([probe, Promise.resolve("pending")]);
-  assert.deepEqual(outcome, { outcome: { outcome: "cancelled" } });
+  const parent = await f.attach("parent"), child = await f.attach("child");
+  const created = f.nextConnection();
+  const attempt = result(oneOff(f, "delayed exit", {}, [
+    { name: "extract", description: "Extract a field", parameters: { type: "object", properties: {} } },
+  ]));
+  const temporary = await created;
+  const gate = closeGate(temporary);
+  const originalStream = f.latest().streamSimple;
+  const credentials = credentialsFixture();
+  let replacement: Host;
+  try {
+    await gate.entered;
+    await noId(child);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const closing = parent.event("session_shutdown");
+    t.mock.timers.tick(1500);
+    await closing;
+    t.mock.timers.reset();
+    assert.equal(temporary.closed, false);
+    replacement = await f.attach("replacement");
+    assert.equal(f.latest().streamSimple, originalStream, "the new host observes the same draining engine");
+    await assert.rejects(replacement.command("logout", credentials.context(replacement, "busy")), /active Antigravity requests/);
+    assert.ok(credentials.marker, "logout must remain blocked until process exit");
+  } finally {
+    t.mock.timers.reset();
+    gate.release();
+  }
+  await temporary.process.exited;
+  assert.equal((await attempt).stopReason, "stop");
+  await setImmediate();
+  const bridge = temporary.sessionRequests[0]!.mcpServers[0] as { url: string };
+  assert.ok(bridge.url);
+  await assert.rejects(fetch(bridge.url), (e: TypeError) => (e.cause as NodeJS.ErrnoException)?.code === "ECONNREFUSED");
+  await replacement.command("logout", credentials.context(replacement, "idle"));
+  assert.equal(credentials.marker, undefined, "completed teardown must not leave the engine busy");
 });
+
+test("reasonless one-off abort sends session/cancel even in queue mode and closes an unresponsive ACP peer",
+  { timeout: 10000 }, async t => {
+    const controller = new AbortController();
+    let connection!: TierConnection;
+    const f = await sharedHostFixture(t, options => {
+      connection = new TierConnection({
+        ...options, launch: undefined, command: process.execPath,
+        args: [path.resolve("test/fixtures/system-prompt-wire-agent.mjs"), path.join(f.state, "wire.jsonl"),
+          JSON.stringify({ onPrompt: [{ text: "started", hold: true }], ignoreCancel: true })],
+      });
+      return connection;
+    });
+    const host = await f.attach("main");
+    const reasons: string[] = [];
+    try {
+      for await (const e of oneOff(f, "wait for cancellation", { signal: controller.signal })) {
+        if (e.type === "text_delta") {
+          const close = t.mock.method(connection, "close");
+          const cancel = t.mock.method(connection, "cancel");
+          t.mock.timers.enable({ apis: ["setTimeout"] });
+          try {
+            controller.abort();
+            assert.equal(cancel.mock.callCount(), 1, "queue steering must not delay cancellation");
+            await cancel.mock.calls[0]!.result;
+            t.mock.timers.tick(1499);
+            assert.equal(close.mock.callCount(), 0);
+            t.mock.timers.tick(1);
+            assert.equal(close.mock.callCount(), 1);
+          } finally { t.mock.timers.reset(); }
+        }
+        if (e.type === "error" || e.type === "done") reasons.push(e.reason);
+      }
+      assert.deepEqual(reasons, ["aborted"]);
+      await connection.process.exited;
+      const methods = (await fs.readFile(path.join(f.state, "wire.jsonl"), "utf8")).trim().split("\n").map(line => JSON.parse(line).method);
+      assert.equal(methods.filter(method => method === "session/cancel").length, 1);
+      assert.equal(methods.filter(method => method === "session/prompt").length, 1);
+    } finally { await noId(host); }
+  });
 
 for (const removal of ["remove", "clear", "cleanup"] as const) {
   test(`${removal} clears the retained mark after idle eviction`, async t => {

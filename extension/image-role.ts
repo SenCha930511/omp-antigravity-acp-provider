@@ -11,6 +11,7 @@ import type { AcpNewSessionResponse } from "./runtime/acp/session-state.ts";
 import { choices, selector } from "./selectors.ts";
 import { supportsSessionRouting } from "./tool-routing.ts";
 import { quotaExhaustion } from "./usage-accounting.ts";
+import { waitForPreparation } from "./turn-cancellation.ts";
 import type { WarmRoleEntry, WarmRolePool } from "./warm-role-pool.ts";
 
 export const IMAGE_MODEL = {
@@ -271,17 +272,6 @@ async function closeImageConnection(connection: TierConnection | undefined, cwd:
   if (cwd) await fs.rm(cwd, { recursive: true, force: true }).catch(() => undefined);
 }
 
-// A shared runtime preparation may continue for other callers, but an
-// abandoned image turn must release its slot without waiting for a download.
-async function beforeImageSpawn<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
-  const { promise, reject } = Promise.withResolvers<never>();
-  const abort = () => reject(signal.reason);
-  signal.addEventListener("abort", abort, { once: true });
-  if (signal.aborted) abort();
-  try { return await Promise.race([pending, promise]); }
-  finally { signal.removeEventListener("abort", abort); }
-}
-
 export async function generateAcpImage(request: ImageRequest, options: ImageOptions | undefined, acp: ImageAcp): Promise<ImageResult> {
   const signal = AbortSignal.any([AbortSignal.timeout(180_000), ...(options?.signal ? [options.signal] : [])]);
   signal.throwIfAborted();
@@ -309,11 +299,11 @@ export async function generateAcpImage(request: ImageRequest, options: ImageOpti
   const observedSubagentCalls = new Set<string>();
   try {
     const key = typeof options?.apiKey === "function"
-      ? await beforeImageSpawn(Promise.resolve(options.apiKey({ error: undefined, lastChance: false, signal })), signal)
+      ? await waitForPreparation(Promise.resolve(options.apiKey({ error: undefined, lastChance: false, signal })), signal)
       : options?.apiKey;
     const apiKey = typeof key === "string" ? key : key?.apiKey;
     signal.throwIfAborted();
-    await beforeImageSpawn(acp.prepare(apiKey), signal);
+    await waitForPreparation(acp.prepare(apiKey), signal);
     signal.throwIfAborted();
     credentialKey = acp.credentialKey ? acp.credentialKey(apiKey) : sharedDaemonCredentialFingerprint(apiKey);
     const tmpRoot = await fs.realpath(os.tmpdir());

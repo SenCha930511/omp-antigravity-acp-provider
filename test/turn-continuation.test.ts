@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import { ChildProcess } from "node:child_process";
 import assert from "node:assert/strict";
 import { TierConnection } from "../extension/tier-connection.ts";
 import { mockAcpPrompt } from "./fixtures/mock-acp-prompt.ts";
@@ -11,6 +12,21 @@ function connection(): any {
     handlers: {},
   });
 }
+
+test("invalid continuation or steering configuration fails before starting an ACP process", t => {
+  const spawn = t.mock.method(ChildProcess.prototype, "spawn");
+  for (const [key, invalid] of [["OMP_ACP_MAX_CONTINUATIONS", "11"], ["OMP_ACP_STEER_MODE", "invalid"],
+    ["OMP_ACP_STEER_GRACE_MS", "-1"], ["OMP_ACP_STEER_GRACE_MAX_MS", "-1"]]) {
+    const previous = process.env[key];
+    try {
+      process.env[key] = invalid;
+      assert.throws(connection, new RegExp(key));
+      assert.equal(spawn.mock.callCount(), 0);
+    } finally {
+      if (previous === undefined) delete process.env[key]; else process.env[key] = previous;
+    }
+  }
+});
 
 test("continues a max_tokens turn on the same session", async () => {
   const tier = connection();

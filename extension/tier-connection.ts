@@ -147,10 +147,16 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
   private readonly noticeClosed = new Set<string>();
 
   constructor(options: ConstructorParameters<typeof AntigravityAcpConnection>[0] & { ompNativeTools?: NativeToolMode; ompDebugToolUpdates?: boolean; ompUsageMode?: "auto" | "off"; ompSteerMode?: SteerMode; ompSteerTimings?: SteerTimings; ompCleanup?: SessionCleanup; ompDiagnostics?: Diagnostics; ompPurpose?: "quota"; ompAcpDirectory?: string; ompUsageRetry?: UsageRetryScheduler }) {
+    // super starts the transport. Reject invalid configuration before there
+    // is a child process that the caller has not yet received.
+    const maxContinuations = continuationLimit();
+    const steerMode = options.ompSteerMode ?? resolveSteerMode();
+    const steerTimings = options.ompSteerTimings ?? resolveSteerTimings();
+    const acpDirectory = options.ompAcpDirectory ?? options.ompCleanup?.acpDir ?? resolveAntigravityAcpDirectory();
     super(options);
     this.cleanup = options.ompCleanup;
     this.diagnostics = options.ompDiagnostics;
-    this.acpDirectory = options.ompAcpDirectory ?? options.ompCleanup?.acpDir ?? resolveAntigravityAcpDirectory();
+    this.acpDirectory = acpDirectory;
     this.usageRetry = options.ompUsageRetry ?? defaultUsageRetry;
     this.cleanup?.start();
     void this.process.exited.then(() => this.releaseCleanupLeases()).catch(() => {});
@@ -160,9 +166,9 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
     void this.process.exited.then(stopUsageWaiters, stopUsageWaiters);
     this.debugToolUpdates = options.ompDebugToolUpdates ?? false;
     this.usageMode = options.ompUsageMode ?? DEFAULT_USAGE_MODE;
-    this.steerMode = options.ompSteerMode ?? resolveSteerMode();
-    this.steerTimings = options.ompSteerTimings ?? resolveSteerTimings();
-    this.maxContinuations = continuationLimit();
+    this.steerMode = steerMode;
+    this.steerTimings = steerTimings;
+    this.maxContinuations = maxContinuations;
     // OMP binds the update/permission handlers when its runtime creates the
     // binding. A standby connection is initialized before that binding exists,
     // so the same wrapper is installed here and rebound in place later.
@@ -874,6 +880,7 @@ export class TierConnection extends AntigravityAcpConnection implements OmpRoute
     evidence?: OmpModelPromptEvidence,
   ) {
     let response = await this.promptForModel(request, signal, evidence);
+    if (this.ompSessionKind === "one-off") return response;
     for (let count = 0; count < this.maxContinuations && !signal?.aborted && !userSignal?.aborted && !this.steerMuted?.has(request.sessionId); count++) {
       if (response.stopReason !== "max_tokens" && response.stopReason !== "max_turn_requests") break;
       if (this.noticeFilter.consumeOutputLimitNotice(request.sessionId)) break;
