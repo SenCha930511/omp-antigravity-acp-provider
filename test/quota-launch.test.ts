@@ -115,10 +115,12 @@ test("quota ACP sessions use the verified launch record from the selected plan",
 // top-level CLI login from HOME and ignores GEMINI_HOME, so the fixture agy
 // reads `$HOME/.gemini/antigravity-cli/antigravity-oauth-token` and reports
 // quota only when that home holds a token; without one it would start its
-// interactive sign-in. The operator's own home holds a different account.
+// interactive sign-in. The operator's own home holds a different account. An
+// ADC login resolves under `CLOUDSDK_CONFIG`, or under the home's
+// `.config/gcloud` when that variable is unset.
 interface CliQuotaFixture { root: string; state: string; bin: string; geminiHome: string; home: string }
 
-async function cliQuotaFixture(options: { loggedOut: boolean }): Promise<CliQuotaFixture> {
+async function cliQuotaFixture(options: { loggedOut: boolean; adcOnly?: boolean }): Promise<CliQuotaFixture> {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-cli-quota-sync-"));
   const state = path.join(root, "state");
   const bin = path.join(root, "bin");
@@ -127,12 +129,17 @@ async function cliQuotaFixture(options: { loggedOut: boolean }): Promise<CliQuot
   const profileAcp = path.join(state, "profiles", "primary", "antigravity-acp");
   await fs.mkdir(state, { recursive: true });
   await fs.mkdir(bin, { recursive: true });
-  await fs.mkdir(path.join(geminiHome, "antigravity-cli"), { recursive: true });
-  await fs.writeFile(path.join(geminiHome, "antigravity-cli", "antigravity-oauth-token"),
-    JSON.stringify({ auth_method: "consumer", token: { refresh_token: "cli-fixture-refresh" } }));
-  await fs.mkdir(path.join(home, ".gemini", "antigravity-cli"), { recursive: true });
-  await fs.writeFile(path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
-    JSON.stringify({ auth_method: "consumer", token: { refresh_token: "personal-fixture-refresh" } }));
+  if (options.adcOnly) {
+    await fs.mkdir(path.join(home, ".config", "gcloud"), { recursive: true });
+    await fs.writeFile(path.join(home, ".config", "gcloud", "application_default_credentials.json"), "{}\n");
+  } else {
+    await fs.mkdir(path.join(geminiHome, "antigravity-cli"), { recursive: true });
+    await fs.writeFile(path.join(geminiHome, "antigravity-cli", "antigravity-oauth-token"),
+      JSON.stringify({ auth_method: "consumer", token: { refresh_token: "cli-fixture-refresh" } }));
+    await fs.mkdir(path.join(home, ".gemini", "antigravity-cli"), { recursive: true });
+    await fs.writeFile(path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
+      JSON.stringify({ auth_method: "consumer", token: { refresh_token: "personal-fixture-refresh" } }));
+  }
   if (options.loggedOut) {
     await fs.mkdir(path.join(geminiHome, "antigravity-acp"), { recursive: true });
     await fs.writeFile(path.join(geminiHome, "antigravity-acp", "logged-out"), "{}\n");
@@ -148,6 +155,10 @@ async function cliQuotaFixture(options: { loggedOut: boolean }): Promise<CliQuot
     "fi",
     'if grep -q personal-fixture-refresh "$token" 2>/dev/null; then',
     "  printf 'Gemini Models\\tWeekly Limit Remaining\\t11%%\\n'; exit 0",
+    "fi",
+    'adc="${CLOUDSDK_CONFIG:-$HOME/.config/gcloud}/application_default_credentials.json"',
+    'if [ -f "$adc" ]; then',
+    "  printf 'Gemini Models\\tWeekly Limit Remaining\\t55%%\\n'; exit 0",
     "fi",
     'echo "Authentication required." >&2; exit 1',
     "",
@@ -211,6 +222,16 @@ test("CLI quota reports the profile's account, not the personal CLI login", { sk
   try {
     const report = await cliQuotaReport(fixture);
     assert.equal(report?.limits[0]?.amount.remainingFraction, 0.4, "quota must come from the profile's login");
+  } finally {
+    await fs.rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("CLI quota keeps gcloud ADC reachable for an ADC-only profile", { skip: process.platform === "win32" }, async () => {
+  const fixture = await cliQuotaFixture({ loggedOut: false, adcOnly: true });
+  try {
+    const report = await cliQuotaReport(fixture);
+    assert.equal(report?.limits[0]?.amount.remainingFraction, 0.55, "an ADC login must still produce a quota report");
   } finally {
     await fs.rm(fixture.root, { recursive: true, force: true });
   }
