@@ -117,7 +117,9 @@ test("quota ACP sessions use the verified launch record from the selected plan",
 // quota only when that home holds a token; without one it would start its
 // interactive sign-in. The operator's own home holds a different account. An
 // ADC login resolves under `CLOUDSDK_CONFIG`, or under the home's
-// `.config/gcloud` when that variable is unset.
+// `.config/gcloud` when that variable is unset, and a leading `~` in
+// `GOOGLE_APPLICATION_CREDENTIALS` expands against HOME. Each credential file
+// names the quota it reports.
 interface CliQuotaFixture { root: string; state: string; bin: string; geminiHome: string; home: string }
 
 async function cliQuotaFixture(options: { loggedOut: boolean; adcOnly?: boolean }): Promise<CliQuotaFixture> {
@@ -130,8 +132,11 @@ async function cliQuotaFixture(options: { loggedOut: boolean; adcOnly?: boolean 
   await fs.mkdir(state, { recursive: true });
   await fs.mkdir(bin, { recursive: true });
   if (options.adcOnly) {
-    await fs.mkdir(path.join(home, ".config", "gcloud"), { recursive: true });
-    await fs.writeFile(path.join(home, ".config", "gcloud", "application_default_credentials.json"), "{}\n");
+    for (const [file, quota] of [["gcloud", 55], ["custom-gcloud", 66]] as const) {
+      await fs.mkdir(path.join(home, ".config", file), { recursive: true });
+      await fs.writeFile(path.join(home, ".config", file, "application_default_credentials.json"), `{"quota": ${quota}}\n`);
+    }
+    await fs.writeFile(path.join(home, "gcp-adc.json"), '{"quota": 77}\n');
   } else {
     await fs.mkdir(path.join(geminiHome, "antigravity-cli"), { recursive: true });
     await fs.writeFile(path.join(geminiHome, "antigravity-cli", "antigravity-oauth-token"),
@@ -156,10 +161,12 @@ async function cliQuotaFixture(options: { loggedOut: boolean; adcOnly?: boolean 
     'if grep -q personal-fixture-refresh "$token" 2>/dev/null; then',
     "  printf 'Gemini Models\\tWeekly Limit Remaining\\t11%%\\n'; exit 0",
     "fi",
+    `report() { printf 'Gemini Models\\tWeekly Limit Remaining\\t%s%%\\n' "$(grep -o '[0-9][0-9]*' "$1" | head -1)"; exit 0; }`,
+    'gac="${GOOGLE_APPLICATION_CREDENTIALS:-}"',
+    'case "$gac" in "~") gac="$HOME" ;; "~/"*) gac="$HOME/${gac#~/}" ;; esac',
+    'if [ -n "$gac" ] && [ -f "$gac" ]; then report "$gac"; fi',
     'adc="${CLOUDSDK_CONFIG:-$HOME/.config/gcloud}/application_default_credentials.json"',
-    'if [ -f "$adc" ]; then',
-    "  printf 'Gemini Models\\tWeekly Limit Remaining\\t55%%\\n'; exit 0",
-    "fi",
+    'if [ -f "$adc" ]; then report "$adc"; fi',
     'echo "Authentication required." >&2; exit 1',
     "",
   ].join("\n"));
@@ -167,18 +174,23 @@ async function cliQuotaFixture(options: { loggedOut: boolean; adcOnly?: boolean 
   return { root, state, bin, geminiHome, home };
 }
 
-async function cliQuotaReport(fixture: CliQuotaFixture) {
+async function cliQuotaReport(fixture: CliQuotaFixture, env: NodeJS.ProcessEnv = {}) {
   const previous = {
     PATH: process.env.PATH,
     AGY_ACP_BIN: process.env.AGY_ACP_BIN,
     GEMINI_HOME: process.env.GEMINI_HOME,
     HOME: process.env.HOME,
+    CLOUDSDK_CONFIG: process.env.CLOUDSDK_CONFIG,
+    GOOGLE_APPLICATION_CREDENTIALS: process.env.GOOGLE_APPLICATION_CREDENTIALS,
     secretPresent: secretService.present,
   };
   process.env.PATH = `${fixture.bin}${path.delimiter}${process.env.PATH ?? ""}`;
   delete process.env.AGY_ACP_BIN;
   process.env.GEMINI_HOME = fixture.geminiHome;
   process.env.HOME = fixture.home;
+  delete process.env.CLOUDSDK_CONFIG;
+  delete process.env.GOOGLE_APPLICATION_CREDENTIALS;
+  Object.assign(process.env, env);
   secretService.present = async () => false;
   const hooks = new Map<string, (event: unknown, ctx: OmpCommandContext) => unknown>();
   let provider: { usage?: QuotaUsageProvider } | undefined;
@@ -197,6 +209,8 @@ async function cliQuotaReport(fixture: CliQuotaFixture) {
     if (previous.AGY_ACP_BIN === undefined) delete process.env.AGY_ACP_BIN; else process.env.AGY_ACP_BIN = previous.AGY_ACP_BIN;
     if (previous.GEMINI_HOME === undefined) delete process.env.GEMINI_HOME; else process.env.GEMINI_HOME = previous.GEMINI_HOME;
     if (previous.HOME === undefined) delete process.env.HOME; else process.env.HOME = previous.HOME;
+    if (previous.CLOUDSDK_CONFIG === undefined) delete process.env.CLOUDSDK_CONFIG; else process.env.CLOUDSDK_CONFIG = previous.CLOUDSDK_CONFIG;
+    if (previous.GOOGLE_APPLICATION_CREDENTIALS === undefined) delete process.env.GOOGLE_APPLICATION_CREDENTIALS; else process.env.GOOGLE_APPLICATION_CREDENTIALS = previous.GOOGLE_APPLICATION_CREDENTIALS;
     secretService.present = previous.secretPresent;
     await hooks.get("session_shutdown")?.({}, {} as OmpCommandContext);
   }
@@ -232,6 +246,35 @@ test("CLI quota keeps gcloud ADC reachable for an ADC-only profile", { skip: pro
   try {
     const report = await cliQuotaReport(fixture);
     assert.equal(report?.limits[0]?.amount.remainingFraction, 0.55, "an ADC login must still produce a quota report");
+  } finally {
+    await fs.rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("CLI quota reports nothing for a logged-out profile even with gcloud ADC", { skip: process.platform === "win32" }, async () => {
+  const fixture = await cliQuotaFixture({ loggedOut: true, adcOnly: true });
+  try {
+    assert.equal(await cliQuotaReport(fixture), null, "a logout must end the read before any credential is consulted");
+  } finally {
+    await fs.rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("CLI quota expands a tilde-relative ADC path against the real home", { skip: process.platform === "win32" }, async () => {
+  const fixture = await cliQuotaFixture({ loggedOut: false, adcOnly: true });
+  try {
+    const report = await cliQuotaReport(fixture, { GOOGLE_APPLICATION_CREDENTIALS: "~/gcp-adc.json" });
+    assert.equal(report?.limits[0]?.amount.remainingFraction, 0.77, "an explicit ADC path must resolve against the real home");
+  } finally {
+    await fs.rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("CLI quota keeps an explicit CLOUDSDK_CONFIG", { skip: process.platform === "win32" }, async () => {
+  const fixture = await cliQuotaFixture({ loggedOut: false, adcOnly: true });
+  try {
+    const report = await cliQuotaReport(fixture, { CLOUDSDK_CONFIG: path.join(fixture.home, ".config", "custom-gcloud") });
+    assert.equal(report?.limits[0]?.amount.remainingFraction, 0.66, "an explicit gcloud directory must win over the default");
   } finally {
     await fs.rm(fixture.root, { recursive: true, force: true });
   }
