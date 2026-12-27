@@ -122,6 +122,27 @@ for (const shortened of [true, false]) test(`MCP cancellation on an empty writer
   }
 });
 
+test("completed tool batch followed by abort and follow-up user message replays cleanly", async t => {
+  const f = await fixture(t);
+  f.start({ onPrompt: [answer, { tool: true, ...cancel }, answer] });
+  const options = { tools: [read] };
+  const history = await f.begin(options);
+  const messages = [...history, user("read it")];
+  const tool = await f.turn(messages, options);
+  assert.equal(tool.stopReason, "toolUse", tool.errorMessage);
+  const call = tool.content.find(block => block.type === "toolCall");
+  assert.ok(call);
+  const boundary = [...messages, tool, { role: "toolResult" as const, toolCallId: call.id, toolName: "read",
+    content: [{ type: "text" as const, text: "value" }], isError: false, timestamp: 2 }];
+  const aborted = await f.turn(boundary, options);
+  assert.equal(aborted.stopReason, "aborted");
+  const followUp = await f.turn([...boundary, aborted, user("interrupted-thinking"), user("continue")], options);
+  assert.equal(followUp.stopReason, "stop", followUp.errorMessage);
+  const lastPrompt = f.methods("prompt").at(-1)?.prompt;
+  assert.match(JSON.stringify(lastPrompt), /urn:omp:antigravity-acp:history/);
+  assert.equal(lastPrompt?.at(-1)?.text, "continue");
+});
+
 for (const failure of ["abort", "before-write", "after-write", "evicted", "unknown", "not-persisted", "disconnect", "model"]) {
   test(`adoption failure (${failure}) never dispatches an edit or overwrites the authoritative mapping`, async t => {
     const f = await fixture(t);

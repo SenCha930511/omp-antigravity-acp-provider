@@ -828,21 +828,23 @@ interface HistoryReplayRange {
 }
 
 // A historical tool result is data, not permission to repeat the operation.
-// Require complete call batches and a final answer before replaying a suffix.
+// Require every historical tool call batch to be closed with matching results
+// before replaying a suffix; valid OMP transcripts may follow a closed batch
+// with an aborted assistant turn, an injected user message, a tool-terminated
+// advisor turn, or pruned tool results (redacted by prunedToolContent()).
 function validateReplay(messages: TransferMessage[], { start, end }: HistoryReplayRange): void {
   const pending = new Map<string, string>();
-  let awaitingAnswer = false;
   const invalid = () => new Error("Cannot safely replay an incomplete or conflicting historical tool batch");
   for (let i = start; i < end; i++) {
     const message = messages[i]!;
     if (message.role === "system") continue;
     if (message.role === "toolResult") {
       const id = message.toolCallId;
-      if (!id || !message.toolName || pending.get(id) !== message.toolName || isPrunedToolResult(message)) throw invalid();
+      if (!id || !message.toolName || pending.get(id) !== message.toolName) throw invalid();
       pending.delete(id);
       continue;
     }
-    if (pending.size || (awaitingAnswer && message.role === "user")) throw invalid();
+    if (pending.size) throw invalid();
     if (message.role !== "assistant") continue;
     const content = message.content;
     if (Array.isArray(content)) for (const block of content) {
@@ -850,12 +852,8 @@ function validateReplay(messages: TransferMessage[], { start, end }: HistoryRepl
       if (!block.id || !block.name || pending.has(block.id)) throw invalid();
       pending.set(block.id, block.name);
     }
-    if (pending.size) awaitingAnswer = true;
-    else if (typeof content === "string" ? content.trim() : content.some(b => b.type === "text" && b.text?.trim())) {
-      awaitingAnswer = false;
-    }
   }
-  if (awaitingAnswer) throw invalid();
+  if (pending.size) throw invalid();
 }
 
 export function buildPromptParts(context: TransferContext, fresh: boolean, unseenStart?: number,
