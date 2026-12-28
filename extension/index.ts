@@ -11,8 +11,10 @@ import { fetchCliQuota } from "./usage-accounting.ts";
 import { createQuotaUsageProvider, type QuotaSnapshotWithIdentity } from "./quota-usage.ts";
 import { ensureLoopbackBypass } from "./proxy-env.ts";
 import {
+  compareVersions,
   type DirectCommand,
   inspectRuntimeLaunchPlan,
+  isCliLaunchSource,
   quotaSourceForPlan,
   resolveAcpPermissionProfile,
   resolveLaunchTarget,
@@ -85,6 +87,7 @@ import {
   clearAntigravityLogoutMarker,
   createAntigravityProvider,
   gcloudConfigDir,
+  inspectAntigravityAuth,
   isAntigravityLoggedOut,
   isInvalidAccountAuthMarker,
   inspectAntigravityCliQuotaAuth,
@@ -96,6 +99,7 @@ import {
   planToolProjection,
   prepareManagedRuntime,
   registerSessionStoreMutationObserver,
+  resolveAntigravityAccountAcpDirectory,
   resolveAntigravityAcpDirectory,
   resolveAntigravityCliTokenSource,
   sharedDaemonCredentialFingerprint,
@@ -545,6 +549,15 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     signature: WarmupSignature;
   }
 
+  function useNativeOAuthHome(env: NodeJS.ProcessEnv, home: string, plan: RuntimeLaunchPlan): void {
+    // agy 1.6+ reads OAuth app-data from HOME; leave real HOME for GCP ADC.
+    if (!isCliLaunchSource(plan.source) || !plan.cliVersion || compareVersions(plan.cliVersion, "1.6.0") < 0) return;
+    if (inspectAntigravityAuth(resolveAntigravityAccountAcpDirectory(home), env).status !== "oauth-refreshable") return;
+    env.HOME = home;
+    env.USERPROFILE = home;
+    env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1";
+  }
+
   function prepareSpawn(
     options: ConstructorParameters<typeof TierConnection>[0],
     isolated = false,
@@ -590,6 +603,9 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     // runtime from shared environment state.
     const plan = selectedLaunchPlan;
     if (!plan) throw new Error("ACP runtime launch plan is not ready; prepare the runtime before spawning ACP.");
+    if (options.accountGeminiHome && !options.sharedDaemonCredential?.startsWith("key:")) {
+      useNativeOAuthHome(env, options.accountGeminiHome, plan);
+    }
     // The verified plan target is spawned through the owned supervisor, so the
     // process tree, Windows batch wrappers and node resolution stay owned.
     const target = resolveLaunchTarget(plan, { autoApproveProcess });
