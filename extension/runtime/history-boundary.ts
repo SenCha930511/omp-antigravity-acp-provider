@@ -27,11 +27,16 @@ type HistoryBlock =
 		summary?: boolean; narration?: boolean; redacted?: boolean }
 	| { type: "toolCall"; id: string; name: string; arguments: JsonObject; thoughtSignature?: string;
 		namespace?: string; customWireName?: string; rawBlock?: string; argumentsError?: string; providerMetadata?: JsonObject }
-	| { type: "image"; data: string; mimeType: string; detail?: string };
+	| { type: "image"; data: string; mimeType: string; detail?: string }
+	| { type: "audio"; data: string; mimeType: string; durationSec?: number; providerFile?: JsonObject; url?: string }
+	| { type: "video"; data: string; mimeType: string; durationSec?: number; width?: number; height?: number;
+		fps?: number; hasAudio?: boolean; startOffsetSec?: number; endOffsetSec?: number; providerFile?: JsonObject; url?: string };
 
 const string = (v: unknown) => typeof v === "string";
 const optionalString = (v: unknown) => v === undefined || string(v);
 const optionalBoolean = (v: unknown) => v === undefined || typeof v === "boolean";
+const optionalNumber = (v: unknown) => v === undefined || (typeof v === "number" && Number.isFinite(v));
+const optionalJsonObject = (v: unknown) => v === undefined || isJsonObject(v);
 
 // Only direct blocks use this vocabulary. Tool payloads are opaque JSON, not
 // another layer of content (even if they contain objects that look like blocks).
@@ -41,9 +46,17 @@ const fields = {
 		summary: optionalBoolean, narration: optionalBoolean, redacted: optionalBoolean },
 	toolCall: { id: string, name: string, arguments: isJsonObject, thoughtSignature: optionalString,
 		namespace: optionalString, customWireName: optionalString, rawBlock: optionalString, argumentsError: optionalString,
-		providerMetadata: (v: unknown) => v === undefined || isJsonObject(v) },
+		providerMetadata: optionalJsonObject },
 	image: { data: string, mimeType: string, detail: optionalString },
+	audio: { data: string, mimeType: string, durationSec: optionalNumber, providerFile: optionalJsonObject, url: optionalString },
+	video: { data: string, mimeType: string, durationSec: optionalNumber, width: optionalNumber, height: optionalNumber,
+		fps: optionalNumber, hasAudio: optionalBoolean, startOffsetSec: optionalNumber, endOffsetSec: optionalNumber,
+		providerFile: optionalJsonObject, url: optionalString },
 } satisfies { [B in HistoryBlock as B["type"]]: Record<Exclude<keyof B, "type">, (value: unknown) => boolean> };
+
+// Per-request mirrors (`url`, `providerFile`) never reach agy, so drop them
+// during projection to keep warm-session fingerprints stable across turns.
+const VOLATILE_MEDIA_KEYS = new Set(["url", "providerFile"]);
 
 type Inspection = "validate" | "project";
 
@@ -55,16 +68,22 @@ function historyBlock(block: unknown, mode: Inspection): HistoryBlock | undefine
 	const type = tag?.value;
 	if (!tag?.enumerable || typeof type !== "string" || !Object.hasOwn(fields, type)) return;
 	const shape: Record<string, (value: unknown) => boolean> = fields[type as HistoryBlock["type"]];
+	const isMedia = type === "audio" || type === "video";
 	let count = 1;
+	let hasVolatile = false;
 	for (const key in shape) {
 		const field = Object.getOwnPropertyDescriptor(block, key);
 		if (field && (!field.enumerable || !("value" in field))) return;
 		if (!shape[key]!(field?.value)) return;
-		if (field?.value !== undefined) count++;
+		if (field?.value !== undefined) {
+			count++;
+			if (isMedia && VOLATILE_MEDIA_KEYS.has(key)) hasVolatile = true;
+		}
 	}
-	if (mode === "validate" || Reflect.ownKeys(block).length === count) return block as HistoryBlock;
+	if (mode === "validate" || (!hasVolatile && Reflect.ownKeys(block).length === count)) return block as HistoryBlock;
 	const selected: Record<string, unknown> = { type };
 	for (const key in shape) {
+		if (isMedia && VOLATILE_MEDIA_KEYS.has(key)) continue;
 		const value = Object.getOwnPropertyDescriptor(block, key)?.value;
 		if (value !== undefined) selected[key] = value;
 	}

@@ -107,6 +107,9 @@ export class AntigravityAcpConnection {
 	private readonly promptWorkIdleTimeoutMs: number;
 	private readonly watchdogs = new Map<string, PromptWatchdog>();
 	private readonly exhaustion = new Map<string, ResourceExhaustionTracker>();
+	// Per session: the running prompt's settlement, and a steer agy adopted.
+	private readonly runningPrompts = new Map<string, Promise<void>>();
+	private readonly steers = new Map<string, Promise<PromptResponse>>();
 	private readonly protocolFailure: Promise<never>;
 	private readonly processFailure: Promise<never>;
 	private readonly sessions = new Map<string, SessionState>();
@@ -439,6 +442,27 @@ export class AntigravityAcpConnection {
 		return this.watchdogs.get(sessionId)?.hold() ?? (() => undefined);
 	}
 
+	/**
+	 * Send `request` while this session's prompt is running. agy adopts it as a
+	 * steer of the same turn and settles the running prompt; that prompt() call
+	 * then resolves with the steer's final response instead. Resolves once agy
+	 * settled the running prompt, i.e. accepted the steer. A parked MCP call
+	 * keeps waiting through it, so tool-result media can precede its reply.
+	 */
+	async steer(request: PromptRequest): Promise<void> {
+		const running = this.runningPrompts.get(request.sessionId);
+		if (!running) throw new AntigravityAcpError("invalid_input", "No ACP prompt is running for this session to steer");
+		if (this.steers.has(request.sessionId)) throw new AntigravityAcpError("invalid_input", "An ACP steer is already pending for this session");
+		const pending = this.connection.agent.request(methods.agent.session.prompt, request).catch((error: unknown) => { throw classifyError(error); });
+		this.steers.set(request.sessionId, pending);
+		const rejected = pending.then(() => new Promise<never>(() => undefined), (error: unknown) => {
+			if (this.steers.get(request.sessionId) === pending) this.steers.delete(request.sessionId);
+			throw error;
+		});
+		void rejected.catch(() => undefined);
+		await Promise.race([running, rejected]);
+	}
+
 	async prompt(request: PromptRequest, signal?: AbortSignal): Promise<PromptResponse> {
 		if (signal?.aborted) throw abortError();
 		const pending = this.withProgressWatchdog(request);
@@ -686,13 +710,29 @@ export class AntigravityAcpConnection {
 		});
 		this.exhaustion.set(request.sessionId, exhaustion);
 		const unsubscribeStderr = this.process.onStderrLine?.((line) => exhaustion.noteStderrLine(line));
+		let running = Promise.withResolvers<void>();
+		this.runningPrompts.set(request.sessionId, running.promise);
 		watchdog.arm();
 		try {
-			return await Promise.race([
+			let response = await Promise.race([
 				this.connection.agent.request(methods.agent.session.prompt, request).catch((error: unknown) => { throw classifyError(error); }),
 				this.protocolFailure, this.processFailure, stalled,
 			]);
+			// A steer settled the prompt above; the turn continues under it, and
+			// a later steer waits for this one to settle in turn.
+			for (let steer = this.steers.get(request.sessionId); steer; steer = this.steers.get(request.sessionId)) {
+				this.steers.delete(request.sessionId);
+				const settled = running;
+				running = Promise.withResolvers<void>();
+				this.runningPrompts.set(request.sessionId, running.promise);
+				settled.resolve();
+				response = await Promise.race([steer, this.protocolFailure, this.processFailure, stalled]);
+			}
+			return response;
 		} finally {
+			running.resolve();
+			this.runningPrompts.delete(request.sessionId);
+			this.steers.delete(request.sessionId);
 			unsubscribeStderr?.();
 			exhaustion.dispose();
 			this.exhaustion.delete(request.sessionId);

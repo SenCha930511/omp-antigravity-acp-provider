@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import { writeJsonAtomic } from "./fs-atomic.ts";
 import { resolveContextOptions, type ContextSettings, type ResolvedContextOptions } from "./context-settings.ts";
-import { EFFORTS, projectCatalog, readModels, type AdvertisedModel, type PublicCatalogModel } from "./model-catalog.ts";
+import { EFFORTS, projectCatalog, readModels, readPromptCapabilities, type AdvertisedModel, type AdvertisedPromptCapabilities, type PublicCatalogModel } from "./model-catalog.ts";
 import { officialApiCost } from "./pricing.ts";
 import { advertisedRecord, choices, selector } from "./selectors.ts";
 import { TierConnection, authenticateForCredential, sharedDaemonCredentialFingerprint } from "./runtime.mjs";
@@ -9,6 +9,11 @@ import type { SessionCleanup } from "./session-cleanup.ts";
 
 export interface ConfiguredCatalogModel extends PublicCatalogModel {
   ompContextPolicy: ResolvedContextOptions;
+}
+
+export interface DiscoveredCatalog {
+  models: AdvertisedModel[];
+  promptCapabilities?: AdvertisedPromptCapabilities;
 }
 
 export interface CatalogCredentialRouting {
@@ -27,6 +32,9 @@ export class CatalogStore {
   private upstreamKnown = false;
   private dynamicCache?: { stamp?: string; settings: string; models: ConfiguredCatalogModel[] };
   private readonly discoveries = new Map<string, Promise<AdvertisedModel[]>>();
+  // Prompt capabilities from the latest discovery's initialize; every
+  // discovery spawns the same runtime, so the latest one is current.
+  private discoveredCapabilities?: AdvertisedPromptCapabilities;
   private readonly refreshes = new Map<string, Promise<ConfiguredCatalogModel[]>>();
   private latestSettings?: ContextSettings;
   // Bumped on account changes so an in-flight discovery from the previous
@@ -154,6 +162,11 @@ export class CatalogStore {
     return readModels(this.readCacheFile()?.models);
   }
 
+  private readCachedCatalogEntry(): DiscoveredCatalog {
+    const cache = this.readCacheFile();
+    return { models: readModels(cache?.models), promptCapabilities: readPromptCapabilities(cache?.promptCapabilities) };
+  }
+
   /** True when a successful discovery wrote the cache within maxAgeMs. */
   cachedCatalogIsFresh(maxAgeMs: number): boolean {
     const cache = this.readCacheFile();
@@ -161,13 +174,14 @@ export class CatalogStore {
       && cache.discoveredAt !== undefined && Date.now() - cache.discoveredAt < maxAgeMs;
   }
 
-  private readCacheFile(): { models: unknown; discoveredAt?: number; account?: string } | undefined {
+  private readCacheFile(): { models: unknown; promptCapabilities?: unknown; discoveredAt?: number; account?: string } | undefined {
     if (this.credentialRouting && this.activeScope === undefined) this.activateScope();
     if (this.cacheQuarantined) return undefined;
     try {
       const cache = JSON.parse(fs.readFileSync(this.cachePath, "utf8")) as {
         schemaVersion?: unknown;
         models?: unknown;
+        promptCapabilities?: unknown;
         discoveredAt?: unknown;
         account?: unknown;
       };
@@ -183,6 +197,7 @@ export class CatalogStore {
       const discoveredAt = typeof cache.discoveredAt === "string" ? Date.parse(cache.discoveredAt) : Number.NaN;
       return {
         models: cache.models,
+        promptCapabilities: cache.promptCapabilities,
         ...(Number.isFinite(discoveredAt) ? { discoveredAt } : {}),
         ...(typeof cache.account === "string" ? { account: cache.account } : {}),
       };
@@ -191,9 +206,9 @@ export class CatalogStore {
 
   loadInitialOrCached(settings: ContextSettings): ConfiguredCatalogModel[] {
     this.activateScope();
-    const cached = this.readCachedCatalog();
-    const base = cached.length ? projectCatalog(cached) : this.fallbackModels();
-    this.currentModels = this.projectWithSettings(base, settings, cached.length > 0);
+    const cached = this.readCachedCatalogEntry();
+    const base = cached.models.length ? projectCatalog(cached.models, cached.promptCapabilities) : this.fallbackModels();
+    this.currentModels = this.projectWithSettings(base, settings, cached.models.length > 0);
     return this.currentModels;
   }
 
@@ -209,9 +224,9 @@ export class CatalogStore {
     if (this.dynamicCache && this.dynamicCache.stamp === stamp && this.dynamicCache.settings === settingsKey) {
       return this.dynamicCache.models;
     }
-    const cached = this.readCachedCatalog();
-    const base = cached.length ? projectCatalog(cached) : this.fallbackModels();
-    const models = this.projectWithSettings(base, settings, cached.length > 0);
+    const cached = this.readCachedCatalogEntry();
+    const base = cached.models.length ? projectCatalog(cached.models, cached.promptCapabilities) : this.fallbackModels();
+    const models = this.projectWithSettings(base, settings, cached.models.length > 0);
     this.dynamicCache = { stamp, settings: settingsKey, models };
     return models;
   }
@@ -242,6 +257,7 @@ export class CatalogStore {
     let discoveredSession: string | undefined;
     try {
       const initialize = await connection.initialize();
+      this.discoveredCapabilities = readPromptCapabilities(initialize?.agentCapabilities?.promptCapabilities);
       // An OMP-stored key is validated by the server's own API-key method; the
       // managed marker and absent keys keep the local-login fallback.
       await authenticateForCredential(connection, initialize, apiKey);
@@ -329,7 +345,8 @@ export class CatalogStore {
     const generation = this.generation;
     const models = await this.discoverModels(apiKey);
     if (generation !== this.generation) return this.currentModels;
-    const sources = projectCatalog(models);
+    const promptCapabilities = this.discoveredCapabilities;
+    const sources = projectCatalog(models, promptCapabilities);
     const settings = this.latestSettings ?? { defaults: {}, models: {} };
     const registered = this.project(sources, settings);
     writeJsonAtomic(this.cachePath, {
@@ -337,6 +354,7 @@ export class CatalogStore {
       discoveredAt: new Date().toISOString(),
       ...(this.credentialRouting && this.activeScope ? { account: this.activeScope } : {}),
       models,
+      ...(promptCapabilities ? { promptCapabilities } : {}),
     });
     // The cache now belongs to the current account, so a later read may use it.
     this.cacheQuarantined = false;

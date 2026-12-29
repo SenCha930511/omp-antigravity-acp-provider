@@ -35,6 +35,13 @@ function resultFingerprint(result: CallToolResult): string {
     if (block.type === "text") hash.update(`t${block.text.length}:`).update(block.text);
     else if (block.type === "image") {
       hash.update(`i${block.mimeType.length}:`).update(block.mimeType).update(`${block.data.length}:`).update(block.data);
+    } else if (block.type === "audio") {
+      hash.update(`a${block.mimeType.length}:`).update(block.mimeType).update(`${block.data.length}:`).update(block.data);
+    } else if (block.type === "resource" && "blob" in block.resource) {
+      const mimeType = block.resource.mimeType ?? "";
+      hash.update(`r${block.resource.uri.length}:`).update(block.resource.uri)
+        .update(`${mimeType.length}:`).update(mimeType)
+        .update(`${block.resource.blob.length}:`).update(block.resource.blob);
     }
   }
   return hash.digest("hex");
@@ -368,9 +375,15 @@ export function toolResultEnvelope(
         `${escapeClosingTag(text)}${truncated ? "\n[tool result truncated for delivery]" : ""}\n</tool_result>\n\n`,
     });
     for (const block of entry.result.content) {
-      if (block.type !== "image") continue;
-      if (options.images) blocks.push({ type: "image", data: block.data, mimeType: block.mimeType });
-      else blocks.push({ type: "text", text: `[image ${block.mimeType} omitted: this agent does not accept image input]` });
+      if (block.type === "image") {
+        if (options.images) blocks.push({ type: "image", data: block.data, mimeType: block.mimeType });
+        else blocks.push({ type: "text", text: `[image ${block.mimeType} omitted: this agent does not accept image input]` });
+      } else if (block.type === "audio") {
+        // toMcpToolResult already gated audio and video on the model.
+        blocks.push({ type: "audio", data: block.data, mimeType: block.mimeType });
+      } else if (block.type === "resource" && "blob" in block.resource) {
+        blocks.push({ type: "resource", resource: { uri: block.resource.uri, mimeType: block.resource.mimeType ?? "application/octet-stream", blob: block.resource.blob } });
+      }
     }
   }
   if (flavor === "continuation") {

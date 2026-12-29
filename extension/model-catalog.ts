@@ -2,6 +2,7 @@
 import { EFFORTS, splitLegacyEffort } from "./efforts.ts";
 import type { ModelPromptCache } from "@earendil-works/pi-ai";
 import { KNOWN_MODEL_LIMITS, PROMPT_CACHE_TTL_SECONDS, UNKNOWN_MODEL_LIMITS, isKnownGemini1MModel } from "./runtime/models.ts";
+import { modelInput } from "./runtime/media.ts";
 export { EFFORTS, splitLegacyEffort, isKnownGemini1MModel };
 export interface AdvertisedModel {
   modelId: string;
@@ -102,6 +103,7 @@ function publicModel(
   map: Record<string, string> = {},
   current?: string,
   advertised?: { contextWindow?: number; maxTokens?: number },
+  capabilities?: AdvertisedPromptCapabilities,
 ): PublicCatalogModel {
   const efforts = EFFORTS.filter(effort => map[effort]);
   const known = knownModelMetadata(id);
@@ -109,7 +111,7 @@ function publicModel(
     : efforts.includes("high") ? "high" : efforts.includes("medium") ? "medium" : efforts[0];
   return {
     id, name, api: "antigravity-acp-provider", provider: "antigravity-acp-provider", baseUrl: "",
-    reasoning: efforts.length > 0, input: ["text", "image"],
+    reasoning: efforts.length > 0, input: modelInput(id, capabilities),
     // Prefer ACP-reported context/output limits when discovered; fall back to
     // the known CloudCode-observed table and then the conservative floor.
     contextWindow: advertised?.contextWindow ?? known?.contextWindow ?? UNKNOWN_MODEL_LIMITS.contextWindow,
@@ -123,7 +125,21 @@ function publicModel(
   };
 }
 
-export function projectCatalog(value: unknown): PublicCatalogModel[] {
+// What agy's initialize advertised for prompts; an offline or pre-media cache
+// has none, so its models stay text + image until the next discovery.
+export interface AdvertisedPromptCapabilities {
+  audio?: boolean;
+  embeddedContext?: boolean;
+}
+
+export function readPromptCapabilities(value: unknown): AdvertisedPromptCapabilities | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const audio = Reflect.get(value, "audio");
+  const embeddedContext = Reflect.get(value, "embeddedContext");
+  return { audio: audio === true, embeddedContext: embeddedContext === true };
+}
+
+export function projectCatalog(value: unknown, capabilities?: AdvertisedPromptCapabilities): PublicCatalogModel[] {
   const records = readModels(value);
   const groups = new Map<string, { name: string; map: Record<string, string>; count: number; contextWindow?: number; maxTokens?: number }>();
   for (const record of records) {
@@ -148,7 +164,7 @@ export function projectCatalog(value: unknown): PublicCatalogModel[] {
       models.push(publicModel(record.modelId, record.name || record.modelId, map, record.defaultThoughtLevel, {
         ...(record.contextWindow !== undefined ? { contextWindow: record.contextWindow } : {}),
         ...(record.maxTokens !== undefined ? { maxTokens: record.maxTokens } : {}),
-      }));
+      }, capabilities));
       emitted.add(record.modelId);
       continue;
     }
@@ -161,7 +177,7 @@ export function projectCatalog(value: unknown): PublicCatalogModel[] {
     models.push(publicModel(id, group?.name || record.name || id, group?.map, undefined, {
       ...(contextWindow !== undefined ? { contextWindow } : {}),
       ...(maxTokens !== undefined ? { maxTokens } : {}),
-    }));
+    }, capabilities));
     emitted.add(id);
   }
   return models;

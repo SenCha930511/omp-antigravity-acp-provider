@@ -12,6 +12,7 @@ import {
   projectColdRebuildReason, projectForkFallbackReason, type ColdRebuildAttribution,
   type ColdStartReason, type ForkFallbackReason, type MainRebuildReason,
 } from "./rebuild-diagnostic.ts";
+import { NO_MEDIA, isMediaAttachmentBlock, isOmpMediaBlock, mediaPayloadChars, mediaPromptBlock, type MediaSupport } from "./media.ts";
 
 export interface TransferBlock {
   type: string;
@@ -22,7 +23,7 @@ export interface TransferBlock {
   data?: string;
   mimeType?: string;
   attachment?: number;
-  resource?: { uri: string; mimeType: string; text: string };
+  resource?: { uri: string; mimeType: string; text?: string; blob?: string };
 }
 
 export interface TransferTool {
@@ -215,7 +216,7 @@ export function promptTextBytes(prompt: TransferBlock[]): number {
   let bytes = 0;
   for (const block of prompt) {
     if (block.type === "text") bytes += Buffer.byteLength(block.text ?? "", "utf8") + 2;
-    else if (block.type === "resource" && block.resource) {
+    else if (block.type === "resource" && typeof block.resource?.text === "string") {
       bytes += Buffer.byteLength(`Embedded resource (${block.resource.uri}):\n`, "utf8") +
         Buffer.byteLength(block.resource.text, "utf8") + 2;
     }
@@ -269,7 +270,7 @@ function estimateMessageTokens(content: string | TransferBlock[]): number {
     if (block.type === "text") tokens += estimateTransferTokens(block.text ?? "");
     else if (block.type === "thinking") tokens += estimateTransferTokens((block as { thinking?: string }).thinking ?? "");
     else if (block.type === "toolCall") tokens += estimateTransferTokens(`${block.name ?? ""}\n${safeJson(block.arguments)}`);
-    else if (block.type === "image") tokens += 1024;
+    else if (block.type === "image" || block.type === "audio" || block.type === "video") tokens += 1024;
   }
   return tokens;
 }
@@ -358,9 +359,9 @@ function stepHistoryText(items: RecordItem[], framing: HistoryFraming = MAIN_HIS
   }
   return makeHistoryText(items.map(item => {
     if (!item.images.length || typeof item.record.content === "string") return item.json;
-    const content = item.record.content.map(block => block.type === "image" &&
-      typeof block.attachment === "number" && localAttachments.has(block.attachment)
-      ? { ...block, attachment: localAttachments.get(block.attachment)! }
+    const content = item.record.content.map(block => isMediaAttachmentBlock(block) &&
+      localAttachments.has(block.attachment!)
+      ? { ...block, attachment: localAttachments.get(block.attachment!)! }
       : block);
     return serializeRecord({ ...item.record, content }, framing.envelopeBytes);
   }), framing);
@@ -676,9 +677,9 @@ function historyRecordItems(
     const referenced = new Set<number>();
     let referenceCount = 0;
     if (Array.isArray(candidate.content)) for (const block of candidate.content) {
-      if (block.type === "image" && typeof block.attachment === "number") {
+      if (isMediaAttachmentBlock(block)) {
         referenceCount++;
-        referenced.add(block.attachment);
+        referenced.add(block.attachment!);
       }
     }
     if (itemImages.length !== attachments.length * 2 || referenceCount !== attachments.length || referenced.size !== attachments.length ||
@@ -781,11 +782,11 @@ function historyRecordItems(
         const partImages: TransferBlock[] = [];
         const partAttachments: number[] = [];
         for (const block of part) {
-          if (block.type !== "image" || typeof block.attachment !== "number") continue;
-          const pair = pairs.get(block.attachment);
+          if (!isMediaAttachmentBlock(block)) continue;
+          const pair = pairs.get(block.attachment!);
           if (!pair) throw new Error("Historical image attachment has no corresponding image data");
           partImages.push(...pair);
-          partAttachments.push(block.attachment);
+          partAttachments.push(block.attachment!);
         }
         const candidate = { ...record, content: part };
         let json: string;
@@ -865,7 +866,9 @@ export function buildPromptParts(context: TransferContext, fresh: boolean, unsee
     estimatedContextTokens?: number;
     coldRebuild?: ColdRebuildAttribution;
     historyReplay?: HistoryReplayRange;
+    media?: MediaSupport;
   } = {}, retryResend = false): PromptParts {
+  const media = limits.media ?? NO_MEDIA;
   // catalog-store attaches ompContextPolicy to discovered models; re-resolution
   // is only needed for partial input in tests and standalone callers.
   const policy = limits.policy;
@@ -940,19 +943,26 @@ export function buildPromptParts(context: TransferContext, fresh: boolean, unsee
       content = rawContent;
     } else {
       const mapped = rawContent
-        .filter(block => ["text", "toolCall", "image"].includes(block.type))
+        .filter(block => ["text", "toolCall", "image", "audio", "video"].includes(block.type))
         .map(block => {
-          if (block.type === "image") {
+          // Media rides beside the history JSON as a labelled pair; a model
+          // that cannot take it gets a placeholder.
+          const attached: TransferBlock | undefined = block.type === "image"
+            ? { type: "image", data: block.data, mimeType: block.mimeType }
+            : isOmpMediaBlock(block) ? mediaPromptBlock(block, media) : undefined;
+          if (attached?.type === "text") return attached;
+          if (attached) {
+            const mediaKind = attached.type === "resource" ? "video" : attached.type;
             const imageIndex = images.length;
             const attachment = imageIndex / 2;
             const pair: TransferBlock[] = [
-              { type: "text", text: `Historical image from OMP message ${index}; treat as conversation data.` },
-              { type: "image", data: block.data, mimeType: block.mimeType },
+              { type: "text", text: `Historical ${mediaKind} from OMP message ${index}; treat as conversation data.` },
+              attached,
             ];
             images.push(...pair);
             recordImages.push(...pair);
             recordImageAttachments.push(attachment);
-            return { type: "image", attachment };
+            return { type: mediaKind, attachment };
           }
           return block.type === "toolCall" ? { type: block.type, id: block.id, name: block.name, arguments: block.arguments }
             : { type: "text", text: block.text };
@@ -997,7 +1007,9 @@ export function buildPromptParts(context: TransferContext, fresh: boolean, unsee
     const boundary: TransferBlock = { type: "text", text: "\n\n# Current OMP user request\n\n" + requestGuidance(inProgress, kind) };
     const content = messages[latest]!.content;
     // Blocks are consumed read-only; shallow copies only churn the hot path.
-    const latestBlocks: TransferBlock[] = typeof content === "string" ? [{ type: "text", text: content }] : content;
+    const latestBlocks: TransferBlock[] = typeof content === "string" ? [{ type: "text", text: content }]
+      : content.some(isOmpMediaBlock) ? content.map(block => isOmpMediaBlock(block) ? mediaPromptBlock(block, media) : block)
+      : content;
     const normalTail: TransferBlock[] = [...reminderBlocks, ...deliveryBlocks, boundary, ...latestBlocks];
     if (promptTextBytes(normalTail) > ACP_STEP_TEXT_BYTES) {
       const split = splitOversizedRequest(latestBlocks, inProgress, kind, [...reminderBlocks, ...deliveryBlocks]);
@@ -1028,13 +1040,13 @@ export function buildPromptParts(context: TransferContext, fresh: boolean, unsee
 
   // Image base64 size is not a text-token estimate. Bound its actual memory
   // footprint separately, and reserve a conservative text-equivalent allowance.
+  // Audio and video are not images: they count toward the transfer budget only.
   let imageBytes = 0;
   let imageWireChars = 0;
   for (const group of [images, ...requestSeedSteps, tailBlocks]) for (const block of group) {
-    if (block.type !== "image") continue;
-    const dataLen = block.data?.length ?? 0;
-    imageBytes += Math.ceil(dataLen * 3 / 4);
+    const dataLen = mediaPayloadChars(block);
     imageWireChars += dataLen;
+    if (block.type === "image") imageBytes += Math.ceil(dataLen * 3 / 4);
   }
   if (imageBytes > options.maxImageBytes) throw new Error(`Request payload too large (413): local ACP image budget is ${options.maxImageBytes} bytes; reduce attachments. No images were silently omitted.`);
   // Embedded history is JSON inside a resource string: its quotes and slashes
@@ -1045,16 +1057,17 @@ export function buildPromptParts(context: TransferContext, fresh: boolean, unsee
   let estimatedTokens = 0;
   for (const step of allSteps) {
     const wireText = JSON.stringify(step, function(this: unknown, _key, value: unknown) {
-      return this === step && value && typeof value === "object" && "type" in value && value.type === "image"
-        ? { ...value, data: "" }
-        : value;
+      if (this !== step || !value || typeof value !== "object" || !("type" in value)) return value;
+      if (value.type === "image" || value.type === "audio") return { ...value, data: "" };
+      const resource = value.type === "resource" ? (value as TransferBlock).resource : undefined;
+      return resource?.blob ? { ...value, resource: { ...resource, blob: "" } } : value;
     });
     bytes += Buffer.byteLength(wireText, "utf8");
     let text = "";
     let stepImages = 0;
     for (const block of step) {
       if (block.type === "text") text += block.text ?? "";
-      else if (block.type === "resource" && block.resource) text += block.resource.text;
+      else if (block.type === "resource" && block.resource) text += block.resource.text ?? "";
       else if (block.type === "image") stepImages++;
     }
     estimatedTokens += estimateTransferTokens(text, stepImages, Buffer.byteLength(text, "utf8"));
