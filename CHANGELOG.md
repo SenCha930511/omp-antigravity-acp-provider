@@ -1,9 +1,12 @@
 # Changelog
 
+## 0.5.6 — 2026-12-29
+
+- Pin `HOME`, `USERPROFILE` and the CLI file token store to the isolated profile for `agy` 1.6+ CLI OAuth launches, so `/antigravity-acp refresh` and inference find the profile login. GCP ADC, API-key credentials and older `agy` versions keep the real `HOME`. Fixes [#139](https://github.com/SenCha930511/omp-antigravity-acp-provider/issues/139). Added in [#142](https://github.com/SenCha930511/omp-antigravity-acp-provider/pull/142).
+- Keep warm ACP sessions across OMP `/shake` one-way rewrites: compacted tool results (`compactedAt`), collapsed tool exchanges (`collapsedStub`), and assistant thinking stripping or collapsed tool-call shells (`shakeRewriteAt`). Text block and prose edits still rebuild conservatively. Fixes [#141](https://github.com/SenCha930511/omp-antigravity-acp-provider/issues/141). Added in [#142](https://github.com/SenCha930511/omp-antigravity-acp-provider/pull/142).
+
 ## 0.5.5 — 2026-12-27
 
-- Pin `HOME`, `USERPROFILE` and the CLI file token store to the isolated profile for `agy` 1.6+ CLI OAuth launches, so `/antigravity-acp refresh` and inference find the profile login. GCP ADC, API-key credentials and older `agy` versions keep the real `HOME`. Fixes [#139](https://github.com/SenCha930511/omp-antigravity-acp-provider/issues/139).
-- Keep warm ACP sessions across OMP `/shake` one-way rewrites: compacted tool results (`compactedAt`), collapsed tool exchanges (`collapsedStub`), and assistant thinking stripping or collapsed tool-call shells (`shakeRewriteAt`). Text block and prose edits still rebuild conservatively. Fixes [#141](https://github.com/SenCha930511/omp-antigravity-acp-provider/issues/141).
 - Pass an absolute `--gemini-dir` derived from `GEMINI_HOME` on every `agy` CLI launch. The top-level `agy` CLI ignores `GEMINI_HOME`, so profile isolation and the generated `omp-acp-bridge` agent previously landed in the real home. Windows batch launches quote every argument and refuse quotes, percent signs and newlines. Fixes [#129](https://github.com/SenCha930511/omp-antigravity-acp-provider/issues/129). Added in [#135](https://github.com/SenCha930511/omp-antigravity-acp-provider/pull/135).
 - Read CLI quota from the selected profile's own login, and never start the quota probe for a logged-out profile, including one that can still reach gcloud Application Default Credentials or has `GEMINI_API_KEY` set. Fixes [#129](https://github.com/SenCha930511/omp-antigravity-acp-provider/issues/129). Added in [#135](https://github.com/SenCha930511/omp-antigravity-acp-provider/pull/135).
 - Run `agy login` with the OAuth client that agy 1.6.4 prints, so the adapter accepts its sign-in URL instead of rejecting the client. Fixes [#126](https://github.com/SenCha930511/omp-antigravity-acp-provider/issues/126). Added in [#135](https://github.com/SenCha930511/omp-antigravity-acp-provider/pull/135).
