@@ -21,6 +21,7 @@ export interface PublicCatalogModel {
   baseUrl?: string;
   reasoning: boolean;
   input: string[];
+  compat?: { supportsVideoRead?: boolean };
   contextWindow: number;
   maxTokens: number;
   cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
@@ -109,9 +110,13 @@ function publicModel(
   const known = knownModelMetadata(id);
   const defaultLevel = current && (efforts as readonly string[]).includes(current) ? current
     : efforts.includes("high") ? "high" : efforts.includes("medium") ? "medium" : efforts[0];
+  const input = modelInput(id, capabilities);
   return {
     id, name, api: "antigravity-acp-provider", provider: "antigravity-acp-provider", baseUrl: "",
-    reasoning: efforts.length > 0, input: modelInput(id, capabilities),
+    reasoning: efforts.length > 0, input,
+    // OMP 19.8.x gates native read() video blocks on compat.supportsVideoRead
+    // for non-built-in API IDs, so advertise it only when video is supported.
+    ...(input.includes("video") ? { compat: { supportsVideoRead: true } } : {}),
     // Prefer ACP-reported context/output limits when discovered; fall back to
     // the known CloudCode-observed table and then the conservative floor.
     contextWindow: advertised?.contextWindow ?? known?.contextWindow ?? UNKNOWN_MODEL_LIMITS.contextWindow,

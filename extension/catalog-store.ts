@@ -171,6 +171,7 @@ export class CatalogStore {
   cachedCatalogIsFresh(maxAgeMs: number): boolean {
     const cache = this.readCacheFile();
     return cache !== undefined && Array.isArray(cache.models) && cache.models.length > 0
+      && readPromptCapabilities(cache.promptCapabilities) !== undefined
       && cache.discoveredAt !== undefined && Date.now() - cache.discoveredAt < maxAgeMs;
   }
 

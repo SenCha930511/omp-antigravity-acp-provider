@@ -4,7 +4,12 @@
 // Gemini. ACP has no first-class video block, so a clip travels as a `resource`
 // blob. Non-Gemini partner models on agy (e.g. Claude) reject audio input, so
 // only Gemini models advertise or send native audio/video.
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { TransferBlock } from "./prompt.ts";
+
+const MAX_VIDEO_SOURCE_BYTES = 50 * 1024 * 1024;
 
 export interface MediaSupport {
   readonly audio: boolean;
@@ -42,24 +47,77 @@ export function isOmpMediaBlock(block: { type: string }): boolean {
   return block.type === "audio" || block.type === "video";
 }
 
-interface OmpMediaBlock {
+export interface OmpMediaBlock {
   type: string;
   data?: string;
   mimeType?: string;
+  sourcePath?: string;
+  videoId?: string;
+  preview?: { type?: string; data?: string; mimeType?: string };
+  metadata?: Record<string, unknown>;
+}
+
+export interface MediaPromptOptions {
+  readonly artifactsDir?: string;
+}
+
+function resolveVideoSourcePath(sourcePath: string, artifactsDir?: string): string | undefined {
+  if (sourcePath.startsWith("file://")) {
+    try { return fileURLToPath(sourcePath); }
+    catch { return undefined; }
+  }
+  if (sourcePath.startsWith("local://")) {
+    if (!artifactsDir) return undefined;
+    const relative = sourcePath.slice("local://".length);
+    if (!relative || relative.includes("?") || relative.includes("#") || path.isAbsolute(relative)) return undefined;
+    // OMP maps local://<file> under <artifactsDir>/local/<file> (internal-urls/local-root.ts).
+    const candidates = [path.resolve(artifactsDir, "local"), path.resolve(artifactsDir)];
+    for (const root of candidates) {
+      const resolved = path.resolve(root, relative);
+      if (resolved.startsWith(root + path.sep) && fs.existsSync(resolved)) return resolved;
+    }
+    return undefined;
+  }
+  return path.isAbsolute(sourcePath) ? sourcePath : undefined;
+}
+
+function readVideoBlob(block: OmpMediaBlock, artifactsDir?: string): string | undefined {
+  if (typeof block.data === "string" && block.data.length > 0) return block.data;
+  if (typeof block.sourcePath !== "string" || !block.sourcePath) return undefined;
+  const resolved = resolveVideoSourcePath(block.sourcePath, artifactsDir);
+  if (!resolved) return undefined;
+  try {
+    const stat = fs.statSync(resolved);
+    if (!stat.isFile() || stat.size === 0 || stat.size > MAX_VIDEO_SOURCE_BYTES) return undefined;
+    return fs.readFileSync(resolved).toString("base64");
+  } catch {
+    return undefined;
+  }
 }
 
 /** One OMP media block as an ACP-ready prompt block. */
-export function mediaPromptBlock(block: OmpMediaBlock, media: MediaSupport): TransferBlock {
+export function mediaPromptBlock(
+  block: OmpMediaBlock,
+  media: MediaSupport,
+  options?: MediaPromptOptions,
+): TransferBlock {
   if (block.type === "audio") {
     return media.audio && block.data && block.mimeType
       ? { type: "audio", data: block.data, mimeType: block.mimeType }
       : { type: "text", text: NON_AUDIO_PLACEHOLDER };
   }
-  if (block.type === "video" && media.video && block.data && block.mimeType) {
-    return {
-      type: "resource",
-      resource: { uri: `attachment:video.${videoExtension(block.mimeType)}`, mimeType: block.mimeType, blob: block.data },
-    };
+  if (block.type === "video" && media.video && block.mimeType) {
+    const blob = readVideoBlob(block, options?.artifactsDir);
+    if (blob) {
+      return {
+        type: "resource",
+        resource: { uri: `attachment:video.${videoExtension(block.mimeType)}`, mimeType: block.mimeType, blob },
+      };
+    }
+    // Keep the preview frame when a referenced source file is missing or over budget.
+    if (block.preview?.type === "image" && block.preview.data && block.preview.mimeType) {
+      return { type: "image", data: block.preview.data, mimeType: block.preview.mimeType };
+    }
   }
   return { type: "text", text: NON_VIDEO_PLACEHOLDER };
 }

@@ -867,8 +867,10 @@ export function buildPromptParts(context: TransferContext, fresh: boolean, unsee
     coldRebuild?: ColdRebuildAttribution;
     historyReplay?: HistoryReplayRange;
     media?: MediaSupport;
+    artifactsDir?: string;
   } = {}, retryResend = false): PromptParts {
   const media = limits.media ?? NO_MEDIA;
+  const mediaOptions = limits.artifactsDir ? { artifactsDir: limits.artifactsDir } : undefined;
   // catalog-store attaches ompContextPolicy to discovered models; re-resolution
   // is only needed for partial input in tests and standalone callers.
   const policy = limits.policy;
@@ -949,7 +951,7 @@ export function buildPromptParts(context: TransferContext, fresh: boolean, unsee
           // that cannot take it gets a placeholder.
           const attached: TransferBlock | undefined = block.type === "image"
             ? { type: "image", data: block.data, mimeType: block.mimeType }
-            : isOmpMediaBlock(block) ? mediaPromptBlock(block, media) : undefined;
+            : isOmpMediaBlock(block) ? mediaPromptBlock(block, media, mediaOptions) : undefined;
           if (attached?.type === "text") return attached;
           if (attached) {
             const mediaKind = attached.type === "resource" ? "video" : attached.type;
@@ -1008,7 +1010,7 @@ export function buildPromptParts(context: TransferContext, fresh: boolean, unsee
     const content = messages[latest]!.content;
     // Blocks are consumed read-only; shallow copies only churn the hot path.
     const latestBlocks: TransferBlock[] = typeof content === "string" ? [{ type: "text", text: content }]
-      : content.some(isOmpMediaBlock) ? content.map(block => isOmpMediaBlock(block) ? mediaPromptBlock(block, media) : block)
+      : content.some(isOmpMediaBlock) ? content.map(block => isOmpMediaBlock(block) ? mediaPromptBlock(block, media, mediaOptions) : block)
       : content;
     const normalTail: TransferBlock[] = [...reminderBlocks, ...deliveryBlocks, boundary, ...latestBlocks];
     if (promptTextBytes(normalTail) > ACP_STEP_TEXT_BYTES) {

@@ -29,7 +29,9 @@ type HistoryBlock =
 		namespace?: string; customWireName?: string; rawBlock?: string; argumentsError?: string; providerMetadata?: JsonObject }
 	| { type: "image"; data: string; mimeType: string; detail?: string }
 	| { type: "audio"; data: string; mimeType: string; durationSec?: number; providerFile?: JsonObject; url?: string }
-	| { type: "video"; data: string; mimeType: string; durationSec?: number; width?: number; height?: number;
+	| { type: "video"; data?: string; mimeType: string; sourcePath?: string; videoId?: string;
+		preview?: { type: "image"; data: string; mimeType: string }; metadata?: JsonObject;
+		durationSec?: number; width?: number; height?: number;
 		fps?: number; hasAudio?: boolean; startOffsetSec?: number; endOffsetSec?: number; providerFile?: JsonObject; url?: string };
 
 const string = (v: unknown) => typeof v === "string";
@@ -37,6 +39,17 @@ const optionalString = (v: unknown) => v === undefined || string(v);
 const optionalBoolean = (v: unknown) => v === undefined || typeof v === "boolean";
 const optionalNumber = (v: unknown) => v === undefined || (typeof v === "number" && Number.isFinite(v));
 const optionalJsonObject = (v: unknown) => v === undefined || isJsonObject(v);
+const optionalPreviewImage = (v: unknown) => {
+	if (v === undefined) return true;
+	if (!v || typeof v !== "object" || types.isProxy(v)) return false;
+	const proto = Object.getPrototypeOf(v);
+	if (proto !== Object.prototype && proto !== null) return false;
+	const t = Object.getOwnPropertyDescriptor(v, "type");
+	const d = Object.getOwnPropertyDescriptor(v, "data");
+	const m = Object.getOwnPropertyDescriptor(v, "mimeType");
+	return Boolean(t?.enumerable && d?.enumerable && m?.enumerable && t.value === "image" && string(d.value) && string(m.value)
+		&& Reflect.ownKeys(v).length === 3);
+};
 
 // Only direct blocks use this vocabulary. Tool payloads are opaque JSON, not
 // another layer of content (even if they contain objects that look like blocks).
@@ -49,7 +62,9 @@ const fields = {
 		providerMetadata: optionalJsonObject },
 	image: { data: string, mimeType: string, detail: optionalString },
 	audio: { data: string, mimeType: string, durationSec: optionalNumber, providerFile: optionalJsonObject, url: optionalString },
-	video: { data: string, mimeType: string, durationSec: optionalNumber, width: optionalNumber, height: optionalNumber,
+	video: { data: optionalString, mimeType: string, sourcePath: optionalString, videoId: optionalString,
+		preview: optionalPreviewImage, metadata: optionalJsonObject,
+		durationSec: optionalNumber, width: optionalNumber, height: optionalNumber,
 		fps: optionalNumber, hasAudio: optionalBoolean, startOffsetSec: optionalNumber, endOffsetSec: optionalNumber,
 		providerFile: optionalJsonObject, url: optionalString },
 } satisfies { [B in HistoryBlock as B["type"]]: Record<Exclude<keyof B, "type">, (value: unknown) => boolean> };
@@ -79,6 +94,12 @@ function historyBlock(block: unknown, mode: Inspection): HistoryBlock | undefine
 			count++;
 			if (isMedia && VOLATILE_MEDIA_KEYS.has(key)) hasVolatile = true;
 		}
+	}
+	// Video blocks must carry either inline bytes or a source path reference.
+	if (type === "video") {
+		const data = Object.getOwnPropertyDescriptor(block, "data")?.value;
+		const sourcePath = Object.getOwnPropertyDescriptor(block, "sourcePath")?.value;
+		if (!string(data) && !string(sourcePath)) return;
 	}
 	if (mode === "validate" || (!hasVolatile && Reflect.ownKeys(block).length === count)) return block as HistoryBlock;
 	const selected: Record<string, unknown> = { type };

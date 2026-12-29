@@ -164,6 +164,7 @@ test("startup refresh treats only a recent non-empty discovery cache as fresh", 
       schemaVersion: 2,
       discoveredAt: new Date().toISOString(),
       models: [{ modelId: "custom", name: "Custom" }],
+      promptCapabilities: { audio: false, embeddedContext: false },
     }));
     assert.equal(store.cachedCatalogIsFresh(60_000), true);
     await fs.writeFile(file, JSON.stringify({ schemaVersion: 2, discoveredAt: new Date().toISOString(), models: [] }));

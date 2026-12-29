@@ -243,7 +243,7 @@ The active channel and its versions are recorded in `~/.omp/agent/antigravity-ac
 
 Permission IDs differ between the channels. The legacy managed ACP 1.4.5 supports `default`, `auto_edit`, and `yolo` directly. CLI ACP 1.5.3 advertises `default`, `accept-edits`, and `plan` instead. The adapter maps `auto-edit` to `accept-edits`. For `yolo`, it selects wire mode `default` and passes the CLI's official `--dangerously-skip-permissions` flag. This preserves auto-approval instead of substituting `accept-edits`. A change to explicit or followed permissions that affects process-level auto-approval prevents a mismatched process from serving requests under the new policy. An explicit `AGY_ACP_BIN` is left unchanged.
 
-CLI ACP 1.5.3 omits `mcpCapabilities` from its initialization response, but it still discovers HTTP MCP servers and calls `tools/list`. The adapter normalizes this capability for that server identity so OMP tools remain available. CLI 1.5.3 reports no audio input, while the adapter's model catalog already limits input to text and images.
+CLI ACP 1.5.3 omits `mcpCapabilities` from its initialization response, but it still discovers HTTP MCP servers and calls `tools/list`. The adapter normalizes this capability for that server identity so OMP tools remain available. CLI 1.5.3 reports no audio input, so models stay text + image there. CLI 1.6+ advertises `promptCapabilities.audio` and `embeddedContext`; the adapter enables native audio and video only for Gemini models when those capabilities are reported (partner models remain text + image), and delivers MCP tool-result audio/video via mid-turn ACP steering.
 
 ### Context occupancy and compaction
 

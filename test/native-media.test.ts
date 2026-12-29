@@ -7,7 +7,7 @@ import type { Context } from "@earendil-works/pi-ai";
 import { CatalogStore } from "../extension/catalog-store.ts";
 import { projectCatalog, readPromptCapabilities } from "../extension/model-catalog.ts";
 import {
-  NON_AUDIO_PLACEHOLDER, NON_VIDEO_PLACEHOLDER, mediaSupport, modelInput,
+  NON_AUDIO_PLACEHOLDER, NON_VIDEO_PLACEHOLDER, mediaPromptBlock, mediaSupport, modelInput,
 } from "../extension/runtime/media.ts";
 import { historyInputError, messageFingerprint } from "../extension/runtime/history-boundary.ts";
 import { buildPromptParts, type TransferContext } from "../extension/runtime/prompt.ts";
@@ -26,8 +26,11 @@ test("catalog advertises audio and video only for Gemini when runtime supports t
     { modelId: "gpt-oss-120b", name: "GPT-OSS-120b", selector: true },
   ], caps);
   assert.deepEqual(gemini?.input, ["text", "image", "audio", "video"]);
+  assert.deepEqual(gemini?.compat, { supportsVideoRead: true });
   assert.deepEqual(claude?.input, ["text", "image"]);
+  assert.equal(claude?.compat, undefined);
   assert.deepEqual(gpt?.input, ["text", "image"]);
+  assert.equal(gpt?.compat, undefined);
 
   // Offline catalogs pass no capabilities and stay text + image.
   assert.deepEqual(modelInput("gemini-helium"), ["text", "image"]);
@@ -62,6 +65,91 @@ test("history boundary validates audio/video and ignores volatile mirrors in fin
   assert.match(historyInputError(badAudio.messages)?.message ?? "", /Unsupported or invalid history/);
   const badVideo = { messages: [{ role: "user", content: [{ type: "video", data: "BBBB" }] }] } as unknown as Context;
   assert.match(historyInputError(badVideo.messages)?.message ?? "", /Unsupported or invalid history/);
+
+  const sourceVideo = {
+    messages: [{
+      role: "user",
+      content: [{
+        type: "video",
+        videoId: "vid_r_abc",
+        sourcePath: "local://attached-video-123.mp4",
+        mimeType: "video/mp4",
+        preview: { type: "image", data: "UE5H", mimeType: "image/png" },
+        metadata: { durationSeconds: 4.8, width: 320, height: 240, hasAudio: true },
+      }],
+    }],
+  } as unknown as Context;
+  assert.equal(historyInputError(sourceVideo.messages), undefined);
+
+  const emptyVideo = { messages: [{ role: "user", content: [{ type: "video", mimeType: "video/mp4" }] }] } as unknown as Context;
+  assert.match(historyInputError(emptyVideo.messages)?.message ?? "", /Unsupported or invalid history/);
+});
+
+test("mediaPromptBlock resolves OMP 19.8.x sourcePath video blocks safely with preview fallback", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-media-src-"));
+  try {
+    const localDir = path.join(dir, "local");
+    fs.mkdirSync(localDir, { recursive: true });
+    const mp4Path = path.join(localDir, "clip.mp4");
+    const raw = Buffer.from("fake-mp4-bytes");
+    fs.writeFileSync(mp4Path, raw);
+    const gemini = mediaSupport("gemini-helium", { audio: true, embeddedContext: true });
+
+    const fromLocal = mediaPromptBlock(
+      { type: "video", sourcePath: "local://clip.mp4", mimeType: "video/mp4" },
+      gemini,
+      { artifactsDir: dir },
+    );
+    assert.deepEqual(fromLocal, {
+      type: "resource",
+      resource: { uri: "attachment:video.mp4", mimeType: "video/mp4", blob: raw.toString("base64") },
+    });
+
+    const fromAbsolute = mediaPromptBlock({ type: "video", sourcePath: mp4Path, mimeType: "video/mp4" }, gemini);
+    assert.deepEqual(fromAbsolute, fromLocal);
+
+    // Reject path traversal outside artifactsDir and fall back to preview image.
+    const traversal = mediaPromptBlock(
+      { type: "video", sourcePath: "local://../clip.mp4", mimeType: "video/mp4", preview: { type: "image", data: "UE5H", mimeType: "image/png" } },
+      gemini,
+      { artifactsDir: dir },
+    );
+    assert.deepEqual(traversal, { type: "image", data: "UE5H", mimeType: "image/png" });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("CatalogStore treats fresh pre-media caches without promptCapabilities as stale", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-cache-fresh-"));
+  try {
+    const cachePath = path.join(dir, "models-cache.json");
+    const store = new CatalogStore(
+      cachePath,
+      {} as SessionCleanup,
+      async () => {},
+      () => [],
+      async () => {},
+      () => ({} as TierConnection),
+    );
+    const now = new Date().toISOString();
+    fs.writeFileSync(cachePath, JSON.stringify({
+      schemaVersion: 2,
+      discoveredAt: now,
+      models: [{ modelId: "gemini-helium", name: "Gemini Helium", selector: true }],
+    }));
+    assert.equal(store.cachedCatalogIsFresh(60_000), false);
+
+    fs.writeFileSync(cachePath, JSON.stringify({
+      schemaVersion: 2,
+      discoveredAt: now,
+      models: [{ modelId: "gemini-helium", name: "Gemini Helium", selector: true }],
+      promptCapabilities: { audio: false, embeddedContext: false },
+    }));
+    assert.equal(store.cachedCatalogIsFresh(60_000), true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("prompt planning sends native audio and embedded video blobs and rebinds historical attachments", () => {

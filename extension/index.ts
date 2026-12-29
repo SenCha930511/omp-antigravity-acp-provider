@@ -46,7 +46,7 @@ import { OmpSessionLifecycle, type OmpProviderSessionState } from "./omp-session
 import { DEFAULT_USAGE_MODE, loadContextSettings, type ContextSettings } from "./context-settings.ts";
 import { PARTNER_FALLBACK_MODELS, projectCatalog, selectRuntimeModel, type PublicCatalogModel } from "./model-catalog.ts";
 import { TranscriptRouting, type RoutingAttempt } from "./transcript-routing.ts";
-import { attachHostBinding, streamNavigationSource, type AdapterEngine, type HostBinding, type OmpHostApi } from "./host-binding.ts";
+import { attachHostBinding, sessionArtifactsDir, streamNavigationSource, type AdapterEngine, type HostBinding, type OmpHostApi } from "./host-binding.ts";
 import { generateAcpImage, IMAGE_MODEL, type ImageOptions, type ImageRequest } from "./image-role.ts";
 import { loadToolPolicy } from "./tool-policy.ts";
 import type { NativeToolMode } from "./tool-routing.ts";
@@ -1644,6 +1644,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
         previous => { replacedOwner = previous; });
       const routingAttempt: RoutingAttempt | undefined = routing.noteStream(routingId, ticket.scope, replacedOwner);
       const ompNavigation = lifecycle.captureNavigation(ticket, routedContext, streamNavigationSource(activeHosts, routing, routingAttempt));
+      const ompArtifactsDir = sessionArtifactsDir(activeHosts, routing, routingAttempt);
       const ompSessionContinuity = lifecycle.continuity(ticket);
       let routingFailed = false;
       activeStreams++;
@@ -1662,7 +1663,7 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
             const stream = provider.streamSimple(selected, routedContext, {
               ...options, sessionId: routingId,
               accountId: parseAccountAuthMarker(options.apiKey) ?? currentAccountId,
-              ompSessionContinuity, ompNavigation,
+              ompSessionContinuity, ompNavigation, ompArtifactsDir,
             });
             await forwardStream(model.id, stream, deferred);
             if (process.env.OMP_ACP_TRACE === "1") {
