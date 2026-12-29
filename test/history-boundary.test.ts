@@ -3,8 +3,8 @@ import { test } from "node:test";
 import type { Context } from "@earendil-works/pi-ai";
 import type { SavedBranch, SavedSessionRecord } from "../extension/session-store.ts";
 import {
-  matchHistory, messageFingerprint, messagesFingerprint, mintTurnAnchor, visibleAssistantFingerprint,
-  planRecovery, readBoundaryId, type HistoryBoundary, type TurnAnchor,
+  assistantRewriteProof, matchHistory, messageFingerprint, messagesFingerprint, mintTurnAnchor,
+  visibleAssistantFingerprint, planRecovery, readBoundaryId, type HistoryBoundary, type TurnAnchor,
 } from "../extension/runtime/history-boundary.ts";
 import { captureImageHistoryCheckpoint } from "../extension/runtime/image-history.ts";
 import { capturePrunedHistoryCheckpoint } from "../extension/runtime/pruned-history.ts";
@@ -32,7 +32,7 @@ function anchor(turn: unknown[], boundaryId: string, messageId: string): TurnAnc
     conversationFingerprint: messagesFingerprint(messages.filter(m => m.role !== "system")),
     expectedAssistantFingerprint: messageFingerprint(answer),
     expectedAssistantNormalized: visibleAssistantFingerprint(answer.content)!,
-    pruned: capturePrunedHistoryCheckpoint(messages, m => messageFingerprint(m)),
+    pruned: capturePrunedHistoryCheckpoint(messages, m => messageFingerprint(m), { assistantProof: assistantRewriteProof }),
     images: captureImageHistoryCheckpoint(messages, m => messageFingerprint(m)),
   };
 }
@@ -205,11 +205,13 @@ test("mixed image and tool rewrites require independent slot proofs, even across
   const record = directory(branch("A", cut, [cut]));
   const pruned = { ...result, content: [text("pruned")], prunedAt: 42 };
   const next = user(Array(5).fill(image("C")));
-  const rewrite = (images: unknown[], tool = pruned, source = record) =>
-    matchHistory(source, context(user(images), call, tool, reply, next), 4, "policy");
+  const rewrite = (images: unknown[], tool = pruned, source = record, assistantMessage: unknown = call) =>
+    matchHistory(source, context(user(images), assistantMessage, tool, reply, next), 4, "policy");
   const marked = [newer, text("[1 image omitted: provider image limit]")];
   assert.deepEqual(rewrite(marked).map(m => m.matchedBy), ["rewrite", "rewrite"]);
   assert.deepEqual(rewrite([old, newer]).map(m => m.matchedBy), ["rewrite", "rewrite"]);
+  const collapsedCall = { ...call, content: [{ type: "toolCall", id: "id", name: "read", arguments: {} }], shakeRewriteAt: 42 };
+  assert.deepEqual(rewrite(marked, pruned, record, collapsedCall).map(m => m.matchedBy), ["rewrite", "rewrite"]);
   assert.deepEqual(rewrite([newer]), []); // The *whole request* exceeds the marker-free budget.
   assert.deepEqual(rewrite([old, marked[1]]), []);
   assert.deepEqual(rewrite([newer, text("[2 images omitted: provider image limit]")]), []);
@@ -219,6 +221,72 @@ test("mixed image and tool rewrites require independent slot proofs, even across
   for (const missing of [{ pruned: undefined }, { images: undefined }]) {
     assert.deepEqual(rewrite(marked, pruned, directory(branch("A", { ...cut, ...missing }))), []);
   }
+});
+
+test("OMP /shake one-way rewrites keep warm sessions while prose and non-stub edits rebuild", () => {
+  const thinking = { type: "thinking", thinking: "plan" };
+  const callBlock = (args: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({
+    type: "toolCall", id: "call-1", name: "bash", arguments: args, ...extra,
+  });
+  const result = { role: "toolResult", toolCallId: "call-1", toolName: "bash", isError: false, content: [text("long output")] };
+  const answer = assistant([text("done")]);
+  const originalAssistant = assistant([thinking, text("running"),
+    callBlock({ command: "npm test" }, { rawBlock: "raw", thoughtSignature: "sig" })]);
+  const cut = anchor([user("run"), originalAssistant, result, answer], first, "step-20");
+  assert.equal(cut.pruned?.hasToolResults, true);
+  assert.equal(cut.pruned?.hasAssistantRewrites, true);
+  const record = directory(branch("A", cut, [cut]));
+  const next = user("next");
+  const rewrite = (assistantMessage: unknown, toolResult: unknown = result, source = record) =>
+    matchHistory(source, context(user("run"), assistantMessage, toolResult, answer, next), 4, "policy");
+  const matched = (assistantMessage: unknown, toolResult: unknown = result) =>
+    rewrite(assistantMessage, toolResult).map(m => m.matchedBy);
+
+  const compacted = { ...result, content: [text("summary")], compactedAt: 7 };
+  assert.deepEqual(matched(originalAssistant, compacted), ["rewrite", "rewrite"]);
+
+  const stripped = { ...originalAssistant, content: [text("running"),
+    callBlock({ command: "npm test" }, { rawBlock: "raw", thoughtSignature: "sig" })], shakeRewriteAt: 11 };
+  assert.deepEqual(matched(stripped), ["rewrite", "rewrite"]);
+
+  const collapsedAssistant = { ...originalAssistant, content: [text("running"), callBlock({})], shakeRewriteAt: 12 };
+  const collapsedResult = { ...result, content: [text("[tool exchange collapsed]")], collapsedStub: true, shakeRewriteAt: 12 };
+  assert.deepEqual(matched(collapsedAssistant, collapsedResult), ["rewrite", "rewrite"]);
+
+  const combinedAssistant = { ...originalAssistant, content: [text("running"), callBlock({})], shakeRewriteAt: 13 };
+  const combinedResult = { ...result, content: [text("compacted summary")], compactedAt: 13 };
+  assert.deepEqual(matched(combinedAssistant, combinedResult), ["rewrite", "rewrite"]);
+
+  for (const [assistantMessage, toolResult] of [
+    [{ ...originalAssistant, content: [thinking, text("edited"),
+      callBlock({ command: "npm test" }, { rawBlock: "raw", thoughtSignature: "sig" })], shakeRewriteAt: 14 }, result],
+    [{ ...originalAssistant, content: [thinking, text("running"),
+      callBlock({ command: "different" }, { rawBlock: "raw", thoughtSignature: "sig" })], shakeRewriteAt: 15 }, result],
+    [{ ...originalAssistant, content: [thinking, text("running"), callBlock({}, { id: "other" })], shakeRewriteAt: 16 }, result],
+    [{ ...originalAssistant, content: [thinking, text("running"), callBlock({}, { rawBlock: "raw" })], shakeRewriteAt: 17 }, result],
+    [{ ...originalAssistant, content: [text("running"), thinking,
+      callBlock({ command: "npm test" }, { rawBlock: "raw", thoughtSignature: "sig" })], shakeRewriteAt: 18 }, result],
+    [originalAssistant, { ...compacted, toolName: "grep" }],
+    [{ ...originalAssistant, content: [text("running"),
+      callBlock({ command: "npm test" }, { rawBlock: "raw", thoughtSignature: "sig" })] }, result],
+    [originalAssistant, { ...result, content: [text("summary")] }],
+  ] as const) {
+    assert.deepEqual(rewrite(assistantMessage, toolResult), []);
+  }
+});
+
+test("an assistant-only /shake rewrite matches through the assistant rewrite guard", () => {
+  const original = assistant([{ type: "thinking", thinking: "plan" }, text("answer")]);
+  const answer = assistant([text("done")]);
+  const cut = anchor([user("question"), original, answer], first, "step-30");
+  assert.equal(cut.pruned?.hasToolResults, false);
+  assert.equal(cut.pruned?.hasAssistantRewrites, true);
+  const record = directory(branch("A", cut, [cut]));
+  const matches = (assistantMessage: unknown) =>
+    matchHistory(record, context(user("question"), assistantMessage, answer, user("next")), 3, "policy").map(m => m.matchedBy);
+  assert.deepEqual(matches({ ...original, content: [text("answer")], shakeRewriteAt: 5 }), ["rewrite", "rewrite"]);
+  assert.deepEqual(matches({ ...original, content: [text("edited")], shakeRewriteAt: 5 }), []);
+  assert.deepEqual(matches({ ...original, content: [text("answer")] }), []);
 });
 
 test("planner prefers full heads, then deepest eligible cut rather than largest server step", () => {

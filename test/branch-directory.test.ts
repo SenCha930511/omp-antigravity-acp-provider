@@ -6,6 +6,7 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { AcpSessionStore, invalidateBranch, nextDirectory, registerSessionStoreCleanup,
   registerSessionStoreMutationObserver, SESSION_STORE_TTL_MS, type SavedSessionRecord } from "../extension/session-store.ts";
+import { assistantRewriteProof } from "../extension/runtime/history-boundary.ts";
 import { captureImageHistoryCheckpoint } from "../extension/runtime/image-history.ts";
 import { capturePrunedHistoryCheckpoint } from "../extension/runtime/pruned-history.ts";
 
@@ -92,6 +93,64 @@ test("mutable queued proof inputs are snapshotted, common prefixes stored once a
   assert.equal(recovered.anchors[0].pruned, undefined);
   assert.deepEqual(recovered.anchors[0].images, earlier.images);
   assert.deepEqual(recovered.anchors[1], later);
+});
+
+test("assistant rewrite proofs survive the session store and malformed proofs are rejected on read", async t => {
+  const store = await fixture(t);
+  const messages = [
+    { role: "user", content: "question" },
+    { role: "assistant", provider: "acp", model: "model", content: [
+      { type: "thinking", thinking: "private thought" },
+      { type: "text", text: "visible answer" },
+      { type: "toolCall", id: "call", name: "read", arguments: { path: "a" }, thoughtSignature: "sig" },
+    ] },
+    { role: "user", content: "next" },
+  ];
+  const pruned = capturePrunedHistoryCheckpoint(messages, hash, { assistantProof: assistantRewriteProof });
+  assert.ok(pruned);
+  assert.equal(pruned.hasAssistantRewrites, true);
+  assert.equal(pruned.hasToolResults, false);
+  const earlierPruned = capturePrunedHistoryCheckpoint(messages.slice(0, 2), hash, { assistantProof: assistantRewriteProof });
+  assert.ok(earlierPruned);
+  const earlier = { ...anchor(2), pruned: earlierPruned };
+  const next = nextDirectory(undefined, checkpoint("A"), { anchors: [earlier], pruned });
+  assert.equal(await store.commitDirectory("chat", undefined, next), "committed");
+  const raw = await fs.readFile(store.file, "utf8");
+  assert.doesNotMatch(raw, /private thought|visible answer/);
+  const history = (await new AcpSessionStore(store.file).readDirectory("chat"))!.ompDirectory!.active;
+  assert.equal(history.pruned?.hasAssistantRewrites, true);
+  assert.equal(history.pruned?.hasToolResults, false);
+  assert.deepEqual(history.pruned?.records, pruned.records);
+  assert.equal(history.anchors[0].pruned?.hasAssistantRewrites, true);
+  assert.deepEqual(history.anchors[0].pruned?.records, earlierPruned.records);
+
+  type StoredCall = { digest: string; shell: string; extra?: unknown };
+  type StoredThinking = { position: number; digest: string; extra?: unknown };
+  type StoredAssistant = { shape: string; calls: StoredCall[]; thinking: StoredThinking[]; extra?: unknown };
+  const rows = JSON.parse(raw);
+  const corruptions: ((assistant: StoredAssistant) => void)[] = [
+    assistant => { assistant.shape = "short"; },
+    assistant => { assistant.extra = true; },
+    assistant => { assistant.calls[0]!.shell = "not-a-digest"; },
+    assistant => { assistant.calls[0]!.extra = true; },
+    assistant => { assistant.calls = Array.from({ length: 257 }, () => ({ digest: hash("d"), shell: hash("s") })); },
+    assistant => { assistant.thinking[0]!.digest = "short"; },
+    assistant => { assistant.thinking[0]!.position = -1; },
+    assistant => { assistant.thinking[0]!.extra = true; },
+    assistant => { assistant.thinking = Array.from({ length: 65 }, () => ({ position: 0, digest: hash("t") })); },
+    assistant => { Reflect.deleteProperty(assistant, "thinking"); },
+  ];
+  for (const corrupt of corruptions) {
+    const corrupted = structuredClone(rows);
+    const slot = corrupted[0].ompDirectory.active.proofs.pruned.flat()
+      .find((entry: { record: { role: string } }) => entry.record.role === "assistant");
+    assert.ok(slot);
+    corrupt(slot.record.assistant);
+    await fs.writeFile(store.file, JSON.stringify(corrupted));
+    const recovered = (await new AcpSessionStore(store.file).readDirectory("chat"))!.ompDirectory!.active;
+    assert.equal(recovered.pruned, undefined);
+    assert.equal(recovered.anchors[0].pruned, undefined);
+  }
 });
 
 test("retention keeps the latest anchors and protects live and undelivered branches without overfilling the directory", async t => {

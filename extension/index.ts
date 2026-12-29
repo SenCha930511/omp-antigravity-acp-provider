@@ -11,8 +11,10 @@ import { fetchCliQuota } from "./usage-accounting.ts";
 import { createQuotaUsageProvider, type QuotaSnapshotWithIdentity } from "./quota-usage.ts";
 import { ensureLoopbackBypass } from "./proxy-env.ts";
 import {
+  compareVersions,
   type DirectCommand,
   inspectRuntimeLaunchPlan,
+  isCliLaunchSource,
   quotaSourceForPlan,
   resolveAcpPermissionProfile,
   resolveLaunchTarget,
@@ -590,6 +592,19 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     // runtime from shared environment state.
     const plan = selectedLaunchPlan;
     if (!plan) throw new Error("ACP runtime launch plan is not ready; prepare the runtime before spawning ACP.");
+    // agy 1.6+ resolves OAuth app-data relative to HOME, so an isolated OAuth
+    // profile needs HOME pinned as well. GCP ADC and API keys keep the real
+    // HOME so gcloud credentials still resolve.
+    if (options.accountGeminiHome
+      && isCliLaunchSource(plan.source)
+      && plan.cliVersion !== undefined
+      && compareVersions(plan.cliVersion, "1.6.0") >= 0
+      && !options.sharedDaemonCredential?.startsWith("key:")
+      && inspectAntigravityCliQuotaAuth(options.accountGeminiHome, env) === "cli-oauth") {
+      env.HOME = options.accountGeminiHome;
+      env.USERPROFILE = options.accountGeminiHome;
+      env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1";
+    }
     // The verified plan target is spawned through the owned supervisor, so the
     // process tree, Windows batch wrappers and node resolution stay owned.
     const target = resolveLaunchTarget(plan, { autoApproveProcess });

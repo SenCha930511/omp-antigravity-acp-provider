@@ -9,7 +9,7 @@ import {
 import {
 	capturePrunedHistoryCheckpoint,
 	isHistorySystemMessage,
-	isPrunedToolResultMatch,
+	isToolResultRewriteMatch,
 } from "../extension/runtime/pruned-history.ts";
 import { AntigravityRuntime } from "../extension/runtime.mjs";
 
@@ -170,7 +170,7 @@ test("an oldest-image eviction can precede a later tool prune and system delta",
 	const editedSystem = { ...system, content: "new delta" };
 	const allowRebased = (index: number, message: unknown) => {
 		const record = pruneCheckpoint.records[index]!;
-		return isPrunedToolResultMatch(record, message) || (record.role === "system" && isHistorySystemMessage(message));
+		return isToolResultRewriteMatch(record, message) || (record.role === "system" && isHistorySystemMessage(message));
 	};
 	const current = [user([image("kept")]), pruned, editedSystem];
 	assert.equal(matchesImageHistoryCheckpoint(checkpoint, current, fingerprint, { allowRebased }), true);
@@ -190,7 +190,7 @@ test("an image retained by a pruned tool result prevents eviction of a newer ima
 
 	const pruned = { ...tool, content: [text("short output"), image("kept")], prunedAt: 5 };
 	const options = {
-		allowRebased: (index: number, message: unknown) => isPrunedToolResultMatch(pruneCheckpoint.records[index]!, message),
+		allowRebased: (index: number, message: unknown) => isToolResultRewriteMatch(pruneCheckpoint.records[index]!, message),
 	};
 	assert.equal(matchesImageHistoryCheckpoint(checkpoint, [user([MARKER]), pruned, messages[2]], fingerprint,
 		options), true);

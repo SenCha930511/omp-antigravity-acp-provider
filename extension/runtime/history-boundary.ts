@@ -8,7 +8,9 @@ import { AntigravityAcpError } from "./acp/errors.ts";
 import { createHistoryFingerprintMemo } from "./binding.ts";
 import { matchesImageHistoryCheckpoint, type ImageHistoryCheckpoint } from "./image-history.ts";
 import {
-	isHistorySystemMessage, isPrunedToolResultMatch, matchPrunedHistoryCheckpoint, type PrefixMismatchInfo, type PrunedHistoryCheckpoint,
+	isAssistantRewriteMatch, isHistorySystemMessage, isToolResultRewriteMatch, matchPrunedHistoryCheckpoint,
+	MAX_ASSISTANT_THINKING_BLOCKS, MAX_ASSISTANT_TOOL_CALLS, type AssistantRewriteCandidate, type PrefixMismatchInfo,
+	type PrunedHistoryCheckpoint, type PrunedHistoryMessage,
 } from "./pruned-history.ts";
 import type { OmpModelPromptEvidence } from "./runtime.ts";
 import { isJsonObject } from "./stream/json.ts";
@@ -143,6 +145,50 @@ export function canonicalJson(value: unknown): string {
 			.join(",")}}`;
 	}
 	return JSON.stringify(value) ?? "null";
+}
+
+function taggedDigest(tag: string, value: unknown): string {
+	return createHash("sha256").update(tag).update(canonicalJson(value)).digest("hex");
+}
+
+export function assistantRewriteProof(message: PrunedHistoryMessage): AssistantRewriteCandidate | undefined {
+	if (message.role !== "assistant") return undefined;
+	const blocks = normalizeHistoryContent(message.content);
+	if (!blocks) return undefined;
+	const visible: unknown[] = [];
+	const thinking: { position: number; digest: string }[] = [];
+	const calls: { digest: string; shell: string; collapsed?: boolean }[] = [];
+	for (const [position, block] of blocks.entries()) {
+		if (block.type === "thinking") {
+			if (thinking.length >= MAX_ASSISTANT_THINKING_BLOCKS) return undefined;
+			thinking.push({ position, digest: taggedDigest("assistant-rewrite-thinking\n", block) });
+			continue;
+		}
+		if (block.type === "toolCall") {
+			if (calls.length >= MAX_ASSISTANT_TOOL_CALLS) return undefined;
+			const collapsed = Reflect.ownKeys(block.arguments).length === 0
+				&& block.rawBlock === undefined && block.thoughtSignature === undefined;
+			calls.push({
+				digest: taggedDigest("assistant-rewrite-call-digest\n", block),
+				shell: taggedDigest("assistant-rewrite-call-shell\n", {
+					type: block.type, id: block.id, name: block.name, namespace: block.namespace,
+					customWireName: block.customWireName, argumentsError: block.argumentsError,
+					providerMetadata: block.providerMetadata,
+				}),
+				...(collapsed ? { collapsed: true } : {}),
+			});
+			visible.push({ type: "toolCall", id: block.id, name: block.name });
+			continue;
+		}
+		visible.push(block);
+	}
+	return {
+		shape: taggedDigest("assistant-rewrite-shape\n", {
+			role: "assistant", provider: message.provider, model: message.model, content: visible,
+		}),
+		calls,
+		thinking,
+	};
 }
 
 function substantive(block: HistoryBlock): boolean {
@@ -281,8 +327,10 @@ export function matchHistoryRewrite(
 	pruned: PrunedHistoryCheckpoint | undefined, images: ImageHistoryCheckpoint | undefined,
 	prefix: Context["messages"], fingerprint: (message: Message) => string, imageCount: () => number,
 ): { matched: boolean; firstMismatch?: PrefixMismatchInfo } {
-	const proof = pruned?.hasToolResults
-		? matchPrunedHistoryCheckpoint(pruned, prefix, fingerprint, { allowSystemDelta: true }) : undefined;
+	const proof = pruned?.hasToolResults || pruned?.hasAssistantRewrites
+		? matchPrunedHistoryCheckpoint(pruned, prefix, fingerprint, {
+			allowSystemDelta: true, assistantProof: assistantRewriteProof,
+		}) : undefined;
 	if (proof?.kind === "matched") return { matched: true };
 	const firstMismatch = proof?.kind === "mismatch" ? proof.firstMismatch : undefined;
 	if (!images || firstMismatch?.reason === "exotic") return { matched: false, firstMismatch };
@@ -292,7 +340,9 @@ export function matchHistoryRewrite(
 		acceptUnchanged: true,
 		allowRebased(index, message) {
 			const record = pruned?.records.length === prefix.length && pruned.records[index];
-			return !!record && (record.role === "system" && isHistorySystemMessage(message) || isPrunedToolResultMatch(record, message));
+			return !!record && (record.role === "system" && isHistorySystemMessage(message)
+				|| isToolResultRewriteMatch(record, message)
+				|| isAssistantRewriteMatch(record, message, assistantRewriteProof));
 		},
 	});
 	return matched ? { matched } : { matched, firstMismatch };
@@ -393,7 +443,7 @@ export function matchHistory(
 			else if (conversation && boundary.conversationFingerprint === (conversationDigest ??= conversation.copy().digest("hex"))) {
 				matchedBy = "system-delta";
 			} else {
-				if (!boundary.pruned?.hasToolResults && !boundary.images) continue;
+				if (!boundary.pruned?.hasToolResults && !boundary.pruned?.hasAssistantRewrites && !boundary.images) continue;
 				if (!rewrite || !sameProof(boundary.pruned, rewrite.boundary.pruned) || !sameProof(boundary.images, rewrite.boundary.images)) {
 					prefix ??= messages.slice(0, n);
 					const { matched } = matchHistoryRewrite(boundary.pruned, boundary.images, prefix, fingerprint, countImages);
