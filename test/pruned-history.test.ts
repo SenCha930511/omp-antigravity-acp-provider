@@ -213,6 +213,10 @@ test("assistant rewrite proofs reject shape, shell, marker, and proof failures",
 	assert.equal(matchPrunedHistoryCheckpoint(twoThoughtsSaved, [partialStrip], fingerprint, options).kind, "mismatch");
 	const fullStrip = { ...twoThoughts, content: [text("answer")], shakeRewriteAt: 1 };
 	assert.equal(matchPrunedHistoryCheckpoint(twoThoughtsSaved, [fullStrip], fingerprint, options).kind, "matched");
+	const ordered = assistant([{ type: "thinking", thinking: "plan" }, text("first"), text("second")]);
+	const orderedSaved = checkpoint([ordered], assistantRewriteProof);
+	const movedThinking = { ...ordered, content: [text("first"), { type: "thinking", thinking: "plan" }, text("second")], shakeRewriteAt: 1 };
+	assert.equal(matchPrunedHistoryCheckpoint(orderedSaved, [movedThinking], fingerprint, options).kind, "mismatch");
 	const stripped = { ...original, content: [text("running"), originalCall] };
 	for (const shakeRewriteAt of [undefined, NaN, Infinity, -Infinity, "1", null, true]) {
 		const proof = matches({ ...stripped, shakeRewriteAt });

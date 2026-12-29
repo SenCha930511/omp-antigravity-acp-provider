@@ -264,6 +264,8 @@ test("OMP /shake one-way rewrites keep warm sessions while prose and non-stub ed
       callBlock({ command: "different" }, { rawBlock: "raw", thoughtSignature: "sig" })], shakeRewriteAt: 15 }, result],
     [{ ...originalAssistant, content: [thinking, text("running"), callBlock({}, { id: "other" })], shakeRewriteAt: 16 }, result],
     [{ ...originalAssistant, content: [thinking, text("running"), callBlock({}, { rawBlock: "raw" })], shakeRewriteAt: 17 }, result],
+    [{ ...originalAssistant, content: [text("running"), thinking,
+      callBlock({ command: "npm test" }, { rawBlock: "raw", thoughtSignature: "sig" })], shakeRewriteAt: 18 }, result],
     [originalAssistant, { ...compacted, toolName: "grep" }],
     [{ ...originalAssistant, content: [text("running"),
       callBlock({ command: "npm test" }, { rawBlock: "raw", thoughtSignature: "sig" })] }, result],

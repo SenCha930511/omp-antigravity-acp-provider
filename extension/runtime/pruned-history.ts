@@ -29,16 +29,21 @@ export interface AssistantRewriteCall {
 	readonly shell: string;
 }
 
+export interface AssistantRewriteThinking {
+	readonly position: number;
+	readonly digest: string;
+}
+
 export interface AssistantRewriteProof {
 	readonly shape: string;
 	readonly calls: readonly AssistantRewriteCall[];
-	readonly thinking: readonly string[];
+	readonly thinking: readonly AssistantRewriteThinking[];
 }
 
 export interface AssistantRewriteCandidate {
 	readonly shape: string;
 	readonly calls: readonly (AssistantRewriteCall & { readonly collapsed?: boolean })[];
-	readonly thinking: readonly string[];
+	readonly thinking: readonly AssistantRewriteThinking[];
 }
 
 export type AssistantRewriteProofProvider = (message: PrunedHistoryMessage) => AssistantRewriteCandidate | undefined;
@@ -121,7 +126,7 @@ export function capturePrunedHistoryCheckpoint<T extends PrunedHistoryMessage>(
 						assistant: {
 							shape: proof.shape,
 							calls: proof.calls.map(({ digest, shell }) => ({ digest, shell })),
-							thinking: [...proof.thinking],
+							thinking: proof.thinking.map(({ position, digest }) => ({ position, digest })),
 						},
 					});
 					continue;
@@ -240,7 +245,9 @@ function sameAssistantProof(stored: AssistantRewriteProof, candidate: AssistantR
 	if (candidate.thinking.length !== 0) {
 		if (candidate.thinking.length !== stored.thinking.length) return false;
 		for (let index = 0; index < stored.thinking.length; index++) {
-			if (candidate.thinking[index] !== stored.thinking[index]) return false;
+			const expected = stored.thinking[index]!;
+			const actual = candidate.thinking[index]!;
+			if (actual.position !== expected.position || actual.digest !== expected.digest) return false;
 		}
 	}
 	for (let index = 0; index < stored.calls.length; index++) {

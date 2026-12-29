@@ -125,7 +125,8 @@ test("assistant rewrite proofs survive the session store and malformed proofs ar
   assert.deepEqual(history.anchors[0].pruned?.records, earlierPruned.records);
 
   type StoredCall = { digest: string; shell: string; extra?: unknown };
-  type StoredAssistant = { shape: string; calls: StoredCall[]; thinking: string[]; extra?: unknown };
+  type StoredThinking = { position: number; digest: string; extra?: unknown };
+  type StoredAssistant = { shape: string; calls: StoredCall[]; thinking: StoredThinking[]; extra?: unknown };
   const rows = JSON.parse(raw);
   const corruptions: ((assistant: StoredAssistant) => void)[] = [
     assistant => { assistant.shape = "short"; },
@@ -133,8 +134,10 @@ test("assistant rewrite proofs survive the session store and malformed proofs ar
     assistant => { assistant.calls[0]!.shell = "not-a-digest"; },
     assistant => { assistant.calls[0]!.extra = true; },
     assistant => { assistant.calls = Array.from({ length: 257 }, () => ({ digest: hash("d"), shell: hash("s") })); },
-    assistant => { assistant.thinking[0] = "short"; },
-    assistant => { assistant.thinking = Array.from({ length: 65 }, () => hash("t")); },
+    assistant => { assistant.thinking[0]!.digest = "short"; },
+    assistant => { assistant.thinking[0]!.position = -1; },
+    assistant => { assistant.thinking[0]!.extra = true; },
+    assistant => { assistant.thinking = Array.from({ length: 65 }, () => ({ position: 0, digest: hash("t") })); },
     assistant => { Reflect.deleteProperty(assistant, "thinking"); },
   ];
   for (const corrupt of corruptions) {

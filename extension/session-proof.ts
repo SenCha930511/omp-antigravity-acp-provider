@@ -29,7 +29,9 @@ function validPruned(record: PrunedHistoryRecord): boolean {
         Object.keys(assistant).length !== 3 || !digest(assistant.shape) ||
         !Array.isArray(assistant.calls) || assistant.calls.length > MAX_ASSISTANT_TOOL_CALLS ||
         !Array.isArray(assistant.thinking) || assistant.thinking.length > MAX_ASSISTANT_THINKING_BLOCKS ||
-        !assistant.thinking.every(entry => digest(entry))) return false;
+        !assistant.thinking.every(entry => !!entry && typeof entry === "object" && !Array.isArray(entry) &&
+          Object.keys(entry).length === 2 && Number.isSafeInteger(entry.position) && entry.position >= 0 &&
+          digest(entry.digest))) return false;
     return assistant.calls.every(call => !!call && typeof call === "object" && !Array.isArray(call) &&
       Object.keys(call).length === 2 && digest(call.digest) && digest(call.shell));
   }
@@ -54,7 +56,7 @@ function validImage(record: ImageRecord): boolean {
 // serialized once, even when shared by every checkpoint of a long branch.
 const fields = ["digest", "role", "tool", "toolCallId", "toolName", "isError", "images", "positions", "digests",
   "ordinals", "stripped", "emptied", "marked", "priorOmitted", "baseStripped",
-  "assistant", "shape", "calls", "shell", "thinking"];
+  "assistant", "shape", "calls", "shell", "thinking", "position"];
 class ProofSequence<T extends object> {
   private readonly encoded = new WeakMap<T, string>();
   private readonly prefix: string[] = [];

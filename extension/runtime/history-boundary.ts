@@ -156,12 +156,12 @@ export function assistantRewriteProof(message: PrunedHistoryMessage): AssistantR
 	const blocks = normalizeHistoryContent(message.content);
 	if (!blocks) return undefined;
 	const visible: unknown[] = [];
-	const thinking: string[] = [];
+	const thinking: { position: number; digest: string }[] = [];
 	const calls: { digest: string; shell: string; collapsed?: boolean }[] = [];
-	for (const block of blocks) {
+	for (const [position, block] of blocks.entries()) {
 		if (block.type === "thinking") {
 			if (thinking.length >= MAX_ASSISTANT_THINKING_BLOCKS) return undefined;
-			thinking.push(taggedDigest("assistant-rewrite-thinking\n", block));
+			thinking.push({ position, digest: taggedDigest("assistant-rewrite-thinking\n", block) });
 			continue;
 		}
 		if (block.type === "toolCall") {
