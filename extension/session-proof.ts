@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import type { TurnAnchor } from "./runtime/history-boundary.ts";
 import type { ImageHistoryCheckpoint } from "./runtime/image-history.ts";
-import { MAX_ASSISTANT_TOOL_CALLS, MAX_PRUNED_HISTORY_RECORDS, type PrunedHistoryRecord } from "./runtime/pruned-history.ts";
+import {
+  MAX_ASSISTANT_THINKING_BLOCKS, MAX_ASSISTANT_TOOL_CALLS, MAX_PRUNED_HISTORY_RECORDS, type PrunedHistoryRecord,
+} from "./runtime/pruned-history.ts";
 import type { SavedBranchHistory } from "./session-store.ts";
 
 type ImageRecord = ImageHistoryCheckpoint["records"][number];
@@ -24,8 +26,10 @@ function validPruned(record: PrunedHistoryRecord): boolean {
   if (assistant !== undefined) {
     if (record.role !== "assistant" || tool !== undefined || Object.keys(record).length !== 3) return false;
     if (!assistant || typeof assistant !== "object" || Array.isArray(assistant) ||
-        Object.keys(assistant).length !== 2 || !digest(assistant.shape) ||
-        !Array.isArray(assistant.calls) || assistant.calls.length > MAX_ASSISTANT_TOOL_CALLS) return false;
+        Object.keys(assistant).length !== 3 || !digest(assistant.shape) ||
+        !Array.isArray(assistant.calls) || assistant.calls.length > MAX_ASSISTANT_TOOL_CALLS ||
+        !Array.isArray(assistant.thinking) || assistant.thinking.length > MAX_ASSISTANT_THINKING_BLOCKS ||
+        !assistant.thinking.every(entry => digest(entry))) return false;
     return assistant.calls.every(call => !!call && typeof call === "object" && !Array.isArray(call) &&
       Object.keys(call).length === 2 && digest(call.digest) && digest(call.shell));
   }
@@ -50,7 +54,7 @@ function validImage(record: ImageRecord): boolean {
 // serialized once, even when shared by every checkpoint of a long branch.
 const fields = ["digest", "role", "tool", "toolCallId", "toolName", "isError", "images", "positions", "digests",
   "ordinals", "stripped", "emptied", "marked", "priorOmitted", "baseStripped",
-  "assistant", "shape", "calls", "shell"];
+  "assistant", "shape", "calls", "shell", "thinking"];
 class ProofSequence<T extends object> {
   private readonly encoded = new WeakMap<T, string>();
   private readonly prefix: string[] = [];

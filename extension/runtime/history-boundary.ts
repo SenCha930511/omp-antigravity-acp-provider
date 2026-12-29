@@ -9,8 +9,8 @@ import { createHistoryFingerprintMemo } from "./binding.ts";
 import { matchesImageHistoryCheckpoint, type ImageHistoryCheckpoint } from "./image-history.ts";
 import {
 	isAssistantRewriteMatch, isHistorySystemMessage, isToolResultRewriteMatch, matchPrunedHistoryCheckpoint,
-	MAX_ASSISTANT_TOOL_CALLS, type AssistantRewriteCandidate, type PrefixMismatchInfo, type PrunedHistoryCheckpoint,
-	type PrunedHistoryMessage,
+	MAX_ASSISTANT_THINKING_BLOCKS, MAX_ASSISTANT_TOOL_CALLS, type AssistantRewriteCandidate, type PrefixMismatchInfo,
+	type PrunedHistoryCheckpoint, type PrunedHistoryMessage,
 } from "./pruned-history.ts";
 import type { OmpModelPromptEvidence } from "./runtime.ts";
 import { isJsonObject } from "./stream/json.ts";
@@ -156,9 +156,14 @@ export function assistantRewriteProof(message: PrunedHistoryMessage): AssistantR
 	const blocks = normalizeHistoryContent(message.content);
 	if (!blocks) return undefined;
 	const visible: unknown[] = [];
+	const thinking: string[] = [];
 	const calls: { digest: string; shell: string; collapsed?: boolean }[] = [];
 	for (const block of blocks) {
-		if (block.type === "thinking") continue;
+		if (block.type === "thinking") {
+			if (thinking.length >= MAX_ASSISTANT_THINKING_BLOCKS) return undefined;
+			thinking.push(taggedDigest("assistant-rewrite-thinking\n", block));
+			continue;
+		}
 		if (block.type === "toolCall") {
 			if (calls.length >= MAX_ASSISTANT_TOOL_CALLS) return undefined;
 			const collapsed = Reflect.ownKeys(block.arguments).length === 0
@@ -182,6 +187,7 @@ export function assistantRewriteProof(message: PrunedHistoryMessage): AssistantR
 			role: "assistant", provider: message.provider, model: message.model, content: visible,
 		}),
 		calls,
+		thinking,
 	};
 }
 

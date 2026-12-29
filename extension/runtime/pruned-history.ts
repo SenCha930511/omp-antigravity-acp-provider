@@ -2,6 +2,7 @@ import { types } from "node:util";
 
 export const MAX_PRUNED_HISTORY_RECORDS = 4096;
 export const MAX_ASSISTANT_TOOL_CALLS = 256;
+export const MAX_ASSISTANT_THINKING_BLOCKS = 64;
 
 export interface PrunedHistoryMessage {
 	readonly role: string;
@@ -31,11 +32,13 @@ export interface AssistantRewriteCall {
 export interface AssistantRewriteProof {
 	readonly shape: string;
 	readonly calls: readonly AssistantRewriteCall[];
+	readonly thinking: readonly string[];
 }
 
 export interface AssistantRewriteCandidate {
 	readonly shape: string;
 	readonly calls: readonly (AssistantRewriteCall & { readonly collapsed?: boolean })[];
+	readonly thinking: readonly string[];
 }
 
 export type AssistantRewriteProofProvider = (message: PrunedHistoryMessage) => AssistantRewriteCandidate | undefined;
@@ -115,7 +118,11 @@ export function capturePrunedHistoryCheckpoint<T extends PrunedHistoryMessage>(
 					hasAssistantRewrites = true;
 					records.push({
 						digest, role,
-						assistant: { shape: proof.shape, calls: proof.calls.map(({ digest, shell }) => ({ digest, shell })) },
+						assistant: {
+							shape: proof.shape,
+							calls: proof.calls.map(({ digest, shell }) => ({ digest, shell })),
+							thinking: [...proof.thinking],
+						},
 					});
 					continue;
 				}
@@ -204,7 +211,7 @@ function mismatch(
 			expectedRole: record?.role,
 			actualRole,
 			...(toolName ? { toolName } : {}),
-			hasRewriteMarker: message !== undefined && hasToolResultRewriteMarker(message),
+			hasRewriteMarker: message !== undefined && hasRewriteMarker(message),
 			reason,
 		},
 	};
@@ -219,12 +226,23 @@ function hasToolResultRewriteMarker(message: PrunedHistoryMessage): boolean {
 		|| ownValue(message, "collapsedStub") === true && finiteNumber(ownValue(message, "shakeRewriteAt"));
 }
 
+function hasRewriteMarker(message: PrunedHistoryMessage): boolean {
+	return hasToolResultRewriteMarker(message)
+		|| ownString(message, "role") !== "toolResult" && hasShakeRewriteMarker(message);
+}
+
 function hasShakeRewriteMarker(message: PrunedHistoryMessage): boolean {
 	return finiteNumber(ownValue(message, "shakeRewriteAt"));
 }
 
 function sameAssistantProof(stored: AssistantRewriteProof, candidate: AssistantRewriteCandidate): boolean {
 	if (candidate.shape !== stored.shape || candidate.calls.length !== stored.calls.length) return false;
+	if (candidate.thinking.length !== 0) {
+		if (candidate.thinking.length !== stored.thinking.length) return false;
+		for (let index = 0; index < stored.thinking.length; index++) {
+			if (candidate.thinking[index] !== stored.thinking[index]) return false;
+		}
+	}
 	for (let index = 0; index < stored.calls.length; index++) {
 		const expected = stored.calls[index]!;
 		const actual = candidate.calls[index]!;

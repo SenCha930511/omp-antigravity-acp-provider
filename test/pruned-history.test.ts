@@ -166,6 +166,7 @@ test("assistant rewrite proofs accept thinking stripping and collapsed calls wit
 	assert.equal(saved.hasAssistantRewrites, true);
 	assert.equal(saved.records[1]!.assistant!.calls.length, 1);
 	assert.deepEqual(Object.keys(saved.records[1]!.assistant!.calls[0]!), ["digest", "shell"]);
+	assert.equal(saved.records[1]!.assistant!.thinking.length, 1);
 	const options = { assistantProof: assistantRewriteProof };
 	const stripped = { ...original, content: [text("running"), originalCall], shakeRewriteAt: 0 };
 	assert.deepEqual(matchPrunedHistoryCheckpoint(saved, [user, stripped], fingerprint, options), {
@@ -173,6 +174,10 @@ test("assistant rewrite proofs accept thinking stripping and collapsed calls wit
 	});
 	const collapsed = { ...original, content: [text("running"), call({})], shakeRewriteAt: 2 };
 	assert.deepEqual(matchPrunedHistoryCheckpoint(saved, [user, collapsed], fingerprint, options), {
+		kind: "matched", rewrittenIndices: [1],
+	});
+	const keptThinking = { ...original, content: [{ type: "thinking", thinking: "private" }, text("running"), call({})], shakeRewriteAt: 3 };
+	assert.deepEqual(matchPrunedHistoryCheckpoint(saved, [user, keptThinking], fingerprint, options), {
 		kind: "matched", rewrittenIndices: [1],
 	});
 });
@@ -190,11 +195,24 @@ test("assistant rewrite proofs reject shape, shell, marker, and proof failures",
 		{ ...original, content: [text("running"), call({ command: "other" }, { rawBlock: "raw", thoughtSignature: "sig" })], shakeRewriteAt: 1 },
 		{ ...original, content: [text("running"), call({}, { namespace: "other" })], shakeRewriteAt: 1 },
 		{ ...original, content: [text("running"), { ...originalCall, id: "other" }], shakeRewriteAt: 1 },
+		{ ...original, content: [{ type: "thinking", thinking: "changed" }, text("running"), originalCall], shakeRewriteAt: 1 },
+		{ ...original, content: [{ type: "thinking", thinking: "private" }, { type: "thinking", thinking: "added" }, text("running"), originalCall], shakeRewriteAt: 1 },
 	]) {
 		const proof = matches(edited);
 		assert.equal(proof.kind, "mismatch");
 		assert.equal(proof.firstMismatch.reason, "digest-mismatch");
+		assert.equal(proof.firstMismatch.hasRewriteMarker, true);
 	}
+	const withoutThinking = assistant([text("answer")]);
+	const withoutThinkingSaved = checkpoint([withoutThinking], assistantRewriteProof);
+	const insertedThinking = { ...withoutThinking, content: [{ type: "thinking", thinking: "new" }, text("answer")], shakeRewriteAt: 1 };
+	assert.equal(matchPrunedHistoryCheckpoint(withoutThinkingSaved, [insertedThinking], fingerprint, options).kind, "mismatch");
+	const twoThoughts = assistant([{ type: "thinking", thinking: "a" }, { type: "thinking", thinking: "b" }, text("answer")]);
+	const twoThoughtsSaved = checkpoint([twoThoughts], assistantRewriteProof);
+	const partialStrip = { ...twoThoughts, content: [{ type: "thinking", thinking: "a" }, text("answer")], shakeRewriteAt: 1 };
+	assert.equal(matchPrunedHistoryCheckpoint(twoThoughtsSaved, [partialStrip], fingerprint, options).kind, "mismatch");
+	const fullStrip = { ...twoThoughts, content: [text("answer")], shakeRewriteAt: 1 };
+	assert.equal(matchPrunedHistoryCheckpoint(twoThoughtsSaved, [fullStrip], fingerprint, options).kind, "matched");
 	const stripped = { ...original, content: [text("running"), originalCall] };
 	for (const shakeRewriteAt of [undefined, NaN, Infinity, -Infinity, "1", null, true]) {
 		const proof = matches({ ...stripped, shakeRewriteAt });
