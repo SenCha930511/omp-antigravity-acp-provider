@@ -75,6 +75,13 @@ async function withRefreshFixture(
     "exit 1",
     "",
   ].join("\n"));
+  await fs.writeFile(path.join(bin, "agy.cmd"), [
+    "@echo off",
+    `if "%~1"=="acp" if "%~2"=="--version" echo agy acp ${fixture.version}`,
+    `if "%~1"=="acp" if "%~2"=="--version" exit /b 0`,
+    "exit /b 1",
+    "",
+  ].join("\r\n"));
   await fs.chmod(path.join(bin, "agy"), 0o755);
 
   const saved = new Map<string, string | undefined>();
@@ -86,6 +93,7 @@ async function withRefreshFixture(
   setEnv("PATH", `${bin}${path.delimiter}${process.env.PATH ?? ""}`);
   setEnv("HOME", realHome);
   setEnv("USERPROFILE", realHome);
+  setEnv("APPDATA", path.join(realHome, "AppData", "Roaming"));
   setEnv("GEMINI_HOME", legacyGemini);
   setEnv("GEMINI_API_KEY", undefined);
   setEnv("AGY_ACP_BIN", undefined);
@@ -170,7 +178,9 @@ test("GCP ADC refresh keeps the real HOME so gcloud credentials resolve", async 
     version: "1.6.4",
     setupProfile: async (profileHome, realHome) => {
       await writeJson(path.join(profileHome, "antigravity-acp", "settings.json"), { gcp: { project: "fixture-project" } });
-      await writeJson(path.join(realHome, ".config", "gcloud", "application_default_credentials.json"), { type: "authorized_user" });
+      const adc = { type: "authorized_user" };
+      await writeJson(path.join(realHome, ".config", "gcloud", "application_default_credentials.json"), adc);
+      await writeJson(path.join(realHome, "AppData", "Roaming", "gcloud", "application_default_credentials.json"), adc);
     },
   }, async ({ captured, realHome, profileHome }) => {
     assert.equal(captured.length, 1, "refresh spawns exactly one discovery connection");
