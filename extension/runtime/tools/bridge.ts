@@ -486,6 +486,10 @@ function projectTools(tools: readonly ToolProjectionInput[], omissions: ToolOmis
 	const names = new Set<string>();
 	for (const tool of tools) {
 		if (tool.name === PERMISSION_TOOL_NAME) continue;
+		if (tool.name === "video_read") {
+			omissions.push({ name: tool.name, reason: "video_read providerMetadata output is not supported by this adapter; use read on the video file instead" });
+			continue;
+		}
 		const result = projectTool(tool, names);
 		if ("reason" in result) omissions.push({ name: tool.name, reason: result.reason });
 		else selected.push(result);

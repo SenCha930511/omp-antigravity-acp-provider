@@ -47,8 +47,22 @@ const optionalPreviewImage = (v: unknown) => {
 	const t = Object.getOwnPropertyDescriptor(v, "type");
 	const d = Object.getOwnPropertyDescriptor(v, "data");
 	const m = Object.getOwnPropertyDescriptor(v, "mimeType");
-	return Boolean(t?.enumerable && d?.enumerable && m?.enumerable && t.value === "image" && string(d.value) && string(m.value)
-		&& Reflect.ownKeys(v).length === 3);
+	return Boolean(t?.enumerable && d?.enumerable && m?.enumerable && "value" in t && "value" in d && "value" in m
+		&& t.value === "image" && string(d.value) && string(m.value));
+};
+const optionalMetadataObject = (v: unknown) => {
+	if (v === undefined) return true;
+	if (!v || typeof v !== "object" || types.isProxy(v) || Array.isArray(v)) return false;
+	const proto = Object.getPrototypeOf(v);
+	if (proto !== Object.prototype && proto !== null) return false;
+	const defined: Record<string, unknown> = {};
+	for (const key of Reflect.ownKeys(v)) {
+		if (typeof key !== "string") return false;
+		const desc = Object.getOwnPropertyDescriptor(v, key);
+		if (!desc?.enumerable || !("value" in desc)) return false;
+		if (desc.value !== undefined) defined[key] = desc.value;
+	}
+	return isJsonObject(defined);
 };
 
 // Only direct blocks use this vocabulary. Tool payloads are opaque JSON, not
@@ -63,7 +77,7 @@ const fields = {
 	image: { data: string, mimeType: string, detail: optionalString },
 	audio: { data: string, mimeType: string, durationSec: optionalNumber, providerFile: optionalJsonObject, url: optionalString },
 	video: { data: optionalString, mimeType: string, sourcePath: optionalString, videoId: optionalString,
-		preview: optionalPreviewImage, metadata: optionalJsonObject,
+		preview: optionalPreviewImage, metadata: optionalMetadataObject,
 		durationSec: optionalNumber, width: optionalNumber, height: optionalNumber,
 		fps: optionalNumber, hasAudio: optionalBoolean, startOffsetSec: optionalNumber, endOffsetSec: optionalNumber,
 		providerFile: optionalJsonObject, url: optionalString },
@@ -106,7 +120,24 @@ function historyBlock(block: unknown, mode: Inspection): HistoryBlock | undefine
 	for (const key in shape) {
 		if (isMedia && VOLATILE_MEDIA_KEYS.has(key)) continue;
 		const value = Object.getOwnPropertyDescriptor(block, key)?.value;
-		if (value !== undefined) selected[key] = value;
+		if (value === undefined) continue;
+		if (type === "video" && key === "preview" && value && typeof value === "object") {
+			selected[key] = {
+				type: "image",
+				data: Object.getOwnPropertyDescriptor(value, "data")?.value,
+				mimeType: Object.getOwnPropertyDescriptor(value, "mimeType")?.value,
+			};
+		} else if (type === "video" && key === "metadata" && value && typeof value === "object") {
+			const cleaned: Record<string, unknown> = {};
+			for (const mk of Reflect.ownKeys(value)) {
+				if (typeof mk !== "string") continue;
+				const mv = Object.getOwnPropertyDescriptor(value, mk)?.value;
+				if (mv !== undefined) cleaned[mk] = mv;
+			}
+			selected[key] = cleaned;
+		} else {
+			selected[key] = value;
+		}
 	}
 	return selected as HistoryBlock;
 }

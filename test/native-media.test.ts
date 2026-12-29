@@ -11,6 +11,7 @@ import {
 } from "../extension/runtime/media.ts";
 import { historyInputError, messageFingerprint } from "../extension/runtime/history-boundary.ts";
 import { buildPromptParts, type TransferContext } from "../extension/runtime/prompt.ts";
+import { planToolProjection } from "../extension/runtime/tools/bridge.ts";
 import { pendingDeliveryProofs, toolResultEnvelope } from "../extension/runtime/tools/delivery.ts";
 import { AntigravityAcpConnection } from "../extension/runtime/acp/connection.ts";
 import type { TierConnection } from "../extension/runtime.mjs";
@@ -91,33 +92,127 @@ test("mediaPromptBlock resolves OMP 19.8.x sourcePath video blocks safely with p
     const localDir = path.join(dir, "local");
     fs.mkdirSync(localDir, { recursive: true });
     const mp4Path = path.join(localDir, "clip.mp4");
-    const raw = Buffer.from("fake-mp4-bytes");
+    // Minimal valid ISO BMFF header ("ftypisom")
+    const raw = Buffer.concat([Buffer.from([0x00, 0x00, 0x00, 0x18]), Buffer.from("ftypisom"), Buffer.alloc(12, 0x01)]);
     fs.writeFileSync(mp4Path, raw);
-    const gemini = mediaSupport("gemini-helium", { audio: true, embeddedContext: true });
+    // Real outside file for traversal and symlink escape checks.
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-media-out-"));
+    try {
+      const outsidePath = path.join(outsideDir, "secret.mp4");
+      fs.writeFileSync(outsidePath, raw);
+      const escapeLink = path.join(localDir, "escape.mp4");
+      fs.symlinkSync(outsidePath, escapeLink);
 
-    const fromLocal = mediaPromptBlock(
-      { type: "video", sourcePath: "local://clip.mp4", mimeType: "video/mp4" },
-      gemini,
-      { artifactsDir: dir },
-    );
-    assert.deepEqual(fromLocal, {
-      type: "resource",
-      resource: { uri: "attachment:video.mp4", mimeType: "video/mp4", blob: raw.toString("base64") },
-    });
+      const preview = { type: "image", data: "UE5H", mimeType: "image/png" };
+      const gemini = mediaSupport("gemini-helium", { audio: true, embeddedContext: true });
 
-    const fromAbsolute = mediaPromptBlock({ type: "video", sourcePath: mp4Path, mimeType: "video/mp4" }, gemini);
-    assert.deepEqual(fromAbsolute, fromLocal);
+      const fromLocal = mediaPromptBlock(
+        { type: "video", sourcePath: "local://clip.mp4", mimeType: "video/mp4" },
+        gemini,
+        { artifactsDir: dir },
+      );
+      assert.deepEqual(fromLocal, {
+        type: "resource",
+        resource: { uri: "attachment:video.mp4", mimeType: "video/mp4", blob: raw.toString("base64") },
+      });
 
-    // Reject path traversal outside artifactsDir and fall back to preview image.
-    const traversal = mediaPromptBlock(
-      { type: "video", sourcePath: "local://../clip.mp4", mimeType: "video/mp4", preview: { type: "image", data: "UE5H", mimeType: "image/png" } },
-      gemini,
-      { artifactsDir: dir },
-    );
-    assert.deepEqual(traversal, { type: "image", data: "UE5H", mimeType: "image/png" });
+      const fromAbsolute = mediaPromptBlock({ type: "video", sourcePath: mp4Path, mimeType: "video/mp4" }, gemini);
+      assert.deepEqual(fromAbsolute, fromLocal);
+
+      // Lexical traversal to an existing outside file must be rejected.
+      const relEscape = path.relative(localDir, outsidePath).replaceAll(path.sep, "/");
+      const traversal = mediaPromptBlock(
+        { type: "video", sourcePath: `local://${relEscape}`, mimeType: "video/mp4", preview },
+        gemini,
+        { artifactsDir: dir },
+      );
+      assert.deepEqual(traversal, preview);
+
+      // Symlink escaping artifactsDir/local must be rejected.
+      const symlinkEscape = mediaPromptBlock(
+        { type: "video", sourcePath: "local://escape.mp4", mimeType: "video/mp4", preview },
+        gemini,
+        { artifactsDir: dir },
+      );
+      assert.deepEqual(symlinkEscape, preview);
+
+      // Non-video MIME, bad container magic, UNC, and file:// with hostname must be rejected.
+      const secretTxt = path.join(localDir, "secret.txt");
+      fs.writeFileSync(secretTxt, Buffer.from("top-secret-password"));
+      assert.deepEqual(
+        mediaPromptBlock({ type: "video", sourcePath: secretTxt, mimeType: "text/plain", preview }, gemini),
+        preview,
+      );
+      assert.deepEqual(
+        mediaPromptBlock({ type: "video", sourcePath: secretTxt, mimeType: "video/mp4", preview }, gemini),
+        preview,
+      );
+      assert.deepEqual(
+        mediaPromptBlock({ type: "video", sourcePath: "\\\\server\\share\\video.mp4", mimeType: "video/mp4", preview }, gemini),
+        preview,
+      );
+      assert.deepEqual(
+        mediaPromptBlock({ type: "video", sourcePath: "file://remote-host/share/video.mp4", mimeType: "video/mp4", preview }, gemini),
+        preview,
+      );
+      assert.deepEqual(
+        mediaPromptBlock({ type: "video", sourcePath: mp4Path, mimeType: "video/mp4", preview }, gemini, { maxEncodedBytes: 4 }),
+        preview,
+      );
+    } finally {
+      fs.rmSync(outsideDir, { recursive: true, force: true });
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("history boundary accepts optional preview fields and undefined metadata values", () => {
+  const block = {
+    type: "video",
+    videoId: "vid_1",
+    sourcePath: "local://clip.mp4",
+    mimeType: "video/mp4",
+    preview: { type: "image", data: "UE5H", mimeType: "image/png", detail: "low", url: "https://example.invalid/p.png" },
+    metadata: { durationSeconds: 2.5, width: undefined },
+  };
+  assert.equal(historyInputError([{ role: "user", content: [block] } as unknown as Context["messages"][number]]), undefined);
+});
+
+test("prompt planning degrades older sourcePath videos to preview within transfer budget", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-budget-"));
+  try {
+    const ftyp = Buffer.concat([Buffer.from([0x00, 0x00, 0x00, 0x18]), Buffer.from("ftypisom"), Buffer.alloc(1024, 0x02)]);
+    const oldVideo = path.join(dir, "old.mp4");
+    const newVideo = path.join(dir, "new.mp4");
+    fs.writeFileSync(oldVideo, ftyp);
+    fs.writeFileSync(newVideo, ftyp);
+    const gemini = mediaSupport("gemini-helium", { audio: true, embeddedContext: true });
+    const oldPreview = { type: "image", data: "T0xE", mimeType: "image/png" };
+    const newPreview = { type: "image", data: "TkVX", mimeType: "image/png" };
+    const parts = buildPromptParts({
+      messages: [
+        { role: "user", content: [{ type: "video", sourcePath: oldVideo, mimeType: "video/mp4", preview: oldPreview }] },
+        { role: "assistant", content: [{ type: "text", text: "ok" }] },
+        { role: "user", content: [{ type: "video", sourcePath: newVideo, mimeType: "video/mp4", preview: newPreview }] },
+      ],
+    }, true, 0, { media: gemini, policy: { maxTransferBytes: 68_000 } });
+    // Budget allows at most one clip; newest keeps the resource blob and older degrades to preview.
+    const blobs = parts.prompt.filter(b => b.type === "resource" && b.resource?.blob);
+    assert.equal(blobs.length, 1);
+    assert.ok(parts.prompt.some(b => b.type === "image" && b.data === "T0xE"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("planToolProjection omits video_read since providerMetadata media is unsupported", () => {
+  const omissions = planToolProjection([
+    { name: "read", description: "read files", parameters: { type: "object", properties: {} } },
+    { name: "video_read", description: "slice video", parameters: { type: "object", properties: {} } },
+  ]);
+  assert.ok(omissions.some(o => o.name === "video_read"));
+  assert.ok(!omissions.some(o => o.name === "read"));
 });
 
 test("CatalogStore treats fresh pre-media caches without promptCapabilities as stale", () => {
@@ -209,7 +304,14 @@ test("tool delivery fingerprints and forwards audio and embedded video resource 
   const proofB = pendingDeliveryProofs([{ callId: "c1", toolName: "read", result: resultB }])!;
   assert.notEqual(proofA[0]?.resultFingerprint, proofB[0]?.resultFingerprint);
 
-  const envelope = toolResultEnvelope([{ callId: "c1", toolName: "read", result: resultA }], "continuation", { images: true, maxBytes: 96_000 });
+  // Unsupported model (e.g. after switching Gemini -> Claude) gets placeholders.
+  const gated = toolResultEnvelope([{ callId: "c1", toolName: "read", result: resultA }], "continuation", { images: true, maxBytes: 96_000 });
+  assert.ok(gated.some(b => b.type === "text" && b.text === NON_AUDIO_PLACEHOLDER));
+  assert.ok(gated.some(b => b.type === "text" && b.text === NON_VIDEO_PLACEHOLDER));
+
+  const envelope = toolResultEnvelope([{ callId: "c1", toolName: "read", result: resultA }], "continuation", {
+    images: true, media: { audio: true, video: true }, maxBytes: 96_000,
+  });
   assert.ok(envelope.some(b => b.type === "audio" && b.data === "AAAA"));
   assert.ok(envelope.some(b => b.type === "resource" && b.resource?.blob === "BBBB" && b.resource.mimeType === "video/mp4"));
 });
@@ -261,7 +363,37 @@ test("CatalogStore persists and reloads promptCapabilities", async () => {
   }
 });
 
-test("AntigravityAcpConnection.steer adopts a mid-turn prompt and chains sequential steers", async () => {
+test("CatalogStore persists negative promptCapabilities when initialize omits them", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-catalog-omit-"));
+  const cachePath = path.join(dir, "models-cache.json");
+  try {
+    const store = new CatalogStore(
+      cachePath,
+      {} as SessionCleanup,
+      async () => {},
+      () => [],
+      async () => {},
+      () => ({
+        async initialize() {
+          return { protocolVersion: 1, agentCapabilities: {}, authMethods: [] };
+        },
+        async authenticate() {},
+        async newSession() {
+          return { sessionId: "disc-omit", models: { availableModels: [{ modelId: "gemini-helium", name: "Gemini Helium" }] } };
+        },
+        getSessionState() { return {}; },
+        async discardSession() {},
+        async close() {},
+      }) as unknown as TierConnection,
+    );
+    await store.refresh({ defaults: {}, models: {} });
+    assert.equal(store.cachedCatalogIsFresh(60_000), true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AntigravityAcpConnection.steer serializes parallel steers, merges usage, and rejects on timeout", async () => {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "omp-acp-steer-"));
   const agentScript = `
     let buf = "";
@@ -281,34 +413,73 @@ test("AntigravityAcpConnection.steer adopts a mid-turn prompt and chains sequent
           send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { promptCapabilities: { image: true, audio: true, embeddedContext: true } } } });
         } else if (msg.method === "session/prompt") {
           pending.push(msg.id);
+          if (msg.params?.prompt?.some(b => b.text === "start")) {
+            send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: msg.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ack" } } } });
+            continue;
+          }
+          if (msg.params?.prompt?.some(b => b.text === "hang")) {
+            continue;
+          }
           if (pending.length > 1) {
-            send({ jsonrpc: "2.0", id: pending.shift(), result: { stopReason: "end_turn" } });
+            send({ jsonrpc: "2.0", id: pending.shift(), result: { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 } } });
           }
           if (msg.params?.prompt?.some(b => b.text === "finish")) {
             const finalId = pending.shift();
-            setImmediate(() => send({ jsonrpc: "2.0", id: finalId, result: { stopReason: "max_tokens" } }));
+            setImmediate(() => send({ jsonrpc: "2.0", id: finalId, result: { stopReason: "max_tokens", usage: { inputTokens: 5, outputTokens: 3, totalTokens: 8 } } }));
           }
         }
       }
     });
   `;
+  const started = Promise.withResolvers<void>();
   const conn = new AntigravityAcpConnection({
     cwd,
     command: process.execPath,
     args: ["-e", agentScript],
     initializeTimeoutMs: 5_000,
     operationTimeoutMs: 5_000,
+    steerTimeoutMs: 250,
+    handlers: {
+      onUpdate() { started.resolve(); },
+    },
   });
   try {
     await conn.initialize();
     await assert.rejects(() => conn.steer({ sessionId: "s1", prompt: [{ type: "text", text: "nope" }] }), /No ACP prompt is running/);
 
     const turn = conn.prompt({ sessionId: "s1", prompt: [{ type: "text", text: "start" }] });
-    await new Promise(r => setTimeout(r, 25));
-    await conn.steer({ sessionId: "s1", prompt: [{ type: "text", text: "steer-1" }] });
-    await conn.steer({ sessionId: "s1", prompt: [{ type: "text", text: "finish" }] });
+    await started.promise;
+    // Parallel steers serialize cleanly instead of dropping the second one.
+    await Promise.all([
+      conn.steer({ sessionId: "s1", prompt: [{ type: "text", text: "steer-1" }] }),
+      conn.steer({ sessionId: "s1", prompt: [{ type: "text", text: "finish" }] }),
+    ]);
     const result = await turn;
     assert.equal(result.stopReason, "max_tokens");
+    assert.equal(result.usage?.inputTokens, 25);
+    assert.equal(result.usage?.outputTokens, 7);
+    assert.equal(result.usage?.totalTokens, 32);
+
+    // Timeout rejects cleanly when the agent queues a steer without adopting it.
+    const started2 = Promise.withResolvers<void>();
+    const conn2 = new AntigravityAcpConnection({
+      cwd,
+      command: process.execPath,
+      args: ["-e", agentScript],
+      initializeTimeoutMs: 5_000,
+      operationTimeoutMs: 5_000,
+      steerTimeoutMs: 150,
+      handlers: { onUpdate() { started2.resolve(); } },
+    });
+    try {
+      await conn2.initialize();
+      const turn2 = conn2.prompt({ sessionId: "s2", prompt: [{ type: "text", text: "start" }] });
+      await started2.promise;
+      await assert.rejects(() => conn2.steer({ sessionId: "s2", prompt: [{ type: "text", text: "hang" }] }), /steer was not accepted within 150ms/);
+      void turn2.catch(() => undefined);
+    } finally {
+      await conn2.close();
+    }
   } finally {
     await conn.close();
     fs.rmSync(cwd, { recursive: true, force: true });

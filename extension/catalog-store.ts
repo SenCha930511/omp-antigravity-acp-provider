@@ -32,9 +32,7 @@ export class CatalogStore {
   private upstreamKnown = false;
   private dynamicCache?: { stamp?: string; settings: string; models: ConfiguredCatalogModel[] };
   private readonly discoveries = new Map<string, Promise<AdvertisedModel[]>>();
-  // Prompt capabilities from the latest discovery's initialize; every
-  // discovery spawns the same runtime, so the latest one is current.
-  private discoveredCapabilities?: AdvertisedPromptCapabilities;
+  private readonly capabilitiesByScope = new Map<string, AdvertisedPromptCapabilities>();
   private readonly refreshes = new Map<string, Promise<ConfiguredCatalogModel[]>>();
   private latestSettings?: ContextSettings;
   // Bumped on account changes so an in-flight discovery from the previous
@@ -240,12 +238,12 @@ export class CatalogStore {
     const scope = this.activateScope(apiKey);
     const existing = this.discoveries.get(scope);
     if (existing) return existing;
-    const pending = this.discoverOnce(apiKey);
+    const pending = this.discoverOnce(scope, apiKey);
     this.discoveries.set(scope, pending);
     try { return await pending; }
     finally { if (this.discoveries.get(scope) === pending) this.discoveries.delete(scope); }
   }
-  private async discoverOnce(apiKey?: string): Promise<AdvertisedModel[]> {
+  private async discoverOnce(scope: string, apiKey?: string): Promise<AdvertisedModel[]> {
     await this.requireAuth(apiKey);
     await this.prepareRuntime();
     const accountGeminiHome = this.credentialRouting?.accountHome(apiKey);
@@ -258,7 +256,11 @@ export class CatalogStore {
     let discoveredSession: string | undefined;
     try {
       const initialize = await connection.initialize();
-      this.discoveredCapabilities = readPromptCapabilities(initialize?.agentCapabilities?.promptCapabilities);
+      // Key by scope so concurrent account refreshes never overwrite each other;
+      // persist an explicit negative set when initialize omits capabilities.
+      const promptCapabilities = readPromptCapabilities(initialize?.agentCapabilities?.promptCapabilities)
+        ?? { audio: false, embeddedContext: false };
+      this.capabilitiesByScope.set(scope, promptCapabilities);
       // An OMP-stored key is validated by the server's own API-key method; the
       // managed marker and absent keys keep the local-login fallback.
       await authenticateForCredential(connection, initialize, apiKey);
@@ -344,10 +346,12 @@ export class CatalogStore {
   }
   private async refreshOnce(apiKey?: string): Promise<ConfiguredCatalogModel[]> {
     const generation = this.generation;
+    const scope = this.activateScope(apiKey);
     const models = await this.discoverModels(apiKey);
     if (generation !== this.generation) return this.currentModels;
-    const promptCapabilities = this.discoveredCapabilities;
-    const sources = projectCatalog(models, promptCapabilities);
+    const effectiveCapabilities = this.capabilitiesByScope.get(scope) ?? { audio: false, embeddedContext: false };
+    this.capabilitiesByScope.delete(scope);
+    const sources = projectCatalog(models, effectiveCapabilities);
     const settings = this.latestSettings ?? { defaults: {}, models: {} };
     const registered = this.project(sources, settings);
     writeJsonAtomic(this.cachePath, {
@@ -355,7 +359,7 @@ export class CatalogStore {
       discoveredAt: new Date().toISOString(),
       ...(this.credentialRouting && this.activeScope ? { account: this.activeScope } : {}),
       models,
-      ...(promptCapabilities ? { promptCapabilities } : {}),
+      promptCapabilities: effectiveCapabilities,
     });
     // The cache now belongs to the current account, so a later read may use it.
     this.cacheQuarantined = false;

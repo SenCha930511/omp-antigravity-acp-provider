@@ -34,6 +34,7 @@ import {
 } from "./session-state.ts";
 
 const DEFAULT_OPERATION_TIMEOUT_MS = 120_000;
+const DEFAULT_STEER_TIMEOUT_MS = 120_000;
 export const SUPERSEDED_SESSION_CLOSE_TIMEOUT_MS = 1_500;
 
 /**
@@ -94,6 +95,8 @@ export interface AntigravityConnectionOptions extends AntigravityProcessOptions 
 	promptIdleTimeoutMs?: number;
 	/** No inbound progress while a tool/permission is outstanding (default 60 minutes). */
 	promptWorkIdleTimeoutMs?: number;
+	/** Maximum wait for agy to adopt a mid-turn steer (default 120 seconds). */
+	steerTimeoutMs?: number;
 	maxFrameBytes?: number;
 	sharedDaemon?: SharedDaemonClientOptions;
 }
@@ -101,15 +104,18 @@ export interface AntigravityConnectionOptions extends AntigravityProcessOptions 
 export class AntigravityAcpConnection {
 	readonly process: AntigravityTransport;
 	readonly initialized: Promise<InitializeResponse>;
+	readonly maxFrameBytes: number;
 	private readonly connection: ClientConnection;
 	private readonly operationTimeoutMs: number;
+	private readonly steerTimeoutMs: number;
 	private readonly promptIdleTimeoutMs: number;
 	private readonly promptWorkIdleTimeoutMs: number;
 	private readonly watchdogs = new Map<string, PromptWatchdog>();
 	private readonly exhaustion = new Map<string, ResourceExhaustionTracker>();
-	// Per session: the running prompt's settlement, and a steer agy adopted.
-	private readonly runningPrompts = new Map<string, Promise<void>>();
+	// Per session: running prompt adoption signal, active steer, and serialization queue.
+	private readonly runningPrompts = new Map<string, Promise<boolean>>();
 	private readonly steers = new Map<string, Promise<PromptResponse>>();
+	private readonly steerQueues = new Map<string, Promise<void>>();
 	private readonly protocolFailure: Promise<never>;
 	private readonly processFailure: Promise<never>;
 	private readonly sessions = new Map<string, SessionState>();
@@ -122,11 +128,13 @@ export class AntigravityAcpConnection {
 	constructor(options: AntigravityConnectionOptions) {
 		this.handlers = options.handlers ?? {};
 		this.operationTimeoutMs = options.operationTimeoutMs ?? DEFAULT_OPERATION_TIMEOUT_MS;
+		this.steerTimeoutMs = options.steerTimeoutMs ?? DEFAULT_STEER_TIMEOUT_MS;
 		this.promptIdleTimeoutMs = options.promptIdleTimeoutMs ?? 10 * 60_000;
 		this.promptWorkIdleTimeoutMs = options.promptWorkIdleTimeoutMs ?? 60 * 60_000;
 		// Validate before spawning a process, including programmatic timeout overrides.
 		new PromptWatchdog(this.promptIdleTimeoutMs, this.promptWorkIdleTimeoutMs, () => undefined).dispose();
-		validateMaxFrameBytes(options.maxFrameBytes ?? DEFAULT_MAX_FRAME_BYTES);
+		this.maxFrameBytes = options.maxFrameBytes ?? DEFAULT_MAX_FRAME_BYTES;
+		validateMaxFrameBytes(this.maxFrameBytes);
 		this.process = options.sharedDaemon
 			? new SharedDaemonTransport(options, options.sharedDaemon)
 			: new AntigravityProcess(options);
@@ -450,17 +458,53 @@ export class AntigravityAcpConnection {
 	 * keeps waiting through it, so tool-result media can precede its reply.
 	 */
 	async steer(request: PromptRequest): Promise<void> {
-		const running = this.runningPrompts.get(request.sessionId);
+		const sessionId = request.sessionId;
+		if (!this.runningPrompts.has(sessionId)) {
+			throw new AntigravityAcpError("invalid_input", "No ACP prompt is running for this session to steer");
+		}
+		// Serialize concurrent steers (e.g. parallel media tool calls) so each waits
+		// for the previous steer to be adopted instead of dropping attachments.
+		const previous = this.steerQueues.get(sessionId) ?? Promise.resolve();
+		const run = previous.catch(() => undefined).then(() => this.sendSteer(request));
+		const tail = run.catch(() => undefined);
+		this.steerQueues.set(sessionId, tail);
+		try {
+			await run;
+		} finally {
+			if (this.steerQueues.get(sessionId) === tail) this.steerQueues.delete(sessionId);
+		}
+	}
+
+	private async sendSteer(request: PromptRequest): Promise<void> {
+		const sessionId = request.sessionId;
+		const running = this.runningPrompts.get(sessionId);
 		if (!running) throw new AntigravityAcpError("invalid_input", "No ACP prompt is running for this session to steer");
-		if (this.steers.has(request.sessionId)) throw new AntigravityAcpError("invalid_input", "An ACP steer is already pending for this session");
+		if (this.steers.has(sessionId)) throw new AntigravityAcpError("invalid_input", "An ACP steer is already pending for this session");
 		const pending = this.connection.agent.request(methods.agent.session.prompt, request).catch((error: unknown) => { throw classifyError(error); });
-		this.steers.set(request.sessionId, pending);
+		this.steers.set(sessionId, pending);
 		const rejected = pending.then(() => new Promise<never>(() => undefined), (error: unknown) => {
-			if (this.steers.get(request.sessionId) === pending) this.steers.delete(request.sessionId);
+			if (this.steers.get(sessionId) === pending) this.steers.delete(sessionId);
 			throw error;
 		});
 		void rejected.catch(() => undefined);
-		await Promise.race([running, rejected]);
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const timedOut = new Promise<never>((_resolve, reject) => {
+			timer = setTimeout(() => {
+				if (this.steers.get(sessionId) === pending) this.steers.delete(sessionId);
+				void this.cancel(sessionId).catch(() => undefined);
+				reject(new AntigravityAcpError("timeout", `Antigravity ACP steer was not accepted within ${this.steerTimeoutMs}ms`));
+			}, this.steerTimeoutMs);
+			timer.unref?.();
+		});
+		try {
+			const adopted = await Promise.race([running, rejected, timedOut]);
+			if (!adopted) {
+				if (this.steers.get(sessionId) === pending) this.steers.delete(sessionId);
+				throw new AntigravityAcpError("protocol", "ACP prompt ended before accepting the steer");
+			}
+		} finally {
+			if (timer) clearTimeout(timer);
+		}
 	}
 
 	async prompt(request: PromptRequest, signal?: AbortSignal): Promise<PromptResponse> {
@@ -710,7 +754,7 @@ export class AntigravityAcpConnection {
 		});
 		this.exhaustion.set(request.sessionId, exhaustion);
 		const unsubscribeStderr = this.process.onStderrLine?.((line) => exhaustion.noteStderrLine(line));
-		let running = Promise.withResolvers<void>();
+		let running = Promise.withResolvers<boolean>();
 		this.runningPrompts.set(request.sessionId, running.promise);
 		watchdog.arm();
 		try {
@@ -723,16 +767,18 @@ export class AntigravityAcpConnection {
 			for (let steer = this.steers.get(request.sessionId); steer; steer = this.steers.get(request.sessionId)) {
 				this.steers.delete(request.sessionId);
 				const settled = running;
-				running = Promise.withResolvers<void>();
+				running = Promise.withResolvers<boolean>();
 				this.runningPrompts.set(request.sessionId, running.promise);
-				settled.resolve();
-				response = await Promise.race([steer, this.protocolFailure, this.processFailure, stalled]);
+				settled.resolve(true);
+				const next = await Promise.race([steer, this.protocolFailure, this.processFailure, stalled]);
+				response = mergeSteeredResponse(response, next);
 			}
 			return response;
 		} finally {
-			running.resolve();
+			running.resolve(false);
 			this.runningPrompts.delete(request.sessionId);
 			this.steers.delete(request.sessionId);
+			this.steerQueues.delete(request.sessionId);
 			unsubscribeStderr?.();
 			exhaustion.dispose();
 			this.exhaustion.delete(request.sessionId);
@@ -762,6 +808,29 @@ export class AntigravityAcpConnection {
 			if (timer) clearTimeout(timer);
 		}
 	}
+}
+
+function mergeSteeredResponse(earlier: PromptResponse, later: PromptResponse): PromptResponse {
+	if (!earlier.usage) return later;
+	if (!later.usage) return { ...later, usage: earlier.usage };
+	const sum = (a?: number | null, b?: number | null) => a == null && b == null ? undefined : (a ?? 0) + (b ?? 0);
+	const usage = {
+		...earlier.usage,
+		...later.usage,
+		...(sum(earlier.usage.inputTokens, later.usage.inputTokens) !== undefined
+			? { inputTokens: sum(earlier.usage.inputTokens, later.usage.inputTokens)! } : {}),
+		...(sum(earlier.usage.outputTokens, later.usage.outputTokens) !== undefined
+			? { outputTokens: sum(earlier.usage.outputTokens, later.usage.outputTokens)! } : {}),
+		...(sum(earlier.usage.cachedReadTokens, later.usage.cachedReadTokens) !== undefined
+			? { cachedReadTokens: sum(earlier.usage.cachedReadTokens, later.usage.cachedReadTokens)! } : {}),
+		...(sum(earlier.usage.cachedWriteTokens, later.usage.cachedWriteTokens) !== undefined
+			? { cachedWriteTokens: sum(earlier.usage.cachedWriteTokens, later.usage.cachedWriteTokens)! } : {}),
+		...(sum(earlier.usage.thoughtTokens, later.usage.thoughtTokens) !== undefined
+			? { thoughtTokens: sum(earlier.usage.thoughtTokens, later.usage.thoughtTokens)! } : {}),
+		...(sum(earlier.usage.totalTokens, later.usage.totalTokens) !== undefined
+			? { totalTokens: sum(earlier.usage.totalTokens, later.usage.totalTokens)! } : {}),
+	};
+	return { ...later, usage };
 }
 
 function classifyError(error: unknown): Error {

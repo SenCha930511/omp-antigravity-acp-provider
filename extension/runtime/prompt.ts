@@ -12,7 +12,16 @@ import {
   projectColdRebuildReason, projectForkFallbackReason, type ColdRebuildAttribution,
   type ColdStartReason, type ForkFallbackReason, type MainRebuildReason,
 } from "./rebuild-diagnostic.ts";
-import { NO_MEDIA, isMediaAttachmentBlock, isOmpMediaBlock, mediaPayloadChars, mediaPromptBlock, type MediaSupport } from "./media.ts";
+import {
+  DEFAULT_MAX_VIDEO_FRAME_BYTES,
+  NO_MEDIA,
+  VIDEO_FRAME_ENVELOPE_RESERVE_BYTES,
+  isMediaAttachmentBlock,
+  isOmpMediaBlock,
+  mediaPayloadChars,
+  mediaPromptBlock,
+  type MediaSupport,
+} from "./media.ts";
 
 export interface TransferBlock {
   type: string;
@@ -870,7 +879,6 @@ export function buildPromptParts(context: TransferContext, fresh: boolean, unsee
     artifactsDir?: string;
   } = {}, retryResend = false): PromptParts {
   const media = limits.media ?? NO_MEDIA;
-  const mediaOptions = limits.artifactsDir ? { artifactsDir: limits.artifactsDir } : undefined;
   // catalog-store attaches ompContextPolicy to discovered models; re-resolution
   // is only needed for partial input in tests and standalone callers.
   const policy = limits.policy;
@@ -912,6 +920,13 @@ export function buildPromptParts(context: TransferContext, fresh: boolean, unsee
   const guidance = (fresh || limits.reapplyInstructions === true) && !limits.sessionRouting ? limits.sessionGuidance ?? "" : "";
   const deliveryBlocks = limits.deliveryBlocks ?? [];
   checkStepTextBytes(Buffer.byteLength(instructions, "utf8"));
+  const transferBudget = historyBudget(undefined, process.env, options.maxTransferBytes);
+  // Keep video reads bounded by the smaller of transfer budget and ACP frame cap.
+  let remainingVideoEncodedBytes = Math.max(0, Math.min(transferBudget, DEFAULT_MAX_VIDEO_FRAME_BYTES) - VIDEO_FRAME_ENVELOPE_RESERVE_BYTES);
+  const consumeVideoBudget = (block: TransferBlock): void => {
+    const chars = mediaPayloadChars(block);
+    if (chars > 0) remainingVideoEncodedBytes = Math.max(0, remainingVideoEncodedBytes - chars);
+  };
   const instructionParts = [instructions, guidance].filter(Boolean);
   const instructionsText = instructionParts.length ? `# OMP session instructions\n\n${instructionParts.join("\n\n")}` : "";
   const instructionsBlock: TransferBlock | undefined = instructionsText ? {
@@ -919,6 +934,7 @@ export function buildPromptParts(context: TransferContext, fresh: boolean, unsee
     resource: { uri: "urn:omp:antigravity-acp:instructions", mimeType: "text/markdown", text: instructionsText },
   } : undefined;
   if (instructionsBlock) checkStepTextBytes(promptTextBytes([instructionsBlock]));
+  for (const block of deliveryBlocks) consumeVideoBudget(block);
   const recordItems: RecordItem[] = [];
   const images: TransferBlock[] = [];
   let activeContextReminder: string | undefined;
@@ -934,6 +950,80 @@ export function buildPromptParts(context: TransferContext, fresh: boolean, unsee
       }
     }
   }
+  const reminderBlocks: TransferBlock[] = activeContextReminder
+    ? [{ type: "text", text: `${ACTIVE_CONTEXT_HEADER}${activeContextReminder}` }]
+    : [];
+  let tailBlocks: TransferBlock[] = [];
+  let requestSeedSteps: TransferBlock[][] = [];
+  if (!fresh && start > latest) {
+    const continuationText = kind === "ephemeral"
+      ? "\n\n# Continue the active OMP request\n\n" +
+        "The new context/tool results above belong to the side question already received in this session. " +
+        "Answer that side question from those results. Do not answer historical user requests or replay a tool call from history. " +
+        EPHEMERAL_NO_TOOLS_TEXT
+      : "\n\n# Continue the active OMP request\n\n" +
+        "The new context/tool results above belong to the user request already received in this session. " +
+        "Finish that request from those results. Do not answer historical user requests or repeat a tool call merely because it appears in history; " +
+        "make any new tool calls, including another omp_task, that the active request still requires.";
+    const continuation = { type: "text", text: retryResend
+      ? retryRequestText(messages[latest]!.content, kind)
+      : continuationText };
+    tailBlocks.push(...reminderBlocks, ...deliveryBlocks, continuation);
+  } else {
+    // Official ACP merges following text into an embedded-resource string with
+    // a space. Explicit newlines/labels must survive that conversion; role
+    // fields inside the history JSON do not create actual API message roles.
+    const inProgress = end > latest;
+    const boundary: TransferBlock = { type: "text", text: "\n\n# Current OMP user request\n\n" + requestGuidance(inProgress, kind) };
+    const content = messages[latest]!.content;
+    // Resolve latest media first so the active request gets budget priority over older history clips.
+    const latestBlocks: TransferBlock[] = typeof content === "string" ? [{ type: "text", text: content }]
+      : content.some(isOmpMediaBlock) ? content.map(block => {
+        if (!isOmpMediaBlock(block)) {
+          consumeVideoBudget(block);
+          return block;
+        }
+        const converted = mediaPromptBlock(block, media, {
+          ...(limits.artifactsDir ? { artifactsDir: limits.artifactsDir } : {}),
+          maxEncodedBytes: remainingVideoEncodedBytes,
+        });
+        consumeVideoBudget(converted);
+        return converted;
+      })
+      : content;
+    const normalTail: TransferBlock[] = [...reminderBlocks, ...deliveryBlocks, boundary, ...latestBlocks];
+    if (promptTextBytes(normalTail) > ACP_STEP_TEXT_BYTES) {
+      const split = splitOversizedRequest(latestBlocks, inProgress, kind, [...reminderBlocks, ...deliveryBlocks]);
+      requestSeedSteps = split.seedSteps;
+      tailBlocks = split.tailBlocks;
+    } else {
+      tailBlocks = normalTail;
+    }
+  }
+  // Reserve media budget newest-to-oldest so older clips degrade to preview before starving newer ones.
+  const resolvedMediaByIndex = new Map<number, Map<number, TransferBlock>>();
+  for (let index = end - 1; index >= start; index--) {
+    const message = messages[index]!;
+    if (index === latest || index === activeReminderIndex || message.role === "system") continue;
+    const rawContent = isPrunedToolResult(message) ? prunedToolContent(message.content) : message.content;
+    if (typeof rawContent === "string") continue;
+    const filtered = rawContent.filter(block => ["text", "toolCall", "image", "audio", "video"].includes(block.type));
+    const resolved = new Map<number, TransferBlock>();
+    for (let j = filtered.length - 1; j >= 0; j--) {
+      const block = filtered[j]!;
+      if (block.type === "image") {
+        consumeVideoBudget({ type: "image", data: block.data, mimeType: block.mimeType });
+      } else if (isOmpMediaBlock(block)) {
+        const converted = mediaPromptBlock(block, media, {
+          ...(limits.artifactsDir ? { artifactsDir: limits.artifactsDir } : {}),
+          maxEncodedBytes: remainingVideoEncodedBytes,
+        });
+        consumeVideoBudget(converted);
+        resolved.set(j, converted);
+      }
+    }
+    if (resolved.size) resolvedMediaByIndex.set(index, resolved);
+  }
   for (let index = start; index < end; index++) {
     const message = messages[index]!;
     if (index === latest || index === activeReminderIndex || message.role === "system") continue;
@@ -944,14 +1034,15 @@ export function buildPromptParts(context: TransferContext, fresh: boolean, unsee
     if (typeof rawContent === "string") {
       content = rawContent;
     } else {
+      const resolved = resolvedMediaByIndex.get(index);
       const mapped = rawContent
         .filter(block => ["text", "toolCall", "image", "audio", "video"].includes(block.type))
-        .map(block => {
+        .map((block, j) => {
           // Media rides beside the history JSON as a labelled pair; a model
           // that cannot take it gets a placeholder.
           const attached: TransferBlock | undefined = block.type === "image"
             ? { type: "image", data: block.data, mimeType: block.mimeType }
-            : isOmpMediaBlock(block) ? mediaPromptBlock(block, media, mediaOptions) : undefined;
+            : isOmpMediaBlock(block) ? resolved?.get(j) : undefined;
           if (attached?.type === "text") return attached;
           if (attached) {
             const mediaKind = attached.type === "resource" ? "video" : attached.type;
@@ -981,45 +1072,6 @@ export function buildPromptParts(context: TransferContext, fresh: boolean, unsee
       content,
     };
     recordItems.push(...historyRecordItems(record, recordImages, recordImageAttachments, framing));
-  }
-  const reminderBlocks: TransferBlock[] = activeContextReminder
-    ? [{ type: "text", text: `${ACTIVE_CONTEXT_HEADER}${activeContextReminder}` }]
-    : [];
-  let tailBlocks: TransferBlock[] = [];
-  let requestSeedSteps: TransferBlock[][] = [];
-  if (!fresh && start > latest) {
-    const continuationText = kind === "ephemeral"
-      ? "\n\n# Continue the active OMP request\n\n" +
-        "The new context/tool results above belong to the side question already received in this session. " +
-        "Answer that side question from those results. Do not answer historical user requests or replay a tool call from history. " +
-        EPHEMERAL_NO_TOOLS_TEXT
-      : "\n\n# Continue the active OMP request\n\n" +
-        "The new context/tool results above belong to the user request already received in this session. " +
-        "Finish that request from those results. Do not answer historical user requests or repeat a tool call merely because it appears in history; " +
-        "make any new tool calls, including another omp_task, that the active request still requires.";
-    const continuation = { type: "text", text: retryResend
-      ? retryRequestText(messages[latest]!.content, kind)
-      : continuationText };
-    tailBlocks.push(...reminderBlocks, ...deliveryBlocks, continuation);
-  } else {
-    // Official ACP merges following text into an embedded-resource string with
-    // a space. Explicit newlines/labels must survive that conversion; role
-    // fields inside the history JSON do not create actual API message roles.
-    const inProgress = end > latest;
-    const boundary: TransferBlock = { type: "text", text: "\n\n# Current OMP user request\n\n" + requestGuidance(inProgress, kind) };
-    const content = messages[latest]!.content;
-    // Blocks are consumed read-only; shallow copies only churn the hot path.
-    const latestBlocks: TransferBlock[] = typeof content === "string" ? [{ type: "text", text: content }]
-      : content.some(isOmpMediaBlock) ? content.map(block => isOmpMediaBlock(block) ? mediaPromptBlock(block, media, mediaOptions) : block)
-      : content;
-    const normalTail: TransferBlock[] = [...reminderBlocks, ...deliveryBlocks, boundary, ...latestBlocks];
-    if (promptTextBytes(normalTail) > ACP_STEP_TEXT_BYTES) {
-      const split = splitOversizedRequest(latestBlocks, inProgress, kind, [...reminderBlocks, ...deliveryBlocks]);
-      requestSeedSteps = split.seedSteps;
-      tailBlocks = split.tailBlocks;
-    } else {
-      tailBlocks = normalTail;
-    }
   }
   // Reject oversized latest text before allocating its JSON wire copy too.
   checkStepTextBytes(promptTextBytes(tailBlocks));
@@ -1069,12 +1121,14 @@ export function buildPromptParts(context: TransferContext, fresh: boolean, unsee
     let stepImages = 0;
     for (const block of step) {
       if (block.type === "text") text += block.text ?? "";
-      else if (block.type === "resource" && block.resource) text += block.resource.text ?? "";
-      else if (block.type === "image") stepImages++;
+      else if (block.type === "resource" && block.resource) {
+        if (block.resource.blob) stepImages++;
+        else text += block.resource.text ?? "";
+      } else if (block.type === "image" || block.type === "audio") stepImages++;
     }
     estimatedTokens += estimateTransferTokens(text, stepImages, Buffer.byteLength(text, "utf8"));
   }
-  const budget = historyBudget(undefined, process.env, options.maxTransferBytes);
+  const budget = transferBudget;
   if (bytes > budget) throw new Error(`Request payload too large (413): local ACP transfer needs ${bytes} bytes; budget is ${budget}. Use OMP /compact or raise maxTransferBytes. No history was silently truncated.`);
   if (estimatedTokens > options.inputTokenBudget) throw new Error(`Maximum context length exceeded: local ACP estimate is ${estimatedTokens} tokens; input budget is ${options.inputTokenBudget}. Use OMP /compact. This is a heuristic estimate, not a server token count. No history was silently truncated.`);
   const estimatedContextTokens = limits.estimatedContextTokens ?? estimateContextTokens(context);
