@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { TurnAnchor } from "./runtime/history-boundary.ts";
 import type { ImageHistoryCheckpoint } from "./runtime/image-history.ts";
-import { MAX_PRUNED_HISTORY_RECORDS, type PrunedHistoryRecord } from "./runtime/pruned-history.ts";
+import { MAX_ASSISTANT_TOOL_CALLS, MAX_PRUNED_HISTORY_RECORDS, type PrunedHistoryRecord } from "./runtime/pruned-history.ts";
 import type { SavedBranchHistory } from "./session-store.ts";
 
 type ImageRecord = ImageHistoryCheckpoint["records"][number];
@@ -19,8 +19,16 @@ export function digest(value: unknown): value is string {
 
 function validPruned(record: PrunedHistoryRecord): boolean {
   if (!record || !digest(record.digest) || typeof record.role !== "string") return false;
-  const tool = record.tool;
-  if (tool === undefined) return Object.keys(record).length === 2;
+  const { tool, assistant } = record;
+  if (tool === undefined && assistant === undefined) return Object.keys(record).length === 2;
+  if (assistant !== undefined) {
+    if (record.role !== "assistant" || tool !== undefined || Object.keys(record).length !== 3) return false;
+    if (!assistant || typeof assistant !== "object" || Array.isArray(assistant) ||
+        Object.keys(assistant).length !== 2 || !digest(assistant.shape) ||
+        !Array.isArray(assistant.calls) || assistant.calls.length > MAX_ASSISTANT_TOOL_CALLS) return false;
+    return assistant.calls.every(call => !!call && typeof call === "object" && !Array.isArray(call) &&
+      Object.keys(call).length === 2 && digest(call.digest) && digest(call.shell));
+  }
   return Object.keys(record).length === 3 && (record.role === "toolResult" && !!tool && Object.keys(tool).length === 3 && typeof tool.toolCallId === "string" &&
     !!tool.toolCallId && typeof tool.toolName === "string" && !!tool.toolName && typeof tool.isError === "boolean");
 }
@@ -41,7 +49,8 @@ function validImage(record: ImageRecord): boolean {
 // A fixed field order makes object insertion order immaterial. Each slot is
 // serialized once, even when shared by every checkpoint of a long branch.
 const fields = ["digest", "role", "tool", "toolCallId", "toolName", "isError", "images", "positions", "digests",
-  "ordinals", "stripped", "emptied", "marked", "priorOmitted", "baseStripped"];
+  "ordinals", "stripped", "emptied", "marked", "priorOmitted", "baseStripped",
+  "assistant", "shape", "calls", "shell"];
 class ProofSequence<T extends object> {
   private readonly encoded = new WeakMap<T, string>();
   private readonly prefix: string[] = [];
@@ -143,7 +152,11 @@ export function decodeHistory(history: StoredHistory, count: number): SavedBranc
     const pruned = pruning.restore(n, ref.version, ref.prunedDigest);
     const images = layouts.restore(n, ref.version, ref.imageDigest);
     return {
-      ...(pruned && { pruned: { records: pruned, hasToolResults: pruned.some(record => record.role === "toolResult") } }),
+      ...(pruned && { pruned: {
+        records: pruned,
+        hasToolResults: pruned.some(record => record.role === "toolResult"),
+        hasAssistantRewrites: pruned.some(record => record.assistant !== undefined),
+      } }),
       ...(images && images.reduce((sum, record) => sum + (record.images?.positions.length ?? 0), 0) <= 256 && { images: { records: images } }),
     };
   }

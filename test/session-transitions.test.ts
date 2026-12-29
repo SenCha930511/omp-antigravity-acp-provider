@@ -1191,7 +1191,7 @@ test("a non-pruning rewrite rebuilds once and traces only the first mismatching 
       routeKind: "main", reason: "prefix-mismatch", previousCount: 4, incomingCount: 6, restored: false,
       checkpointAvailable: true, firstMismatch: {
         index: 2, expectedRole: "toolResult", actualRole: "toolResult",
-        toolName: "read", hasPrunedAt: false, reason: "missing-pruned-at",
+        toolName: "read", hasRewriteMarker: false, reason: "missing-rewrite-marker",
       },
     };
     assert.deepEqual(JSON.parse(traces[0]), event);

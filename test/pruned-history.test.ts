@@ -2,30 +2,39 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
 
+import { assistantRewriteProof } from "../extension/runtime/history-boundary.ts";
 import {
 	capturePrunedHistoryCheckpoint,
+	isAssistantRewriteMatch,
 	isHistorySystemMessage,
 	isPlainHistoryMessage,
-	isPrunedToolResultMatch,
+	isToolResultRewriteMatch,
 	matchPrunedHistoryCheckpoint,
+	type AssistantRewriteProofProvider,
 	type PrunedHistoryMessage,
 } from "../extension/runtime/pruned-history.ts";
 
 interface Message extends PrunedHistoryMessage {
-	readonly content?: unknown;
 	readonly details?: unknown;
 }
 
 const result = { role: "toolResult", toolCallId: "private-call-id", toolName: "read", content: "old output" };
 const user = { role: "user", content: "question" };
 const system = { role: "system", content: "old delta" };
+const text = (value: string) => ({ type: "text", text: value });
+const call = (argumentsValue: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({
+	type: "toolCall", id: "call-1", name: "bash", arguments: argumentsValue, ...extra,
+});
+const assistant = (content: readonly unknown[], marker: Record<string, unknown> = {}) => ({
+	role: "assistant", provider: "acp", model: "flash", content, ...marker,
+});
 
 function fingerprint({ role, content, toolCallId, toolName, isError }: Message): string {
 	return createHash("sha256").update(JSON.stringify({ role, content, toolCallId, toolName, isError })).digest("hex");
 }
 
-function checkpoint(messages: readonly Message[]) {
-	const captured = capturePrunedHistoryCheckpoint(messages, fingerprint);
+function checkpoint(messages: readonly Message[], assistantProof?: AssistantRewriteProofProvider) {
+	const captured = capturePrunedHistoryCheckpoint(messages, fingerprint, assistantProof ? { assistantProof } : undefined);
 	assert.ok(captured);
 	return captured;
 }
@@ -33,7 +42,9 @@ function checkpoint(messages: readonly Message[]) {
 test("exact messages and marker-only changes match without a prune rebase", () => {
 	const saved = checkpoint([user, result]);
 	assert.equal(saved.hasToolResults, true);
+	assert.equal(saved.hasAssistantRewrites, false);
 	assert.equal(checkpoint([user]).hasToolResults, false);
+	assert.equal(checkpoint([user]).hasAssistantRewrites, false);
 	assert.deepEqual(matchPrunedHistoryCheckpoint(saved, [{ ...user }, { ...result, prunedAt: 9 }], fingerprint), {
 		kind: "unchanged",
 	});
@@ -47,38 +58,88 @@ test("finite markers allow one or more changes with the same Boolean tool identi
 		{ ...result, isError: 0, content: "short", prunedAt: 0 },
 		user,
 		failing,
-	], fingerprint), { kind: "matched", prunedIndices: [0] });
+	], fingerprint), { kind: "matched", rewrittenIndices: [0] });
 	assert.deepEqual(matchPrunedHistoryCheckpoint(saved, [
 		{ ...result, isError: null, content: "short", prunedAt: 0 },
 		user,
 		{ ...failing, isError: "truthy", content: "short", prunedAt: -7.5 },
-	], fingerprint), { kind: "matched", prunedIndices: [0, 2] });
+	], fingerprint), { kind: "matched", rewrittenIndices: [0, 2] });
+});
+
+test("compacted results and collapsed tool exchanges accept one-way tool-result rewrites", () => {
+	const compacted = { ...result, content: "summary", compactedAt: 0 };
+	const collapsed = { ...result, content: "[tool exchange collapsed]", collapsedStub: true, shakeRewriteAt: 3 };
+	const saved = checkpoint([result, result, result]);
+	assert.equal(isToolResultRewriteMatch(saved.records[0]!, compacted), true);
+	assert.equal(isToolResultRewriteMatch(saved.records[0]!, collapsed), true);
+	assert.deepEqual(matchPrunedHistoryCheckpoint(saved, [compacted, result, collapsed], fingerprint), {
+		kind: "matched", rewrittenIndices: [0, 2],
+	});
+	assert.deepEqual(matchPrunedHistoryCheckpoint(saved, [result, { ...result, content: "summary", compactedAt: 5 }, result], fingerprint), {
+		kind: "matched", rewrittenIndices: [1],
+	});
 });
 
 test("missing and nonfinite markers cannot authorize a rewritten tool result", () => {
 	const saved = checkpoint([result]);
 	for (const prunedAt of [undefined, NaN, Infinity, -Infinity, "12", null, true]) {
 		const edited = { ...result, content: "arbitrarily rewritten", prunedAt };
-		assert.equal(isPrunedToolResultMatch(saved.records[0]!, edited), false);
+		assert.equal(isToolResultRewriteMatch(saved.records[0]!, edited), false);
 		assert.deepEqual(matchPrunedHistoryCheckpoint(saved, [edited], fingerprint), {
 			kind: "mismatch",
 			firstMismatch: {
 				index: 0, expectedRole: "toolResult", actualRole: "toolResult", toolName: "read",
-				hasPrunedAt: false, reason: "missing-pruned-at",
+				hasRewriteMarker: false, reason: "missing-rewrite-marker",
 			},
 		});
+	}
+});
+
+test("missing, nonfinite, or partial markers cannot authorize compaction or collapse", () => {
+	const saved = checkpoint([result]);
+	const edited = { ...result, content: "rewritten" };
+	for (const marker of [
+		{ compactedAt: undefined }, { compactedAt: NaN }, { compactedAt: Infinity }, { compactedAt: -Infinity },
+		{ compactedAt: "12" }, { compactedAt: null }, { compactedAt: true },
+		{ collapsedStub: true }, { collapsedStub: true, shakeRewriteAt: undefined },
+		{ collapsedStub: true, shakeRewriteAt: NaN }, { collapsedStub: true, shakeRewriteAt: Infinity },
+		{ collapsedStub: true, shakeRewriteAt: "3" }, { collapsedStub: 1, shakeRewriteAt: 3 },
+		{ collapsedStub: false, shakeRewriteAt: 3 }, { shakeRewriteAt: 3 },
+	]) {
+		const marked = { ...edited, ...marker };
+		assert.equal(isToolResultRewriteMatch(saved.records[0]!, marked), false);
+		assert.deepEqual(matchPrunedHistoryCheckpoint(saved, [marked], fingerprint), {
+			kind: "mismatch",
+			firstMismatch: {
+				index: 0, expectedRole: "toolResult", actualRole: "toolResult", toolName: "read",
+				hasRewriteMarker: false, reason: "missing-rewrite-marker",
+			},
+		});
+	}
+});
+
+test("compacted and collapsed results cannot change tool identity", () => {
+	const saved = checkpoint([result]);
+	for (const marker of [{ compactedAt: 4 }, { collapsedStub: true, shakeRewriteAt: 4 }]) {
+		const marked = { ...result, content: "short", ...marker };
+		for (const changed of [{ toolCallId: "different" }, { toolCallId: undefined }, { toolName: "grep" }, { isError: 1 }]) {
+			const proof = matchPrunedHistoryCheckpoint(saved, [{ ...marked, ...changed }], fingerprint);
+			assert.equal(proof.kind, "mismatch");
+			assert.equal(proof.firstMismatch.reason, "tool-identity-mismatch");
+			assert.equal(proof.firstMismatch.hasRewriteMarker, true);
+		}
 	}
 });
 
 test("a marked tool result cannot change its call ID, tool name, or Boolean error state", () => {
 	const saved = checkpoint([result]);
 	const edited = { ...result, content: "short", prunedAt: 4 };
-	assert.equal(isPrunedToolResultMatch(saved.records[0]!, edited), true);
+	assert.equal(isToolResultRewriteMatch(saved.records[0]!, edited), true);
 	for (const changed of [{ toolCallId: "different" }, { toolCallId: undefined }, { toolName: "grep" }, { isError: 1 }]) {
 		const proof = matchPrunedHistoryCheckpoint(saved, [{ ...edited, ...changed }], fingerprint);
 		assert.equal(proof.kind, "mismatch");
 		assert.equal(proof.firstMismatch.reason, "tool-identity-mismatch");
-		assert.equal(proof.firstMismatch.hasPrunedAt, true);
+		assert.equal(proof.firstMismatch.hasRewriteMarker, true);
 	}
 });
 
@@ -93,9 +154,62 @@ test("a tool result without a complete original identity is exact-match only", (
 		assert.equal(saved.hasToolResults, true);
 		assert.deepEqual(matchPrunedHistoryCheckpoint(saved, [incomplete], fingerprint), { kind: "unchanged" });
 		const marked = { ...incomplete, content: "short", prunedAt: 4 };
-		assert.equal(isPrunedToolResultMatch(saved.records[0]!, marked), false);
+		assert.equal(isToolResultRewriteMatch(saved.records[0]!, marked), false);
 		assert.equal(matchPrunedHistoryCheckpoint(saved, [marked], fingerprint).kind, "mismatch");
 	}
+});
+
+test("assistant rewrite proofs accept thinking stripping and collapsed calls with a shake marker", () => {
+	const originalCall = call({ command: "npm test" }, { rawBlock: "raw", thoughtSignature: "sig" });
+	const original = assistant([{ type: "thinking", thinking: "private" }, text("running"), originalCall]);
+	const saved = checkpoint([user, original], assistantRewriteProof);
+	assert.equal(saved.hasAssistantRewrites, true);
+	assert.equal(saved.records[1]!.assistant!.calls.length, 1);
+	assert.deepEqual(Object.keys(saved.records[1]!.assistant!.calls[0]!), ["digest", "shell"]);
+	const options = { assistantProof: assistantRewriteProof };
+	const stripped = { ...original, content: [text("running"), originalCall], shakeRewriteAt: 0 };
+	assert.deepEqual(matchPrunedHistoryCheckpoint(saved, [user, stripped], fingerprint, options), {
+		kind: "matched", rewrittenIndices: [1],
+	});
+	const collapsed = { ...original, content: [text("running"), call({})], shakeRewriteAt: 2 };
+	assert.deepEqual(matchPrunedHistoryCheckpoint(saved, [user, collapsed], fingerprint, options), {
+		kind: "matched", rewrittenIndices: [1],
+	});
+});
+
+test("assistant rewrite proofs reject shape, shell, marker, and proof failures", () => {
+	const originalCall = call({ command: "npm test" }, { rawBlock: "raw", thoughtSignature: "sig" });
+	const original = assistant([{ type: "thinking", thinking: "private" }, text("running"), originalCall]);
+	const saved = checkpoint([original], assistantRewriteProof);
+	const options = { assistantProof: assistantRewriteProof };
+	const matches = (message: PrunedHistoryMessage) =>
+		matchPrunedHistoryCheckpoint(saved, [message], fingerprint, options);
+
+	for (const edited of [
+		{ ...original, content: [text("edited"), originalCall], shakeRewriteAt: 1 },
+		{ ...original, content: [text("running"), call({ command: "other" }, { rawBlock: "raw", thoughtSignature: "sig" })], shakeRewriteAt: 1 },
+		{ ...original, content: [text("running"), call({}, { namespace: "other" })], shakeRewriteAt: 1 },
+		{ ...original, content: [text("running"), { ...originalCall, id: "other" }], shakeRewriteAt: 1 },
+	]) {
+		const proof = matches(edited);
+		assert.equal(proof.kind, "mismatch");
+		assert.equal(proof.firstMismatch.reason, "digest-mismatch");
+	}
+	const stripped = { ...original, content: [text("running"), originalCall] };
+	for (const shakeRewriteAt of [undefined, NaN, Infinity, -Infinity, "1", null, true]) {
+		const proof = matches({ ...stripped, shakeRewriteAt });
+		assert.equal(proof.kind, "mismatch");
+		assert.deepEqual(proof.firstMismatch, {
+			index: 0, expectedRole: "assistant", actualRole: "assistant", hasRewriteMarker: false, reason: "digest-mismatch",
+		});
+	}
+	const marked = { ...stripped, shakeRewriteAt: 1 };
+	const withoutProof = checkpoint([original]);
+	assert.equal(isAssistantRewriteMatch(withoutProof.records[0]!, marked, assistantRewriteProof), false);
+	assert.equal(isAssistantRewriteMatch(saved.records[0]!, { ...marked, role: "user" }, assistantRewriteProof), false);
+	assert.equal(isAssistantRewriteMatch(saved.records[0]!, marked), false);
+	assert.equal(isAssistantRewriteMatch(saved.records[0]!, new Proxy(marked, {}), assistantRewriteProof), false);
+	assert.equal(matchPrunedHistoryCheckpoint(withoutProof, [marked], fingerprint, options).kind, "mismatch");
 });
 
 test("a system delta requires explicit permission and is not counted as tool pruning", () => {
@@ -107,7 +221,7 @@ test("a system delta requires explicit permission and is not counted as tool pru
 	assert.equal(matchPrunedHistoryCheckpoint(saved, [edited, marked], fingerprint).kind, "mismatch");
 	const options = { allowSystemDelta: true };
 	assert.deepEqual(matchPrunedHistoryCheckpoint(saved, [edited, marked], fingerprint, options), {
-		kind: "matched", prunedIndices: [1],
+		kind: "matched", rewrittenIndices: [1],
 	});
 	assert.deepEqual(matchPrunedHistoryCheckpoint(saved, [edited, result], fingerprint, options), { kind: "unchanged" });
 	assert.equal(matchPrunedHistoryCheckpoint(saved, [user, marked], fingerprint, options).kind, "mismatch");
@@ -123,14 +237,14 @@ test("the first non-prune mismatch reports metadata without hashing later messag
 	assert.deepEqual(digested, [0, 1]);
 	assert.deepEqual(match, {
 		kind: "mismatch",
-		firstMismatch: { index: 1, expectedRole: "user", actualRole: "user", hasPrunedAt: true, reason: "digest-mismatch" },
+		firstMismatch: { index: 1, expectedRole: "user", actualRole: "user", hasRewriteMarker: true, reason: "digest-mismatch" },
 	});
 	const changedTool = matchPrunedHistoryCheckpoint(checkpoint([result]), [{ ...marked, toolName: "grep" }], fingerprint);
 	assert.deepEqual(changedTool, {
 		kind: "mismatch",
 		firstMismatch: {
 			index: 0, expectedRole: "toolResult", actualRole: "toolResult", toolName: "grep",
-			hasPrunedAt: true, reason: "tool-identity-mismatch",
+			hasRewriteMarker: true, reason: "tool-identity-mismatch",
 		},
 	});
 });
@@ -139,11 +253,11 @@ test("shrinking or growing a plain prefix reports the first excess position", ()
 	const saved = checkpoint([user, result]);
 	assert.deepEqual(matchPrunedHistoryCheckpoint(saved, [user], fingerprint), {
 		kind: "mismatch",
-		firstMismatch: { index: 1, expectedRole: "toolResult", actualRole: undefined, hasPrunedAt: false, reason: "length-mismatch" },
+		firstMismatch: { index: 1, expectedRole: "toolResult", actualRole: undefined, hasRewriteMarker: false, reason: "length-mismatch" },
 	});
 	assert.deepEqual(matchPrunedHistoryCheckpoint(saved, [user, result, system], fingerprint), {
 		kind: "mismatch",
-		firstMismatch: { index: 2, expectedRole: undefined, actualRole: "system", hasPrunedAt: false, reason: "length-mismatch" },
+		firstMismatch: { index: 2, expectedRole: undefined, actualRole: "system", hasRewriteMarker: false, reason: "length-mismatch" },
 	});
 });
 
@@ -175,7 +289,7 @@ test("exotic arrays and message shapes fail closed without invoking getters or p
 	for (const exotic of [new Proxy(edited, trackedProxy), accessor, markerGetter, nested,
 		{ ...edited, content: new Proxy([], trackedProxy) }, Object.setPrototypeOf({ ...edited }, { inherited: true })]) {
 		assert.equal(capturePrunedHistoryCheckpoint([exotic], fingerprint), undefined);
-		assert.equal(isPrunedToolResultMatch(saved.records[0]!, exotic), false);
+		assert.equal(isToolResultRewriteMatch(saved.records[0]!, exotic), false);
 		const proof = matchPrunedHistoryCheckpoint(saved, [exotic], fingerprint);
 		assert.equal(proof.kind, "mismatch");
 		assert.equal(proof.firstMismatch.reason, "exotic");

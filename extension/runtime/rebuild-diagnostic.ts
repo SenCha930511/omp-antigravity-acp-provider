@@ -77,7 +77,7 @@ export interface RebuildMismatchSummary {
   readonly expectedRole: string | undefined;
   readonly actualRole: string | undefined;
   readonly toolName?: string;
-  readonly hasPrunedAt: boolean;
+  readonly hasRewriteMarker: boolean;
   readonly reason: PrefixMismatchReason;
 }
 
@@ -110,7 +110,7 @@ const MISMATCH_REASONS = {
   exotic: true,
   "digest-mismatch": true,
   "tool-identity-mismatch": true,
-  "missing-pruned-at": true,
+  "missing-rewrite-marker": true,
 } satisfies Record<PrefixMismatchReason, true>;
 
 function projectRole(role: unknown): string | undefined {
@@ -120,15 +120,15 @@ function projectRole(role: unknown): string | undefined {
 
 function projectMismatch(mismatch: RebuildMismatchSummary | undefined): RebuildMismatchSummary | undefined {
   if (!mismatch) return;
-  const { index, expectedRole, actualRole, hasPrunedAt, reason } = mismatch;
-  if (!Number.isSafeInteger(index) || index < 0 || typeof hasPrunedAt !== "boolean" ||
+  const { index, expectedRole, actualRole, hasRewriteMarker, reason } = mismatch;
+  if (!Number.isSafeInteger(index) || index < 0 || typeof hasRewriteMarker !== "boolean" ||
       typeof reason !== "string" || !Object.hasOwn(MISMATCH_REASONS, reason)) return;
   const toolName = Object.hasOwn(mismatch, "toolName") ? mismatch.toolName : undefined;
   return {
     index,
     expectedRole: projectRole(expectedRole),
     actualRole: projectRole(actualRole),
-    hasPrunedAt,
+    hasRewriteMarker,
     reason,
     ...(typeof toolName === "string" && toolName.length > 0 && { toolName: toolName.slice(0, 128) }),
   };

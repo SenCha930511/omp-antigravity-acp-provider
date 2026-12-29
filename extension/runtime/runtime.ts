@@ -8,8 +8,8 @@ import { claimContinuation } from "../continuation-claim.ts";
 import { drainCancelledTurn, isSteerAbort, steerMode } from "../turn-cancellation.ts";
 import { createHistoryFingerprintMemo, createStructuredFingerprintMemo } from "./binding.ts";
 import {
-	canonicalJson, contextImageCount, matchHistory, messageFingerprint, messagesFingerprint, mintTurnAnchor,
-	assistantMatcher, historyInputError, normalizeHistoryContent, visibleAssistantFingerprint,
+	assistantRewriteProof, canonicalJson, contextImageCount, matchHistory, messageFingerprint, messagesFingerprint,
+	mintTurnAnchor, assistantMatcher, historyInputError, normalizeHistoryContent, visibleAssistantFingerprint,
 	OMP_PROVIDER_IMAGE_BUDGET, planRecovery, readBoundaryId,
 	matchHistoryRewrite, type HistoryBoundary, type HistoryMatch,
 } from "./history-boundary.ts";
@@ -827,7 +827,7 @@ export class AntigravityRuntime {
           private ompMessageFingerprint(message: Context["messages"][number]): string { return messageFingerprint(message, this.ompSystemMemo); }
 	private ompCaptureHistory(binding: Binding, messages: Context["messages"], active: boolean): void {
 		const fingerprint = (message: Context["messages"][number]) => this.ompMessageFingerprint(message);
-		const pruned = capturePrunedHistoryCheckpoint(messages, fingerprint);
+		const pruned = capturePrunedHistoryCheckpoint(messages, fingerprint, { assistantProof: assistantRewriteProof });
 		const images = captureImageHistoryCheckpoint(messages, fingerprint);
 		if (active) {
 			binding.ompPendingPrunedCheckpoint = pruned;
@@ -853,7 +853,7 @@ export class AntigravityRuntime {
 		const images = pending ? pending.ompPendingImageCheckpoint : baseline.ompImageCheckpoint;
 		const count = pending ? pending.pendingContextCount : baseline.messageCount;
 		const accepted = pending ? pending.pendingContextFingerprint : baseline.historyFingerprint;
-		if ((!pruned?.hasToolResults && !images) || count === 0 || prefix.length !== count ||
+		if ((!pruned?.hasToolResults && !pruned?.hasAssistantRewrites && !images) || count === 0 || prefix.length !== count ||
 			current === accepted || baseline.needsReconstruction || baseline.ompInvalidated ||
 			(!allowInstructionDelta && (baseline.instructionsFingerprint === undefined || baseline.instructionsFingerprint !== instructionFingerprint(context)))) {
 			return NO_HISTORY_REBASE;
@@ -874,7 +874,9 @@ export class AntigravityRuntime {
 		// A rebase only moves the fingerprints. Keep the image checkpoint on the
 		// history the ACP session actually absorbed so an older queued view can
 		// still rebase back; the pruned checkpoint follows the accepted prefix.
-		const pruned = capturePrunedHistoryCheckpoint(prefix, message => this.ompMessageFingerprint(message));
+		const pruned = capturePrunedHistoryCheckpoint(prefix, message => this.ompMessageFingerprint(message), {
+			assistantProof: assistantRewriteProof,
+		});
 		if (active) binding.ompPendingPrunedCheckpoint = pruned; else binding.ompPrunedCheckpoint = pruned;
 	}
 
@@ -1752,7 +1754,9 @@ export class AntigravityRuntime {
 			}
 			const prefix = messageId && match.matchedBy !== "exact" ? context.messages.slice(0, base.messageCount) : undefined;
 			const historyFingerprint = prefix ? this.ompMessagesFingerprint(prefix) : base.historyFingerprint;
-			const pruned = prefix ? capturePrunedHistoryCheckpoint(prefix, message => this.ompMessageFingerprint(message)) : base.pruned;
+			const pruned = prefix
+				? capturePrunedHistoryCheckpoint(prefix, message => this.ompMessageFingerprint(message), { assistantProof: assistantRewriteProof })
+				: base.pruned;
 			const history: SavedBranchHistory = messageId ? {
 				generation: 0, lastUsed: Date.now(), boundaryId: base.boundaryId, pruned, images: base.images,
 				anchors: branch.history.anchors.filter(a => a.messageCount <= base.messageCount),
@@ -2459,7 +2463,7 @@ export class AntigravityRuntime {
 			if (rebuild) {
 				if (rebuild === "prefix-mismatch" && !firstMismatch && binding.ompPrunedCheckpoint) {
 					const proof = matchPrunedHistoryCheckpoint(binding.ompPrunedCheckpoint, prefix,
-						message => this.ompMessageFingerprint(message), { allowSystemDelta: true });
+						message => this.ompMessageFingerprint(message), { allowSystemDelta: true, assistantProof: assistantRewriteProof });
 					if (proof.kind === "mismatch") firstMismatch = proof.firstMismatch;
 				}
 				this.recordMainRebuild(binding, rebuild, context.messages.length, firstMismatch, forkFallback);
@@ -2924,7 +2928,7 @@ export class AntigravityRuntime {
 			throw new AntigravityAcpError("invalid_input", "ACP side request is already in progress for this conversation");
 		}
 		const mainCheckpoint = capturePrunedHistoryCheckpoint(sideMessages.slice(0, layout.mainLength),
-			(_message, index) => layout.fingerprints[index]!);
+			(_message, index) => layout.fingerprints[index]!, { assistantProof: assistantRewriteProof });
 
 		// A shadow seed carries the whole supplied side context. Later turns drop
 		// the ephemeral scaffold the ACP session already holds and send only what
@@ -4357,9 +4361,9 @@ function planShadowDispatch(
 	const savedScaffold = checkpoint.fingerprints.slice(checkpoint.absorbed, checkpoint.fingerprints.length - 1);
 	const newMain = layout.fingerprints.slice(0, layout.mainLength);
 	if (commonPrefixLength(savedMain, newMain) !== savedMain.length &&
-		(layout.mainLength < checkpoint.absorbed || !checkpoint.mainCheckpoint?.hasToolResults ||
+		(layout.mainLength < checkpoint.absorbed || !(checkpoint.mainCheckpoint?.hasToolResults || checkpoint.mainCheckpoint?.hasAssistantRewrites) ||
 			matchPrunedHistoryCheckpoint(checkpoint.mainCheckpoint, mainMessages.slice(0, checkpoint.absorbed),
-				(_message, index) => layout.fingerprints[index]!).kind !== "matched")) {
+				(_message, index) => layout.fingerprints[index]!, { assistantProof: assistantRewriteProof }).kind !== "matched")) {
 		return { kind: "rebuild", reason: "rewind" };
 	}
 	// A changed ephemeral instruction cannot be updated mid-conversation.

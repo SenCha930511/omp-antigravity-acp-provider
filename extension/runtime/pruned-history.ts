@@ -1,6 +1,7 @@
 import { types } from "node:util";
 
 export const MAX_PRUNED_HISTORY_RECORDS = 4096;
+export const MAX_ASSISTANT_TOOL_CALLS = 256;
 
 export interface PrunedHistoryMessage {
 	readonly role: string;
@@ -8,6 +9,12 @@ export interface PrunedHistoryMessage {
 	readonly toolName?: unknown;
 	readonly isError?: unknown;
 	readonly prunedAt?: unknown;
+	readonly compactedAt?: unknown;
+	readonly collapsedStub?: unknown;
+	readonly shakeRewriteAt?: unknown;
+	readonly provider?: unknown;
+	readonly model?: unknown;
+	readonly content?: unknown;
 }
 
 export interface PrunedToolIdentity {
@@ -16,15 +23,34 @@ export interface PrunedToolIdentity {
 	readonly isError: boolean;
 }
 
+export interface AssistantRewriteCall {
+	readonly digest: string;
+	readonly shell: string;
+}
+
+export interface AssistantRewriteProof {
+	readonly shape: string;
+	readonly calls: readonly AssistantRewriteCall[];
+}
+
+export interface AssistantRewriteCandidate {
+	readonly shape: string;
+	readonly calls: readonly (AssistantRewriteCall & { readonly collapsed?: boolean })[];
+}
+
+export type AssistantRewriteProofProvider = (message: PrunedHistoryMessage) => AssistantRewriteCandidate | undefined;
+
 export interface PrunedHistoryRecord {
 	readonly digest: string;
 	readonly role: string;
 	readonly tool?: PrunedToolIdentity;
+	readonly assistant?: AssistantRewriteProof;
 }
 
 export interface PrunedHistoryCheckpoint {
 	readonly records: readonly PrunedHistoryRecord[];
 	readonly hasToolResults: boolean;
+	readonly hasAssistantRewrites: boolean;
 }
 
 export type PrefixMismatchReason =
@@ -32,36 +58,43 @@ export type PrefixMismatchReason =
 	| "exotic"
 	| "digest-mismatch"
 	| "tool-identity-mismatch"
-	| "missing-pruned-at";
+	| "missing-rewrite-marker";
 
 export interface PrefixMismatchInfo {
 	readonly index: number;
 	readonly expectedRole: string | undefined;
 	readonly actualRole: string | undefined;
 	readonly toolName?: string;
-	readonly hasPrunedAt: boolean;
+	readonly hasRewriteMarker: boolean;
 	readonly reason: PrefixMismatchReason;
+}
+
+export interface PrunedHistoryCaptureOptions {
+	readonly assistantProof?: AssistantRewriteProofProvider;
 }
 
 export interface PrunedHistoryMatchOptions {
 	/** Enable only after verifying that the stable instructions are unchanged. */
 	readonly allowSystemDelta?: boolean;
+	readonly assistantProof?: AssistantRewriteProofProvider;
 }
 
 export type PrunedHistoryMatchResult =
 	| { readonly kind: "unchanged" }
-	| { readonly kind: "matched"; readonly prunedIndices: readonly number[] }
+	| { readonly kind: "matched"; readonly rewrittenIndices: readonly number[] }
 	| { readonly kind: "mismatch"; readonly firstMismatch: PrefixMismatchInfo };
 
 /** Capture only fingerprints and tool identity, never host payloads or references. */
 export function capturePrunedHistoryCheckpoint<T extends PrunedHistoryMessage>(
 	messages: readonly T[],
 	fingerprint: (message: T, index: number) => string,
+	options?: PrunedHistoryCaptureOptions,
 ): PrunedHistoryCheckpoint | undefined {
 	if (!isPlainHistoryArray(messages) || messages.length === 0) return undefined;
 	try {
 		const records: PrunedHistoryRecord[] = [];
 		let hasToolResults = false;
+		let hasAssistantRewrites = false;
 		for (let index = 0; index < messages.length; index++) {
 			const message = messages[index]!;
 			if (!isPlainHistoryMessage(message)) return undefined;
@@ -76,19 +109,41 @@ export function capturePrunedHistoryCheckpoint<T extends PrunedHistoryMessage>(
 					records.push({ digest, role, tool });
 					continue;
 				}
+			} else if (role === "assistant") {
+				const proof = options?.assistantProof?.(message);
+				if (proof) {
+					hasAssistantRewrites = true;
+					records.push({
+						digest, role,
+						assistant: { shape: proof.shape, calls: proof.calls.map(({ digest, shell }) => ({ digest, shell })) },
+					});
+					continue;
+				}
 			}
 			records.push({ digest, role });
 		}
-		return { records, hasToolResults };
+		return { records, hasToolResults, hasAssistantRewrites };
 	} catch {
 		return undefined;
 	}
 }
 
-/** The host's prune marker is sufficient only in its original tool-result slot. */
-export function isPrunedToolResultMatch(record: PrunedHistoryRecord, message: unknown): boolean {
+/** The host's rewrite marker is sufficient only in its original tool-result slot. */
+export function isToolResultRewriteMatch(record: PrunedHistoryRecord, message: unknown): boolean {
 	return record.role === "toolResult" && record.tool !== undefined && isPlainHistoryMessage(message)
-		&& ownString(message, "role") === "toolResult" && hasPruneMarker(message) && sameToolIdentity(record.tool, message);
+		&& ownString(message, "role") === "toolResult" && hasToolResultRewriteMarker(message) && sameToolIdentity(record.tool, message);
+}
+
+/** A changed assistant slot is accepted only when its visible shape and tool-call shells still match. */
+export function isAssistantRewriteMatch(
+	record: PrunedHistoryRecord,
+	message: unknown,
+	assistantProof?: AssistantRewriteProofProvider,
+): boolean {
+	if (record.role !== "assistant" || !record.assistant || !assistantProof) return false;
+	if (!isPlainHistoryMessage(message) || ownString(message, "role") !== "assistant" || !hasShakeRewriteMarker(message)) return false;
+	const candidate = assistantProof(message);
+	return candidate !== undefined && sameAssistantProof(record.assistant, candidate);
 }
 
 /** Safe role check for the mixed image proof's optional system-delta exemption. */
@@ -109,7 +164,7 @@ export function matchPrunedHistoryCheckpoint<T extends PrunedHistoryMessage>(
 		const extra = messages[index];
 		return mismatch("length-mismatch", index, records[index], isPlainHistoryMessage(extra) ? extra : undefined);
 	}
-	let prunedIndices: number[] | undefined;
+	let rewrittenIndices: number[] | undefined;
 	for (let index = 0; index < messages.length; index++) {
 		const record = records[index]!;
 		const message = messages[index]!;
@@ -121,12 +176,17 @@ export function matchPrunedHistoryCheckpoint<T extends PrunedHistoryMessage>(
 		}
 		const role = ownString(message, "role");
 		if (options?.allowSystemDelta === true && record.role === "system" && role === "system") continue;
+		if (record.role === "assistant" && role === "assistant") {
+			if (!isAssistantRewriteMatch(record, message, options?.assistantProof)) return mismatch("digest-mismatch", index, record, message);
+			(rewrittenIndices ??= []).push(index);
+			continue;
+		}
 		if (record.role !== "toolResult" || role !== "toolResult") return mismatch("digest-mismatch", index, record, message);
-		if (!hasPruneMarker(message)) return mismatch("missing-pruned-at", index, record, message);
+		if (!hasToolResultRewriteMarker(message)) return mismatch("missing-rewrite-marker", index, record, message);
 		if (!record.tool || !sameToolIdentity(record.tool, message)) return mismatch("tool-identity-mismatch", index, record, message);
-		(prunedIndices ??= []).push(index);
+		(rewrittenIndices ??= []).push(index);
 	}
-	return prunedIndices ? { kind: "matched", prunedIndices } : { kind: "unchanged" };
+	return rewrittenIndices ? { kind: "matched", rewrittenIndices } : { kind: "unchanged" };
 }
 
 function mismatch(
@@ -144,15 +204,33 @@ function mismatch(
 			expectedRole: record?.role,
 			actualRole,
 			...(toolName ? { toolName } : {}),
-			hasPrunedAt: message !== undefined && hasPruneMarker(message),
+			hasRewriteMarker: message !== undefined && hasToolResultRewriteMarker(message),
 			reason,
 		},
 	};
 }
 
-function hasPruneMarker(message: PrunedHistoryMessage): boolean {
-	const marker = ownValue(message, "prunedAt");
-	return typeof marker === "number" && Number.isFinite(marker);
+function finiteNumber(value: unknown): value is number {
+	return typeof value === "number" && Number.isFinite(value);
+}
+
+function hasToolResultRewriteMarker(message: PrunedHistoryMessage): boolean {
+	return finiteNumber(ownValue(message, "prunedAt")) || finiteNumber(ownValue(message, "compactedAt"))
+		|| ownValue(message, "collapsedStub") === true && finiteNumber(ownValue(message, "shakeRewriteAt"));
+}
+
+function hasShakeRewriteMarker(message: PrunedHistoryMessage): boolean {
+	return finiteNumber(ownValue(message, "shakeRewriteAt"));
+}
+
+function sameAssistantProof(stored: AssistantRewriteProof, candidate: AssistantRewriteCandidate): boolean {
+	if (candidate.shape !== stored.shape || candidate.calls.length !== stored.calls.length) return false;
+	for (let index = 0; index < stored.calls.length; index++) {
+		const expected = stored.calls[index]!;
+		const actual = candidate.calls[index]!;
+		if (actual.digest !== expected.digest && !(actual.collapsed === true && actual.shell === expected.shell)) return false;
+	}
+	return true;
 }
 
 function sameToolIdentity(tool: PrunedToolIdentity, message: PrunedHistoryMessage): boolean {
