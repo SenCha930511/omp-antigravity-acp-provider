@@ -27,11 +27,43 @@ type HistoryBlock =
 		summary?: boolean; narration?: boolean; redacted?: boolean }
 	| { type: "toolCall"; id: string; name: string; arguments: JsonObject; thoughtSignature?: string;
 		namespace?: string; customWireName?: string; rawBlock?: string; argumentsError?: string; providerMetadata?: JsonObject }
-	| { type: "image"; data: string; mimeType: string; detail?: string };
+	| { type: "image"; data: string; mimeType: string; detail?: string }
+	| { type: "audio"; data: string; mimeType: string; durationSec?: number; providerFile?: JsonObject; url?: string }
+	| { type: "video"; data?: string; mimeType: string; sourcePath?: string; videoId?: string;
+		preview?: { type: "image"; data: string; mimeType: string }; metadata?: JsonObject;
+		durationSec?: number; width?: number; height?: number;
+		fps?: number; hasAudio?: boolean; startOffsetSec?: number; endOffsetSec?: number; providerFile?: JsonObject; url?: string };
 
 const string = (v: unknown) => typeof v === "string";
 const optionalString = (v: unknown) => v === undefined || string(v);
 const optionalBoolean = (v: unknown) => v === undefined || typeof v === "boolean";
+const optionalNumber = (v: unknown) => v === undefined || (typeof v === "number" && Number.isFinite(v));
+const optionalJsonObject = (v: unknown) => v === undefined || isJsonObject(v);
+const optionalPreviewImage = (v: unknown) => {
+	if (v === undefined) return true;
+	if (!v || typeof v !== "object" || types.isProxy(v)) return false;
+	const proto = Object.getPrototypeOf(v);
+	if (proto !== Object.prototype && proto !== null) return false;
+	const t = Object.getOwnPropertyDescriptor(v, "type");
+	const d = Object.getOwnPropertyDescriptor(v, "data");
+	const m = Object.getOwnPropertyDescriptor(v, "mimeType");
+	return Boolean(t?.enumerable && d?.enumerable && m?.enumerable && "value" in t && "value" in d && "value" in m
+		&& t.value === "image" && string(d.value) && string(m.value));
+};
+const optionalMetadataObject = (v: unknown) => {
+	if (v === undefined) return true;
+	if (!v || typeof v !== "object" || types.isProxy(v) || Array.isArray(v)) return false;
+	const proto = Object.getPrototypeOf(v);
+	if (proto !== Object.prototype && proto !== null) return false;
+	const defined: Record<string, unknown> = {};
+	for (const key of Reflect.ownKeys(v)) {
+		if (typeof key !== "string") return false;
+		const desc = Object.getOwnPropertyDescriptor(v, key);
+		if (!desc?.enumerable || !("value" in desc)) return false;
+		if (desc.value !== undefined) defined[key] = desc.value;
+	}
+	return isJsonObject(defined);
+};
 
 // Only direct blocks use this vocabulary. Tool payloads are opaque JSON, not
 // another layer of content (even if they contain objects that look like blocks).
@@ -41,9 +73,19 @@ const fields = {
 		summary: optionalBoolean, narration: optionalBoolean, redacted: optionalBoolean },
 	toolCall: { id: string, name: string, arguments: isJsonObject, thoughtSignature: optionalString,
 		namespace: optionalString, customWireName: optionalString, rawBlock: optionalString, argumentsError: optionalString,
-		providerMetadata: (v: unknown) => v === undefined || isJsonObject(v) },
+		providerMetadata: optionalJsonObject },
 	image: { data: string, mimeType: string, detail: optionalString },
+	audio: { data: string, mimeType: string, durationSec: optionalNumber, providerFile: optionalJsonObject, url: optionalString },
+	video: { data: optionalString, mimeType: string, sourcePath: optionalString, videoId: optionalString,
+		preview: optionalPreviewImage, metadata: optionalMetadataObject,
+		durationSec: optionalNumber, width: optionalNumber, height: optionalNumber,
+		fps: optionalNumber, hasAudio: optionalBoolean, startOffsetSec: optionalNumber, endOffsetSec: optionalNumber,
+		providerFile: optionalJsonObject, url: optionalString },
 } satisfies { [B in HistoryBlock as B["type"]]: Record<Exclude<keyof B, "type">, (value: unknown) => boolean> };
+
+// Per-request mirrors (`url`, `providerFile`) never reach agy, so drop them
+// during projection to keep warm-session fingerprints stable across turns.
+const VOLATILE_MEDIA_KEYS = new Set(["url", "providerFile"]);
 
 type Inspection = "validate" | "project";
 
@@ -55,18 +97,47 @@ function historyBlock(block: unknown, mode: Inspection): HistoryBlock | undefine
 	const type = tag?.value;
 	if (!tag?.enumerable || typeof type !== "string" || !Object.hasOwn(fields, type)) return;
 	const shape: Record<string, (value: unknown) => boolean> = fields[type as HistoryBlock["type"]];
+	const isMedia = type === "audio" || type === "video";
 	let count = 1;
+	let hasVolatile = false;
 	for (const key in shape) {
 		const field = Object.getOwnPropertyDescriptor(block, key);
 		if (field && (!field.enumerable || !("value" in field))) return;
 		if (!shape[key]!(field?.value)) return;
-		if (field?.value !== undefined) count++;
+		if (field?.value !== undefined) {
+			count++;
+			if (isMedia && VOLATILE_MEDIA_KEYS.has(key)) hasVolatile = true;
+		}
 	}
-	if (mode === "validate" || Reflect.ownKeys(block).length === count) return block as HistoryBlock;
+	// Video blocks must carry either inline bytes or a source path reference.
+	if (type === "video") {
+		const data = Object.getOwnPropertyDescriptor(block, "data")?.value;
+		const sourcePath = Object.getOwnPropertyDescriptor(block, "sourcePath")?.value;
+		if (!string(data) && !string(sourcePath)) return;
+	}
+	if (mode === "validate" || (!hasVolatile && Reflect.ownKeys(block).length === count)) return block as HistoryBlock;
 	const selected: Record<string, unknown> = { type };
 	for (const key in shape) {
+		if (isMedia && VOLATILE_MEDIA_KEYS.has(key)) continue;
 		const value = Object.getOwnPropertyDescriptor(block, key)?.value;
-		if (value !== undefined) selected[key] = value;
+		if (value === undefined) continue;
+		if (type === "video" && key === "preview" && value && typeof value === "object") {
+			selected[key] = {
+				type: "image",
+				data: Object.getOwnPropertyDescriptor(value, "data")?.value,
+				mimeType: Object.getOwnPropertyDescriptor(value, "mimeType")?.value,
+			};
+		} else if (type === "video" && key === "metadata" && value && typeof value === "object") {
+			const cleaned: Record<string, unknown> = {};
+			for (const mk of Reflect.ownKeys(value)) {
+				if (typeof mk !== "string") continue;
+				const mv = Object.getOwnPropertyDescriptor(value, mk)?.value;
+				if (mv !== undefined) cleaned[mk] = mv;
+			}
+			selected[key] = cleaned;
+		} else {
+			selected[key] = value;
+		}
 	}
 	return selected as HistoryBlock;
 }

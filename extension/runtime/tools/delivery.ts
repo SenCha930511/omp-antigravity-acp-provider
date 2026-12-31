@@ -5,6 +5,7 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type { PendingDeliveryProof, SavedBranchCheckpoint } from "../../session-store.ts";
 import { parseRelayCallId, TOOL_RELAY_CONTROL_NAME } from "../../tool-relay-protocol.mjs";
 import type { TransferBlock } from "../prompt.ts";
+import { NON_AUDIO_PLACEHOLDER, NON_VIDEO_PLACEHOLDER, type MediaSupport } from "../media.ts";
 import { projectedMcpName } from "./relay.ts";
 import type { RelayInvocation, RelayOutcome } from "./relay.ts";
 
@@ -15,6 +16,7 @@ export interface DeliveryBoundary {
   readonly newUserRequest: boolean;
   readonly arriving: ReadonlySet<string>;
   readonly images: boolean;
+  readonly media?: MediaSupport;
 }
 
 export interface DeliveryEntry {
@@ -35,6 +37,13 @@ function resultFingerprint(result: CallToolResult): string {
     if (block.type === "text") hash.update(`t${block.text.length}:`).update(block.text);
     else if (block.type === "image") {
       hash.update(`i${block.mimeType.length}:`).update(block.mimeType).update(`${block.data.length}:`).update(block.data);
+    } else if (block.type === "audio") {
+      hash.update(`a${block.mimeType.length}:`).update(block.mimeType).update(`${block.data.length}:`).update(block.data);
+    } else if (block.type === "resource" && "blob" in block.resource) {
+      const mimeType = block.resource.mimeType ?? "";
+      hash.update(`r${block.resource.uri.length}:`).update(block.resource.uri)
+        .update(`${mimeType.length}:`).update(mimeType)
+        .update(`${block.resource.blob.length}:`).update(block.resource.blob);
     }
   }
   return hash.digest("hex");
@@ -230,6 +239,10 @@ export class RelayDelivery {
     if (outcome.kind === "settled") obligation.state = "delivered";
   }
 
+  toolName(callId: string): string | undefined {
+    return this.obligations.get(callId)?.toolName;
+  }
+
   matchesArrival(message: ToolResultMessage, convert: ConvertResult): boolean {
     const obligation = this.obligations.get(message.toolCallId);
     if (!obligation || obligation.state !== "open" || obligation.toolName !== message.toolName || pruned(message)) return false;
@@ -288,6 +301,7 @@ export class RelayDelivery {
         entries,
         blocks: !envelopes.length ? [] : toolResultEnvelope(envelopes, flavor, {
           images: boundary.images,
+          media: boundary.media,
           maxBytes: this.maxEnvelopeBytes,
         }),
       },
@@ -354,7 +368,7 @@ export class RelayDelivery {
 export function toolResultEnvelope(
   entries: readonly DeliveryEntry[],
   flavor: "continuation" | "preface",
-  options: { readonly images: boolean; readonly maxBytes: number },
+  options: { readonly images: boolean; readonly media?: MediaSupport; readonly maxBytes: number },
 ): TransferBlock[] {
   const share = entries.length > 0 ? Math.max(1, Math.floor(options.maxBytes / entries.length)) : options.maxBytes;
   const blocks: TransferBlock[] = [];
@@ -368,9 +382,19 @@ export function toolResultEnvelope(
         `${escapeClosingTag(text)}${truncated ? "\n[tool result truncated for delivery]" : ""}\n</tool_result>\n\n`,
     });
     for (const block of entry.result.content) {
-      if (block.type !== "image") continue;
-      if (options.images) blocks.push({ type: "image", data: block.data, mimeType: block.mimeType });
-      else blocks.push({ type: "text", text: `[image ${block.mimeType} omitted: this agent does not accept image input]` });
+      if (block.type === "image") {
+        if (options.images) blocks.push({ type: "image", data: block.data, mimeType: block.mimeType });
+        else blocks.push({ type: "text", text: `[image ${block.mimeType} omitted: this agent does not accept image input]` });
+      } else if (block.type === "audio") {
+        if (options.media?.audio) blocks.push({ type: "audio", data: block.data, mimeType: block.mimeType });
+        else blocks.push({ type: "text", text: NON_AUDIO_PLACEHOLDER });
+      } else if (block.type === "resource" && "blob" in block.resource) {
+        if (options.media?.video) {
+          blocks.push({ type: "resource", resource: { uri: block.resource.uri, mimeType: block.resource.mimeType ?? "application/octet-stream", blob: block.resource.blob } });
+        } else {
+          blocks.push({ type: "text", text: NON_VIDEO_PLACEHOLDER });
+        }
+      }
     }
   }
   if (flavor === "continuation") {

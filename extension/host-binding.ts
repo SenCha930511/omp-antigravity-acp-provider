@@ -109,6 +109,21 @@ export function streamNavigationSource(active: Set<HostBinding>, routing: Transc
   if (verified?.id === attempt.id && verified.owner === attempt.owner && verified.source.isCurrent()) return verified.source;
 }
 
+export function sessionArtifactsDir(active: Set<HostBinding>, routing: TranscriptRouting, attempt?: RoutingAttempt): string | undefined {
+  if (!attempt?.owner) return;
+  for (const host of active) {
+    if (!host.journal) continue;
+    const { transcriptId, file, manager } = host.journal;
+    const route = routing.verifiedRoute(transcriptId, file);
+    if (route ? route.owner !== attempt.owner || route.id !== attempt.id :
+      transcriptId !== attempt.id || routing.ownerOfTranscript(transcriptId)) continue;
+    try {
+      const dir = (manager as { getArtifactsDir?: () => string | undefined })?.getArtifactsDir?.();
+      if (typeof dir === "string" && dir.length > 0) return dir;
+    } catch { /* Missing or unavailable artifacts dir falls back to direct paths. */ }
+  }
+}
+
 function leafId(value: unknown): value is string | null {
   return value === null || (typeof value === "string" && value.length > 0);
 }

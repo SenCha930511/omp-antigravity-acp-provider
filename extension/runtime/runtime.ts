@@ -108,6 +108,16 @@ import {
 	currentSystemInstructions, estimateContextTokens, stableSystemInstructions,
 	type PromptParts, type TransferBlock,
 } from "./prompt.ts";
+import {
+	DEFAULT_MAX_VIDEO_FRAME_BYTES,
+	NO_MEDIA,
+	VIDEO_FRAME_ENVELOPE_RESERVE_BYTES,
+	isOmpMediaBlock,
+	mediaPayloadChars,
+	mediaPromptBlock,
+	mediaSupport,
+	type MediaSupport,
+} from "./media.ts";
 import { resolveSessionRoute, type SessionRoute } from "./routing.ts";
 import { PiEventWriter } from "./stream/pi-events.ts";
 import { usageFromPrompt, type PromptUsageResult } from "../usage.ts";
@@ -148,6 +158,7 @@ export interface OmpStreamOptions extends Omit<SimpleStreamOptions, "reasoning" 
 	/** Lifecycle operations for this request's owning provider state. */
 	ompSessionContinuity?: OmpSessionContinuity;
 	ompNavigation?: NavigationEvidence;
+	ompArtifactsDir?: string;
 }
 
 interface PendingPermission {
@@ -212,6 +223,7 @@ interface Binding {
 	ompRecord?: SavedSessionRecord;
 	ompHistory?: SavedBranchHistory;
 	ompNavigation?: NavigationEvidence;
+	ompArtifactsDir?: string;
 	ompAdmission?: AdmissionIdentity;
 	ompRestoredPlan?: { match: HistoryMatch; remaining: readonly HistoryMatch[] };
 	ompRecoveryFallback?: RecoveryObservation["fallback"];
@@ -961,10 +973,11 @@ export class AntigravityRuntime {
             let newUserRequest = false;
             // Only results in the outgoing history can replace a relay envelope.
             // The restored connection has no pending turn, but ACP still has the committed prefix.
+            const deliveryMedia = mediaSupport(binding.ompCatalogModelId ?? binding.modelId, binding.initialize.agentCapabilities?.promptCapabilities);
             for (let i = unseenStart; i < context.messages.length; i++) {
               const message = context.messages[i]!;
               if (message.role === "user") newUserRequest = true;
-              if (message.role === "toolResult" && binding.delivery.matchesArrival(message, toMcpToolResult)) arriving.add(message.toolCallId);
+              if (message.role === "toolResult" && binding.delivery.matchesArrival(message, (item) => toMcpToolResult(item, deliveryMedia, binding.ompArtifactsDir))) arriving.add(message.toolCallId);
             }
             return binding.delivery.decide({
               promptLive: binding.turnCompletion !== undefined,
@@ -973,6 +986,7 @@ export class AntigravityRuntime {
               newUserRequest,
               arriving,
               images: binding.initialize.agentCapabilities?.promptCapabilities?.image === true,
+              media: deliveryMedia,
             });
           }
 	private ompAssistantMatches(binding: Binding, message: Context["messages"][number] | undefined): boolean {
@@ -1681,8 +1695,9 @@ export class AntigravityRuntime {
 			}
 		};
 		const branch = branchAt(binding.ompRecord!, source)!;
+		const forkMedia = mediaSupport(model.id, binding.initialize.agentCapabilities?.promptCapabilities);
 		const deliveries = !messageId
-			? this.retainedDelivery.restore(binding.key, branch.checkpoint, branch.history.generation, context, toMcpToolResult) : [];
+			? this.retainedDelivery.restore(binding.key, branch.checkpoint, branch.history.generation, context, (item) => toMcpToolResult(item, forkMedia, binding.ompArtifactsDir)) : [];
 		if (!deliveries) throw new AntigravityAcpError("protocol", "Cannot verify the pending tool delivery for this ACP session");
 		const resources = await this.ompCreateTools(binding.initialize, tools, () => binding);
 		resources.delivery.adopt(deliveries);
@@ -2167,9 +2182,10 @@ export class AntigravityRuntime {
 				}
 				(binding.connection as AntigravityAcpConnection & OmpRoutedConnection).setOmpContextWindow?.(binding.session.sessionId, model.contextWindow);
 				this.ompSyncTools(binding, tools);
+				const toolMedia = mediaSupport(model.id, binding.initialize.agentCapabilities?.promptCapabilities);
 				for (const { pending, message } of results) {
 					binding.pendingTools.delete(pending.invocation.id);
-					pending.resolve(toMcpToolResult(message as ToolResultMessage));
+					pending.resolve(toMcpToolResult(message as ToolResultMessage, toolMedia, binding.ompArtifactsDir));
 				}
 				}, () => this.invalidateBinding(binding));
 				await this.awaitContinuation(binding, writer, options.signal);
@@ -2306,6 +2322,7 @@ export class AntigravityRuntime {
 		let recovery: RecoveryObservation["route"] = binding.messageCount === 0 ? "cold" : binding.restored ? "resume" : "continue";
 		binding.restored = false;
 		binding.ompNavigation = options.ompNavigation;
+		binding.ompArtifactsDir = options.ompArtifactsDir;
 		let forkAttempted = false;
 		let forkStart: number | undefined;
 		let slotMutatedBeforeDispatch = binding.ompRestoredInstructionDelta;
@@ -2536,6 +2553,8 @@ export class AntigravityRuntime {
 					sessionRouting: sessionAppend, sessionGuidance, reapplyInstructions,
 					promptKind: binding.oneOff && !bridgeConfigured ? "one-off-text" : sessionKind, deliveryBlocks: deliveryBatch?.blocks,
 					coldRebuild,
+					media: mediaSupport(model.id, binding.initialize.agentCapabilities?.promptCapabilities),
+					artifactsDir: binding.ompArtifactsDir,
 					historyReplay: unseenStart < retainedEnd && (recovery === "fork" || strictPrefix || (fresh &&
 						binding.ompRecord?.ompDirectory?.parked.some(b => b.ompPendingDeliveries?.length)))
 						? { start: unseenStart, end: retainedEnd } : undefined,
@@ -2963,6 +2982,8 @@ export class AntigravityRuntime {
 			buildPromptParts(dispatchContext, fresh, unseenStart, {
 				contextWindow: model.contextWindow, maxTokens: model.maxTokens, policy: model.ompContextPolicy,
 				sessionRouting: sessionAppend, sessionGuidance, reapplyInstructions: shadowReapply, promptKind: "ephemeral", estimatedContextTokens,
+				media: mediaSupport(model.id, binding.initialize.agentCapabilities?.promptCapabilities),
+				artifactsDir: options.ompArtifactsDir ?? binding.ompArtifactsDir,
 			}, plan.kind === "retry"),
 			binding.initialize,
 		);
@@ -3241,22 +3262,27 @@ export class AntigravityRuntime {
 			if (tools.length && initialize.agentCapabilities?.mcpCapabilities?.http === true) {
 				bridge = new PiMcpBridge({ tools, onCall: async invocation => {
 					const binding = active();
-					if (!binding || oneOff) return this.requestPiTool(binding, invocation);
+					if (!binding || oneOff) {
+						const result = await this.requestPiTool(binding, invocation);
+						return this.deliverToolMedia(binding, invocation.id, invocation.name, result);
+					}
 					const result = await relay.call(invocation, () => this.requestPiTool(active(), invocation));
 					delivery.observe(invocation, relayNoticeCallId(result));
-					return result;
+					return this.deliverToolMedia(binding, invocation.id, invocation.name, result);
 				} });
 				const server = await bridge.start();
 				if (server) mcpServers.push(server);
 				if (config.enabled && !oneOff) {
 					relayBridge = new PiMcpBridge({ tools: [relayControlTool], onCall: async invocation => {
+						const binding = active();
 						const callId = invocation.arguments.call_id;
-						if (!active() || typeof callId !== "string" || !callId) {
+						if (!binding || typeof callId !== "string" || !callId) {
 							return { content: [{ type: "text", text: "No active relay call" }], isError: true };
 						}
 						const result = await relay.await(callId);
+						const originalName = delivery.toolName(callId) ?? invocation.name;
 						delivery.consume(callId, result);
-						return result;
+						return this.deliverToolMedia(binding, callId, originalName, result);
 					} });
 					const control = await relayBridge.start();
 					if (control) mcpServers.push({ ...control, name: "pi-relay" });
@@ -3350,7 +3376,7 @@ export class AntigravityRuntime {
 		writer: PiEventWriter,
 		tools: NonNullable<Context["tools"]>,
 		instructions: BindingInstructions,
-		{ apiKey, signal, oneOff, ompSessionContinuity, ompNavigation, accountId: requestedAccountId }: OmpStreamOptions,
+		{ apiKey, signal, oneOff, ompSessionContinuity, ompNavigation, ompArtifactsDir, accountId: requestedAccountId }: OmpStreamOptions,
 		onColdStart?: (reason: ColdStartReason) => void,
 		request?: { context: Context; rewind: boolean; cold?: boolean },
 	): Promise<Binding> {
@@ -3486,7 +3512,8 @@ export class AntigravityRuntime {
 				if (!saved) break;
 				const temporary = selected?.kind === "anchor";
 				if (!temporary && request && history) {
-					deliveries = this.retainedDelivery.restore(key, saved, history.generation, request.context, toMcpToolResult);
+					const restoreMedia = mediaSupport(model.id, initialize.agentCapabilities?.promptCapabilities);
+					deliveries = this.retainedDelivery.restore(key, saved, history.generation, request.context, (item) => toMcpToolResult(item, restoreMedia, ompArtifactsDir));
 					if (!deliveries) throw new AntigravityAcpError("protocol", "Cannot verify the pending tool delivery for this ACP session");
 				}
 				const id = saved.acpSessionId;
@@ -3949,6 +3976,46 @@ export class AntigravityRuntime {
 		});
 	}
 
+	// agy 1.6 drops MCP audio and offloads other MCP media to files, so audio
+	// and video reach the model as an ACP steer of the running turn: the
+	// matching <tool_result> prompt block carries them while the MCP call is
+	// still parked, and the MCP reply only points at it. Images stay in the reply.
+	private async deliverToolMedia(binding: Binding | undefined, callId: string, toolName: string, result: CallToolResult): Promise<CallToolResult> {
+		const media = result.content.filter(block => block.type === "audio" || (block.type === "resource" && "blob" in block.resource));
+		if (media.length === 0) return result;
+		const rest = result.content.filter(block => !media.includes(block));
+		const escapeAttr = (value: string) => value.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+		const open = `<tool_result id="${escapeAttr(callId)}" name="${escapeAttr(projectedMcpName(toolName))}"${result.isError ? ' error="true"' : ""}>`;
+		const blocks: TransferBlock[] = [{ type: "text", text: open }];
+		for (const block of media) {
+			if (block.type === "audio") blocks.push({ type: "audio", data: block.data, mimeType: block.mimeType });
+			else if (block.type === "resource" && "blob" in block.resource) {
+				blocks.push({ type: "resource", resource: { uri: block.resource.uri, mimeType: block.resource.mimeType ?? "application/octet-stream", blob: block.resource.blob } });
+			}
+		}
+		blocks.push({ type: "text", text: "</tool_result>" });
+		try {
+			if (!binding) throw new AntigravityAcpError("invalid_input", "No ACP session holds this tool call");
+			if (binding.abortRequested) throw abortError();
+			const frameCap = (binding.connection.maxFrameBytes ?? DEFAULT_MAX_VIDEO_FRAME_BYTES) - VIDEO_FRAME_ENVELOPE_RESERVE_BYTES;
+			const payloadChars = blocks.reduce((sum, block) => sum + mediaPayloadChars(block), 0);
+			if (payloadChars > frameCap) {
+				return {
+					...result,
+					content: [...rest, { type: "text", text: `[${media.length} audio/video attachment(s) omitted: encoded payload (${payloadChars} bytes) exceeds ACP frame budget (${frameCap} bytes)]` }],
+				};
+			}
+			await binding.connection.steer({
+				sessionId: binding.session.sessionId,
+				prompt: adaptPromptBlocks(blocks, binding.initialize.agentCapabilities?.promptCapabilities),
+			});
+			return { ...result, content: [...rest, { type: "text", text: `[Media delivered in the matching ${open} prompt block]` }] };
+		} catch (error) {
+			const reason = error instanceof Error ? error.message : String(error);
+			return { ...result, content: [...rest, { type: "text", text: `[${media.length} audio/video attachment(s) omitted: delivery to the model failed: ${reason}]` }] };
+		}
+	}
+
 	private requestPermission(
 		binding: Binding | undefined,
 		request: RequestPermissionRequest,
@@ -4177,14 +4244,31 @@ function adaptPromptBlocks(blocks: readonly TransferBlock[], capabilities: Promp
 			output.push({ type: "image", data: block.data, mimeType: block.mimeType });
 			continue;
 		}
+		if (block.type === "audio") {
+			if (capabilities?.audio !== true) {
+				throw new AntigravityAcpError("invalid_input", "This Antigravity ACP runtime did not advertise audio input");
+			}
+			if (typeof block.data !== "string" || typeof block.mimeType !== "string") {
+				throw new AntigravityAcpError("invalid_input", "ACP audio prompt block is missing data or mimeType");
+			}
+			output.push({ type: "audio", data: block.data, mimeType: block.mimeType });
+			continue;
+		}
 		if (block.type === "resource") {
 			const resource = block.resource;
 			if (!resource) continue;
-			if (capabilities?.embeddedContext !== true) {
-				if ("text" in resource) output.push({ type: "text", text: resource.text });
+			if (typeof resource.blob === "string") {
+				if (capabilities?.embeddedContext !== true) {
+					throw new AntigravityAcpError("invalid_input", "This Antigravity ACP runtime did not advertise embedded resources for video input");
+				}
+				output.push({ type: "resource", resource: { uri: resource.uri, mimeType: resource.mimeType, blob: resource.blob } });
 				continue;
 			}
-			output.push({ type: "resource", resource });
+			if (capabilities?.embeddedContext !== true) {
+				output.push({ type: "text", text: resource.text ?? "" });
+				continue;
+			}
+			output.push({ type: "resource", resource: { uri: resource.uri, mimeType: resource.mimeType, text: resource.text ?? "" } });
 			continue;
 		}
 		if (block.type === "text" && typeof block.text === "string") {
@@ -4411,13 +4495,24 @@ function findToolResult(
 	return undefined;
 }
 
-function toMcpToolResult(message: ToolResultMessage): CallToolResult {
+function toMcpToolResult(message: ToolResultMessage, media: MediaSupport = NO_MEDIA, artifactsDir?: string): CallToolResult {
+	// OMP's audio and video blocks are newer than @earendil-works/pi-ai 1.10.0 ToolResultMessage.
+	const blocks = message.content as ReadonlyArray<{
+		type: string; text?: string; data?: string; mimeType?: string;
+		sourcePath?: string; videoId?: string; preview?: { type?: string; data?: string; mimeType?: string };
+		metadata?: Record<string, unknown>;
+	}>;
+	const mediaOptions = artifactsDir ? { artifactsDir } : undefined;
 	return {
-		content: message.content.map((block) =>
-			block.type === "text"
-				? { type: "text" as const, text: block.text }
-				: { type: "image" as const, data: block.data, mimeType: block.mimeType },
-		),
+		content: blocks.map((block): CallToolResult["content"][number] => {
+			const converted: TransferBlock = isOmpMediaBlock(block) ? mediaPromptBlock(block, media, mediaOptions) : block;
+			if (converted.type === "image") return { type: "image", data: converted.data ?? "", mimeType: converted.mimeType ?? "" };
+			if (converted.type === "audio") return { type: "audio", data: converted.data ?? "", mimeType: converted.mimeType ?? "" };
+			if (converted.type === "resource" && converted.resource?.blob !== undefined) {
+				return { type: "resource", resource: { uri: converted.resource.uri, mimeType: converted.resource.mimeType, blob: converted.resource.blob } };
+			}
+			return { type: "text", text: converted.text ?? "" };
+		}),
 		isError: message.isError,
 	};
 }
